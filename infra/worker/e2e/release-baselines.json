@@ -1,0 +1,22 @@
+{
+  "description": "Initial local/CI ceilings for the isolated release-gate fixture; not production SLOs.",
+  "warmupRequests": 3,
+  "samples": 20,
+  "referenceP95Ms": {
+    "healthMs": 4.5,
+    "mcpListMs": 3.2,
+    "mcpGetTripMs": 5.9
+  },
+  "regressionMultiplier": 3,
+  "minimumRegressionBudgetMs": {
+    "healthMs": 200,
+    "mcpListMs": 300,
+    "mcpGetTripMs": 300
+  },
+  "p95": {
+    "healthMs": 750,
+    "mcpListMs": 1000,
+    "mcpGetTripMs": 1000
+  },
+  "maxFailures": 0
+}

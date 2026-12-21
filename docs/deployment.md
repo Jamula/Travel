@@ -19,13 +19,23 @@
    npx wrangler r2 bucket create travel-documents-production
    ```
 
-3. Create GitHub environments `preview` and `production`. Configure required reviewers on `production` and restrict production dispatch to trusted refs. The manual workflow accepts `main` or `v*` tags for production; preview can run from a branch.
+3. GitHub `release` and `production` environments are configured with `cyrusjamula` as a required reviewer. Configure the `preview` environment if a separate preview approval policy is desired. The manual workflow accepts `main` or `v*` tags for production; preview can run from a branch.
 4. Configure environment secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `TRAVEL_BOOTSTRAP_SECRET` (a random value of at least 32 characters). Configure `TRAVEL_OTEL_AUTH` only when the approved collector requires authentication.
 5. Configure `TRAVEL_PREVIEW_D1_ID` and `TRAVEL_PRODUCTION_D1_ID` as environment variables with the real D1 IDs. Set `TRAVEL_PREVIEW_ORIGIN` to the actual HTTPS preview origin, for example `https://travel-preview.<account-subdomain>.workers.dev`. `TRAVEL_OTEL_ENDPOINT` is optional and must be an approved HTTPS collector URL.
 6. Verify `travel.jamula.net` DNS/custom-domain configuration in Cloudflare. The production Wrangler config declares the custom domain; creating it requires access to the managed zone.
 7. Run **Actions > Deploy Travel > Run workflow**, choose `preview` first, and inspect the exact commit and migration output. Promote production only after preview smoke tests and owner approval.
 
 The workflow configures Worker secrets, applies D1 migrations, and deploys the Worker/container; it does not provision D1/R2, configure DNS outside the Worker custom-domain integration, create GitHub environment reviewers, or claim production verification. It does not run automatically from release publication.
+
+## Release gates
+
+- `release-gates` is a required check for `v*` tag creation in `Jamula/Travel`. It runs on pushes, pull requests and manual dispatch and is also called by the publication and deployment workflows.
+- The gate runs .NET functional tests, Worker/configuration tests, a real-browser owner bootstrap/trip/invitation flow, MCP protocol/schema/authorization/approval tests, and fixed p95 latency ceilings. It also publishes the PWA and cross-publishes the API for Linux ARM64 and validates Wrangler configuration.
+- MCP compatibility covers `2025-03-26`, `2025-06-18`, and `2025-11-25`, exact tool names and required fields, trip/role boundaries, stale revisions, idempotency and exact consequential-action approval. External actions remain simulated and never book or pay.
+- Initial latency ceilings are `750 ms` for health, `1000 ms` for MCP tool discovery and `1000 ms` for MCP trip lookup, measured as p95 over 20 requests after 3 warmups. These are isolated CI regression ceilings, not production SLOs; revise them only with measured evidence and owner approval.
+- The gate also compares against the recorded local p95 reference with a 3x regression budget and minimum CI noise floors (`200 ms` health, `300 ms` MCP operations). The effective ceiling is the lower of that budget and the absolute ceiling; this catches regressions before they reach the hard limit.
+- The `Publish Travel release` workflow requires an existing `v*` tag, runs gates against that tag, and uses the GitHub `release` environment. The `Deploy Travel` workflow runs the same gates before promotion and uses `preview` or `production`. The owner is configured as reviewer on `release` and `production`.
+- `v0.1.0` was published before these gates existed; it is not retroactively revalidated. Future tags must pass the required check before creation. A release is not a deployment, and failed gates must not be bypassed.
 
 ## Local first-run verification
 
@@ -34,6 +44,7 @@ dotnet build Travel.sln
 npm --prefix infra/worker ci
 npx --prefix infra/worker playwright install chromium
 npm --prefix infra/worker run test:e2e
+npm --prefix infra/worker run test:release
 ```
 
 Playwright starts isolated API, PWA and gateway processes on ports `5180`, `5181` and `5182`; it uses disposable data and a synthetic bootstrap secret. The test covers anonymous access, bootstrap, recovery-token display, trip creation and invitation acceptance by a separate browser context.

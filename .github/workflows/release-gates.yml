@@ -1,0 +1,52 @@
+name: Release gates
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-gates:
+    name: release-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: infra/worker/package-lock.json
+      - name: Restore and build
+        run: |
+          dotnet restore Travel.sln
+          dotnet build Travel.sln --no-restore
+      - name: Functional regression tests
+        run: dotnet test Travel.sln --no-build --no-restore
+      - name: Publish PWA and ARM64 API
+        run: |
+          dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
+          dotnet publish src/Travel.Api/Travel.Api.csproj -c Release -r linux-arm64 --self-contained false
+      - name: Install Worker dependencies
+        run: npm --prefix infra/worker ci
+      - name: Worker and release configuration tests
+        run: npm --prefix infra/worker test
+      - name: Install Playwright Chromium
+        working-directory: infra/worker
+        run: npx playwright install --with-deps chromium
+      - name: Browser, MCP compatibility and performance gates
+        run: npm --prefix infra/worker run test:release
+      - name: Validate Wrangler configuration
+        run: npm --prefix infra/worker run check

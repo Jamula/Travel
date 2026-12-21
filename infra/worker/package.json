@@ -5,6 +5,7 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:e2e": "playwright test --config playwright.config.js",
+    "test:release": "playwright test --config playwright.config.js",
     "check": "wrangler deploy --dry-run --env preview --containers-rollout none",
     "check:container": "wrangler deploy --dry-run --env preview"
   },

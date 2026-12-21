@@ -14,7 +14,10 @@ permissions:
   contents: read
 
 jobs:
+  release-gates:
+    uses: ./.github/workflows/release-gates.yml
   deploy:
+    needs: release-gates
     if: inputs.environment == 'preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
@@ -28,17 +31,12 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: infra/worker/package-lock.json
-      - name: Verify source
+      - name: Publish PWA
         run: |
           dotnet restore Travel.sln
-          dotnet build Travel.sln --no-restore
-          dotnet test Travel.sln --no-build --no-restore
-      - name: Publish PWA
-        run: dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
-      - name: Install and test Worker
-        run: |
-          npm --prefix infra/worker ci
-          npm --prefix infra/worker test
+          dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
+      - name: Install Worker dependencies
+        run: npm --prefix infra/worker ci
       - name: Configure Wrangler
         working-directory: infra/worker
         env:
