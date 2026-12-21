@@ -24,7 +24,7 @@ test("feedback is public, consent-gated, and creates a GitHub issue without priv
   const submit = dialog.getByRole("button", { name: "Submit feedback" });
   await expect(submit).toBeDisabled();
   await dialog.getByLabel("Feedback type").selectOption("Feature");
-  await dialog.getByLabel("Title", { exact: true }).fill("Synthetic feature");
+  await dialog.getByLabel("Feedback title", { exact: true }).fill("Synthetic feature");
   await dialog.getByLabel("Description and reproduction steps").fill("Synthetic feedback for a family planning feature.");
   await expect(submit).toBeDisabled();
   await dialog.getByRole("checkbox").check();
@@ -47,10 +47,10 @@ test("unavailable feedback stays usable on mobile and offers GitHub directly", a
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText(/In-app feedback is unavailable/)).toBeVisible();
   await expect(dialog.getByRole("link", { name: "Use GitHub directly until in-app submission is available" })).toHaveAttribute("href", "https://github.com/Jamula/Travel/issues/new");
-  await dialog.getByLabel("Title", { exact: true }).fill("Keep this text");
+  await dialog.getByLabel("Feedback title", { exact: true }).fill("Keep this text");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Send feedback" }).click();
-  await expect(dialog.getByLabel("Title", { exact: true })).toHaveValue("Keep this text");
+  await expect(dialog.getByLabel("Feedback title", { exact: true })).toHaveValue("Keep this text");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
@@ -62,12 +62,12 @@ test("failed feedback preserves entered text and resets verification", async ({ 
   await page.goto("/");
   await page.getByRole("button", { name: "Send feedback" }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Title", { exact: true }).fill("Preserve this title");
+  await dialog.getByLabel("Feedback title", { exact: true }).fill("Preserve this title");
   await dialog.getByLabel("Description and reproduction steps").fill("This synthetic text must remain after failure.");
   await dialog.getByRole("checkbox").check();
   await dialog.getByRole("button", { name: "Submit feedback" }).click();
   await expect(dialog.getByText(/Issue creation is unavailable/)).toBeVisible();
-  await expect(dialog.getByLabel("Title", { exact: true })).toHaveValue("Preserve this title");
+  await expect(dialog.getByLabel("Feedback title", { exact: true })).toHaveValue("Preserve this title");
   await dialog.getByRole("button", { name: "Submit feedback" }).click();
   await expect(dialog.getByText("Complete the spam prevention challenge before submitting.")).toBeVisible();
 });

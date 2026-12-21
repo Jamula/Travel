@@ -10,7 +10,7 @@
         <select id="feedback-kind" @bind="kind">
             <option>Bug</option><option>Feature</option><option>General</option>
         </select>
-        <label for="feedback-title">Title</label>
+        <label for="feedback-title">Feedback title</label>
         <input id="feedback-title" maxlength="120" aria-describedby="feedback-title-hint" @bind="title" @bind:event="oninput" />
         <small id="feedback-title-hint" class="muted">3–120 characters.</small>
         <label for="feedback-details">Description and reproduction steps</label>
