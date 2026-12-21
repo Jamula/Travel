@@ -76,7 +76,7 @@ public static class Http
     }
 
     public static bool Public(string path) => path is "/api/v1/auth/bootstrap" or "/api/v1/auth/accept-invite" or
-        "/api/v1/auth/invites/redeem" or "/api/v1/auth/recovery";
+        "/api/v1/auth/invites/redeem" or "/api/v1/auth/recovery" or "/api/v1/feedback";
 
     public static bool Mutation(string method) => method is "POST" or "PUT" or "PATCH" or "DELETE";
 
@@ -111,7 +111,7 @@ public static class Http
                 await Error(Forbidden).ExecuteAsync(context);
                 return;
             }
-            var authenticated = await Authenticate(context, gateway, clock);
+            var authenticated = path == "/api/v1/feedback" || await Authenticate(context, gateway, clock);
             if (!Public(path) && !authenticated)
             {
                 if (Cookie(context, SessionCookie) is not null) Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "session"));

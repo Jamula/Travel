@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { gatewayFetch, internalHost, publicFetch, registerBindings, telemetryFetch, telemetryHost } from "./core.mjs";
+import { feedbackFetch, feedbackHost, gatewayFetch, internalHost, publicFetch, registerBindings, telemetryFetch, telemetryHost } from "./core.mjs";
 
 export class DataGateway extends WorkerEntrypoint {
   fetch(request) { return gatewayFetch(request, this.env); }
@@ -7,6 +7,10 @@ export class DataGateway extends WorkerEntrypoint {
 
 export class TelemetryGateway extends WorkerEntrypoint {
   fetch(request) { return telemetryFetch(request, this.env); }
+}
+
+export class FeedbackGateway extends WorkerEntrypoint {
+  fetch(request) { return feedbackFetch(request, this.env); }
 }
 
 export class TravelApiContainer extends DurableObject {
@@ -32,6 +36,10 @@ export class TravelApiContainer extends DurableObject {
         Travel__GatewayUrl: `http://${internalHost}`,
         Travel__BootstrapSecret: this.env.BOOTSTRAP_SECRET ?? "",
         Travel__AllowedOrigins__0: this.env.PUBLIC_ORIGIN ?? "https://travel.jamula.net",
+        Travel__FeedbackOrigin: this.env.PUBLIC_ORIGIN ?? "https://travel.jamula.net",
+        ...(this.env.FEEDBACK_TURNSTILE_SITE_KEY ? { Travel__FeedbackTurnstileSiteKey: this.env.FEEDBACK_TURNSTILE_SITE_KEY } : {}),
+        Travel__FeedbackGatewayUrl: `http://${feedbackHost}`,
+        Travel__FeedbackConfigured: Boolean(this.env.FEEDBACK_TURNSTILE_SECRET && this.env.GITHUB_FEEDBACK_TOKEN) ? "true" : "false",
         ...(this.env.OTEL_ENDPOINT ? { Travel__OtelEndpoint: `http://${telemetryHost}` } : {})
       } });
     }

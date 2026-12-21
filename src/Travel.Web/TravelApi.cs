@@ -12,6 +12,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     private string? csrfToken;
     public string McpEndpoint => new UriBuilder(http.BaseAddress ?? new Uri("https://travel.jamula.net"))
         { Path = "/mcp", Query = "", Fragment = "" }.Uri.AbsoluteUri;
+    public string FeedbackEndpoint => new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), "api/v1/feedback").AbsoluteUri;
 
     public async Task<ApiResult<SessionInfo>> SessionAsync()
     {

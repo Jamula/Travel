@@ -1,0 +1,87 @@
+@inject IJSRuntime JS
+@inject TravelApi Api
+
+<button type="button" class="secondary feedback-trigger" @onclick="Open">Send feedback</button>
+<dialog class="feedback-dialog" @ref="dialog" aria-labelledby="feedback-heading">
+    <h2 id="feedback-heading">Send feedback</h2>
+    <p>This creates a public GitHub issue in Jamula/Travel. No trip data, private messages, or device details are included automatically.</p>
+    <form @onsubmit="Send" @onsubmit:preventDefault>
+        <label for="feedback-kind">Feedback type</label>
+        <select id="feedback-kind" @bind="kind">
+            <option>Bug</option><option>Feature</option><option>General</option>
+        </select>
+        <label for="feedback-title">Title</label>
+        <input id="feedback-title" maxlength="120" aria-describedby="feedback-title-hint" @bind="title" @bind:event="oninput" />
+        <small id="feedback-title-hint" class="muted">3–120 characters.</small>
+        <label for="feedback-details">Description and reproduction steps</label>
+        <textarea id="feedback-details" maxlength="4000" aria-describedby="feedback-details-hint" @bind="details" @bind:event="oninput"></textarea>
+        <small id="feedback-details-hint" class="muted">10–4,000 characters. Do not include private trip information, names, booking references, or access tokens.</small>
+        <label class="feedback-consent"><input type="checkbox" @bind="approved" /> I have reviewed this text and understand that the GitHub issue will be public.</label>
+        @if (checking) { <p role="status">Checking whether secure feedback is available…</p> }
+        <div class="feedback-turnstile" aria-label="Spam prevention verification"></div>
+        @if (status is not null) { <p role="status" class="@(failed ? "feedback-error" : null)">@status</p> }
+        @if (issueUrl is not null) { <p><a href="@issueUrl" target="_blank" rel="noopener noreferrer">View created GitHub issue</a></p> }
+        @if (!checking && !available) { <p><a href="https://github.com/Jamula/Travel/issues/new" target="_blank" rel="noopener noreferrer">Use GitHub directly until in-app submission is available</a></p> }
+        <div class="feedback-actions">
+            <button type="button" class="secondary" @onclick="Close">Close</button>
+            <button type="submit" disabled="@(!CanSubmit)">@(sending ? "Submitting…" : "Submit feedback")</button>
+        </div>
+    </form>
+</dialog>
+
+@code {
+    private ElementReference dialog;
+    private string kind = "Bug", title = "", details = "";
+    private string? status, issueUrl;
+    private bool approved, available, checking, sending, failed;
+    private bool CanSubmit => available && approved && !sending && title.Trim().Length is >= 3 and <= 120 && details.Trim().Length is >= 10 and <= 4000;
+
+    private async Task Open()
+    {
+        checking = true;
+        available = false;
+        failed = false;
+        status = null;
+        issueUrl = null;
+        try
+        {
+            var config = await JS.InvokeAsync<FeedbackConfig>("TravelFeedback.open", dialog, Api.FeedbackEndpoint);
+            available = config.Enabled;
+        }
+        catch (JSException) { available = false; }
+        finally { checking = false; }
+        if (!available) status = "In-app feedback is unavailable because secure submission is not configured or could not be reached.";
+    }
+
+    private async Task Close()
+    {
+        try { await JS.InvokeVoidAsync("TravelFeedback.close", dialog); }
+        catch (JSException) { /* The native dialog can still be closed by Escape. */ }
+    }
+
+    private async Task Send()
+    {
+        if (!CanSubmit) return;
+        sending = true;
+        failed = false;
+        issueUrl = null;
+        status = "Submitting your feedback…";
+        try
+        {
+            var url = await JS.InvokeAsync<string>("TravelFeedback.submit", Api.FeedbackEndpoint, kind, title.Trim(), details.Trim());
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != "github.com" ||
+                !System.Text.RegularExpressions.Regex.IsMatch(uri.AbsolutePath, @"^/Jamula/Travel/issues/[0-9]+$"))
+                throw new JSException("Invalid issue result");
+            issueUrl = url;
+            status = "Your feedback was submitted. The GitHub issue is ready to view.";
+        }
+        catch (JSException exception)
+        {
+            failed = true;
+            status = exception.Message;
+        }
+        finally { sending = false; }
+    }
+
+    private sealed record FeedbackConfig(bool Enabled);
+}

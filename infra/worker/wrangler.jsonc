@@ -31,7 +31,8 @@
   "exports": {
     "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api" },
     "DataGateway": { "type": "worker" },
-    "TelemetryGateway": { "type": "worker" }
+    "TelemetryGateway": { "type": "worker" },
+    "FeedbackGateway": { "type": "worker" }
   },
   "env": {
     "preview": {
@@ -49,7 +50,8 @@
       "exports": {
         "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api" },
         "DataGateway": { "type": "worker" },
-        "TelemetryGateway": { "type": "worker" }
+        "TelemetryGateway": { "type": "worker" },
+        "FeedbackGateway": { "type": "worker" }
       },
       "d1_databases": [{ "binding": "DB", "database_name": "travel-preview", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "../d1/migrations" }],
       "r2_buckets": [{ "binding": "DOCUMENTS", "bucket_name": "travel-documents-preview" }]
@@ -70,7 +72,8 @@
       "exports": {
         "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api" },
         "DataGateway": { "type": "worker" },
-        "TelemetryGateway": { "type": "worker" }
+        "TelemetryGateway": { "type": "worker" },
+        "FeedbackGateway": { "type": "worker" }
       },
       "d1_databases": [{ "binding": "DB", "database_name": "travel-production", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "../d1/migrations" }],
       "r2_buckets": [{ "binding": "DOCUMENTS", "bucket_name": "travel-documents-production" }]

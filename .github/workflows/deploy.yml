@@ -51,6 +51,7 @@ jobs:
           TRAVEL_D1_ID: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_D1_ID || vars.TRAVEL_PREVIEW_D1_ID }}
           TRAVEL_PUBLIC_ORIGIN: ${{ inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_ORIGIN || 'https://travel.jamula.net' }}
           TRAVEL_OTEL_ENDPOINT: ${{ vars.TRAVEL_OTEL_ENDPOINT }}
+          TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY: ${{ vars.TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY }}
         run: node configure-release.mjs "${{ inputs.environment }}"
       - name: Apply D1 migrations
         working-directory: infra/worker
@@ -65,11 +66,19 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TRAVEL_BOOTSTRAP_SECRET: ${{ secrets.TRAVEL_BOOTSTRAP_SECRET }}
           TRAVEL_OTEL_AUTH: ${{ secrets.TRAVEL_OTEL_AUTH }}
+          TRAVEL_FEEDBACK_TURNSTILE_SECRET: ${{ secrets.TRAVEL_FEEDBACK_TURNSTILE_SECRET }}
+          TRAVEL_GITHUB_FEEDBACK_TOKEN: ${{ secrets.TRAVEL_GITHUB_FEEDBACK_TOKEN }}
         run: |
           if [ -z "$TRAVEL_BOOTSTRAP_SECRET" ]; then echo "TRAVEL_BOOTSTRAP_SECRET is required" >&2; exit 1; fi
           printf '%s' "$TRAVEL_BOOTSTRAP_SECRET" | npx wrangler secret put BOOTSTRAP_SECRET --env "${{ inputs.environment }}" --config wrangler.release.json
           if [ -n "$TRAVEL_OTEL_AUTH" ]; then
             printf '%s' "$TRAVEL_OTEL_AUTH" | npx wrangler secret put OTEL_AUTH --env "${{ inputs.environment }}" --config wrangler.release.json
+          fi
+          if [ -n "$TRAVEL_FEEDBACK_TURNSTILE_SECRET" ]; then
+            printf '%s' "$TRAVEL_FEEDBACK_TURNSTILE_SECRET" | npx wrangler secret put FEEDBACK_TURNSTILE_SECRET --env "${{ inputs.environment }}" --config wrangler.release.json
+          fi
+          if [ -n "$TRAVEL_GITHUB_FEEDBACK_TOKEN" ]; then
+            printf '%s' "$TRAVEL_GITHUB_FEEDBACK_TOKEN" | npx wrangler secret put GITHUB_FEEDBACK_TOKEN --env "${{ inputs.environment }}" --config wrangler.release.json
           fi
       - name: Deploy Cloudflare Worker and container
         working-directory: infra/worker

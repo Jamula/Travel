@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gatewayFetch, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
+import { feedbackFetch, gatewayFetch, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
 
 const trace = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
 const privateUrl = "http://travel-data.internal";
@@ -78,14 +78,33 @@ test("private gateway binds parameterized SQL and redacts failures", async () =>
 
 test("container registers instantiated Worker entrypoints and optional telemetry", async () => {
   const calls = [];
-  const data = {}, telemetry = {};
+  const data = {}, telemetry = {}, feedback = {};
   const container = { async interceptOutboundHttp(host, entrypoint) { calls.push([host, entrypoint]); } };
-  const exports = { DataGateway: () => data, TelemetryGateway: () => telemetry };
+  const exports = { DataGateway: () => data, TelemetryGateway: () => telemetry, FeedbackGateway: () => feedback };
   await registerBindings(container, exports, true);
-  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-otel.internal", telemetry]]);
+  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback], ["travel-otel.internal", telemetry]]);
   calls.length = 0;
   await registerBindings(container, exports, false);
-  assert.deepEqual(calls, [["travel-data.internal", data]]);
+  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback]]);
+});
+
+test("private feedback gateway only forwards fixed endpoints and injects server secrets", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return new Response("ok"); };
+  try {
+    const env = { FEEDBACK_TURNSTILE_SECRET: "private-turnstile", GITHUB_FEEDBACK_TOKEN: "private-github" };
+    assert.equal((await feedbackFetch(new Request("https://external.test/issues", { method: "POST" }), env)).status, 404);
+    assert.equal((await feedbackFetch(new Request("http://travel-feedback.internal/other", { method: "POST" }), env)).status, 404);
+    assert.equal((await feedbackFetch(new Request("http://travel-feedback.internal/issues", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), {})).status, 503);
+    const form = new URLSearchParams({ response: "synthetic.challenge-token" });
+    await feedbackFetch(new Request("http://travel-feedback.internal/turnstile", { method: "POST", body: form }), env);
+    assert.equal(calls[0].url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
+    assert.equal(calls[0].options.body.get("secret"), "private-turnstile");
+    await feedbackFetch(new Request("http://travel-feedback.internal/issues", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), env);
+    assert.equal(calls[1].url, "https://api.github.com/repos/Jamula/Travel/issues");
+    assert.equal(calls[1].options.headers.get("authorization"), "Bearer private-github");
+  } finally { globalThis.fetch = original; }
 });
 
 test("private R2 documents are round-tripped and cannot traverse paths", async () => {
@@ -109,4 +128,5 @@ test("SPA requests serve the private-safe shell without caching and missing asse
   assert.equal(await help.text(), "/index.html");
   assert.equal(help.headers.get("cache-control"), "no-store");
   assert.equal((await publicFetch(new Request("https://travel.test/missing"), env)).status, 404);
+  assert.equal((await publicFetch(new Request("https://travel.test/feedback.js"), env)).status, 200);
 });

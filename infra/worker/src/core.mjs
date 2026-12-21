@@ -1,4 +1,4 @@
-const safePath = /^\/(?:$|index\.html$|help$|(?:trips|login)(?:\/[^/]+)?$|_framework\/[^?#]+$|css\/[^?#]+$|(?:app\.js|manifest\.webmanifest|service-worker(?:-assets)?\.js|icon(?:-192\.png|-512\.png|\.svg))$)/;
+const safePath = /^\/(?:$|index\.html$|help$|(?:trips|login)(?:\/[^/]+)?$|_framework\/[^?#]+$|css\/[^?#]+$|(?:app\.js|feedback\.js|manifest\.webmanifest|service-worker(?:-assets)?\.js|icon(?:-192\.png|-512\.png|\.svg))$)/;
 const tracePattern = /^(?!ff)[0-9a-f]{2}-(?!00000000000000000000000000000000)[0-9a-f]{32}-(?!0000000000000000)[0-9a-f]{16}-[0-9a-f]{2}$/;
 const statePattern = /^[\x20-\x7e]{1,512}$/;
 const keyPattern = /^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,511}$/;
@@ -6,9 +6,11 @@ const safeContentType = /^(?:application\/(?:octet-stream|pdf|json)|image\/(?:pn
 
 export const internalHost = "travel-data.internal";
 export const telemetryHost = "travel-otel.internal";
+export const feedbackHost = "travel-feedback.internal";
 
 export async function registerBindings(container, exports, telemetry) {
   await container.interceptOutboundHttp(internalHost, exports.DataGateway());
+  await container.interceptOutboundHttp(feedbackHost, exports.FeedbackGateway());
   if (telemetry) await container.interceptOutboundHttp(telemetryHost, exports.TelemetryGateway());
 }
 
@@ -168,4 +170,34 @@ export async function telemetryFetch(request, env) {
   const destination = new URL(target);
   destination.pathname = `${target.pathname.replace(/\/$/, "")}${url.pathname}`;
   return fetch(destination, { method: "POST", headers, body: request.body, redirect: "manual" });
+}
+
+export async function feedbackFetch(request, env) {
+  const url = new URL(request.url);
+  if (url.hostname !== feedbackHost || url.protocol !== "http:" || url.port !== "" || request.method !== "POST") return error(404, "not_found");
+  if (url.pathname === "/turnstile") {
+    if (!env.FEEDBACK_TURNSTILE_SECRET) return error(503, "unavailable");
+    const form = new FormData();
+    try {
+      const body = await request.formData();
+      const token = body.get("response");
+      if (typeof token !== "string" || token.length < 10 || token.length > 4096) return error(400, "invalid_request");
+      form.set("secret", env.FEEDBACK_TURNSTILE_SECRET);
+      form.set("response", token);
+    } catch { return error(400, "invalid_request"); }
+    return fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: form, redirect: "manual" });
+  }
+  if (url.pathname === "/issues") {
+    if (!env.GITHUB_FEEDBACK_TOKEN) return error(503, "unavailable");
+    const headers = new Headers({
+      "Authorization": `Bearer ${env.GITHUB_FEEDBACK_TOKEN}`,
+      "Accept": "application/vnd.github+json",
+      "User-Agent": "Jamula-Travel-Feedback",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json"
+    });
+    if (!request.headers.get("content-type")?.startsWith("application/json")) return error(415, "unsupported_media_type");
+    return fetch("https://api.github.com/repos/Jamula/Travel/issues", { method: "POST", headers, body: request.body, redirect: "manual" });
+  }
+  return error(404, "not_found");
 }

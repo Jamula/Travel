@@ -17,6 +17,8 @@ public static class Api
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<AccessService>();
         services.AddWorkerGateway();
+        services.AddHttpClient("feedback", client => client.Timeout = TimeSpan.FromSeconds(10));
+        services.AddScoped<FeedbackService>();
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
         if (environment.IsDevelopment())
             services.AddCors(cors => cors.AddPolicy("local-pwa", policy => policy.WithOrigins(options.AllowedOrigins)
@@ -28,6 +30,8 @@ public static class Api
             limiter.OnRejected = async (context, token) => await Http.Error(Http.TooMany).ExecuteAsync(context.HttpContext);
             limiter.AddPolicy("public-auth", context => RateLimitPartition.GetFixedWindowLimiter("public-auth", _ =>
                 new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+            limiter.AddPolicy("public-feedback", context => RateLimitPartition.GetFixedWindowLimiter("public-feedback", _ =>
+                new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
         });
         services.AddLogging(logging => Observability.Configure(services, logging, options));
     }
@@ -47,6 +51,9 @@ public static class Api
             return await gateway.Health(token) ? Http.Json(new { status = "ok" }) : Http.Error(Http.Unavailable);
         });
         var api = app.MapGroup("/api/v1");
+        api.MapGet("/feedback", (FeedbackService service) => service.Availability()).WithMetadata(new OperationName("feedback.availability"));
+        api.MapPost("/feedback", (HttpContext context, FeedbackService service, CancellationToken token) =>
+            service.Submit(context, token)).WithMetadata(new OperationName("feedback.submit")).RequireRateLimiting("public-feedback");
         api.MapTripImport();
         api.MapMultiTrip();
         api.MapCollaboration();
