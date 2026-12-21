@@ -15,6 +15,7 @@ test('comment stripping cannot join separate HTML tokens', () => {
 test('page checks ignore script and style content with whitespace before closing brackets', () => {
   const hidden = '<script>launch theater</script > <style>launch theater</style >';
   assert.equal(checkHtmlPatterns(hidden).some(item => item.id === 'theater-slop-phrase'), false);
+  assert.equal(checkHtmlPatterns('<script>launch theater</script\t\n data>').some(item => item.id === 'theater-slop-phrase'), false);
   assert.equal(checkHtmlPatterns('<p>launch theater</p>').some(item => item.id === 'theater-slop-phrase'), true);
 });
 
