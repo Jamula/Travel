@@ -6,6 +6,7 @@
 - The repository previously had CI and Wrangler dry-run checks but no workflow that deploys. The manual `Deploy Travel` workflow is now provided; it does not run automatically.
 - `https://travel.jamula.net` did not resolve in DNS during verification. GitHub listed no deployment records or `preview`/`production` environments; only `copilot` was listed. No live Cloudflare account, D1 database IDs, R2 resources, DNS, secrets or OTLP endpoint were verified.
 - The `M01 checks` and `Release gates` workflows previously reported `startup_failure` without jobs/logs. GitHub's workflow annotation identified unpinned actions; all external actions are now pinned to full commit SHAs, and a release gate verifies that policy.
+- Checkout uses the event ref (or an explicitly supplied tag ref), not `github.sha`: this repository exposes 64-character commit IDs, which checkout v4 otherwise interprets as a branch name.
 
 ## Configure GitHub and Cloudflare
 
