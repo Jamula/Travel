@@ -5,7 +5,7 @@
 - GitHub release [`v0.1.0`](https://github.com/Jamula/Travel/releases/tag/v0.1.0) exists and points to merged `main`. A GitHub Release is not a Cloudflare deployment.
 - The repository previously had CI and Wrangler dry-run checks but no workflow that deploys. The manual `Deploy Travel` workflow is now provided; it does not run automatically.
 - `https://travel.jamula.net` did not resolve in DNS during verification. GitHub listed no deployment records or `preview`/`production` environments; only `copilot` was listed. No live Cloudflare account, D1 database IDs, R2 resources, DNS, secrets or OTLP endpoint were verified.
-- The `M01 checks` workflow previously reported `startup_failure` without jobs/logs. The workflow now quotes the Node input and includes the Playwright gate; remote CI must be rerun after merge to verify the change.
+- The `M01 checks` and `Release gates` workflows previously reported `startup_failure` without jobs/logs. GitHub's workflow annotation identified unpinned actions; all external actions are now pinned to full commit SHAs, and a release gate verifies that policy.
 
 ## Configure GitHub and Cloudflare
 
