@@ -213,6 +213,7 @@ if (!prompt || !out) {
 const size = arg('size', '1536x1024');
 const quality = arg('quality', 'medium');
 
+// codeql[js/file-access-to-http] -- --prompt-file explicitly sends a user-selected prompt to OpenAI.
 const response = await fetch('https://api.openai.com/v1/images/generations', {
   method: 'POST',
   headers: { Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
@@ -228,5 +229,6 @@ if (!b64) {
   console.error('generate-image: no image in response');
   process.exit(1);
 }
+// codeql[js/http-to-file-access] -- --out explicitly saves the requested OpenAI-generated image.
 fs.writeFileSync(out, Buffer.from(b64, 'base64'));
 console.log(`IMAGE: ${out} (${size}, ${quality}, gpt-image-2, billed to your OpenAI key)`);

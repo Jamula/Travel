@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readTextFile } from './lib/read-file.mjs';
 
 import {
   ALLOWED_EXTS,
@@ -164,9 +165,7 @@ function readExistingProjectFile(filePath, cwd) {
   if (!isInsideProject(filePath, cwd)) return null;
   if (SENSITIVE_PATH.test(filePath) || GENERATED_PATH.test(filePath)) return null;
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > 1024 * 1024) return null;
-    return fs.readFileSync(filePath, 'utf-8');
+    return readTextFile(filePath, 1024 * 1024)?.text ?? null;
   } catch {
     return null;
   }
@@ -235,9 +234,7 @@ function shellCopiedFileContent(command, cwd) {
   if (!isInsideProject(sourcePath, cwd)) return '';
   if (SENSITIVE_PATH.test(sourcePath) || GENERATED_PATH.test(sourcePath)) return '';
   try {
-    const stat = fs.statSync(sourcePath);
-    if (!stat.isFile() || stat.size > 1024 * 1024) return '';
-    return fs.readFileSync(sourcePath, 'utf-8');
+    return readTextFile(sourcePath, 1024 * 1024)?.text ?? '';
   } catch {
     return '';
   }

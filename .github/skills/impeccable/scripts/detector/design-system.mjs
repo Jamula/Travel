@@ -5,6 +5,7 @@ import path from 'node:path';
 import { finding } from './findings.mjs';
 import { GENERIC_FONTS } from './shared/constants.mjs';
 import { parseAnyColor, resolveLengthPx } from './rules/checks.mjs';
+import { readTextFile } from '../lib/read-file.mjs';
 
 const DESIGN_NAMES = ['DESIGN.md', 'Design.md', 'design.md'];
 const FALLBACK_DIRS = ['.agents/context', 'docs'];
@@ -450,8 +451,10 @@ function loadDesignSystemForCwd(cwd = process.cwd()) {
   let frontmatter = null;
   let mdStat = null;
   try {
-    mdStat = fs.statSync(md.path);
-    frontmatter = parseFrontmatter(fs.readFileSync(md.path, 'utf-8'));
+    const file = readTextFile(md.path);
+    if (!file) return null;
+    mdStat = file.stat;
+    frontmatter = parseFrontmatter(file.text);
   } catch {
     return null;
   }

@@ -7,6 +7,7 @@ import { RULE_SCOPES, filterByScopes } from '../registry/antipatterns.mjs';
 import { createBrowserDetector, detectUrl } from '../engines/browser/detect-url.mjs';
 import { detectHtml } from '../engines/static-html/detect-html.mjs';
 import { detectText } from '../engines/regex/detect-text.mjs';
+import { readTextFile } from '../../lib/read-file.mjs';
 import {
   filterDetectionFindings,
   readDetectionConfig,
@@ -401,7 +402,8 @@ async function detectCli() {
           if (HTML_EXTENSIONS.has(ext)) {
             allFindings.push(...await detectHtml(resolved, fileOptions));
           } else {
-            allFindings.push(...detectText(fs.readFileSync(resolved, 'utf-8'), resolved, fileOptions));
+            const file = readTextFile(resolved);
+            if (file) allFindings.push(...detectText(file.text, resolved, fileOptions));
           }
         }
       }
