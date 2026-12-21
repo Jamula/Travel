@@ -1,0 +1,324 @@
+using System.Diagnostics.Metrics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Api;
+using Travel.Api.Data;
+
+namespace Travel.Api.Tests;
+
+[TestClass]
+public sealed class TripImportTests
+{
+    private const string Origin = "https://travel.test";
+    private const string Secret = "synthetic-import-bootstrap-test-only";
+
+    [TestMethod]
+    public async Task Synthetic_fixture_reconciles_exact_counts_relationships_and_stable_retries()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        await factory.Migrate();
+        var first = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        Assert.AreEqual(HttpStatusCode.Created, first.StatusCode, await first.Content.ReadAsStringAsync());
+        var result = await Body(first);
+        Assert.AreEqual("SG-TEST", result.Get("fixture"));
+        Assert.AreEqual(1, result.GetProperty("trips").GetInt32());
+        Assert.AreEqual(2, result.GetProperty("reservations").GetInt32());
+        Assert.AreEqual(3, result.GetProperty("itineraryEntries").GetInt32());
+        Assert.AreEqual(1, result.GetProperty("documents").GetInt32());
+        Assert.AreEqual(1, result.GetProperty("conflicts").GetInt32());
+        Assert.AreEqual(0, result.GetProperty("duplicates").GetInt32());
+        var itinerary = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner));
+        var reservations = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/reservations", owner));
+        var sources = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/sources", owner));
+        var docs = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents", owner));
+        Assert.AreEqual(3, itinerary.GetProperty("itinerary").GetArrayLength());
+        Assert.AreEqual(2, reservations.GetProperty("reservations").GetArrayLength());
+        Assert.AreEqual(6, sources.GetProperty("sources").GetArrayLength());
+        Assert.AreEqual(1, docs.GetProperty("documents").GetArrayLength());
+        var arrival = itinerary.GetProperty("itinerary")[0];
+        var hotel = reservations.GetProperty("reservations")[1];
+        Assert.AreEqual(hotel.Get("id"), arrival.Get("reservationId"));
+        Assert.AreEqual(hotel.Get("sourceId"), arrival.Get("sourceId"));
+        Assert.AreEqual(hotel.Get("sourceReference"), arrival.Get("sourceReference"));
+        var conflict = reservations.GetProperty("conflicts")[0];
+        Assert.AreEqual(reservations.GetProperty("reservations")[0].Get("id"), conflict.Get("targetId"));
+        Assert.AreNotEqual(conflict.Get("sourceId"), conflict.Get("otherSourceId"));
+        var repeat = await Body(await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixtureId = "SG-TEST" }));
+        Assert.AreEqual(result.Get("importId"), repeat.Get("importId"));
+        Assert.IsFalse(repeat.GetProperty("imported").GetBoolean());
+        Assert.AreEqual(1, repeat.GetProperty("duplicates").GetInt32());
+        var again = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner));
+        Assert.AreEqual(arrival.Get("id"), again.GetProperty("itinerary")[0].Get("id"));
+        var docsAgain = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents", owner));
+        Assert.AreEqual(docs.GetProperty("documents")[0].Get("id"), docsAgain.GetProperty("documents")[0].Get("id"));
+        foreach (var table in new[] { "sources", "reservations", "itinerary_entries", "travel_documents", "documents", "conflicts", "trip_imports" })
+        {
+            var count = await factory.Count(table);
+            Assert.AreEqual(table switch { "sources" => 6, "reservations" => 2, "itinerary_entries" => 3, _ => 1 }, count, table);
+        }
+        var commands = (await factory.Gateway.Query("SELECT payload FROM trip_imports", [], default)).First!.Value;
+        Assert.AreEqual("{}", commands.Get("payload"));
+    }
+
+    [TestMethod]
+    public async Task Malformed_and_missing_references_are_redacted_and_rollback_is_atomic()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var malformed = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST", scenario = "malformed" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, malformed.StatusCode);
+        var malformedBody = await malformed.Content.ReadAsStringAsync();
+        StringAssert.Contains(malformedBody, "malformed_record");
+        StringAssert.Contains(malformedBody, "title is required");
+        var missing = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST", scenario = "missing-reference" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, missing.StatusCode);
+        StringAssert.Contains(await missing.Content.ReadAsStringAsync(), "missing_reference");
+        var missingTrip = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST", scenario = "missing-trip" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, missingTrip.StatusCode);
+        StringAssert.Contains(await missingTrip.Content.ReadAsStringAsync(), "trip reference");
+        var arbitrary = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "private-data-sentinel" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, arbitrary.StatusCode);
+        Assert.IsFalse((await arbitrary.Content.ReadAsStringAsync()).Contains("private-data-sentinel", StringComparison.Ordinal));
+        var arbitraryRows = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST", records = new[] { new { title = "private-data-sentinel" } } });
+        Assert.AreEqual(HttpStatusCode.BadRequest, arbitraryRows.StatusCode);
+        Assert.IsFalse((await arbitraryRows.Content.ReadAsStringAsync()).Contains("private-data-sentinel", StringComparison.Ordinal));
+        Assert.AreEqual(0, await factory.Count("trip_imports"));
+        Assert.AreEqual(0, await factory.Count("sources"));
+        var source = Guid.NewGuid().ToString();
+        var reservation = Guid.NewGuid().ToString();
+        var actor = owner.UserId;
+        var payload = JsonSerializer.Serialize(new
+        {
+            sources = new[] { new { id = source, key = "test", reference = "synthetic", type = "synthetic", status = "confirmed" } },
+            reservations = new[] { new { id = reservation, key = "bad", title = "synthetic", category = "hotel", reference = "synthetic",
+                status = "confirmed", sourceId = Guid.NewGuid().ToString(), sourceReference = "missing" } },
+            itinerary = Array.Empty<object>(), documents = Array.Empty<object>(), conflicts = Array.Empty<object>(),
+            transportation = Array.Empty<object>(), readiness = new { }
+        });
+        await Assert.ThrowsExactlyAsync<SqliteException>(async () => await factory.Gateway.Query(
+            "INSERT INTO trip_imports(id,trip_id,fixture,actor_id,created_at,runs,payload) VALUES(?,?,?,?,?,1,?)",
+            [Guid.NewGuid().ToString(), trip, "SG-TEST", actor, "2026-12-21T00:00:00Z", payload], default));
+        Assert.AreEqual(0, await factory.Count("trip_imports"));
+        Assert.AreEqual(0, await factory.Count("sources"));
+        Assert.AreEqual(0, await factory.Count("reservations"));
+        var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
+    }
+
+    [TestMethod]
+    public async Task Statuses_provenance_timezone_readiness_and_transfer_buffers_are_explicit()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST", scenario = "conflict" })).StatusCode);
+        var itinerary = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary");
+        CollectionAssert.AreEquivalent(new[] { "confirmed", "optional", "unverified" }, itinerary.EnumerateArray().Select(row => row.Get("status")).ToArray());
+        var arrival = itinerary[0];
+        Assert.AreEqual("2027-04-02T01:30:00Z", arrival.Get("startsAtUtc"));
+        Assert.AreEqual("2027-04-02T01:30:00Z", TripImport.UtcText(TripImport.ToUtc("2027-04-02T09:30+08:00")));
+        Assert.AreEqual("Asia/Singapore", arrival.Get("timeZone"));
+        Assert.IsFalse(arrival.GetProperty("dateOnly").GetBoolean());
+        var optional = itinerary[1];
+        Assert.IsTrue(optional.GetProperty("dateOnly").GetBoolean());
+        Assert.AreEqual("2027-04-03", optional.Get("day"));
+        Assert.AreEqual("2027-04-03", optional.Get("localDate"));
+        Assert.AreEqual(JsonValueKind.Null, optional.GetProperty("startsAtUtc").ValueKind);
+        var research = itinerary[2];
+        Assert.AreEqual("2027-04-02", research.Get("day"));
+        Assert.AreEqual("America/New_York", research.Get("timeZone"));
+        Assert.AreEqual("2027-04-03", TripImport.LocalDate(TripImport.ToUtc("2027-04-03T03:45:00Z"), "Asia/Singapore"));
+        Assert.AreEqual("2027-03-14T06:30:00Z", TripImport.UtcText(TripImport.ToUtc("2027-03-14T01:30-05:00")));
+        Assert.AreEqual("2027-03-14T07:30:00Z", TripImport.UtcText(TripImport.ToUtc("2027-03-14T03:30-04:00")));
+        Assert.ThrowsExactly<FormatException>(() => TripImport.ToUtc("2027-04-02"));
+        var reservations = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/reservations", owner));
+        CollectionAssert.AreEquivalent(new[] { "confirmed", "conflicted" }, reservations.GetProperty("reservations").EnumerateArray().Select(row => row.Get("status")).ToArray());
+        Assert.AreEqual("conflicted", reservations.GetProperty("reservations")[0].Get("status"));
+        Assert.AreEqual("unverified", reservations.GetProperty("reservations")[0].Get("sourceStatus"));
+        var readiness = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner));
+        Assert.AreEqual("vegetarian", readiness.Get("dietaryRequirement"));
+        Assert.AreEqual(2, readiness.GetProperty("suitableOptions").GetArrayLength());
+        Assert.AreEqual("unverified", readiness.Get("entryEligibility"));
+        Assert.AreEqual("https://www.ica.gov.sg/enter-transit-depart/entering-singapore", readiness.Get("sourceUrl"));
+        Assert.IsFalse(string.IsNullOrWhiteSpace(readiness.Get("checkedAt")));
+        var transfer = readiness.GetProperty("transferBuffers")[0];
+        Assert.AreEqual("insufficient", transfer.Get("bufferStatus"));
+        Assert.AreEqual(30, transfer.GetProperty("bufferMinutes").GetInt32());
+        Assert.AreEqual(90, transfer.GetProperty("requiredBufferMinutes").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task Owner_only_import_and_source_management_and_revoked_document_access()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var editor = await factory.Member(owner, "editor");
+        var viewer = await factory.Member(owner, "viewer");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", body: new { fixture = "SG-TEST" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", editor, new { fixture = "SG-TEST" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", viewer, new { fixture = "SG-TEST" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", editor, new { checkedAt = "2026-12-21T00:00:00Z" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", $"/api/v1/trips/{trip}/sources", viewer, new { key = "hotel", checkedAt = "2026-12-21T00:00:00Z" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/sources/hotel", editor)).StatusCode);
+        var unknown = Guid.NewGuid().ToString();
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("POST", $"/api/v1/trips/{unknown}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        var otherTrip = Guid.NewGuid().ToString();
+        var otherUser = Guid.NewGuid().ToString();
+        const string now = "2026-12-21T00:00:00Z";
+        await factory.Gateway.Query("INSERT INTO users(id,display_name,created_at) VALUES(?, 'Synthetic other',?)", [otherUser, now], default);
+        await factory.Gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES(?,'other','Synthetic other',?,?)", [otherTrip, now, now], default);
+        await factory.Gateway.Query("INSERT INTO trip_members(trip_id,user_id,role,created_at) VALUES(?,?,'owner',?)", [otherTrip, otherUser, now], default);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("POST", $"/api/v1/trips/{otherTrip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" }, csrf: false)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", $"/api/v1/trips/{trip}/sources", viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", $"/api/v1/trips/{trip}/sources/hotel", viewer)).StatusCode);
+        var metadata = await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", viewer);
+        Assert.AreEqual(HttpStatusCode.OK, metadata.StatusCode);
+        var raw = await metadata.Content.ReadAsStringAsync();
+        Assert.IsFalse(raw.Contains("objectKey", StringComparison.Ordinal));
+        Assert.IsFalse(raw.Contains("object_key", StringComparison.Ordinal));
+        var update = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", owner, new { checkedAt = "2026-12-22T01:00:00+01:00" });
+        Assert.AreEqual(HttpStatusCode.OK, update.StatusCode);
+        Assert.AreEqual("2026-12-22T00:00:00Z", (await Body(update)).Get("checkedAt"));
+        Assert.AreEqual(HttpStatusCode.Conflict, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/sources/hotel", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", viewer, new { checkedAt = "2026-12-21T00:00:00Z" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("POST", $"/api/v1/trips/{trip}/sessions/{viewer.SessionId}/revoke", owner, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary", viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", editor)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/members/{editor.UserId}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", editor)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Import_metrics_are_aggregate_and_never_contain_fixture_payload()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var measurements = new List<(string Name, long Value, string[] Tags)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter.Name == Observability.Source && instrument.Name.StartsWith("travel.import.", StringComparison.Ordinal))
+                meterListener.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            var attributes = tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}").ToArray();
+            measurements.Add((instrument.Name, value, attributes));
+        });
+        listener.Start();
+        await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.count" && item.Tags.Contains("outcome=imported")));
+        Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.count" && item.Tags.Contains("outcome=duplicate")));
+        Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.duplicates" && item.Value == 1));
+        Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.conflicts" && item.Value == 1));
+        Assert.IsTrue(measurements.All(item => item.Tags.All(tag => tag.StartsWith("outcome=", StringComparison.Ordinal))));
+    }
+
+    private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
+
+    private sealed record Session(string Trip, string SessionId, string UserId, string Token, string Csrf);
+
+    private sealed class Factory(WebApplication app, TestGateway gateway, HttpClient client) : IAsyncDisposable
+    {
+        public TestGateway Gateway { get; } = gateway;
+
+        public static async Task<Factory> Start()
+        {
+            var gateway = new TestGateway();
+            await Migrate(gateway);
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseTestServer();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Travel:BootstrapSecret"] = Secret, ["Travel:AllowedOrigins:0"] = Origin
+            });
+            builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+            builder.Services.RemoveAll<IWorkerGateway>();
+            builder.Services.AddSingleton<IWorkerGateway>(gateway);
+            builder.Services.RemoveAll<TimeProvider>();
+            builder.Services.AddSingleton<TimeProvider>(new TestClock());
+            var app = builder.Build();
+            app.UseTravelApi();
+            await app.StartAsync();
+            return new Factory(app, gateway, app.GetTestClient());
+        }
+
+        public Task Migrate() => Migrate(Gateway);
+
+        private static async Task Migrate(TestGateway gateway)
+        {
+            var sql = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "migrations", "0002_m02.sql"));
+            foreach (var statement in Regex.Split(sql, @";(?=\r?\n(?:CREATE|INSERT|--))"))
+                await gateway.Query(statement, [], default);
+        }
+
+        public async Task<int> Count(string table) =>
+            (int)(await Gateway.Query($"SELECT COUNT(*) AS count FROM {table}", [], default)).First!.Value.Number("count");
+
+        public async Task<Session> Bootstrap()
+        {
+            var response = await Send("POST", "/api/v1/auth/bootstrap", body: new { displayName = "Synthetic owner", tripTitle = "Synthetic trip", tripSlug = "synthetic" }, secret: Secret);
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return await Auth(response);
+        }
+
+        public async Task<Session> Member(Session owner, string role)
+        {
+            var invite = await Send("POST", "/api/v1/auth/invites", owner, new { tripId = owner.Trip, role });
+            Assert.AreEqual(HttpStatusCode.Created, invite.StatusCode);
+            var inviteBody = await Body(invite);
+            var redeem = await Send("POST", "/api/v1/auth/accept-invite", body: new { token = inviteBody.Get("token"), displayName = "Synthetic " + role });
+            Assert.AreEqual(HttpStatusCode.OK, redeem.StatusCode, await redeem.Content.ReadAsStringAsync());
+            return await Auth(redeem);
+        }
+
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null,
+            string origin = Origin, bool csrf = true, string? secret = null)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            if (body is not null) request.Content = JsonContent.Create(body);
+            if (origin.Length != 0) request.Headers.Add("Origin", origin);
+            if (session is not null)
+            {
+                request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
+                if (csrf) request.Headers.Add(Http.CsrfHeader, session.Csrf);
+            }
+            if (secret is not null) request.Headers.Add(Http.BootstrapHeader, secret);
+            return await client.SendAsync(request);
+        }
+
+        private static async Task<Session> Auth(HttpResponseMessage response)
+        {
+            var body = await Body(response);
+            var cookie = response.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
+            return new(body.Get("tripId"), body.Get("sessionId"), body.Get("userId"), cookie.Split(';')[0].Split('=', 2)[1], body.Get("csrfToken"));
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            client.Dispose();
+            await app.DisposeAsync();
+            Gateway.Dispose();
+        }
+    }
+}

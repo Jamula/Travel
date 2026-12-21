@@ -1,0 +1,117 @@
+@page "/trips/templates"
+@page "/templates"
+@inject HttpClient Http
+
+<PageTitle>Templates | Jamula Travel</PageTitle>
+<h1>Trip templates</h1>
+<p>Templates are private to you and contain only reusable itinerary titles and day offsets. They never include traveler details, booking references or private documents.</p>
+<p><a href="/trips">Back to trips</a></p>
+@if (loading) { <p role="status">Loading templates…</p> }
+else if (status == 401) { <p><a href="/login">Sign in to manage templates.</a></p> }
+else
+{
+    @if (message is not null) { <p role="alert">@message</p> }
+    @if (templates is { Length: 0 }) { <p>No templates yet.</p> }
+    @if (templates is not null)
+    {
+        <ul>
+            @foreach (var template in templates)
+            {
+                <li>@template.Name <button type="button" @onclick="() => Select(template.Id)">Use template</button>
+                    <button type="button" @onclick="() => Delete(template.Id)" disabled="@busy">Delete</button></li>
+            }
+        </ul>
+    }
+    <h2>Create a template</h2>
+    <form @onsubmit="Create" @onsubmit:preventDefault>
+        <label for="name">Name</label><input id="name" @bind="name" required maxlength="120" />
+        <label for="entry">Optional itinerary title</label><input id="entry" @bind="entry" maxlength="160" />
+        <label for="day">Day offset (0 is the first day)</label><input id="day" type="number" min="0" @bind="day" />
+        <button type="submit" disabled="@busy">Create template</button>
+    </form>
+    @if (selected is not null)
+    {
+        <h2>Create a trip from @selected.Name</h2>
+        @if (selected.Entries is not null)
+        {
+            <ul>@foreach (var item in selected.Entries) { <li>Day @item.DayOffset: @item.Title</li> }</ul>
+        }
+        <form @onsubmit="Clone" @onsubmit:preventDefault>
+            <label for="title">Trip title</label><input id="title" @bind="title" required maxlength="120" />
+            <label for="slug">Short link slug</label><input id="slug" @bind="slug" required maxlength="60" />
+            <label for="start">Start date</label><input id="start" type="date" @bind="start" />
+            <label for="end">End date</label><input id="end" type="date" @bind="end" />
+            <button type="submit" disabled="@busy">Create independent trip</button>
+        </form>
+        <details>
+            <summary>Rename template</summary>
+            <form @onsubmit="Rename" @onsubmit:preventDefault>
+                <label for="rename">Template name</label><input id="rename" @bind="rename" required maxlength="120" />
+                <button type="submit" disabled="@busy">Save name</button>
+            </form>
+        </details>
+    }
+}
+
+@code {
+    private TemplateApi Client => new(Http);
+    private TemplateDetail[]? templates;
+    private TemplateDetail? selected;
+    private string? name, entry, title, slug, message, rename;
+    private int day, status;
+    private bool loading = true, busy;
+    private DateOnly? start, end;
+
+    protected override async Task OnInitializedAsync() => await Load();
+
+    private async Task Load()
+    {
+        var result = await Client.TemplatesAsync();
+        status = result.Status; templates = result.Value?.Templates; message = result.Error; loading = false;
+    }
+
+    private async Task Select(string id)
+    {
+        var result = await Client.TemplateAsync(id);
+        selected = result.Value; message = result.Error;
+        rename = selected?.Name;
+    }
+
+    private async Task Delete(string id)
+    {
+        busy = true;
+        var result = await Client.DeleteTemplateAsync(id);
+        message = result.Error;
+        if (result.IsSuccess) { if (selected?.Id == id) selected = null; await Load(); }
+        busy = false;
+    }
+
+    private async Task Rename()
+    {
+        if (selected is null || string.IsNullOrWhiteSpace(rename)) return;
+        busy = true;
+        var result = await Client.UpdateTemplateAsync(selected.Id, new { name = rename });
+        message = result.Error;
+        if (result.IsSuccess) { await Select(selected.Id); await Load(); }
+        busy = false;
+    }
+
+    private async Task Create()
+    {
+        busy = true;
+        var result = await Client.CreateTemplateAsync(new { name, entries = string.IsNullOrWhiteSpace(entry) ? [] : new[] { new { title = entry, dayOffset = day, sortOrder = 0 } } });
+        message = result.Error;
+        if (result.IsSuccess) { name = ""; entry = ""; day = 0; await Load(); }
+        busy = false;
+    }
+
+    private async Task Clone()
+    {
+        if (selected is null) return;
+        busy = true;
+        var result = await Client.CloneAsync(selected.Id, new { title, slug, startDate = start?.ToString("yyyy-MM-dd"), endDate = end?.ToString("yyyy-MM-dd") });
+        message = result.Error;
+        if (result.IsSuccess) { title = ""; slug = ""; start = null; end = null; message = "Independent trip created."; }
+        busy = false;
+    }
+}

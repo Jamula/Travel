@@ -1,0 +1,392 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Travel.Api.Data;
+
+namespace Travel.Api;
+
+public static class TripImport
+{
+    public const string Fixture = "SG-TEST";
+    private const string Zone = "Asia/Singapore";
+    private static readonly Counter<long> Imports = Observability.Meter.CreateCounter<long>("travel.import.count");
+    private static readonly Counter<long> Duplicates = Observability.Meter.CreateCounter<long>("travel.import.duplicates");
+    private static readonly Counter<long> Conflicts = Observability.Meter.CreateCounter<long>("travel.import.conflicts");
+    private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly string[] ItemStatuses = ["confirmed", "optional", "unverified", "conflicted"];
+    private static readonly string[] SourceStatuses = ["confirmed", "suggested", "unverified", "conflicted"];
+
+    // The parent composes this inside the authenticated /api/v1 group; no service registration is required.
+    public static RouteGroupBuilder MapTripImport(this RouteGroupBuilder api)
+    {
+        api.MapPost("/trips/{tripId}/import", (string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
+            TimeProvider clock, CancellationToken token) => Import(tripId, body, context, data, clock, token))
+            .WithMetadata(new OperationName("trip.import"));
+        api.MapPost("/trips/{tripId}/imports", (string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
+            TimeProvider clock, CancellationToken token) => Import(tripId, body, context, data, clock, token))
+            .WithMetadata(new OperationName("trip.import"));
+        api.MapGet("/trips/{tripId}/itinerary", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            Read(tripId, context, data, token, "itinerary")).WithMetadata(new OperationName("trip.itinerary"));
+        api.MapGet("/trips/{tripId}/reservations", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            Read(tripId, context, data, token, "reservations")).WithMetadata(new OperationName("trip.reservations"));
+        api.MapGet("/trips/{tripId}/sources", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            Read(tripId, context, data, token, "sources")).WithMetadata(new OperationName("trip.sources"));
+        api.MapPost("/trips/{tripId}/sources", (string tripId, ImportSourceRequest body, HttpContext context,
+            IWorkerGateway data, CancellationToken token) => UpdateSource(tripId, body.Key ?? "", body, context, data, token))
+            .WithMetadata(new OperationName("trip.source.update"));
+        api.MapGet("/trips/{tripId}/sources/{key}", (string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            Source(tripId, key, context, data, token)).WithMetadata(new OperationName("trip.source.read"));
+        api.MapPut("/trips/{tripId}/sources/{key}", (string tripId, string key, ImportSourceRequest body, HttpContext context,
+            IWorkerGateway data, CancellationToken token) => UpdateSource(tripId, key, body, context, data, token))
+            .WithMetadata(new OperationName("trip.source.update"));
+        api.MapPatch("/trips/{tripId}/sources/{key}", (string tripId, string key, ImportSourceRequest body, HttpContext context,
+            IWorkerGateway data, CancellationToken token) => UpdateSource(tripId, key, body, context, data, token))
+            .WithMetadata(new OperationName("trip.source.update"));
+        api.MapDelete("/trips/{tripId}/sources/{key}", (string tripId, string key, HttpContext context, IWorkerGateway data,
+            CancellationToken token) => DeleteSource(tripId, key, context, data, token)).WithMetadata(new OperationName("trip.source.delete"));
+        api.MapGet("/trips/{tripId}/documents", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            Read(tripId, context, data, token, "documents")).WithMetadata(new OperationName("trip.documents"));
+        api.MapGet("/trips/{tripId}/documents/{key}/metadata", (string tripId, string key, HttpContext context,
+            IWorkerGateway data, CancellationToken token) => Document(tripId, key, context, data, token))
+            .WithMetadata(new OperationName("trip.document.metadata"));
+        api.MapGet("/trips/{tripId}/readiness", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            Read(tripId, context, data, token, "readiness")).WithMetadata(new OperationName("trip.readiness"));
+        return api;
+    }
+
+    public static WebApplication MapTripImport(this WebApplication app)
+    {
+        app.MapGroup("/api/v1").MapTripImport();
+        return app;
+    }
+
+    public static IEndpointRouteBuilder MapTripImport(this IEndpointRouteBuilder routes)
+    {
+        if (routes is RouteGroupBuilder group) return group.MapTripImport();
+        return routes.MapGroup("/api/v1").MapTripImport();
+    }
+
+    public static DateTimeOffset ToUtc(string value) => DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+        DateTimeStyles.None, out var result) && value.Contains('T') && (value.EndsWith('Z') || value.Length >= 6 &&
+        (value[^6] == '+' || value[^6] == '-') && value[^3] == ':')
+        ? result.ToUniversalTime() : throw new FormatException("A timestamp must include an explicit offset.");
+
+    public static string LocalDate(DateTimeOffset utc, string zone) =>
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utc, TimeZoneInfo.FindSystemTimeZoneById(zone)).DateTime)
+            .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    public static string UtcText(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+
+    private static async Task<IResult> Import(string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
+        TimeProvider clock, CancellationToken token)
+    {
+        var access = await Access(tripId, context, data, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (access != "owner") return Denied("import");
+        if (body.Additional is { Count: > 0 })
+            return Invalid("malformed_record", "Malformed synthetic import: only the named fixture and supported scenarios are accepted.");
+        var fixture = body.Fixture ?? body.FixtureId;
+        if (fixture != Fixture || body.Fixture is not null && body.FixtureId is not null && body.Fixture != body.FixtureId)
+            return Invalid("invalid_fixture", "Only the synthetic SG-TEST fixture is supported.");
+        if (body.Scenario is not null && body.Scenario is not ("malformed" or "missing-reference" or "missing-trip" or "conflict"))
+            return Invalid("invalid_fixture", "The synthetic scenario is not supported.");
+        var payload = Synthetic(tripId);
+        if (body.Scenario == "malformed")
+            return Invalid("malformed_record", "Malformed synthetic record: itinerary title is required.");
+        if (body.Scenario == "missing-reference")
+            return Invalid("missing_reference", "Missing synthetic source reference: the referenced source does not belong to this trip.");
+        if (body.Scenario == "missing-trip")
+            return Invalid("missing_reference", "Missing synthetic trip reference: a target trip is required.");
+        if (!Validate(payload, out var error)) return Invalid(error!.Value.Code, error.Value.Message);
+        using var activity = Observability.Activities.StartActivity("import.reconcile");
+        activity?.SetTag("operation", "trip.import");
+        var row = (await data.Query(ImportSql.Import, [TokenService.NewId(), tripId, Fixture, Http.Principal(context).UserId,
+            Http.Stamp(clock.GetUtcNow()), JsonSerializer.Serialize(payload, JsonOptions)], token)).First;
+        if (row is null) return Http.Error(Http.Conflict);
+        var runs = row.Value.Number("runs");
+        var conflicts = payload.Conflicts.Length;
+        Imports.Add(1, new KeyValuePair<string, object?>("outcome", runs == 1 ? "imported" : "duplicate"));
+        if (runs > 1) Duplicates.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
+        if (conflicts > 0 && runs == 1) Conflicts.Add(conflicts, new KeyValuePair<string, object?>("outcome", "explicit"));
+        activity?.SetTag("outcome", runs == 1 ? "imported" : "duplicate");
+        return Http.Json(new
+        {
+            fixture = Fixture, tripId, importId = row.Value.Text("id"), imported = runs == 1, duplicates = runs > 1 ? 1 : 0,
+            trips = 1, reservations = payload.Reservations.Length, itineraryEntries = payload.Itinerary.Length,
+            documents = payload.Documents.Length, conflicts
+        }, runs == 1 ? 201 : 200);
+    }
+
+    private static async Task<IResult> Read(string tripId, HttpContext context, IWorkerGateway data, CancellationToken token, string kind)
+    {
+        if (await Access(tripId, context, data, token) is null) return Http.Error(Http.NotFound);
+        if (kind == "readiness")
+        {
+            var readiness = (await data.Query(ImportSql.Readiness, [tripId], token)).First;
+            if (readiness is not { } row) return Http.Error(Http.NotFound);
+            var legs = await data.Query(ImportSql.Transportation, [tripId], token);
+            return Http.Json(new
+            {
+                tripId, displayTimeZone = row.Text("display_time_zone"), dietaryRequirement = row.Text("dietary_requirement"),
+                suitableOptions = JsonSerializer.Deserialize<string[]>(row.Text("suitable_options"), JsonOptions),
+                entryRequirement = row.Text("entry_requirement"), entryStatus = row.Text("entry_status"),
+                entryEligibility = row.Text("entry_status") == "confirmed" ? "confirmed" : "unverified",
+                sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"),
+                sourceUrl = row.OptionalText("source_url"), checkedAt = row.OptionalText("checked_at"),
+                transferBuffers = legs.Rows.Select(LegView).ToArray()
+            });
+        }
+        if (kind == "itinerary")
+        {
+            var entries = (await data.Query(ImportSql.Itinerary, [tripId], token)).Rows.Select(ItineraryView).ToArray();
+            var days = entries.GroupBy(entry => entry.Day).Select(group => new { day = group.Key, entries = group.ToArray() }).ToArray();
+            return Http.Json(new { itinerary = entries, days });
+        }
+        if (kind == "reservations")
+        {
+            var reservations = (await data.Query(ImportSql.Reservations, [tripId], token)).Rows.Select(ReservationView).ToArray();
+            var conflicts = (await data.Query(ImportSql.Conflicts, [tripId], token)).Rows.Select(ConflictView).ToArray();
+            return Http.Json(new { reservations, conflicts });
+        }
+        if (kind == "sources")
+            return Http.Json(new { sources = (await data.Query(ImportSql.Sources, [tripId], token)).Rows.Select(SourceView).ToArray() });
+        return Http.Json(new { documents = (await data.Query(ImportSql.Documents, [tripId], token)).Rows.Select(DocumentView).ToArray() });
+    }
+
+    private static async Task<IResult> Document(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Access(tripId, context, data, token) is null || !Key.IsMatch(key)) return Http.Error(Http.NotFound);
+        var row = (await data.Query(ImportSql.Document, [tripId, key], token)).First;
+        return row is { } result ? Http.Json(DocumentView(result)) : Http.Error(Http.NotFound);
+    }
+
+    private static async Task<IResult> Source(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Access(tripId, context, data, token) is null || !Key.IsMatch(key)) return Http.Error(Http.NotFound);
+        var row = (await data.Query(ImportSql.Source, [tripId, key], token)).First;
+        return row is { } result ? Http.Json(SourceView(result)) : Http.Error(Http.NotFound);
+    }
+
+    private static async Task<IResult> UpdateSource(string tripId, string key, ImportSourceRequest body, HttpContext context,
+        IWorkerGateway data, CancellationToken token)
+    {
+        var access = await Access(tripId, context, data, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (access != "owner") return Denied("source");
+        if (!Key.IsMatch(key)) return Http.Error(Http.NotFound);
+        if ((await data.Query(ImportSql.Source, [tripId, key], token)).First is null) return Http.Error(Http.NotFound);
+        if (body.CheckedAt is null || !Timestamp(body.CheckedAt)) return Invalid("invalid_freshness", "Source freshness must be a timestamp with an explicit offset.");
+        var row = (await data.Query(ImportSql.UpdateSource, [UtcText(ToUtc(body.CheckedAt)), tripId, key, tripId, Http.Principal(context).UserId], token)).First;
+        return row is { } result ? Http.Json(SourceView(result)) : Http.Error(Http.NotFound);
+    }
+
+    private static async Task<IResult> DeleteSource(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        var access = await Access(tripId, context, data, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (access != "owner") return Denied("source");
+        if (!Key.IsMatch(key) || (await data.Query(ImportSql.Source, [tripId, key], token)).First is null) return Http.Error(Http.NotFound);
+        return Http.Error(new ApiError(409, "source_preserved", "Synthetic provenance is immutable; sources cannot be deleted."));
+    }
+
+    private static async Task<string?> Access(string tripId, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (!Guid.TryParseExact(tripId, "D", out _)) return null;
+        return (await data.Query(Sql.Member, [tripId, Http.Principal(context).UserId], token)).First?.Text("role");
+    }
+
+    private static IResult Denied(string operation)
+    {
+        Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", operation));
+        return Http.Error(Http.Forbidden);
+    }
+
+    private static IResult Invalid(string code, string message)
+    {
+        Imports.Add(1, new KeyValuePair<string, object?>("outcome", "invalid"));
+        return Http.Error(new ApiError(400, code, message));
+    }
+
+    private static object SourceView(JsonElement row) => new
+    {
+        id = row.Text("id"), key = row.Text("key"), reference = row.Text("reference"), type = row.Text("type"),
+        status = row.Text("status"), checkedAt = row.OptionalText("checked_at"), url = row.OptionalText("url")
+    };
+
+    private static object ReservationView(JsonElement row) => new
+    {
+        id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), category = row.Text("category"), reference = row.Text("reference"),
+        status = row.Text("status"), sourceId = row.Text("source_id"), sourceReference = row.Text("source_reference"),
+        sourceStatus = row.Text("source_status"), startsAtUtc = row.OptionalText("starts_at_utc"), endsAtUtc = row.OptionalText("ends_at_utc"),
+        timeZone = row.OptionalText("time_zone")
+    };
+
+    private static ItineraryViewData ItineraryView(JsonElement row)
+    {
+        var dateOnly = row.Boolean("date_only");
+        var starts = row.OptionalText("starts_at_utc");
+        var zone = row.OptionalText("time_zone");
+        var day = dateOnly ? row.Text("local_date") : LocalDate(ToUtc(starts!), zone!);
+        return new(row.Text("id"), row.Text("key"), row.Text("title"), row.Text("kind"), row.Text("status"), row.Text("source_id"),
+            row.Text("source_reference"), row.OptionalText("reservation_id"), row.Text("source_status"), dateOnly, day, starts,
+            row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
+    }
+
+    private static object DocumentView(JsonElement row) => new
+    {
+        id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
+        sourceId = row.Text("source_id"), sourceReference = row.Text("source_reference"), sourceStatus = row.Text("source_status")
+    };
+
+    private static object ConflictView(JsonElement row) => new
+    {
+        id = row.Text("id"), targetType = row.Text("target_type"), targetId = row.Text("target_id"),
+        sourceId = row.Text("source_id"), otherSourceId = row.Text("other_source_id"), detail = row.Text("detail")
+    };
+
+    private static object LegView(JsonElement row)
+    {
+        var buffer = row.Number("buffer_minutes");
+        var required = row.Number("required_buffer_minutes");
+        return new
+        {
+            id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), sourceId = row.Text("source_id"),
+            sourceReference = row.Text("source_reference"), reservationId = row.OptionalText("reservation_id"),
+            origin = row.Text("origin"), destination = row.Text("destination"), startsAtUtc = row.Text("starts_at_utc"),
+            endsAtUtc = row.Text("ends_at_utc"), timeZone = row.Text("time_zone"), bufferMinutes = buffer, requiredBufferMinutes = required,
+            bufferStatus = buffer >= required ? "sufficient" : "insufficient", status = row.Text("status")
+        };
+    }
+
+    private static bool Timestamp(string value)
+    {
+        try { _ = ToUtc(value); return true; } catch (FormatException) { return false; }
+    }
+
+    private static bool Validate(FixtureData data, out (string Code, string Message)? error)
+    {
+        error = null;
+        var sources = data.Sources.ToDictionary(source => source.Id, StringComparer.Ordinal);
+        var reservations = data.Reservations.ToDictionary(reservation => reservation.Id, StringComparer.Ordinal);
+        if (data.Sources.Any(source => !Key.IsMatch(source.Key) || !SourceStatuses.Contains(source.Status) ||
+            source.CheckedAt is not null && !Timestamp(source.CheckedAt)) ||
+            data.Reservations.Any(item => !Key.IsMatch(item.Key) || !ItemStatuses.Contains(item.Status) || !ValidTimed(item.StartsAtUtc, item.EndsAtUtc, item.TimeZone)) ||
+            data.Itinerary.Any(item => !Key.IsMatch(item.Key) || string.IsNullOrWhiteSpace(item.Title) || !ItemStatuses.Contains(item.Status) ||
+                item.DateOnly && (item.LocalDate is null || !DateOnly.TryParseExact(item.LocalDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _) ||
+                    item.StartsAtUtc is not null || item.EndsAtUtc is not null) ||
+                !item.DateOnly && (item.StartsAtUtc is null || !ValidTimed(item.StartsAtUtc, item.EndsAtUtc, item.TimeZone))) ||
+            data.Documents.Any(item => !Key.IsMatch(item.Key) || !ItemStatuses.Contains(item.Status)) ||
+            data.Transportation.Any(item => !Key.IsMatch(item.Key) || !ItemStatuses.Contains(item.Status) ||
+                !ValidTimed(item.StartsAtUtc, item.EndsAtUtc, item.TimeZone) || item.BufferMinutes < 0 || item.RequiredBufferMinutes < 0))
+        {
+            error = ("malformed_record", "Malformed synthetic record: a field, timestamp, or status is invalid.");
+            return false;
+        }
+        bool Reference(string id, string reference) => sources.TryGetValue(id, out var source) && source.Reference == reference;
+        if (data.Reservations.Any(item => !Reference(item.SourceId, item.SourceReference)) ||
+            data.Itinerary.Any(item => !Reference(item.SourceId, item.SourceReference) || item.ReservationId is not null && !reservations.ContainsKey(item.ReservationId)) ||
+            data.Documents.Any(item => !Reference(item.SourceId, item.SourceReference)) ||
+            data.Transportation.Any(item => !Reference(item.SourceId, item.SourceReference) || item.ReservationId is not null && !reservations.ContainsKey(item.ReservationId)) ||
+            data.Readiness.SourceId is not null && !Reference(data.Readiness.SourceId, data.Readiness.SourceReference ?? "") ||
+            data.Conflicts.Any(item => !reservations.ContainsKey(item.TargetId) || !sources.ContainsKey(item.SourceId) || !sources.ContainsKey(item.OtherSourceId) ||
+                item.SourceId == item.OtherSourceId))
+        {
+            error = ("missing_reference", "Missing synthetic source or relationship reference.");
+            return false;
+        }
+        if (data.Conflicts.Any(item => reservations[item.TargetId].Status == "confirmed") ||
+            data.Reservations.Any(item => item.Status == "confirmed" && sources[item.SourceId].Status != "confirmed") ||
+            data.Itinerary.Any(item => item.Status == "confirmed" && sources[item.SourceId].Status != "confirmed"))
+        {
+            error = ("source_conflict", "A conflicting or unverified source cannot silently confirm a synthetic item.");
+            return false;
+        }
+        return true;
+    }
+
+    private static bool ValidTimed(string? starts, string? ends, string? zone)
+    {
+        if (starts is null) return ends is null && zone is null;
+        if (!Timestamp(starts) || ends is not null && !Timestamp(ends) || zone is null) return false;
+        try
+        {
+            _ = TimeZoneInfo.FindSystemTimeZoneById(zone);
+            return ends is null || ToUtc(ends) >= ToUtc(starts);
+        }
+        catch (TimeZoneNotFoundException) { return false; }
+        catch (InvalidTimeZoneException) { return false; }
+    }
+
+    private static FixtureData Synthetic(string tripId)
+    {
+        string Id(string kind, string key) => new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{tripId}:{Fixture}:{kind}:{key}")).AsSpan(0, 16)).ToString("D");
+        var hotel = Id("source", "hotel");
+        var flight = Id("source", "flight");
+        var flightConflict = Id("source", "flight-conflict");
+        var optional = Id("source", "optional");
+        var research = Id("source", "research");
+        var official = Id("source", "official");
+        var hotelReservation = Id("reservation", "hotel");
+        var flightReservation = Id("reservation", "flight");
+        const string checkedAt = "2026-12-21T00:00:00Z";
+        const string officialUrl = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        return new(
+            [
+                new(hotel, "hotel", "SG-TEST:hotel", "synthetic-confirmation", "confirmed", checkedAt, null),
+                new(flight, "flight", "SG-TEST:flight", "synthetic-research", "unverified", checkedAt, null),
+                new(flightConflict, "flight-conflict", "SG-TEST:flight-conflict", "synthetic-conflict", "conflicted", checkedAt, null),
+                new(optional, "optional", "SG-TEST:optional", "synthetic-suggestion", "suggested", checkedAt, null),
+                new(research, "research", "SG-TEST:research", "synthetic-research", "unverified", checkedAt, null),
+                new(official, "official", "SG-TEST:official-entry", "synthetic-official-link", "suggested", checkedAt, officialUrl)
+            ],
+            [
+                new(hotelReservation, "hotel", "Synthetic hotel", "hotel", "SG-TEST-R1", "confirmed", hotel, "SG-TEST:hotel",
+                    "2027-04-02T14:00:00Z", "2027-04-04T04:00:00Z", Zone),
+                new(flightReservation, "flight", "Synthetic flight - reconcile", "flight", "SG-TEST-R2", "conflicted", flight, "SG-TEST:flight",
+                    "2027-04-02T01:30:00Z", null, Zone)
+            ],
+            [
+                new(Id("itinerary", "arrival"), "arrival", "Synthetic arrival", "arrival", "confirmed", hotel, "SG-TEST:hotel", hotelReservation,
+                    null, "2027-04-02T01:30:00Z", null, Zone, false, 1),
+                new(Id("itinerary", "optional"), "optional", "Synthetic optional activity", "activity", "optional", optional, "SG-TEST:optional", null,
+                    "2027-04-03", null, null, null, true, 2),
+                new(Id("itinerary", "research"), "research", "Synthetic unverified planning", "activity", "unverified", research, "SG-TEST:research", null,
+                    null, "2027-04-03T03:45:00Z", null, "America/New_York", false, 3)
+            ],
+            [new(Id("document", "sg-test-itinerary"), "sg-test-itinerary", "Synthetic itinerary metadata", "application/pdf", "unverified", hotel, "SG-TEST:hotel")],
+            [new(Id("conflict", "flight"), flightReservation, flight, flightConflict, "Synthetic flight sources disagree; not confirmed.")],
+            [new(Id("transportation", "transfer"), "transfer", "Synthetic airport transfer", hotel, "SG-TEST:hotel", flightReservation,
+                "Synthetic airport", "Synthetic hotel", "2027-04-02T02:00:00Z", "2027-04-02T02:45:00Z", Zone, 30, 90, "unverified")],
+            new(Zone, "vegetarian", ["Synthetic vegetarian set menu", "Synthetic plant-based option"], "Synthetic entry requirement",
+                "unverified", official, "SG-TEST:official-entry", officialUrl, checkedAt));
+    }
+
+    private sealed record SourceData(string Id, string Key, string Reference, string Type, string Status, string? CheckedAt, string? Url);
+    private sealed record ReservationData(string Id, string Key, string Title, string Category, string Reference, string Status, string SourceId,
+        string SourceReference, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone);
+    private sealed record EntryData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
+        string? ReservationId, string? LocalDate, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, bool DateOnly, int Position);
+    private sealed record DocumentData(string Id, string Key, string Title, string MediaType, string Status, string SourceId, string SourceReference);
+    private sealed record ConflictData(string Id, string TargetId, string SourceId, string OtherSourceId, string Detail);
+    private sealed record LegData(string Id, string Key, string Title, string SourceId, string SourceReference, string? ReservationId,
+        string Origin, string Destination, string StartsAtUtc, string EndsAtUtc, string TimeZone, int BufferMinutes, int RequiredBufferMinutes, string Status);
+    private sealed record ReadinessData(string DisplayTimeZone, string DietaryRequirement, string[] SuitableOptions, string EntryRequirement,
+        string EntryStatus, string? SourceId, string? SourceReference, string? SourceUrl, string? CheckedAt);
+    private sealed record FixtureData(SourceData[] Sources, ReservationData[] Reservations, EntryData[] Itinerary, DocumentData[] Documents,
+        ConflictData[] Conflicts, LegData[] Transportation, ReadinessData Readiness);
+    private sealed record ItineraryViewData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
+        string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate);
+}
+
+public sealed record ImportRequest(string? Fixture, string? Scenario = null, string? FixtureId = null)
+{
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? Additional { get; init; }
+}
+public sealed record ImportSourceRequest(string? CheckedAt, string? Key = null);

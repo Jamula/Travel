@@ -1,0 +1,41 @@
+name: M01 checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: infra/worker/package-lock.json
+      - name: Test roadmap updater
+        run: node --test .github/scripts/update-roadmap.test.mjs
+      - name: Restore .NET
+        run: dotnet restore Travel.sln
+      - name: Build .NET
+        run: dotnet build Travel.sln --no-restore
+      - name: Test .NET
+        run: dotnet test Travel.sln --no-build --no-restore
+      - name: Publish PWA assets
+        run: dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
+      - name: Install Worker dependencies
+        run: npm --prefix infra/worker ci
+      - name: Test Worker
+        run: npm --prefix infra/worker test
+      - name: Check Worker configuration
+        run: npm --prefix infra/worker run check
+      - name: Build ARM64 API image
+        run: docker build --platform linux/arm64 -f infra/worker/Dockerfile .

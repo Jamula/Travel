@@ -1,0 +1,220 @@
+@page "/trips/{Id}"
+@inject TravelApi Api
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>Trip | Jamula Travel</PageTitle>
+<h1>@(trip?.Name ?? "Trip")</h1>
+@if (loading)
+{
+    <p role="status">Loading trip…</p>
+}
+else if (status == 401)
+{
+    <p>You need to sign in to view this trip.</p>
+    <a class="button" href="/login">Sign in with an invitation</a>
+}
+else if (status == 404)
+{
+    <p>This trip is unavailable or could not be found.</p>
+}
+else if (status == 0 && offline?.Enabled == true)
+{
+    <p role="status">You are offline. Only your opted-in itinerary is shown; shared messages and protected documents are not cached.</p>
+    @Itinerary
+}
+else if (message is not null)
+{
+    <p role="alert">@message</p>
+}
+else if (trip is not null)
+{
+    @if (trip.Slug is not null) { <p>@trip.Slug</p> }
+    @if (trip.Role is not null) { <p>Your trip role: @trip.Role</p> }
+    <section aria-labelledby="offline-heading">
+        <h2 id="offline-heading">Offline access</h2>
+        <p>Private data is not cached by default. Opt in to save only itinerary titles, dates and status on this device and queue your changes while offline. Protected documents and shared messages are never cached.</p>
+        @if (offline?.Enabled == true)
+        {
+            <button type="button" @onclick="OptOut">Remove offline data and queued changes</button>
+            <button type="button" @onclick="Replay" disabled="@busy">Replay queued changes (@offline.Pending)</button>
+            @if (offline.Conflict) { <p role="alert">A queued edit conflicts. Refresh, discard the queued change and submit a new edit with the latest revision.</p><button type="button" @onclick="DiscardConflicts">Discard conflicting queue</button> }
+        }
+        else { <button type="button" @onclick="OptIn" disabled="@busy">Save approved itinerary for offline use</button> }
+        @Itinerary
+    </section>
+    <section aria-labelledby="messages-heading">
+        <h2 id="messages-heading">Family messages and suggestions</h2>
+        @if (messages is not null)
+        {
+            @if (messages.Messages.Length == 0) { <p>No shared messages yet.</p> }
+            <ul>
+                @foreach (var item in messages.Messages)
+                {
+                    <li><strong>@item.Kind</strong>: @item.Body
+                        @if (trip.Role is "owner" or "editor") { <button type="button" @onclick="() => SelectMessage(item)">Edit</button> }
+                    </li>
+                }
+            </ul>
+        }
+        @if (trip.Role is "owner" or "editor")
+        {
+            <form @onsubmit="Send" @onsubmit:preventDefault>
+                <label for="kind">Kind</label><select id="kind" @bind="kind"><option value="message">Message</option><option value="suggestion">Suggestion</option></select>
+                <label for="message">Message</label><textarea id="message" @bind="body" maxlength="2000" required></textarea>
+                <button type="submit" disabled="@busy">@(editing is null ? "Send" : "Save edit")</button>
+                @if (editing is not null) { <button type="button" @onclick="CancelEdit">Cancel edit</button> }
+            </form>
+            <details><summary>Edit trip title with revision protection</summary>
+                <form @onsubmit="EditTrip" @onsubmit:preventDefault>
+                    <label for="trip-title">Trip title</label><input id="trip-title" @bind="title" maxlength="120" required />
+                    <button type="submit" disabled="@busy">Save title</button>
+                </form>
+            </details>
+        }
+    </section>
+    <details><summary>Change history and conflicts</summary>
+        @if (history is not null) { <ul>@foreach (var item in history.History) { <li>@item.CreatedAt — @item.Action @(item.Revision is { } revision ? $"(revision {revision})" : "")</li> }</ul> }
+        @if (conflicts is not null) { <ul>@foreach (var item in conflicts.Conflicts) { <li>Conflict: @item.Operation, expected @item.ExpectedRevision, current @item.CurrentRevision</li> }</ul> }
+    </details>
+}
+@if (notice is not null) { <p role="status">@notice</p> }
+<p><a href="/trips">Back to trips</a></p>
+
+@code {
+    [Parameter] public string Id { get; set; } = "";
+    private TripSummary? trip;
+    private bool loading = true;
+    private int status;
+    private string? message, notice, user, body, title, editing;
+    private string kind = "message";
+    private long editRevision;
+    private bool busy;
+    private OfflineState? offline;
+    private OfflineItinerary? itinerary;
+    private CollaborationMessages? messages;
+    private CollaborationHistory? history;
+    private CollaborationConflicts? conflicts;
+    private DotNetObjectReference<Trip>? reference;
+    private RenderFragment Itinerary => @<div>
+        @if (itinerary is not null)
+        {
+            @if (itinerary.Entries.Length == 0) { <p>No itinerary entries are available.</p> }
+            else { <ul>@foreach (var entry in itinerary.Entries) { <li>@entry.Day — @entry.Title (@entry.Status)</li> }</ul> }
+        }
+    </div>;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        loading = true;
+        trip = null;
+        message = null;
+        notice = null;
+        itinerary = null;
+        messages = null;
+        history = null;
+        conflicts = null;
+        offline = await Api.OfflineStateAsync(Id);
+        var session = await Api.SessionAsync();
+        user = session.Value?.UserId;
+        var result = await Api.TripAsync(Id);
+        status = result.Status;
+        trip = result.Value;
+        message = result.Error;
+        title = trip?.Title;
+        if (trip is not null) await Refresh();
+        if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(Id)).Value;
+        loading = false;
+    }
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            reference = DotNetObjectReference.Create(this);
+            try { await JS.InvokeVoidAsync("Travel.listenReconnect", reference); } catch (JSException) { }
+        }
+    }
+    [JSInvokable] public async Task Reconnect()
+    {
+        if (user is null || Id.Length == 0) return;
+        await Replay();
+        await OnParametersSetAsync();
+        StateHasChanged();
+    }
+    private async Task Refresh()
+    {
+        offline = await Api.OfflineStateAsync(Id);
+        var itineraryResult = await Api.ItineraryAsync(Id);
+        if (itineraryResult.IsSuccess) itinerary = itineraryResult.Value;
+        messages = (await Api.MessagesAsync(Id)).Value;
+        history = (await Api.HistoryAsync(Id)).Value;
+        conflicts = (await Api.ConflictsAsync(Id)).Value;
+    }
+    private async Task OptIn()
+    {
+        busy = true;
+        if (user is not null && await Api.OptInAsync(user, Id)) { offline = await Api.OfflineStateAsync(Id); itinerary = (await Api.ItineraryAsync(Id)).Value; notice = "Itinerary saved for offline use."; }
+        else notice = "Offline storage is unavailable or the itinerary could not be loaded.";
+        busy = false;
+    }
+    private async Task OptOut()
+    {
+        await Api.ForgetTripAsync(Id);
+        offline = await Api.OfflineStateAsync(Id);
+        itinerary = null;
+        notice = "Offline data and queued changes were removed.";
+    }
+    private async Task Send()
+    {
+        if (string.IsNullOrWhiteSpace(body)) return;
+        busy = true;
+        var key = Guid.NewGuid().ToString("D");
+        var result = editing is null ? await Api.MessageAsync(Id, kind, body, key) : await Api.EditMessageAsync(Id, editing, body, editRevision, key);
+        if (result.Status == 0 && offline?.Enabled == true && user is not null)
+        {
+            var queued = editing is null ? await Api.QueueMessageAsync(user, Id, kind, body, key) : await Api.QueueMessageEditAsync(user, Id, editing, body, editRevision, key);
+            notice = queued ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
+        }
+        else if (result.IsSuccess) { body = null; editing = null; notice = "Shared change saved."; await Refresh(); }
+        else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision. No change was overwritten.";
+        else notice = result.Error;
+        offline = await Api.OfflineStateAsync(Id);
+        busy = false;
+    }
+    private async Task EditTrip()
+    {
+        if (trip is null || string.IsNullOrWhiteSpace(title)) return;
+        busy = true;
+        var key = Guid.NewGuid().ToString("D");
+        var result = await Api.EditTripAsync(Id, title, trip.Revision ?? 1, key);
+        if (result.Status == 0 && offline?.Enabled == true && user is not null)
+            notice = await Api.QueueTripEditAsync(user, Id, title, trip.Revision ?? 1, key) ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
+        else if (result.IsSuccess) { trip = result.Value; notice = "Trip title saved."; await Refresh(); }
+        else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision. No change was overwritten.";
+        else notice = result.Error;
+        offline = await Api.OfflineStateAsync(Id);
+        busy = false;
+    }
+    private async Task Replay()
+    {
+        if (user is null) return;
+        var result = await Api.ReplayAsync(user, Id);
+        notice = result switch { 200 => "Queued changes replayed.", 409 => "A queued change conflicts; refresh and discard it before retrying.", 401 or 403 or 404 => "Access changed; queued changes were not replayed.", _ => "No changes were replayed; reconnect and try again." };
+        offline = await Api.OfflineStateAsync(Id);
+        if (result == 200) await Refresh();
+    }
+    private async Task DiscardConflicts()
+    {
+        if (user is null) return;
+        var queue = await JS.InvokeAsync<QueuedMutation[]>("Travel.queue", user, Id);
+        foreach (var mutation in queue.Where(item => item.Conflict)) await Api.DiscardAsync(user, Id, mutation.Key);
+        offline = await Api.OfflineStateAsync(Id);
+        notice = "Conflicting changes discarded. Refresh before submitting a new edit.";
+    }
+    private void SelectMessage(CollaborationMessageView item) { editing = item.Id; editRevision = item.Revision; kind = item.Kind; body = item.Body; }
+    private void CancelEdit() { editing = null; body = null; kind = "message"; }
+    public async ValueTask DisposeAsync()
+    {
+        if (reference is not null) { try { await JS.InvokeVoidAsync("Travel.stopReconnect"); } catch (JSException) { } reference.Dispose(); }
+    }
+}

@@ -4,7 +4,7 @@
 
 An AI-first, cloud-native family travel management platform for planning, organizing, and coordinating trips. Travel unifies itineraries, reservations, flights, hotels, transportation, travel documents, loyalty rewards, credit card benefits, and family collaboration through a secure PWA and MCP integrations.
 
-> **Project status:** Initial design and bootstrap. Singapore is the first intended trip migration. The capabilities and architecture below describe the product roadmap, not features that are already implemented.
+> **Project status:** M01-M05 have local implementations; live Cloudflare deployment and real Singapore data remain unverified. The capabilities and architecture below also describe later roadmap work, not features that are already implemented.
 
 ## Vision
 
@@ -40,14 +40,14 @@ Travel replaces one-off itinerary websites and scattered booking information wit
 
 | Layer | Approach |
 | --- | --- |
-| Client | Responsive, accessible Progressive Web Application |
-| Backend | Cloudflare Workers; API-first design and server-side authorization |
+| Client | Responsive, accessible Progressive Web Application; Blazor WebAssembly is the proposed .NET client |
+| Backend | Cloudflare Workers edge/bindings and an ASP.NET Core .NET API in Cloudflare Containers (Workers Paid plan selected; account access and cost verification pending); API-first design and server-side authorization |
 | Data | Cloudflare D1 for relational trip records; private R2 object storage when documents are needed |
 | Identity | Family-friendly access without requiring ChatGPT accounts, with secure, revocable sessions and individual permissions where appropriate |
 | Collaboration | Shared persisted trip plans and messages, with audit history and real-time updates when needed |
 | AI | Authenticated MCP tools with narrowly scoped read/write operations and explicit authorization for consequential actions |
 | Delivery | GitHub Actions and SoftwareFactory engineering workflows |
-| Observability | Structured operational logs, health checks, and privacy-conscious monitoring |
+| Observability | OpenTelemetry (OTel) logs, metrics and distributed traces; health checks and privacy-conscious monitoring; OTLP destination pending approval |
 
 Keep the architecture portable, economical, and maintainable. Start with free-tier infrastructure where practical; validate service limits and deployment requirements before expanding.
 
@@ -95,9 +95,9 @@ Travel remains independently deployable and integrates with adjacent projects th
 
 | Milestone | Goal |
 | --- | --- |
-| M01 | Bootstrap repository, development environment, deployment, and secure family access |
-| M02 | Migrate first trip and reconcile existing itinerary and collaboration data |
-| M03 | Multi-trip dashboard, reusable templates, and trip lifecycle |
+| M01 | Bootstrap repository, development environment, deployment, and secure family access: onboarding, sessions, recovery, roles and permissions |
+| M02 | Migrate first trip and reconcile existing itinerary and collaboration data; authorize owner-only import and member document access |
+| M03 | Multi-trip dashboard, reusable templates, trip lifecycle, and per-trip membership/role management |
 | M04 | Mobile PWA and family collaboration |
 | M05 | Authenticated Travel MCP server and assistant integration |
 | M06 | Email, calendar, travel, loyalty, and credit-card integrations |
@@ -105,6 +105,80 @@ Travel remains independently deployable and integrates with adjacent projects th
 
 The immediate priority is a secure, usable family experience for the first trip, followed by incremental generalization. Integrations and capabilities are planned until independently implemented and verified.
 
+## Project Gantt and GitHub status
+
+The chart shows planned work, not a delivery commitment. GitHub-linked milestones and issues update the status and chart after closure; dates remain illustrative. To map work, use `M01`–`M07` in a GitHub milestone title, issue title, or issue label. A milestone explicitly closed in GitHub is authoritative; without a linked milestone, a roadmap item is marked closed only when all mapped issues are closed.
+
+<!-- roadmap:status:start -->
+Last GitHub refresh: **2026-12-21 20:07 UTC**. 1 issue(s) are not mapped to M01-M07.
+
+| Milestone | GitHub milestone | Issues closed | Status | Last closure (UTC) |
+| --- | --- | --- | --- | --- |
+| M01 | Not linked | — | Implemented locally; live gate pending | — |
+| M02 | Not linked | — | Synthetic implemented; real source pending | — |
+| M03 | Not linked | — | Implemented locally | — |
+| M04 | Not linked | — | Implemented locally; device E2E pending | — |
+| M05 | Not linked | — | Implemented locally | — |
+| M06 | Not linked | — | Planned | — |
+| M07 | Not linked | — | Planned | — |
+<!-- roadmap:status:end -->
+
+<!-- roadmap:gantt:start -->
+```mermaid
+gantt
+    title Travel: autonomous-agent plan (illustrative kickoff)
+    dateFormat YYYY-MM-DD
+    axisFormat %d %b
+    section Foundation
+    M01 .NET, invite auth A, OTel and Cloudflare bindings :crit, active, m01, 2026-12-21, 14d
+    section Domain
+    M02 Singapore synthetic import and auth :active, m02, after m01, 10d
+    M03 Multi-trip and membership :active, m03, after m01, 10d
+    section Parallel features
+    M04 PWA, collaboration and external identity B :active, m04, after m03, 14d
+    M05 MCP and approval scopes :active, m05, after m03, 10d
+    M06 Five fixture-tested adapters in parallel :m06, after m03, 21d
+    M07 Reminders and archive :m07, after m03, 14d
+    section External gates
+    Singapore real-data approval and import :sg, after m02, 7d
+    FamilyHub delivery contract and live gate :fh, after m07, 7d
+    section Release
+    End-to-end integration, QA and release :crit, qa, after m06 fh, 10d
+```
+<!-- roadmap:gantt:end -->
+
+The [roadmap workflow](.github/workflows/roadmap.yml) refreshes this README and the design document on issue/milestone changes and can be run manually. It must be present on the default branch to receive repository events; it commits generated status only, never issue titles or private trip data.
+
+## Planning documents
+
+- [Architecture](docs/architecture.md)
+- [Design and milestone requirements](docs/design.md)
+- [Test cases and release gates](docs/test-cases.md)
+- [Checkpoint skill](.github/skills/checkpoint/SKILL.md) for progress review, GitHub tracking, CI triage, and retrospectives.
+
+These planning documents were approved by @cyrusjamula on 2026-12-21. .NET is the owner preference, OpenTelemetry is required, and Cloudflare Containers / Workers Paid is selected; account and cost verification remain open. Invite-based family access comes first; external identity follows.
+
 ## Development
 
-The application is in its bootstrap phase. Build, test, and deployment instructions will be documented as the implementation is established. Use GitHub issues to track work, keep changes scoped, and require verification before merging.
+M01 now has a .NET 10 API/auth foundation, a Blazor PWA, a private Cloudflare Worker D1/R2 adapter, local tests, and a GitHub Actions check workflow. M02 synthetic Singapore import, M03 multi-trip/templates/lifecycle/membership, M04 collaboration/offline/identity linking, and M05 authenticated MCP are implemented locally. Live Cloudflare deployment, real Singapore data, real-device E2E, and an OTLP destination are not verified. Use synthetic data only.
+
+```powershell
+dotnet restore Travel.sln
+dotnet build Travel.sln --no-restore
+dotnet test Travel.sln --no-build --no-restore
+dotnet publish src/Travel.Web/Travel.Web.csproj -c Release
+npm --prefix infra/worker ci
+npm --prefix infra/worker test
+npm --prefix infra/worker run check
+```
+
+For local orchestration, use Aspire (the CLI is optional):
+
+```powershell
+dotnet user-secrets set "Parameters:bootstrap-secret" "<generate-at-least-32-random-characters>" --project src/Travel.AppHost
+dotnet run --project src/Travel.AppHost
+```
+
+Aspire starts the API at `http://localhost:5080`, the PWA at `http://localhost:5173`, and a local SQLite/R2 gateway at `http://localhost:8788`. The gateway is development-only and stores disposable data outside Git. The dashboard receives API OpenTelemetry when configured by Aspire; Cloudflare deployment remains separate.
+
+See the [API development guide](src/Travel.Api/README.md) for the invite/bootstrap flow and local configuration. The Worker dry-run does not deploy; Cloudflare account/D1 IDs, DNS, protected bootstrap secret and OTLP destination still need owner configuration. Use GitHub issues to track work, keep changes scoped, and require verification before merging.

@@ -1,0 +1,8 @@
+**/bin
+**/obj
+**/node_modules
+.git
+docs
+tests
+infra/worker
+src/Travel.Web

@@ -1,0 +1,111 @@
+const privateDatabase = "travel-private-v1";
+const privateStores = ["state", "itineraries", "queue"];
+let database;
+function openPrivate() {
+  if (!globalThis.indexedDB) return Promise.reject(new Error("Private offline storage is unavailable."));
+  if (!database) database = new Promise((resolve, reject) => {
+    const request = indexedDB.open(privateDatabase, 1);
+    request.onupgradeneeded = () => {
+      for (const name of privateStores) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => { database = null; reject(request.error); };
+  });
+  return database;
+}
+async function privateOperation(store, mode, action) {
+  const db = await openPrivate();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(store, mode);
+    const target = transaction.objectStore(store);
+    const request = action(target);
+    let result;
+    if (request) {
+      const existing = request.onsuccess;
+      request.onsuccess = event => { result = request.result; if (existing) existing.call(request, event); };
+    }
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+const tripKey = (user, trip) => `${user}:${trip}`;
+const queueKey = (user, trip, key) => `${tripKey(user, trip)}:${key}`;
+let reconnectReference;
+async function clearPrivate() {
+  if (globalThis.caches) for (const name of await caches.keys()) if (name.startsWith("travel-private-")) await caches.delete(name);
+  for (const name of privateStores) await privateOperation(name, "readwrite", store => store.clear());
+}
+async function activeUser() { return await privateOperation("state", "readonly", store => store.get("active")); }
+async function clearQueue(user, trip) {
+  if (!user) user = await activeUser();
+  if (!user) return;
+  await privateOperation("queue", "readwrite", store => {
+    const request = store.openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (cursor) { if (cursor.value.user === user && cursor.value.trip === trip) cursor.delete(); cursor.continue(); }
+    };
+  });
+}
+async function forgetTrip(user, trip) {
+  if (!user) user = await activeUser();
+  if (!user) return;
+  await privateOperation("itineraries", "readwrite", store => store.delete(tripKey(user, trip)));
+  await clearQueue(user, trip);
+}
+globalThis.Travel = {
+  measure(operation, outcome, duration) {
+    const allowedOperations = new Set(["session", "login", "trips", "trip", "collaboration", "offline_replay"]);
+    const allowedOutcomes = new Set(["success", "failure", "unauthorized", "not_found", "conflict"]);
+    if (!allowedOperations.has(operation) || !allowedOutcomes.has(outcome) || !Number.isFinite(duration) || duration < 0) return;
+    if (globalThis.performance?.measure) globalThis.performance.measure(`travel.${operation}.${outcome}`, { duration: Math.min(duration, 300000) });
+  },
+  async setUser(user) {
+    const active = await activeUser();
+    if (active && active !== user) await clearPrivate();
+  },
+  async clearPrivate() { await clearPrivate(); },
+  async forgetTrip(trip) { await forgetTrip(null, trip); },
+  async saveItinerary(user, trip, entries) {
+    await this.setUser(user);
+    await privateOperation("state", "readwrite", store => store.put(user, "active"));
+    await privateOperation("itineraries", "readwrite", store => store.put({ user, trip, entries }, tripKey(user, trip)));
+  },
+  async itinerary(trip) {
+    const user = await activeUser();
+    return user ? await privateOperation("itineraries", "readonly", store => store.get(tripKey(user, trip))) : null;
+  },
+  async enqueue(user, trip, key, operation, payload) {
+    const existing = await privateOperation("queue", "readonly", store => store.get(queueKey(user, trip, key)));
+    if (existing) return existing.conflict === true;
+    await privateOperation("queue", "readwrite", store => store.put({ user, trip, key, operation, payload, time: Date.now(), conflict: false }, queueKey(user, trip, key)));
+    return false;
+  },
+  async queue(user, trip) {
+    const all = await privateOperation("queue", "readonly", store => store.getAll());
+    return (all || []).filter(item => item.user === user && item.trip === trip).sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
+  },
+  async dequeue(user, trip, key) { await privateOperation("queue", "readwrite", store => store.delete(queueKey(user, trip, key))); },
+  async markConflict(user, trip, key) {
+    await privateOperation("queue", "readwrite", store => {
+      const request = store.get(queueKey(user, trip, key));
+      request.onsuccess = () => { const value = request.result; if (value) { value.conflict = true; store.put(value, queueKey(user, trip, key)); } };
+    });
+  },
+  async clearQueue(user, trip) { await clearQueue(user, trip); },
+  async offlineState(trip) {
+    const user = await activeUser();
+    if (!user) return { enabled: false, pending: 0, conflict: false };
+    const itinerary = await this.itinerary(trip);
+    const queue = await this.queue(user, trip);
+    return { enabled: Boolean(itinerary), pending: queue.length, conflict: queue.some(item => item.conflict) };
+  },
+  listenReconnect(reference) { reconnectReference = reference; },
+  stopReconnect() { reconnectReference = null; }
+};
+if (globalThis.navigator?.serviceWorker && (location.protocol === "https:" || location.hostname === "localhost")) {
+  globalThis.navigator.serviceWorker.register("service-worker.js", { updateViaCache: "none" }).catch(() => {});
+}
+globalThis.addEventListener("online", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}); });
+Blazor.start();

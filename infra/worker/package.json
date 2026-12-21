@@ -1,0 +1,13 @@
+{
+  "name": "travel-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "wrangler deploy --dry-run --env preview --containers-rollout none",
+    "check:container": "wrangler deploy --dry-run --env preview"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}

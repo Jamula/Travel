@@ -1,0 +1,273 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Api;
+using Travel.Api.Data;
+
+namespace Travel.Api.Tests;
+
+[TestClass]
+public sealed class MultiTripTests
+{
+    [TestMethod]
+    public async Task Dashboard_is_private_and_inclusive_at_fixed_boundaries()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var active = await host.Create(owner, "active", "2026-12-21", "2026-12-21");
+        var upcoming = await host.Create(owner, "upcoming", "2026-12-22", "2026-12-24");
+        var past = await host.Create(owner, "past", "2026-12-19", "2026-12-20");
+        var unscheduled = await host.Create(owner, "unscheduled");
+        var archived = await host.Create(owner, "archived", "2026-12-21", "2026-12-22");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{archived}/archive", owner, new { })).StatusCode);
+        var dashboard = await host.Body(await host.Send("GET", "/api/v1/trips", owner));
+        Assert.AreEqual(active, dashboard.GetProperty("active")[0].GetProperty("id").GetString());
+        Assert.AreEqual(upcoming, dashboard.GetProperty("upcoming")[0].GetProperty("id").GetString());
+        Assert.AreEqual(past, dashboard.GetProperty("past")[0].GetProperty("id").GetString());
+        Assert.AreEqual(archived, dashboard.GetProperty("archived")[0].GetProperty("id").GetString());
+        Assert.AreEqual(2, dashboard.GetProperty("unscheduled").GetArrayLength());
+        Assert.IsTrue(dashboard.GetProperty("unscheduled").EnumerateArray().Any(row => row.GetProperty("id").GetString() == unscheduled));
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("POST", "/api/v1/trips", owner,
+            new { title = "Invalid", slug = "invalid", startDate = "2026-12-22", endDate = "2026-12-20" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("POST", "/api/v1/trips", owner,
+            new { title = "Invalid", slug = "invalid", startDate = "2026-12-22" })).StatusCode);
+        var outsider = await host.User("Other", "viewer", owner, active);
+        var outsiderDashboard = await host.Body(await host.Send("GET", "/api/v1/trips/dashboard", outsider));
+        Assert.AreEqual(1, outsiderDashboard.GetProperty("trips").GetArrayLength());
+        Assert.AreEqual(active, outsiderDashboard.GetProperty("trips")[0].GetProperty("id").GetString());
+        var unknown = Guid.NewGuid().ToString();
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{unknown}", outsider)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{upcoming}", outsider)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{active}/members/{outsider.UserId}", owner)).StatusCode);
+        Assert.AreEqual(0, (await host.Body(await host.Send("GET", "/api/v1/trips/dashboard", outsider))).GetProperty("trips").GetArrayLength());
+        var start = new DateOnly(2026, 12, 21);
+        var end = new DateOnly(2026, 12, 22);
+        Assert.AreEqual("upcoming", MultiTripService.State(start, end, null, null, new(2026, 12, 20, 23, 59, 0, TimeSpan.Zero)));
+        Assert.AreEqual("active", MultiTripService.State(start, end, null, null, new(2026, 12, 21, 0, 0, 0, TimeSpan.Zero)));
+        Assert.AreEqual("active", MultiTripService.State(start, end, null, null, new(2026, 12, 22, 23, 59, 0, TimeSpan.Zero)));
+        Assert.AreEqual("past", MultiTripService.State(start, end, null, null, new(2026, 12, 23, 0, 0, 0, TimeSpan.Zero)));
+        Assert.AreEqual("unscheduled", MultiTripService.State(null, null, null, null, new(2026, 12, 21, 0, 0, 0, TimeSpan.Zero)));
+    }
+
+    [TestMethod]
+    public async Task Templates_exclude_sensitive_inputs_and_clone_independent_ids()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var created = await host.Body(await host.Send("POST", "/api/v1/templates", owner, new { name = "Reusable", travelerName = "PII sentinel",
+            entries = new[] { new { title = "Museum", dayOffset = 1, sortOrder = 0, category = "culture", bookingReference = "BOOKING-SENTINEL", privateDocument = "DOC-SENTINEL" } } }));
+        var template = created.GetProperty("id").GetString()!;
+        var view = await host.Body(await host.Send("GET", $"/api/v1/templates/{template}", owner));
+        var entry = view.GetProperty("entries")[0];
+        var entryId = entry.GetProperty("id").GetString()!;
+        Assert.AreEqual("Museum", entry.GetProperty("title").GetString());
+        Assert.IsFalse(view.GetRawText().Contains("SENTINEL", StringComparison.Ordinal));
+        Assert.IsFalse(view.GetRawText().Contains("culture", StringComparison.Ordinal));
+        var one = await host.Clone(owner, template, "one");
+        var two = await host.Clone(owner, template, "two");
+        var first = await host.Body(await host.Send("GET", $"/api/v1/trips/{one}/template-entries", owner));
+        var second = await host.Body(await host.Send("GET", $"/api/v1/trips/{two}/template-entries", owner));
+        var firstId = first.GetProperty("entries")[0].GetProperty("id").GetString();
+        var secondId = second.GetProperty("entries")[0].GetProperty("id").GetString();
+        Assert.AreNotEqual(entryId, firstId);
+        Assert.AreNotEqual(firstId, secondId);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{one}/settings", owner,
+            new { title = "Only this trip", revision = 1 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/templates/{template}", owner,
+            new { name = "Updated", entries = new[] { new { title = "Park", dayOffset = 2 } } })).StatusCode);
+        var unchanged = await host.Body(await host.Send("GET", $"/api/v1/trips/{two}/template-entries", owner));
+        Assert.AreEqual("Museum", unchanged.GetProperty("entries")[0].GetProperty("title").GetString());
+        Assert.AreEqual(secondId, unchanged.GetProperty("entries")[0].GetProperty("id").GetString());
+        Assert.AreEqual("Only this trip", (await host.Body(await host.Send("GET", $"/api/v1/trips/{one}", owner))).GetProperty("title").GetString());
+        var snapshot = await host.Body(await host.Send("POST", $"/api/v1/trips/{two}/template", owner, new { name = "From clone" }));
+        var snapshotId = snapshot.GetProperty("id").GetString()!;
+        var snapshotEntries = await host.Body(await host.Send("GET", $"/api/v1/templates/{snapshotId}", owner));
+        Assert.AreEqual("Museum", snapshotEntries.GetProperty("entries")[0].GetProperty("title").GetString());
+        Assert.AreNotEqual(secondId, snapshotEntries.GetProperty("entries")[0].GetProperty("id").GetString());
+        var outsider = await host.User("Other", "viewer", owner, one);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/templates/{template}", outsider)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"/api/v1/templates/{template}/trips", outsider,
+            new { title = "Denied", slug = "denied" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/templates/{template}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", $"/api/v1/trips/{two}", owner)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Templates_from_M02_itinerary_clone_only_safe_fields()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        Assert.AreEqual(HttpStatusCode.Created, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner,
+            new { fixture = "SG-TEST" })).StatusCode);
+        var template = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/template", owner,
+            new { name = "Singapore template" }));
+        var templateId = template.GetProperty("id").GetString()!;
+        var clone = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
+            new { title = "New trip", slug = "new-trip", startDate = "2027-05-10", endDate = "2027-05-12" });
+        Assert.AreEqual(HttpStatusCode.Created, clone.StatusCode, await clone.Content.ReadAsStringAsync());
+        var trip = (await host.Body(clone)).GetProperty("id").GetString()!;
+        var itinerary = await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner));
+        var items = itinerary.GetProperty("itinerary").EnumerateArray().ToArray();
+        Assert.AreEqual(3, items.Length);
+        Assert.AreEqual("2027-05-10", items[0].GetProperty("day").GetString());
+        Assert.AreEqual("2027-05-11", items[1].GetProperty("day").GetString());
+        Assert.AreEqual("optional", items[0].GetProperty("status").GetString());
+        Assert.IsFalse(itinerary.GetRawText().Contains("SG-TEST", StringComparison.Ordinal));
+        Assert.IsFalse(itinerary.GetRawText().Contains("reservationId", StringComparison.OrdinalIgnoreCase) &&
+            items.Any(item => item.GetProperty("reservationId").ValueKind != JsonValueKind.Null));
+    }
+
+    [TestMethod]
+    public async Task Editor_settings_are_private_and_archive_restore_retains_data()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var trip = await host.Create(owner, "managed");
+        var editor = await host.User("Editor", "editor", owner, trip);
+        var viewer = await host.User("Viewer", "viewer", owner, trip);
+        var response = await host.Send("PATCH", $"/api/v1/trips/{trip}/settings", editor, new { revision = 1, budget = 125.50m,
+            currency = "USD", timeZone = "America/New_York", preferences = new { dietary = "vegetarian", pace = "relaxed" } });
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+        var saved = await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}", editor));
+        Assert.AreEqual(125.50m, saved.GetProperty("budget").GetDecimal());
+        Assert.AreEqual("America/New_York", saved.GetProperty("timeZone").GetString());
+        Assert.AreEqual("vegetarian", saved.GetProperty("preferences").GetProperty("dietary").GetString());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"/api/v1/trips/{trip}/settings", viewer,
+            new { revision = 2, budget = 1 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"/api/v1/trips/{trip}/archive", viewer, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("PATCH", $"/api/v1/trips/{trip}/settings", editor,
+            new { revision = 2, preferences = new { email = "private@example.test" } })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("PATCH", $"/api/v1/trips/{trip}/settings", editor,
+            new { revision = 1, budget = 2 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{trip}/restore", owner, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{trip}/archive", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{trip}/archive", owner, new { })).StatusCode);
+        var archived = await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}", owner));
+        Assert.AreEqual("archived", archived.GetProperty("state").GetString());
+        Assert.AreEqual(125.50m, archived.GetProperty("budget").GetDecimal());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{trip}/restore", owner, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{trip}/settings", owner,
+            new { revision = 4, startDate = "2026-12-22", endDate = "2026-12-23" })).StatusCode);
+        Assert.AreEqual("upcoming", (await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}", owner))).GetProperty("state").GetString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{trip}/settings", owner,
+            new { revision = 5, startDate = (string?)null, endDate = (string?)null })).StatusCode);
+        Assert.AreEqual("unscheduled", (await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}", owner))).GetProperty("state").GetString());
+        var outsider = await host.User("Outsider", "viewer", owner, owner.Trip);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{trip}", outsider)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("PATCH", $"/api/v1/trips/{trip}/settings", outsider, new { revision = 6 })).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Membership_add_change_remove_and_last_owner_are_trip_scoped()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var second = await host.Create(owner, "second");
+        var member = await host.User("Member", "editor", owner, owner.Trip);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{second}/members", owner, new { userId = member.UserId, role = "viewer" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{second}/members", owner, new { userId = member.UserId, role = "viewer" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"/api/v1/trips/{second}/settings", member, new { revision = 1, budget = 1 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", $"/api/v1/trips/{second}/members/{member.UserId}", owner, new { role = "editor" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{second}/settings", member, new { revision = 1, budget = 1 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("DELETE", $"/api/v1/trips/{second}/members/{owner.UserId}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("PUT", $"/api/v1/trips/{second}/members/{owner.UserId}", owner, new { role = "viewer" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{second}/members/{member.UserId}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{second}", member)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}", member)).StatusCode);
+    }
+
+    private sealed class Host : IAsyncDisposable
+    {
+        private readonly WebApplication app;
+        private readonly HttpClient client;
+        public TestGateway Gateway { get; }
+        public TestClock Clock { get; }
+        private Host(WebApplication app, TestGateway gateway, TestClock clock) { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; }
+
+        public static async Task<Host> Start()
+        {
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
+            builder.WebHost.UseTestServer();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001", ["Travel:AllowedOrigins:0"] = "https://travel.test" });
+            builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+            var gateway = new TestGateway();
+            await gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0003_m03.sql")), [], default);
+            var clock = new TestClock();
+            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
+            builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
+            var app = builder.Build();
+            app.UseTravelApi();
+            await app.StartAsync();
+            return new Host(app, gateway, clock);
+        }
+
+        public async Task<Session> Bootstrap()
+        {
+            var response = await Send("POST", "/api/v1/auth/bootstrap", null, new { displayName = "Owner", tripSlug = "owner", tripTitle = "Owner trip" }, true);
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return SessionFrom(await Body(response), response);
+        }
+
+        public async Task<Session> User(string name, string role, Session owner, string trip)
+        {
+            var invite = await Body(await Send("POST", "/api/v1/auth/invites", owner, new { tripId = trip, role }));
+            var response = await Send("POST", "/api/v1/auth/accept-invite", null, new { token = invite.GetProperty("token").GetString(), displayName = name });
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return SessionFrom(await Body(response), response);
+        }
+
+        public async Task<string> Create(Session owner, string slug, string? start = null, string? end = null)
+        {
+            var response = await Send("POST", "/api/v1/trips", owner, new { title = slug, slug, startDate = start, endDate = end });
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return (await Body(response)).GetProperty("id").GetString()!;
+        }
+
+        public async Task<string> Clone(Session owner, string template, string slug)
+        {
+            var response = await Send("POST", $"/api/v1/templates/{template}/trips", owner, new { title = slug, slug });
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return (await Body(response)).GetProperty("id").GetString()!;
+        }
+
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            if (body is not null) request.Content = JsonContent.Create(body);
+            if (session is not null)
+            {
+                request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
+                request.Headers.Add(Http.CsrfHeader, session.Csrf);
+            }
+            request.Headers.Add("Origin", "https://travel.test");
+            if (bootstrap) request.Headers.Add(Http.BootstrapHeader, "synthetic-bootstrap-secret-for-test-only-0001");
+            return await client.SendAsync(request);
+        }
+
+        public async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
+
+        private static Session SessionFrom(JsonElement body, HttpResponseMessage response)
+        {
+            var cookie = response.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
+            return new(body.GetProperty("userId").GetString()!, body.GetProperty("csrfToken").GetString()!,
+                cookie.Split(';')[0].Split('=', 2)[1], body.TryGetProperty("tripId", out var trip) ? trip.GetString() ?? "" : "");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            client.Dispose();
+            await app.StopAsync();
+            await app.DisposeAsync();
+            Gateway.Dispose();
+        }
+    }
+
+    private sealed record Session(string UserId, string Csrf, string Token, string Trip);
+}
