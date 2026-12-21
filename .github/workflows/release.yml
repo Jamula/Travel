@@ -24,7 +24,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Initialize SHA-256 checkout
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.ref }}
+          clean: false
       - name: Verify release tag
         env:
           GH_TOKEN: ${{ github.token }}
