@@ -2,15 +2,21 @@
 
 <a class="skip-link" href="#main">Skip to main content</a>
 <header class="site-header">
-    <a class="brand" href="/">Jamula Travel</a>
+    <a class="brand" href="/" aria-label="Jamula Travel home">
+        <img src="icon.svg" alt="" width="36" height="36" />
+        <span>Jamula <strong>Travel</strong></span>
+    </a>
     <nav aria-label="Main navigation">
-        <a href="/">Home</a>
-        <a href="/trips">Trips</a>
-        <a href="/login">Family access</a>
-        <a href="/help">Help</a>
+        <NavLink href="/" Match="NavLinkMatch.All">Home</NavLink>
+        <NavLink href="/trips">Trips</NavLink>
+        <NavLink href="/login">Family access</NavLink>
+        <NavLink href="/help">Help</NavLink>
     </nav>
 </header>
 <main id="main" tabindex="-1">
     @Body
 </main>
-<footer>Plan together. Travel smarter. Remember everything.</footer>
+<footer class="site-footer">
+    <span>Plan together. Travel smarter. Remember everything.</span>
+    <a href="/help">Need a hand?</a>
+</footer>
