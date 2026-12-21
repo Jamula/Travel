@@ -1,0 +1,521 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using Travel.Api.Data;
+
+namespace Travel.Api;
+
+public static class Mcp
+{
+    /// <summary>Registers MCP; call once alongside AddTravelApi. The default action is a durable simulation only.</summary>
+    public static IServiceCollection AddMcp(this IServiceCollection services)
+    {
+        services.TryAddSingleton<IMcpExternalAction, FakeMcpExternalAction>();
+        services.AddScoped<McpService>();
+        return services;
+    }
+
+    /// <summary>Maps stateless Streamable HTTP at /mcp (and /api/v1/mcp on the root). Grouped mapping uses /mcp relative to the group.</summary>
+    public static IEndpointRouteBuilder MapMcp(this IEndpointRouteBuilder routes)
+    {
+        if (routes is RouteGroupBuilder group) return group.MapMcp();
+        var mcp = routes.MapGroup("/mcp");
+        MapRoutes(mcp);
+        // The /api/v1 alias also works with cookie authentication in the M01 middleware. Prefer /mcp for native bearer clients.
+        MapRoutes(routes.MapGroup("/api/v1/mcp"));
+        return routes;
+    }
+
+    public static RouteGroupBuilder MapMcp(this RouteGroupBuilder routes)
+    {
+        MapRoutes(routes.MapGroup("/mcp"));
+        return routes;
+    }
+
+    private static void MapRoutes(RouteGroupBuilder routes)
+    {
+        routes.MapPost("", (HttpContext context, McpService service, CancellationToken token) => service.Protocol(context, token))
+            .WithMetadata(new OperationName("mcp.protocol"));
+        routes.MapGet("", (HttpContext context, McpService service, CancellationToken token) => service.Unsupported(context, token))
+            .WithMetadata(new OperationName("mcp.transport"));
+        routes.MapDelete("", (HttpContext context, McpService service, CancellationToken token) => service.Unsupported(context, token))
+            .WithMetadata(new OperationName("mcp.transport"));
+        routes.MapPost("/authorizations", (HttpContext context, McpService service, CancellationToken token) => service.Grant(context, token))
+            .WithMetadata(new OperationName("mcp.authorization"));
+        routes.MapDelete("/authorizations/{id}", (string id, HttpContext context, McpService service, CancellationToken token) =>
+            service.Revoke(id, context, token)).WithMetadata(new OperationName("mcp.authorization.revoke"));
+    }
+}
+
+/// <summary>Fake-only boundary. The durable simulated effect is committed before this hook; implementations must never call a real provider.</summary>
+public interface IMcpExternalAction
+{
+    Task ExecuteAsync(string tripId, string action, string target, string effectId, CancellationToken token);
+}
+
+public sealed class FakeMcpExternalAction : IMcpExternalAction
+{
+    public Task ExecuteAsync(string tripId, string action, string target, string effectId, CancellationToken token) => Task.CompletedTask;
+}
+
+public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions<TravelOptions> options,
+    ILogger<McpService> logger, IMcpExternalAction externalAction)
+{
+    private const string Latest = "2025-11-25";
+    private const int MaxBody = 65_536;
+    private static readonly string[] Versions = ["2025-03-26", "2025-06-18", Latest];
+    private static readonly string[] Actions = ["booking", "payment", "seat_change"];
+    private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,128}$", RegexOptions.CultureInvariant);
+    private static readonly Regex Target = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
+    private static readonly Counter<long> Calls = Observability.Meter.CreateCounter<long>("travel.mcp.count");
+    private static readonly Counter<long> Approvals = Observability.Meter.CreateCounter<long>("travel.mcp.approval.count");
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private string Now => Http.Stamp(clock.GetUtcNow());
+
+    public async Task<IResult> Unsupported(HttpContext context, CancellationToken token)
+    {
+        if (!await Authenticate(context, token)) return await Failure(context, Http.Unauthorized);
+        return Results.StatusCode(405);
+    }
+
+    public async Task<IResult> Grant(HttpContext context, CancellationToken token)
+    {
+        Headers(context);
+        if (!await CookiePrincipal(context, token)) return Http.Error(Http.Unauthorized);
+        if (!Origin(context, options.Value) || !Http.SafeMutation(context, options.Value)) return Http.Error(Http.Forbidden);
+        var body = await Body(context, token);
+        if (body is null) return Http.Error(Http.Invalid);
+        if (!Property(body.Value, "tripId", out var trip) || !Id(trip) || !Property(body.Value, "scope", out var scope) ||
+            !Scope(scope, out var normalized) || body.Value.TryGetProperty("expiresInSeconds", out var expiry) && expiry.ValueKind != JsonValueKind.Null &&
+            (expiry.ValueKind != JsonValueKind.Number || !expiry.TryGetInt32(out var seconds) || seconds is < 60 or > 3600))
+            return Http.Error(Http.Invalid);
+        if (await Role(trip, context, token) is null) return Http.Error(Http.NotFound);
+        var principal = Http.Principal(context);
+        var id = TokenService.NewId();
+        var secret = TokenService.NewToken();
+        var expires = clock.GetUtcNow().AddSeconds(body.Value.TryGetProperty("expiresInSeconds", out var limit) && limit.ValueKind == JsonValueKind.Number ? limit.GetInt32() : 3600);
+        var row = (await data.Query(McpSql.Grant, [id, principal.UserId, trip, principal.SessionId, TokenService.Hash(secret), normalized, Now,
+            Http.Stamp(expires), principal.UserId, trip, principal.SessionId, principal.UserId, Now], token)).First;
+        if (row is null) return Http.Error(Http.Forbidden);
+        var actual = row.Value.Text("expires_at");
+        Measure("mcp.authorization", "ok");
+        return Http.Json(new { id, token = secret, tripId = trip, scope = normalized, expiresAt = actual }, 201);
+    }
+
+    public async Task<IResult> Revoke(string id, HttpContext context, CancellationToken token)
+    {
+        Headers(context);
+        if (!await CookiePrincipal(context, token)) return Http.Error(Http.Unauthorized);
+        if (!Origin(context, options.Value) || !Http.SafeMutation(context, options.Value)) return Http.Error(Http.Forbidden);
+        if (!Id(id)) return Http.Error(Http.NotFound);
+        var row = (await data.Query(McpSql.Revoke, [Now, id, Http.Principal(context).UserId], token)).First;
+        return row is null ? Http.Error(Http.NotFound) : Http.Json(new { id, revoked = true });
+    }
+
+    public async Task<IResult> Protocol(HttpContext context, CancellationToken token)
+    {
+        Headers(context);
+        var operation = "mcp.unknown";
+        var outcome = "failure";
+        using var activity = Observability.Activities.StartActivity("mcp.request");
+        JsonElement? id = null;
+        try
+        {
+            if (!Accept(context)) return Rpc(id, -32600, "Accept must include application/json or */*.", 406);
+            if (context.Request.ContentType is null || !context.Request.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+                return Rpc(id, -32700, "A JSON request is required.", 400);
+            var body = await Body(context, token);
+            if (body is null) return Rpc(id, -32700, "Invalid JSON.", 400);
+            var root = body.Value;
+            if (root.ValueKind != JsonValueKind.Object || !Property(root, "jsonrpc", out var version) || version != "2.0" ||
+                root.TryGetProperty("id", out var candidate) && (candidate.ValueKind is not (JsonValueKind.String or JsonValueKind.Number) ||
+                candidate.ValueKind == JsonValueKind.Number && (!candidate.TryGetInt64(out _) || candidate.GetRawText().Contains('.') || candidate.GetRawText().Contains('E') || candidate.GetRawText().Contains('e'))))
+                return Rpc(null, -32600, "Invalid JSON-RPC request.", 400);
+            if (root.TryGetProperty("id", out var identifier)) id = identifier;
+            if (Property(root, "method", out var preliminary))
+                operation = preliminary switch
+                {
+                    "initialize" => "mcp.initialize", "ping" => "mcp.ping", "tools/list" => "mcp.tools.list",
+                    "tools/call" => "mcp.tools.call", "notifications/initialized" => "mcp.initialized",
+                    "notifications/cancelled" => "mcp.cancelled", _ => preliminary.StartsWith("notifications/", StringComparison.Ordinal) ? "mcp.notification" : "mcp.unknown"
+                };
+            if (!await Authenticate(context, token))
+            {
+                outcome = "unauthorized";
+                return Rpc(id, -32001, "A valid session or MCP authorization is required.", 401);
+            }
+            if (!Origin(context, options.Value) || context.Request.Cookies.ContainsKey(Http.SessionCookie) && !Http.SafeMutation(context, options.Value))
+            {
+                outcome = "forbidden";
+                return Rpc(id, -32003, "The origin or CSRF token is invalid.", 403);
+            }
+            if (context.Request.Headers.TryGetValue("MCP-Protocol-Version", out var headerVersion) &&
+                (headerVersion.Count != 1 || !Versions.Contains(headerVersion.ToString())))
+                return Rpc(id, -32600, "Unsupported MCP protocol version.", 400);
+            if (!Property(root, "method", out var method) || method.Length is < 1 or > 128)
+                return Rpc(id, -32600, "A method is required.", 400);
+            if (root.TryGetProperty("params", out var parameters) && parameters.ValueKind != JsonValueKind.Object)
+                return Rpc(id, -32602, "Parameters must be an object.", 400);
+            var args = root.TryGetProperty("params", out var supplied) ? supplied : default;
+            if (method.StartsWith("notifications/", StringComparison.Ordinal) && !id.HasValue)
+            {
+                outcome = "ok";
+                return Results.StatusCode(202);
+            }
+            if (method == "initialize")
+            {
+                if (!Property(args, "protocolVersion", out var requested) || !args.TryGetProperty("capabilities", out var caps) || caps.ValueKind != JsonValueKind.Object ||
+                    !args.TryGetProperty("clientInfo", out var client) || client.ValueKind != JsonValueKind.Object ||
+                    !Property(client, "name", out _) || !Property(client, "version", out _))
+                    return Rpc(id, -32602, "Invalid initialize parameters.", 400);
+                outcome = "ok";
+                return Rpc(id, new { protocolVersion = Versions.Contains(requested) ? requested : Latest, capabilities = new { tools = new { listChanged = false } },
+                    serverInfo = new { name = "Travel", version = "1.0.0" } });
+            }
+            if (method == "ping") { outcome = "ok"; return Rpc(id, new { }); }
+            if (method == "tools/list")
+            {
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("cursor", out var cursor) && (cursor.ValueKind != JsonValueKind.String || cursor.GetString() != ""))
+                    return Rpc(id, -32602, "Invalid cursor.", 400);
+                outcome = "ok";
+                return Rpc(id, new { tools = Tools });
+            }
+            if (method == "tools/call")
+            {
+                if (!Property(args, "name", out var name) || name.Length > 128 || !Tools.Any(tool => tool.Name == name))
+                    return Rpc(id, -32602, "Unknown tool.", 400);
+                operation = name;
+                if (args.TryGetProperty("arguments", out var arguments) && arguments.ValueKind != JsonValueKind.Object)
+                    return Rpc(id, -32602, "Tool arguments must be an object.", 400);
+                var toolArgs = args.TryGetProperty("arguments", out var provided) ? provided : default;
+                if (toolArgs.ValueKind != JsonValueKind.Object || !Property(toolArgs, "tripId", out var trip))
+                    return Rpc(id, -32602, "tripId is required.", 400);
+                if (!Id(trip))
+                {
+                    outcome = "not_found";
+                    return Rpc(id, -32004, "The trip was not found.", 404);
+                }
+                var grant = context.Items[typeof(McpGrant)] as McpGrant;
+                var role = await Role(trip, context, token);
+                if (role is null) { outcome = "not_found"; return Rpc(id, -32004, "The trip was not found.", 404); }
+                if (grant is not null && grant.TripId != trip)
+                {
+                    outcome = "forbidden";
+                    return Rpc(id, -32003, "The MCP authorization does not cover this trip.", 403);
+                }
+                var tool = Tools.Single(value => value.Name == name);
+                if (tool.Write && (grant is null || grant.Scope != "write"))
+                {
+                    Denied("mcp.scope"); outcome = "forbidden";
+                    return Rpc(id, -32003, "Write scope is required.", 403);
+                }
+                if (tool.Write && role == "viewer")
+                {
+                    Denied("mcp.role"); outcome = "forbidden";
+                    return Rpc(id, -32003, "The trip role does not permit writes.", 403);
+                }
+                var result = await Invoke(tool, toolArgs, trip, context, token);
+                outcome = result.Outcome;
+                return result.Error is { } error ? Rpc(id, error.Code, error.Message, error.Status) : Rpc(id, new
+                {
+                    content = new[] { new { type = "text", text = JsonSerializer.Serialize(result.Value, JsonOptions) } },
+                    structuredContent = result.Value, isError = false
+                });
+            }
+            return Rpc(id, -32601, "Method not found.", 400);
+        }
+        catch (DataUnavailableException) { outcome = "failure"; return Rpc(id, -32000, "The data service is unavailable.", 503); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { outcome = "cancelled"; throw; }
+        catch (BadHttpRequestException) { outcome = "invalid"; return Rpc(id, -32700, "Invalid request.", 400); }
+        finally
+        {
+            if (outcome == "failure" && context.Response.StatusCode is >= 400 and < 500) outcome = "invalid";
+            activity?.SetTag("operation", operation);
+            activity?.SetTag("outcome", outcome);
+            Measure(operation, outcome);
+        }
+    }
+
+    private async Task<Invocation> Invoke(Tool tool, JsonElement args, string trip, HttpContext context, CancellationToken token)
+    {
+        var fields = tool.Name switch
+        {
+            "travel.update_trip" => new[] { "tripId", "title", "revision", "idempotencyKey" },
+            "travel.approve_action" => new[] { "tripId", "action", "target", "decision", "approved", "approvalId", "idempotencyKey" },
+            "travel.external_action" => new[] { "tripId", "action", "target", "approvalId", "idempotencyKey" },
+            "travel.suggest_itinerary" => new[] { "tripId", "sourceKey", "prompt" },
+            _ => new[] { "tripId" }
+        };
+        if (args.EnumerateObject().Any(item => !fields.Contains(item.Name, StringComparer.Ordinal))) return Invalid();
+        if (tool.Name == "travel.get_trip")
+        {
+            var row = (await data.Query(M03Sql.Trip, [Http.Principal(context).UserId, trip], token)).First;
+            if (row is null) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+            var value = row.Value;
+            return Ok(new { tripId = trip, title = value.Text("title"), slug = value.Text("slug"), revision = value.Number("revision"),
+                role = value.Text("role"), startDate = value.OptionalText("start_date"), endDate = value.OptionalText("end_date"),
+                archivedAt = value.OptionalText("archived_at"), timeZone = value.OptionalText("time_zone") });
+        }
+        if (tool.Name == "travel.suggest_itinerary")
+        {
+            string? source = null;
+            if (args.TryGetProperty("sourceKey", out var sourceValue) &&
+                (sourceValue.ValueKind != JsonValueKind.String || !Target.IsMatch(source = sourceValue.GetString() ?? ""))) return Invalid();
+            string? prompt = null;
+            if (args.TryGetProperty("prompt", out var promptValue) && (promptValue.ValueKind != JsonValueKind.String ||
+                (prompt = promptValue.GetString()) is null || prompt.Length > 500)) return Invalid();
+            var items = (await data.Query(McpSql.Suggestions, [trip, source, source], token)).Rows;
+            if (!string.IsNullOrWhiteSpace(prompt))
+            {
+                var matching = items.Where(item => item.Text("title").Contains(prompt.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (matching.Length > 0) items = matching;
+            }
+            var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
+                sourceReference = item.Text("source_reference"), sourceStatus = item.Text("source_status"), status = "suggested", confirmed = false }).ToArray();
+            return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
+        }
+        if (!Property(args, "idempotencyKey", out var key) || !Key.IsMatch(key)) return Invalid();
+        var actor = Http.Principal(context).UserId;
+        string? title = null, action = null, target = null, approval = null;
+        var decision = "approve";
+        long? revision = null;
+        if (tool.Name == "travel.update_trip")
+        {
+            if (!Property(args, "title", out title) || title.Trim().Length is < 1 or > 120 ||
+                !args.TryGetProperty("revision", out var revisionValue) || revisionValue.ValueKind != JsonValueKind.Number ||
+                !revisionValue.TryGetInt64(out var revisionNumber) || revisionNumber < 1) return Invalid();
+            title = title.Trim();
+            revision = revisionNumber;
+        }
+        else
+        {
+            if (!Property(args, "action", out action) || !Actions.Contains(action) ||
+                !Property(args, "target", out target) || !Target.IsMatch(target)) return Invalid();
+            if (tool.Name == "travel.external_action" && (!Property(args, "approvalId", out approval) || !Id(approval))) return Invalid();
+            if (tool.Name == "travel.approve_action")
+            {
+                if (args.TryGetProperty("decision", out var value) && (value.ValueKind != JsonValueKind.String ||
+                    value.GetString() is not ("approve" or "reject"))) return Invalid();
+                if (args.TryGetProperty("approved", out var approved) && (approved.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+                    args.TryGetProperty("decision", out _))) return Invalid();
+                if (args.TryGetProperty("decision", out var choice)) decision = choice.GetString()!;
+                if (args.TryGetProperty("approved", out var boolean) && !boolean.GetBoolean()) decision = "reject";
+                if (args.TryGetProperty("approvalId", out _) && (!Property(args, "approvalId", out approval) || !Id(approval) || decision != "reject")) return Invalid();
+            }
+        }
+        var fingerprint = TokenService.Hash(JsonSerializer.Serialize(new { tool = tool.Name, trip, title, revision, action, target, approval, decision }, JsonOptions));
+        var previous = (await data.Query(McpSql.Find, [actor, trip, key], token)).First;
+        if (previous is { } prior)
+        {
+            if (prior.Text("fingerprint") != fingerprint || prior.Text("tool") != tool.Name)
+                return new(null, "conflict", new(-32009, "The idempotency key was used for a different request.", 409));
+            return Cached(prior);
+        }
+        var id = TokenService.NewId();
+        var approvalId = tool.Name == "travel.approve_action" && decision == "approve" ? TokenService.NewId() : approval;
+        var expires = Http.Stamp(clock.GetUtcNow().AddMinutes(10));
+        var command = (await data.Query(McpSql.Command, [id, actor, trip, tool.Name, key, fingerprint, approvalId, action, target, title, revision,
+            Now, expires, decision, trip, actor, tool.Name, tool.Name, trip, revision, tool.Name, approvalId, actor, trip, action, target, Now], token)).First;
+        if (command is null)
+        {
+            var raced = (await data.Query(McpSql.Find, [actor, trip, key], token)).First;
+            if (raced is { } race)
+                return race.Text("fingerprint") != fingerprint || race.Text("tool") != tool.Name
+                    ? new(null, "conflict", new(-32009, "The idempotency key was used for a different request.", 409)) : Cached(race);
+            if (tool.Name == "travel.external_action")
+            {
+                Approvals.Add(1, new KeyValuePair<string, object?>("outcome", "denied"));
+                return new(null, "forbidden", new(-32003, "An unconsumed exact approval from this actor is required.", 403));
+            }
+            return new(null, "conflict", new(-32009, "The operation conflicts with the current state.", 409));
+        }
+        if (tool.Name == "travel.approve_action")
+        {
+            Approvals.Add(1, new KeyValuePair<string, object?>("outcome", decision == "approve" ? "approved" : "rejected"));
+            return Ok(new { approvalId = decision == "approve" ? approvalId : id, tripId = trip, action, target, decision = decision == "approve" ? "approved" : "rejected", expiresAt = expires });
+        }
+        if (tool.Name == "travel.external_action")
+        {
+            Approvals.Add(1, new KeyValuePair<string, object?>("outcome", "applied"));
+            try { await externalAction.ExecuteAsync(trip, action!, target!, id, token); }
+            catch (Exception exception) when (exception is InvalidOperationException or TimeoutException or HttpRequestException ||
+                exception is OperationCanceledException && !token.IsCancellationRequested)
+            {
+                return new(null, "failure", new(-32000, "The simulated action is durable; retry the same idempotency key.", 503));
+            }
+            return Ok(new { tripId = trip, action, target, effectId = id, simulated = true });
+        }
+        return Ok(new { tripId = trip, title, revision = revision!.Value + 1 });
+    }
+
+    private async Task<bool> Authenticate(HttpContext context, CancellationToken token)
+    {
+        var authorization = context.Request.Headers.Authorization;
+        var custom = context.Request.Headers["X-Travel-MCP-Authorization"];
+        if (authorization.Count > 1 || custom.Count > 1) return false;
+        var bearer = authorization.Count == 1 ? authorization.ToString() : custom.Count == 1 ? custom.ToString() : null;
+        if (authorization.Count == 1 && custom.Count == 1 && !string.Equals(authorization.ToString(), custom.ToString(), StringComparison.Ordinal)) return false;
+        var cookie = context.Request.Cookies.ContainsKey(Http.SessionCookie);
+        if (cookie && !await CookiePrincipal(context, token)) return false;
+        if (bearer is null) return cookie;
+        if (!bearer.StartsWith("Bearer ", StringComparison.Ordinal) || !TokenService.IsToken(bearer[7..])) return false;
+        var row = (await data.Query(McpSql.Authenticate, [TokenService.Hash(bearer[7..]), Now, Now], token)).First;
+        if (row is null) return false;
+        var principal = new Principal(row.Value.Text("actor_id"), row.Value.Text("session_id"), row.Value.Text("csrf_hash"), row.Value.Boolean("is_owner"));
+        if (cookie && (Http.Principal(context).UserId != principal.UserId || Http.Principal(context).SessionId != principal.SessionId)) return false;
+        context.Items[typeof(Principal)] = principal;
+        context.Items[typeof(McpGrant)] = new McpGrant(row.Value.Text("trip_id"), row.Value.Text("scope"));
+        return true;
+    }
+
+    private async Task<bool> CookiePrincipal(HttpContext context, CancellationToken token)
+    {
+        if (!context.Request.Cookies.ContainsKey(Http.SessionCookie)) return false;
+        if (context.Items[typeof(Principal)] is Principal) return true;
+        return await Http.Authenticate(context, data, clock);
+    }
+
+    private async Task<string?> Role(string trip, HttpContext context, CancellationToken token) =>
+        (await data.Query(Sql.Member, [trip, Http.Principal(context).UserId], token)).First?.Text("role");
+
+    private static async Task<JsonElement?> Body(HttpContext context, CancellationToken token)
+    {
+        if (context.Request.ContentLength is > MaxBody) return null;
+        using var stream = new MemoryStream();
+        var buffer = new byte[4096];
+        int count;
+        while ((count = await context.Request.Body.ReadAsync(buffer.AsMemory(), token)) > 0)
+        {
+            if (stream.Length + count > MaxBody) return null;
+            await stream.WriteAsync(buffer.AsMemory(0, count), token);
+        }
+        if (stream.Length == 0) return null;
+        try
+        {
+            using var json = JsonDocument.Parse(stream.ToArray(), new JsonDocumentOptions { MaxDepth = 32 });
+            return json.RootElement.Clone();
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static bool Origin(HttpContext context, TravelOptions options)
+    {
+        var origin = context.Request.Headers.Origin;
+        return origin.Count <= 1 && (origin.Count == 0 || options.AllowedOrigins.Contains(origin.ToString(), StringComparer.Ordinal));
+    }
+
+    private static bool Accept(HttpContext context)
+    {
+        var values = context.Request.Headers.Accept;
+        if (values.Count == 0) return true;
+        return values.SelectMany(value => (value ?? "").Split(',')).Any(value => value.Split(';')[0].Trim() is "application/json" or "*/*" or "application/*");
+    }
+
+    private static bool Property(JsonElement value, string property, out string text)
+    {
+        text = "";
+        if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty(property, out var item) || item.ValueKind != JsonValueKind.String) return false;
+        text = item.GetString() ?? "";
+        return true;
+    }
+
+    private static bool Scope(string value, out string scope)
+    {
+        scope = value == "read" ? "read" : value is "write" or "read write" or "write read" or "read,write" or "write,read" ? "write" : "";
+        return scope != "";
+    }
+
+    private static bool Id(string? value) => Guid.TryParseExact(value, "D", out _);
+    private static void Headers(HttpContext context)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers.Pragma = "no-cache";
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
+        context.Response.Headers.Vary = "Authorization, Cookie";
+    }
+
+    private static IResult Rpc(JsonElement? id, object result) => Results.Json(new { jsonrpc = "2.0", id, result });
+    private static IResult Rpc(JsonElement? id, int code, string message, int status) => Results.Json(new
+        { jsonrpc = "2.0", id, error = new { code, message } }, statusCode: status);
+    private static Task<IResult> Failure(HttpContext context, ApiError error) => Task.FromResult(Http.Error(error));
+    private static Invocation Invalid() => new(null, "invalid", new(-32602, "Invalid tool arguments.", 400));
+    private static Invocation Ok(object value) => new(value, "ok", null);
+    private static Invocation Cached(JsonElement row) => new(JsonSerializer.Deserialize<JsonElement>(row.Text("result")), "ok", null);
+
+    private void Measure(string operation, string outcome)
+    {
+        Calls.Add(1, new("operation", operation), new("outcome", outcome));
+        logger.LogInformation("MCP {Operation} {Outcome}", operation, outcome);
+    }
+
+    private static void Denied(string operation) => Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", operation));
+
+    private sealed record McpGrant(string TripId, string Scope);
+    private sealed record Invocation(object? Value, string Outcome, McpError? Error);
+    private sealed record McpError(int Code, string Message, int Status);
+    private sealed record Tool(string Name, string Description, bool Write, object InputSchema, object Annotations);
+
+    private static readonly Tool[] Tools =
+    [
+        new("travel.get_trip", "Read a trip. Requires read scope (cookie sessions default to read).", false,
+            Schema(["tripId"], new() { ["tripId"] = IdSchema() }), new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+        new("travel.update_trip", "Update a trip title. Requires a trip-bound write grant, editor/owner role, revision and an idempotency key.", true,
+            Schema(["tripId", "title", "revision", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["title"] = new { type = "string", minLength = 1, maxLength = 120 },
+                ["revision"] = new { type = "integer", minimum = 1 }, ["idempotencyKey"] = KeySchema() }),
+            new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+        new("travel.suggest_itinerary", "Read sourced planning suggestions; never confirms or books a reservation. Optional sourceKey is a trip-local source key; prompt can narrow results.", false,
+            Schema(["tripId"], new() { ["tripId"] = IdSchema(), ["sourceKey"] = new { type = "string", maxLength = 64 },
+                ["prompt"] = new { type = "string", maxLength = 500 } }),
+            new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+        new("travel.approve_action", "Explicitly approve or reject exactly one simulated action and target for this actor and trip. Approval expires in ten minutes and is single-use. Rejection invalidates pending exact approvals. Requires write scope.", true,
+            Schema(["tripId", "action", "target", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["action"] = ActionSchema(),
+                ["target"] = new { type = "string", maxLength = 64 }, ["idempotencyKey"] = KeySchema(),
+                ["decision"] = new { type = "string", @enum = new[] { "approve", "reject" } }, ["approved"] = new { type = "boolean" }, ["approvalId"] = IdSchema() }),
+            new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+        new("travel.external_action", "Simulate a consequential action; never books or pays. Requires exact approval for this actor, trip, action and target plus an idempotency key.", true,
+            Schema(["tripId", "action", "target", "approvalId", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["action"] = ActionSchema(),
+                ["target"] = new { type = "string", maxLength = 64 }, ["approvalId"] = IdSchema(), ["idempotencyKey"] = KeySchema() }),
+            new { readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false })
+    ];
+
+    private static object Schema(string[] required, Dictionary<string, object> properties) => new { type = "object", properties, required, additionalProperties = false };
+    private static object IdSchema() => new { type = "string", format = "uuid" };
+    private static object KeySchema() => new { type = "string", pattern = "^[A-Za-z0-9_-]{1,128}$" };
+    private static object ActionSchema() => new { type = "string", @enum = Actions };
+}
+
+internal static class McpSql
+{
+    internal const string Grant = """
+        INSERT INTO mcp_grants(id,actor_id,trip_id,session_id,token_hash,scope,created_at,expires_at)
+        SELECT ?,?,?,?,?,?,?,min(?,s.expires_at) FROM sessions s
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE user_id=? AND trip_id=?)
+          AND s.id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?
+        RETURNING id,expires_at
+        """;
+    internal const string Revoke = "UPDATE mcp_grants SET revoked_at=? WHERE id=? AND actor_id=? AND revoked_at IS NULL RETURNING id";
+    internal const string Authenticate = """
+        SELECT g.actor_id,g.trip_id,g.scope,g.session_id,s.csrf_hash,u.is_owner
+        FROM mcp_grants g JOIN sessions s ON s.id=g.session_id AND s.user_id=g.actor_id JOIN users u ON u.id=g.actor_id
+        WHERE g.token_hash=? AND g.revoked_at IS NULL AND g.expires_at>? AND s.revoked_at IS NULL AND s.expires_at>?
+        """;
+    internal const string Find = "SELECT id,tool,fingerprint,result FROM mcp_commands WHERE actor_id=? AND trip_id=? AND request_key=?";
+    internal const string Command = """
+        INSERT INTO mcp_commands(id,actor_id,trip_id,tool,request_key,fingerprint,approval_id,action,target,title,revision,created_at,expires_at,decision)
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+          AND (?='travel.approve_action' OR (?='travel.update_trip' AND EXISTS(SELECT 1 FROM trips WHERE id=? AND revision=?))
+            OR (?='travel.external_action' AND EXISTS(SELECT 1 FROM mcp_approvals WHERE id=? AND actor_id=? AND trip_id=?
+              AND action=? AND target=? AND consumed_at IS NULL AND rejected_at IS NULL AND expires_at>?)))
+        ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
+        """;
+    internal const string Suggestions = """
+        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status FROM itinerary_entries i
+        JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
+        WHERE i.trip_id=? AND (? IS NULL OR s.key=?) ORDER BY i.position,i.key LIMIT 20
+        """;
+}

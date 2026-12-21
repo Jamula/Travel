@@ -1,0 +1,184 @@
+@page "/login"
+@inject TravelApi Api
+@inject NavigationManager Navigation
+
+<PageTitle>Family access | Jamula Travel</PageTitle>
+<h1>Family access</h1>
+<p>Use your family invitation to access trips shared with you. No ChatGPT account is required.</p>
+
+@if (loading)
+{
+    <p role="status">Checking your session…</p>
+}
+else if (session?.Authenticated == true)
+{
+    <p role="status">You are signed in.</p>
+    <p><a href="/trips">View your trips</a></p>
+    <button type="button" @onclick="LogoutAsync" disabled="@busy">Sign out</button>
+    @if (session.IsOwner && trips is { Length: > 0 })
+    {
+        <h2>Invite a family member</h2>
+        <form @onsubmit="InviteAsync" @onsubmit:preventDefault>
+            <label for="trip">Trip</label>
+            <select id="trip" @bind="inviteTrip">
+                @foreach (var trip in trips.Where(trip => trip.Role == "owner"))
+                {
+                    <option value="@trip.Id">@trip.Name</option>
+                }
+            </select>
+            <label for="role">Role</label>
+            <select id="role" @bind="inviteRole">
+                <option value="viewer">Viewer</option>
+                <option value="editor">Editor</option>
+                <option value="owner">Owner</option>
+            </select>
+            <button type="submit" disabled="@busy">Create invitation</button>
+        </form>
+    }
+}
+else
+{
+    <form @onsubmit="AcceptAsync" @onsubmit:preventDefault>
+        <label for="invite">Invitation token</label>
+        <input id="invite" @bind="token" required autocomplete="off" />
+        <label for="name">Display name</label>
+        <input id="name" @bind="name" maxlength="80" autocomplete="nickname" />
+        <button type="submit" disabled="@busy">Accept invitation</button>
+    </form>
+    <details>
+        <summary>First owner setup</summary>
+        <p>Only use this when no owner has been configured. Enter the bootstrap key supplied by your administrator.</p>
+        <form @onsubmit="BootstrapAsync" @onsubmit:preventDefault>
+            <label for="owner-name">Owner display name</label>
+            <input id="owner-name" @bind="ownerName" required maxlength="80" autocomplete="nickname" />
+            <label for="bootstrap-key">Bootstrap key</label>
+            <input id="bootstrap-key" type="password" @bind="bootstrapKey" required autocomplete="off" />
+            <button type="submit" disabled="@busy">Bootstrap owner</button>
+        </form>
+    </details>
+    <details>
+        <summary>Recover owner access</summary>
+        <form @onsubmit="RecoverAsync" @onsubmit:preventDefault>
+            <label for="recovery">Recovery token</label>
+            <input id="recovery" type="password" @bind="recoveryToken" required autocomplete="off" />
+            <button type="submit" disabled="@busy">Recover access</button>
+        </form>
+    </details>
+}
+@if (inviteToken is not null)
+{
+    <p role="status">Share this invitation only with the intended family member. It is single-use.</p>
+    <code>@inviteToken</code>
+    <p><a href="@InviteUrl">Invitation link</a></p>
+}
+@if (newRecoveryToken is not null)
+{
+    <p role="status">Save this recovery token now in a secure location. It is shown only once.</p>
+    <code>@newRecoveryToken</code>
+}
+@if (message is not null)
+{
+    <p role="alert">@message</p>
+}
+
+@code {
+    private bool loading = true;
+    private bool busy;
+    private SessionInfo? session;
+    private string token = "";
+    private string name = "";
+    private string ownerName = "";
+    private string bootstrapKey = "";
+    private string recoveryToken = "";
+    private string? newRecoveryToken;
+    private string? inviteToken;
+    private string inviteTrip = "";
+    private string inviteRole = "viewer";
+    private TripSummary[]? trips;
+    private string? message;
+    private string? InviteUrl => inviteToken is null ? null : $"{Navigation.BaseUri}login#token={Uri.EscapeDataString(inviteToken)}";
+
+    protected override async Task OnInitializedAsync()
+    {
+        var result = await Api.SessionAsync();
+        if (result.IsSuccess) session = result.Value;
+        else if (result.Status != 401) message = result.Error;
+        if (session?.IsOwner == true) await LoadTripsAsync();
+        var uri = new Uri(Navigation.Uri);
+        if (uri.Fragment.Length > 1)
+        {
+            foreach (var part in uri.Fragment[1..].Split('&'))
+            {
+                var pair = part.Split('=', 2);
+                if (pair.Length == 2 && pair[0] == "token")
+                    token = Uri.UnescapeDataString(pair[1].Replace('+', ' '));
+            }
+        }
+        loading = false;
+    }
+
+    private async Task AcceptAsync()
+    {
+        busy = true;
+        var result = await Api.AcceptInviteAsync(token, name);
+        if (result.IsSuccess) Navigation.NavigateTo(result.Value?.TripId is { } id ? $"/trips/{Uri.EscapeDataString(id)}" : "/trips", forceLoad: true);
+        else message = result.Error;
+        token = "";
+        busy = false;
+    }
+
+    private async Task BootstrapAsync()
+    {
+        busy = true;
+        var result = await Api.BootstrapAsync(ownerName, bootstrapKey);
+        bootstrapKey = "";
+        if (result.IsSuccess)
+        {
+            session = new(result.Value?.UserId, result.Value?.SessionId, true, result.Value?.CsrfToken);
+            newRecoveryToken = result.Value?.RecoveryToken;
+            await LoadTripsAsync();
+        }
+        else message = result.Error;
+        busy = false;
+    }
+
+    private async Task RecoverAsync()
+    {
+        busy = true;
+        var result = await Api.RecoverAsync(recoveryToken);
+        recoveryToken = "";
+        if (result.IsSuccess)
+        {
+            session = new(result.Value?.UserId, result.Value?.SessionId, true, result.Value?.CsrfToken);
+            newRecoveryToken = result.Value?.RecoveryToken;
+            await LoadTripsAsync();
+        }
+        else message = result.Error;
+        busy = false;
+    }
+
+    private async Task LoadTripsAsync()
+    {
+        var result = await Api.TripsAsync();
+        trips = result.Value;
+        inviteTrip = trips?.FirstOrDefault(trip => trip.Role == "owner")?.Id ?? "";
+    }
+
+    private async Task InviteAsync()
+    {
+        busy = true;
+        var result = await Api.InviteAsync(inviteTrip, inviteRole);
+        if (result.IsSuccess) inviteToken = result.Value?.Token;
+        else message = result.Error;
+        busy = false;
+    }
+
+    private async Task LogoutAsync()
+    {
+        busy = true;
+        var result = await Api.LogoutAsync();
+        if (result.IsSuccess) Navigation.NavigateTo("/login", forceLoad: true);
+        else message = result.Error;
+        busy = false;
+    }
+}

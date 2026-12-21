@@ -1,0 +1,63 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "travel",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-21",
+  "observability": { "enabled": true, "head_sampling_rate": 0.1, "redact_query_string": true, "logs": { "enabled": true, "invocation_logs": false }, "traces": { "enabled": false } },
+  "vars": { "PUBLIC_ORIGIN": "https://travel.jamula.net" },
+  "assets": {
+    "directory": "../../src/Travel.Web/bin/Release/net10.0/publish/wwwroot",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "none"
+  },
+  "containers": [
+    {
+      "class_name": "TravelApiContainer",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "API_CONTAINER", "class_name": "TravelApiContainer" }]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "travel-preview", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "../d1/migrations" }
+  ],
+  "r2_buckets": [
+    { "binding": "DOCUMENTS", "bucket_name": "travel-documents-preview" }
+  ],
+  "exports": { "TravelApiContainer": { "type": "durable-object", "storage": "sqlite" } },
+  "env": {
+    "preview": {
+      "name": "travel-preview",
+      "vars": { "PUBLIC_ORIGIN": "https://travel-preview.example.workers.dev" },
+      "assets": {
+        "directory": "../../src/Travel.Web/bin/Release/net10.0/publish/wwwroot",
+        "binding": "ASSETS",
+        "run_worker_first": true,
+        "not_found_handling": "none"
+      },
+      "containers": [{ "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
+      "durable_objects": { "bindings": [{ "name": "API_CONTAINER", "class_name": "TravelApiContainer" }] },
+      "exports": { "TravelApiContainer": { "type": "durable-object", "storage": "sqlite" } },
+      "d1_databases": [{ "binding": "DB", "database_name": "travel-preview", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "../d1/migrations" }],
+      "r2_buckets": [{ "binding": "DOCUMENTS", "bucket_name": "travel-documents-preview" }]
+    },
+    "production": {
+      "name": "travel-production",
+      "vars": { "PUBLIC_ORIGIN": "https://travel.jamula.net" },
+      "assets": {
+        "directory": "../../src/Travel.Web/bin/Release/net10.0/publish/wwwroot",
+        "binding": "ASSETS",
+        "run_worker_first": true,
+        "not_found_handling": "none"
+      },
+      "containers": [{ "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
+      "durable_objects": { "bindings": [{ "name": "API_CONTAINER", "class_name": "TravelApiContainer" }] },
+      "exports": { "TravelApiContainer": { "type": "durable-object", "storage": "sqlite" } },
+      "d1_databases": [{ "binding": "DB", "database_name": "travel-production", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "../d1/migrations" }],
+      "r2_buckets": [{ "binding": "DOCUMENTS", "bucket_name": "travel-documents-production" }]
+    }
+  }
+}

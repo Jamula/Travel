@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { gatewayFetch, publicFetch, telemetryFetch, traceHeaders } from "../src/core.mjs";
+
+const trace = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
+const privateUrl = "http://travel-data.internal";
+
+function fakeEnv() {
+  return {
+    DB: {
+      prepare(sql) {
+        return {
+          bind(...params) {
+            if (sql === "fail") throw new Error("private failure");
+            return { all: async () => ({ success: true, results: [{ sql, params }], meta: {} }) };
+          },
+          first: async () => ({ ready: 1 })
+        };
+      }
+    },
+    DOCUMENTS: {
+      objects: new Map(),
+      async get(key) { return this.objects.get(key); },
+      async put(key, body, options) {
+        this.objects.set(key, { body: await new Response(body).text(), etag: "synthetic", httpMetadata: options.httpMetadata });
+        return { etag: "synthetic" };
+      }
+    }
+  };
+}
+
+test("public Worker proxies versioned API and W3C context, not data bindings", async () => {
+  const seen = [];
+  const env = {
+    API_CONTAINER: { getByName(name) { assert.equal(name, "travel-api"); return { fetch: async request => { seen.push(request); return new Response("ok"); } }; } },
+    ASSETS: { fetch: async () => new Response("shell") }
+  };
+  const response = await publicFetch(new Request("https://travel.test/api/v1/trips?private=sentinel", { headers: { traceparent: trace, tracestate: "vendor=safe" } }), env);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(seen[0].headers.get("traceparent").split("-")[1], trace.split("-")[1]);
+  assert.notEqual(seen[0].headers.get("traceparent").split("-")[2], trace.split("-")[2]);
+  assert.equal(seen[0].headers.get("tracestate"), "vendor=safe");
+  assert.equal((await publicFetch(new Request("https://travel.test/query"), env)).status, 404);
+  assert.equal((await publicFetch(new Request("https://travel.test/documents/private"), env)).status, 404);
+  assert.equal((await publicFetch(new Request("http://travel-data.internal/health"), env)).status, 404);
+  assert.equal((await publicFetch(new Request("https://travel.test/api/v2/trips"), env)).status, 404);
+  assert.equal((await publicFetch(new Request("https://travel.test/mcp", { method: "POST" }), env)).status, 200);
+  assert.equal(new URL(seen.at(-1).url).pathname, "/mcp");
+});
+
+test("telemetry gateway never exposes a public proxy or arbitrary outbound routes", async () => {
+  assert.equal((await telemetryFetch(new Request("http://travel-otel.internal/other", { method: "POST" }), { OTEL_ENDPOINT: "https://collector.test" })).status, 404);
+  assert.equal((await telemetryFetch(new Request("http://external.test/v1/traces", { method: "POST" }), { OTEL_ENDPOINT: "https://collector.test" })).status, 404);
+  assert.equal((await telemetryFetch(new Request("http://travel-otel.internal/v1/traces", { method: "POST" }), { OTEL_ENDPOINT: "http://collector.test" })).status, 503);
+});
+
+test("invalid trace is not forwarded and a fresh W3C trace is generated", () => {
+  const headers = traceHeaders(new Request("https://travel.test", { headers: { traceparent: "invalid", tracestate: "private" } }));
+  assert.match(headers.get("traceparent"), /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+  assert.equal(headers.get("tracestate"), null);
+});
+
+test("private gateway binds parameterized SQL and redacts failures", async () => {
+  const env = fakeEnv();
+  const health = await gatewayFetch(new Request(`${privateUrl}/health`), env);
+  assert.deepEqual(await health.json(), { status: "ok" });
+  const response = await gatewayFetch(new Request(`${privateUrl}/query`, { method: "POST", body: JSON.stringify({ sql: "select ?", params: ["synthetic's value"] }) }), env);
+  assert.deepEqual((await response.json()).results, [{ sql: "select ?", params: ["synthetic's value"] }]);
+  const failed = await gatewayFetch(new Request(`${privateUrl}/query`, { method: "POST", body: JSON.stringify({ sql: "fail" }) }), env);
+  assert.equal(failed.status, 500);
+  assert.doesNotMatch(await failed.text(), /private failure/);
+  assert.equal((await gatewayFetch(new Request(`${privateUrl}/query`, { method: "POST", body: "{}" }), env)).status, 400);
+  assert.equal((await gatewayFetch(new Request("https://external.test/health"), env)).status, 404);
+});
+
+test("private R2 documents are round-tripped and cannot traverse paths", async () => {
+  const env = fakeEnv();
+  assert.equal((await gatewayFetch(new Request(`${privateUrl}/documents/missing`), env)).status, 404);
+  assert.equal((await gatewayFetch(new Request(`${privateUrl}/documents/%2e%2e%2fsecret`), env)).status, 400);
+  const response = await gatewayFetch(new Request(`${privateUrl}/documents/trips/synthetic`, { method: "PUT", body: "synthetic document", headers: { "content-type": "application/octet-stream" } }), env);
+  assert.equal(response.status, 200);
+  const get = await gatewayFetch(new Request(`${privateUrl}/documents/trips/synthetic`), env);
+  assert.equal(await get.text(), "synthetic document");
+  assert.equal(get.headers.get("cache-control"), "private, no-store");
+  assert.equal((await gatewayFetch(new Request(`${privateUrl}/documents/trips/synthetic`, { method: "PUT", body: "x", headers: { "content-type": "text/html" } }), env)).status, 415);
+});
+
+test("SPA requests serve the private-safe shell without caching and missing assets are 404", async () => {
+  const env = { ASSETS: { fetch: async request => new Response(new URL(request.url).pathname) } };
+  const result = await publicFetch(new Request("https://travel.test/trips/id"), env);
+  assert.equal(await result.text(), "/index.html");
+  assert.equal(result.headers.get("cache-control"), "no-store");
+  assert.equal((await publicFetch(new Request("https://travel.test/missing"), env)).status, 404);
+});

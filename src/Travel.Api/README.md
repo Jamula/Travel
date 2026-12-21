@@ -1,0 +1,69 @@
+# Travel API: M01-M02
+
+ASP.NET Core on .NET 10 (LTS), MSTest, and OpenTelemetry. M01 provides invite-based family access (A), not external identity (B). M02 supports synthetic Singapore reconciliation only. No real data or secrets belong in this repository. The Worker and PWA live in separate project paths.
+
+## Run and verify
+
+From the repository root:
+
+```powershell
+dotnet restore Travel.sln
+dotnet build Travel.sln --no-restore
+dotnet test Travel.sln --no-build --no-restore
+```
+
+Tests use SQLite in memory as an explicit test fake; there is no production fallback. The API always targets `http://travel-data.internal` in production. The Worker agent owns the private gateway and R2/D1 wiring. To run the API locally against an explicitly configured local gateway, set:
+
+```powershell
+$env:Travel__BootstrapSecret = '<generate-at-least-32-random-characters>'
+$env:Travel__AllowedOrigins__0 = 'https://localhost:5001'
+$env:Travel__GatewayUrl = 'http://localhost:8788' # Development only; optional
+dotnet run --project src/Travel.Api --urls https://localhost:5001
+```
+
+The configured bootstrap key is mandatory at startup, including tests (tests use a synthetic value); no default key is shipped. HTTPS is required for origin configuration except explicit development localhost. In production, set `ASPNETCORE_ENVIRONMENT=Production` and `Travel__BootstrapSecret` through protected runtime configuration. Set `Travel__AllowedOrigins__0` to the exact public origin (default `https://travel.jamula.net`); multiple origins are numbered `__1`, `__2`, etc. `Travel__OtelEndpoint` optionally selects an owner-approved OTLP endpoint (HTTP(S), no embedded credentials). With no endpoint, OTel SDK instrumentation remains active but does not export externally. For a container, build from the repository root: `docker build -f src/Travel.Api/Dockerfile -t travel-api .`.
+
+## HTTP API
+
+All paths are `/api/v1`. JSON uses camelCase. Responses use `{...}` for success and `{error:{code,message}}` for errors; no token/PII is reflected in errors. Anonymous routes are bootstrap, invite acceptance and recovery. All other routes require a valid session, including health. Unauthenticated/expired/revoked sessions return `401`; insufficient permission returns `403`; unknown/inaccessible trips return the same `404`. `400` invalid, `409` state/revision/last-owner conflict, `429` rate limit, `503` data unavailable, `500` generic internal error.
+
+| Method/path | Input | Result |
+| --- | --- | --- |
+| `POST /auth/bootstrap` | Header `X-Travel-Bootstrap-Key`; JSON `{displayName,tripTitle?,tripSlug?}` | `201`: `{userId,sessionId,csrfToken,expiresAt,tripId,recoveryToken,recoveryExpiresAt}`; second bootstrap `409` |
+| `POST /auth/invites` | Owner; `{tripId,role:"owner"\|"editor"\|"viewer",targetUserId?}` | `201`: `{id,token,tripId,role,expiresAt}` |
+| `POST /auth/accept-invite` | `{token,displayName?}`; display name required for a new user | `200`: session result with `tripId`; `/auth/invites/redeem` is an alias |
+| `GET /auth/session` | Valid session | `{userId,sessionId,isOwner,csrfToken}` |
+| `POST /auth/logout` | Valid session | `200`: `{revoked:true}` |
+| `POST /auth/recovery` | `{token}` | `200`: session result plus replacement `recoveryToken`/`recoveryExpiresAt`; revokes prior owner sessions |
+| `POST /auth/recovery/rotate` | Global owner, valid session | `200`: `{token,expiresAt}`; rotates old recovery tokens |
+| `POST /trips/{tripId}/sessions/{sessionId}/revoke` | Trip owner; target must belong to this trip | `200`: `{revoked:true}` |
+| `GET /health` | Valid session | `200`: `{status:"ok"}`; checks Worker and D1 |
+| `GET /trips` | Valid session | `200`: `{trips:[{id,slug,title,revision,role}]}` |
+| `GET /trips/{tripId}` | Member | `200`: `{id,slug,title,revision,role}` |
+| `PATCH /trips/{tripId}/content` | Editor/owner; `{title,revision}` | `200`: updated trip; `409` stale revision |
+| `GET /trips/{tripId}/members` | Owner | `200`: `{members:[{userId,displayName,role}]}` |
+| `PUT /trips/{tripId}/members/{userId}` | Owner; `{role}` | `200`: `{userId,role}`; last owner cannot be demoted |
+| `DELETE /trips/{tripId}/members/{userId}` | Owner | `200`: `{userId,removed:true}`; last owner cannot be removed |
+| `GET /trips/{tripId}/documents/{key}` | Member | `200`: raw `application/octet-stream`; `404` absent |
+| `PUT /trips/{tripId}/documents/{key}` | Editor/owner; raw bytes, max 1 MiB | `200`: `{key}`; key is 1–64 ASCII letters/digits/underscore/hyphen |
+| `POST /trips/{tripId}/import` | Trip owner; `{fixture:"SG-TEST"}` | `201` first import; `200` repeat with no duplicates; returns reconciliation counts |
+| `GET /trips/{tripId}/itinerary` | Member | `200`: itinerary entries and provenance |
+| `GET /trips/{tripId}/reservations` | Member | `200`: reservations and explicit source status |
+| `GET /trips/{tripId}/sources` | Member | `200`: source inventory; owner-only mutations are available |
+| `GET /trips/{tripId}/readiness` | Member | `200`: dietary options, transfer buffers and sourced entry readiness |
+
+Session token is an opaque 256-bit value in the `__Host-travel_session` Secure/HttpOnly/SameSite=Strict cookie. The companion `__Host-travel_csrf` cookie is Secure/SameSite=Strict but not HttpOnly; the same token is in JSON. For authenticated cookie mutations send exact allowlisted `Origin` **and** `X-Travel-CSRF` from `csrfToken`; missing/wrong values are denied. The token is hashed in D1 and bound to the session. `GET /auth/session` can recover the CSRF value after a reload. Anonymous browser flows validate `Origin` when provided; no cookie means CLI/no-origin bootstrap, invite and recovery requests are accepted (bootstrap still needs its separate key). A stale/revoked cookie does not block anonymous recovery/invite flows when origin is valid. Public flows are rate limited; session cookies expire by default after 14 days, invite tokens after 60 minutes, and recovery tokens after 365 days. Recovery/invite tokens are random single-use bearer proofs; share them through a separate trusted family channel, never logs or a URL. Rotate recovery tokens from an active owner session if lost; the original owner is the only global recovery account. The API does not provide an email/identity provider in M01.
+
+## Private Worker gateway and D1
+
+The API sends no data or tokens to a public D1/R2 URL. The Worker should implement the following **private outbound** contract:
+
+- `GET http://travel-data.internal/health`: 2xx means available; `{status:"ok"}` is suitable.
+- `POST http://travel-data.internal/query`: JSON `{sql,params}`, where `sql` is a single SQLite statement and `params` is a positional array (use `?` placeholders). Return `{success:true,results:[{column:value}],meta?:...}`; use D1 `.all()` so `RETURNING` rows are returned. Values are strings/numbers/null. Invalid SQL/failed query should return non-2xx (e.g. `400`/`500`); API returns sanitized `503` and does not log SQL/params.
+- `GET /documents/{key}`: raw bytes, `404` if absent. `PUT /documents/{key}`: raw `application/octet-stream`; 2xx on success. Keys are generated/opaque, not public URLs. No public R2 binding; every API document operation checks membership in D1 first.
+
+M01 migration: `infra/d1/migrations/0001_m01.sql`. From `infra/worker` (once Worker agent integrates it), a disposable check can use `wrangler d1 execute <database> --local --file ../d1/migrations/0001_m01.sql` twice. The migration is idempotent and keeps `schema_migrations`. Auth state transitions use single-statement `INSERT ... RETURNING` plus SQLite triggers, so D1 does not need multi-statement transaction support. Back up disposable D1 with `wrangler d1 export <database> --local --output <safe-temp-file>`, then restore to an empty disposable database with `wrangler d1 execute <database> --local --file <safe-temp-file>` (review the backup for secrets before storing it; never commit it). Production backup/restore and deployed D1/R2 transaction/trace verification are not claimed here and still require the owner’s Cloudflare account/credentials and the Worker agent’s wiring.
+
+M02 migration: `infra/d1/migrations/0002_m02.sql`. Apply it after M01 to a disposable D1 using `wrangler d1 execute <database> --local --file ../d1/migrations/0002_m02.sql`. The synthetic import is owner-only and repeatable; real Singapore source data remains blocked pending owner access and approval.
+
+OTel emits request and gateway spans, request/denial/gateway counters, durations and structured request logs. Only operation names/outcomes/statuses are retained; URL paths, raw queries, headers, credentials, SQL parameters, names and document keys are stripped from spans/logs. W3C context is propagated by standard .NET HTTP instrumentation. No OTLP collector/retention policy is assumed.

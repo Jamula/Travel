@@ -1,0 +1,164 @@
+const safePath = /^\/(?:$|index\.html$|(?:trips|login)(?:\/[^/]+)?$|_framework\/[^?#]+$|css\/[^?#]+$|(?:app\.js|manifest\.webmanifest|service-worker(?:-assets)?\.js|icon(?:-192\.png|-512\.png|\.svg))$)/;
+const tracePattern = /^(?!ff)[0-9a-f]{2}-(?!00000000000000000000000000000000)[0-9a-f]{32}-(?!0000000000000000)[0-9a-f]{16}-[0-9a-f]{2}$/;
+const statePattern = /^[\x20-\x7e]{1,512}$/;
+const keyPattern = /^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,511}$/;
+const safeContentType = /^(?:application\/(?:octet-stream|pdf|json)|image\/(?:png|jpeg|webp)|text\/plain)(?:;[^\r\n]*)?$/i;
+
+export const internalHost = "travel-data.internal";
+export const telemetryHost = "travel-otel.internal";
+
+export function error(status, code) {
+  return Response.json({ error: { code, message: code } }, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+export function operation(path) {
+  if (path === "/mcp" || path.startsWith("/mcp/") || path === "/api/v1/mcp" || path.startsWith("/api/v1/mcp/")) return "mcp";
+  if (path === "/api/v1/auth/session") return "session";
+  if (path === "/api/v1/auth/bootstrap") return "bootstrap";
+  if (path === "/api/v1/auth/invites") return "invite";
+  if (path === "/api/v1/auth/accept-invite") return "accept_invite";
+  if (path === "/api/v1/auth/logout") return "logout";
+  if (path === "/api/v1/trips") return "trips";
+  if (/^\/api\/v1\/trips\/[^/]+$/.test(path)) return "trip";
+  return "api";
+}
+
+export function traceHeaders(request) {
+  const headers = new Headers();
+  const trace = request.headers.get("traceparent");
+  const state = request.headers.get("tracestate");
+  if (trace && tracePattern.test(trace) && trace.length === 55) {
+    headers.set("traceparent", trace);
+    if (state && statePattern.test(state)) headers.set("tracestate", state);
+  } else {
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    const hex = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+    headers.set("traceparent", `00-${hex.slice(0, 32)}-${hex.slice(32)}-01`);
+  }
+  return headers;
+}
+
+export function edgeSpan(headers) {
+  const parent = headers.get("traceparent");
+  if (!parent) return;
+  const parts = parent.split("-");
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const span = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+  headers.set("traceparent", `${parts[0]}-${parts[1]}-${span}-${parts[3]}`);
+  return { trace_id: parts[1], span_id: span };
+}
+
+export function measure(operation, status, duration, trace) {
+  const outcome = status >= 200 && status < 400 ? "success" : status >= 400 && status < 500 ? "denied" : "failure";
+  console.info(JSON.stringify({ event: "travel.edge.request", operation, outcome, http_status: status, duration_ms: Math.max(0, Math.min(300000, Math.round(duration))), ...trace }));
+}
+
+export async function publicFetch(request, env, ctx) {
+  const url = new URL(request.url);
+  if (url.hostname === internalHost) return error(404, "not_found");
+  const mcp = url.pathname === "/mcp" || url.pathname.startsWith("/mcp/");
+  if (mcp || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+    if (!mcp && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");
+    const start = Date.now();
+    const headers = new Headers(request.headers);
+    const trace = traceHeaders(request);
+    const span = edgeSpan(trace);
+    for (const [name, value] of trace) headers.set(name, value);
+    headers.set("x-forwarded-proto", url.protocol.slice(0, -1));
+    const forwarded = new Request(request, { headers });
+    try {
+      const stub = env.API_CONTAINER.getByName("travel-api");
+      const response = await stub.fetch(forwarded);
+      ctx?.waitUntil(Promise.resolve().then(() => measure(operation(url.pathname), response.status, Date.now() - start, span)));
+      const responseHeaders = new Headers(response.headers);
+      responseHeaders.set("Cache-Control", "no-store");
+      responseHeaders.set("Pragma", "no-cache");
+      return new Response(response.body, { status: response.status, headers: responseHeaders });
+    } catch {
+      ctx?.waitUntil(Promise.resolve().then(() => measure(operation(url.pathname), 503, Date.now() - start, span)));
+      return error(503, "unavailable");
+    }
+  }
+  if (!["GET", "HEAD"].includes(request.method)) return error(405, "method_not_allowed");
+  if (!safePath.test(url.pathname)) return error(404, "not_found");
+  if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/login" || url.pathname === "/trips" || url.pathname.startsWith("/trips/")) {
+    const target = new URL("/index.html", url);
+    const response = await env.ASSETS.fetch(new Request(target, request));
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "no-store");
+    headers.set("Referrer-Policy", "no-referrer");
+    headers.set("X-Content-Type-Options", "nosniff");
+    return new Response(response.body, { status: response.status, headers });
+  }
+  const response = await env.ASSETS.fetch(request);
+  if (url.pathname.endsWith("service-worker.js") || url.pathname.endsWith("service-worker-assets.js")) {
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "no-cache");
+    return new Response(response.body, { status: response.status, headers });
+  }
+  return response;
+}
+
+function documentKey(url) {
+  let key;
+  try { key = decodeURIComponent(url.pathname.slice("/documents/".length)); } catch { return null; }
+  if (!keyPattern.test(key) || key.split("/").some(part => part === "." || part === ".." || part === "")) return null;
+  return key;
+}
+
+export async function gatewayFetch(request, env) {
+  const url = new URL(request.url);
+  if (url.hostname !== internalHost || url.protocol !== "http:" || url.port !== "") return error(404, "not_found");
+  if (url.pathname === "/health" && request.method === "GET") {
+    try {
+      await env.DB.prepare("SELECT 1 AS ready").first();
+      return Response.json({ status: "ok" }, { headers: { "Cache-Control": "no-store" } });
+    } catch {
+      return error(503, "unavailable");
+    }
+  }
+  if (url.pathname === "/query" && request.method === "POST") {
+    let body;
+    try { body = await request.json(); } catch { return error(400, "invalid_request"); }
+    if (!body || typeof body.sql !== "string" || body.sql.length === 0 || body.sql.length > 100000 || (body.params !== undefined && (!Array.isArray(body.params) || body.params.length > 1000 || body.params.some(value => value !== null && !["string", "number", "boolean"].includes(typeof value))))) return error(400, "invalid_request");
+    try {
+      const statement = env.DB.prepare(body.sql).bind(...(body.params ?? []));
+      const result = await statement.all();
+      return Response.json({ results: result.results ?? [], success: result.success ?? true, meta: result.meta ?? {} }, { headers: { "Cache-Control": "no-store" } });
+    } catch {
+      return error(500, "query_failed");
+    }
+  }
+  if (url.pathname.startsWith("/documents/")) {
+    const key = documentKey(url);
+    if (!key) return error(400, "invalid_key");
+    if (request.method === "GET") {
+      const object = await env.DOCUMENTS.get(key);
+      if (!object) return error(404, "not_found");
+      const headers = { "Cache-Control": "private, no-store", "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream" };
+      if (object.etag) headers.ETag = object.etag;
+      return new Response(object.body, { headers });
+    }
+    if (request.method === "PUT") {
+      const contentType = request.headers.get("content-type") ?? "application/octet-stream";
+      if (!safeContentType.test(contentType)) return error(415, "unsupported_media_type");
+      const object = await env.DOCUMENTS.put(key, request.body, { httpMetadata: { contentType } });
+      return Response.json({ key, etag: object?.etag ?? null }, { headers: { "Cache-Control": "private, no-store" } });
+    }
+  }
+  return error(404, "not_found");
+}
+
+export async function telemetryFetch(request, env) {
+  const url = new URL(request.url);
+  if (url.hostname !== telemetryHost || url.protocol !== "http:" || request.method !== "POST" ||
+      !["/v1/traces", "/v1/metrics", "/v1/logs"].includes(url.pathname) || !env.OTEL_ENDPOINT) return error(404, "not_found");
+  const target = new URL(env.OTEL_ENDPOINT);
+  if (target.protocol !== "https:" || target.username || target.password || target.search || target.hash) return error(503, "unavailable");
+  const headers = new Headers();
+  headers.set("Content-Type", request.headers.get("content-type") ?? "application/x-protobuf");
+  if (env.OTEL_AUTH) headers.set("Authorization", `Bearer ${env.OTEL_AUTH}`);
+  const destination = new URL(target);
+  destination.pathname = `${target.pathname.replace(/\/$/, "")}${url.pathname}`;
+  return fetch(destination, { method: "POST", headers, body: request.body, redirect: "manual" });
+}

@@ -1,0 +1,244 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.AspNetCore.Components.WebAssembly.Http;
+using Microsoft.JSInterop;
+
+namespace Travel.Web;
+
+public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
+{
+    private string? csrfToken;
+
+    public async Task<ApiResult<SessionInfo>> SessionAsync()
+    {
+        var result = await GetAsync<SessionInfo>("api/v1/auth/session");
+        if (result.Status == 401) await ClearPrivateAsync();
+        return result;
+    }
+    public Task<ApiResult<AccessResult>> BootstrapAsync(string displayName, string secret) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/bootstrap", new { displayName }, secret);
+    public Task<ApiResult<InviteResult>> InviteAsync(string tripId, string role) => SendAsync<InviteResult>(HttpMethod.Post, "api/v1/auth/invites", new { tripId, role });
+    public Task<ApiResult<AccessResult>> AcceptInviteAsync(string token, string? displayName) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/accept-invite", new { token, displayName });
+    public Task<ApiResult<AccessResult>> RecoverAsync(string token) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/recovery", new { token });
+    public async Task<ApiResult<AccessResult>> LogoutAsync()
+    {
+        await PrivateAsync<object?>("clearPrivate");
+        var result = await SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/logout");
+        await ClearPrivateAsync();
+        return result;
+    }
+    public async Task<ApiResult<TripSummary[]>> TripsAsync()
+    {
+        var result = await GetAsync<TripsResult>("api/v1/trips");
+        return new(result.Status, result.Value?.Trips, result.Error);
+    }
+    public async Task<ApiResult<TripSummary>> TripAsync(string id)
+    {
+        var result = await GetAsync<TripSummary>($"api/v1/trips/{Uri.EscapeDataString(id)}");
+        if (result.Status is 401 or 404) await ForgetTripAsync(id);
+        return result;
+    }
+    public async Task<ApiResult<CollaborationMessages>> MessagesAsync(string trip)
+    {
+        var result = await GetAsync<CollaborationMessages>($"api/v1/trips/{Uri.EscapeDataString(trip)}/messages");
+        if (result.Status is 401 or 404) await ForgetTripAsync(trip);
+        return result;
+    }
+    public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) =>
+        SendAsync<CollaborationMessageView>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages", new { kind, body, idempotencyKey = key });
+    public Task<ApiResult<CollaborationMessageView>> EditMessageAsync(string trip, string message, string body, long revision, string key) =>
+        SendAsync<CollaborationMessageView>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages/{Uri.EscapeDataString(message)}", new { body, revision, idempotencyKey = key });
+    public Task<ApiResult<TripSummary>> EditTripAsync(string trip, string title, long revision, string key) =>
+        SendAsync<TripSummary>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/collaboration", new { title, revision, idempotencyKey = key });
+    public Task<ApiResult<CollaborationHistory>> HistoryAsync(string trip) => GetAsync<CollaborationHistory>($"api/v1/trips/{Uri.EscapeDataString(trip)}/history");
+    public Task<ApiResult<CollaborationConflicts>> ConflictsAsync(string trip) => GetAsync<CollaborationConflicts>($"api/v1/trips/{Uri.EscapeDataString(trip)}/conflicts");
+    public Task<ApiResult<ExternalIdentities>> IdentitiesAsync() => GetAsync<ExternalIdentities>("api/v1/auth/external-identities");
+    public Task<ApiResult<ExternalIdentityLinkResult>> LinkIdentityAsync(string provider, string proof) =>
+        SendAsync<ExternalIdentityLinkResult>(HttpMethod.Post, "api/v1/auth/external-identities/link", new { provider, proof });
+    public Task<ApiResult<ExternalIdentityLinkResult>> UnlinkIdentityAsync(string provider) =>
+        SendAsync<ExternalIdentityLinkResult>(HttpMethod.Delete, $"api/v1/auth/external-identities/{Uri.EscapeDataString(provider)}");
+
+    public async Task<ApiResult<OfflineItinerary>> ItineraryAsync(string trip)
+    {
+        var result = await GetAsync<ItineraryResult>($"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary");
+        if (result.Status == 0)
+        {
+            var cached = await PrivateAsync<OfflineItinerary?>("itinerary", trip);
+            return cached is null ? new(result.Status, null, result.Error) : new(200, cached, null);
+        }
+        if (result.Status is 401 or 404) await ForgetTripAsync(trip);
+        return new(result.Status, result.Value is null ? null : new OfflineItinerary(trip, result.Value.Itinerary.Select(item =>
+            new OfflineEntry(item.Title, item.Kind, item.Status, item.Day, item.Position)).ToArray()), result.Error);
+    }
+    public async Task<bool> OptInAsync(string user, string trip)
+    {
+        var result = await ItineraryAsync(trip);
+        if (!result.IsSuccess || result.Value is null || js is null) return false;
+        await PrivateAsync<object?>("saveItinerary", user, trip, result.Value.Entries);
+        return await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
+    }
+    public async Task ForgetTripAsync(string trip) => await PrivateAsync<object?>("forgetTrip", trip);
+    public async Task<OfflineState> OfflineStateAsync(string trip) => await PrivateAsync<OfflineState>("offlineState", trip) ?? new OfflineState(false, 0, false);
+    public async Task ClearPrivateAsync()
+    {
+        csrfToken = null;
+        await PrivateAsync<object?>("clearPrivate");
+    }
+    public async Task<bool> QueueMessageAsync(string user, string trip, string kind, string body, string key) =>
+        js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "message", new { kind, body });
+    public async Task<bool> QueueTripEditAsync(string user, string trip, string title, long revision, string key) =>
+        js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "trip.edit", new { title, revision });
+    public async Task<bool> QueueMessageEditAsync(string user, string trip, string message, string body, long revision, string key) =>
+        js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "message.edit", new { message, body, revision });
+    public async Task DiscardAsync(string user, string trip, string key) => await PrivateAsync<object?>("dequeue", user, trip, key);
+    public async Task<int> ReplayAsync(string user, string trip)
+    {
+        if (js is null) return 0;
+        var start = Stopwatch.GetTimestamp();
+        var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
+        var done = 0;
+        foreach (var mutation in queue)
+        {
+            if (mutation.Conflict) return ReplayResult(409, start);
+            var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
+            if (operation is null) { await DiscardAsync(user, trip, mutation.Key); continue; }
+            var result = operation switch
+            {
+                "message" => await MessageAsync(trip, mutation.Payload.GetProperty("kind").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Key) is { } message ? (message.Status, message.Error) : (0, null),
+                "trip.edit" => await EditTripAsync(trip, mutation.Payload.GetProperty("title").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key) is { } edit ? (edit.Status, edit.Error) : (0, null),
+                _ => await EditMessageAsync(trip, mutation.Payload.GetProperty("message").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key) is { } edit ? (edit.Status, edit.Error) : (0, null)
+            };
+            if (result.Status is >= 200 and < 300) { await DiscardAsync(user, trip, mutation.Key); done++; continue; }
+            if (result.Status == 409) { await PrivateAsync<object?>("markConflict", user, trip, mutation.Key); return ReplayResult(409, start); }
+            if (result.Status is 401 or 403 or 404)
+            {
+                if (result.Status is 401 or 404) await ForgetTripAsync(trip);
+                else await PrivateAsync<object?>("clearQueue", user, trip);
+                return ReplayResult(result.Status, start);
+            }
+            return ReplayResult(result.Status, start);
+        }
+        return done > 0 ? ReplayResult(200, start) : 0;
+    }
+    private int ReplayResult(int status, long start)
+    {
+        if (js is not null)
+            _ = js.InvokeVoidAsync("Travel.measure", "offline_replay", status is >= 200 and < 300 ? "success" : status == 409 ? "conflict" :
+                status == 401 ? "unauthorized" : status == 404 ? "not_found" : "failure", Stopwatch.GetElapsedTime(start).TotalMilliseconds)
+                .AsTask().ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+        return status;
+    }
+    private async Task<T?> PrivateAsync<T>(string method, params object?[] args)
+    {
+        if (js is null) return default;
+        try { return await js.InvokeAsync<T>($"Travel.{method}", args); }
+        catch (JSException) { return default; }
+    }
+
+    private Task<ApiResult<T>> GetAsync<T>(string path) => SendAsync<T>(HttpMethod.Get, path);
+
+    private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null)
+    {
+        if (method != HttpMethod.Get && csrfToken is null && path != "api/v1/auth/session")
+        {
+            var session = await SessionAsync();
+            if (session.Value?.CsrfToken is not null) csrfToken = session.Value.CsrfToken;
+        }
+        using var request = new HttpRequestMessage(method, path);
+        if (OperatingSystem.IsBrowser()) request.SetBrowserRequestCredentials(BrowserRequestCredentials.Include);
+        request.Headers.Add("traceparent", $"00-{Guid.NewGuid():N}-{Guid.NewGuid().ToString("N")[..16]}-01");
+        if (body is not null) request.Content = JsonContent.Create(body);
+        if (method != HttpMethod.Get)
+        {
+            request.Headers.Add("X-Travel-Client", "pwa");
+            request.Headers.Add("X-Requested-With", "TravelPwa");
+            if (csrfToken is not null) request.Headers.Add("X-Travel-CSRF", csrfToken);
+        }
+        if (bootstrapSecret is not null) request.Headers.Add("X-Travel-Bootstrap-Key", bootstrapSecret);
+        var start = Stopwatch.GetTimestamp();
+        try
+        {
+            using var response = await http.SendAsync(request);
+            if (response.IsSuccessStatusCode)
+            {
+                if (response.StatusCode == HttpStatusCode.NoContent) return Complete<T>(path, (int)response.StatusCode, default, null, start);
+                try
+                {
+                    var value = await response.Content.ReadFromJsonAsync<T>();
+                    if (value is SessionInfo session)
+                    {
+                        csrfToken = session.CsrfToken;
+                        if (session.UserId is { } user) await PrivateAsync<object?>("setUser", user);
+                    }
+                    if (value is AccessResult access)
+                    {
+                        csrfToken = access.CsrfToken;
+                        if (access.UserId is { } user) await PrivateAsync<object?>("setUser", user);
+                    }
+                    if (path == "api/v1/auth/logout") csrfToken = null;
+                    return Complete(path, (int)response.StatusCode, value, null, start);
+                }
+                catch (JsonException) { return Complete<T>(path, (int)response.StatusCode, default, "The service returned an unreadable response.", start); }
+            }
+            ErrorEnvelope? error = null;
+            try { error = await response.Content.ReadFromJsonAsync<ErrorEnvelope>(new JsonSerializerOptions(JsonSerializerDefaults.Web)); }
+            catch (JsonException) { }
+            return Complete<T>(path, (int)response.StatusCode, default, error?.Error?.Message ?? error?.Message ?? "The request could not be completed.", start);
+        }
+        catch (HttpRequestException)
+        {
+            return Complete<T>(path, 0, default, "Travel is unavailable. Please try again.", start);
+        }
+        catch (TaskCanceledException)
+        {
+            return Complete<T>(path, 0, default, "Travel took too long to respond. Please try again.", start);
+        }
+    }
+
+    private ApiResult<T> Complete<T>(string path, int status, T? value, string? error, long start)
+    {
+        if (js is not null)
+        {
+            var operation = path == "api/v1/auth/session" ? "session" :
+                path.StartsWith("api/v1/auth/", StringComparison.Ordinal) ? "login" :
+                path == "api/v1/trips" ? "trips" : path.Contains("/messages") || path.Contains("/collaboration") || path.Contains("/history") || path.Contains("/conflicts") ? "collaboration" : "trip";
+            var outcome = status is >= 200 and < 300 ? "success" : status == 401 ? "unauthorized" : status == 404 ? "not_found" : status == 409 ? "conflict" : "failure";
+            _ = js.InvokeVoidAsync("Travel.measure", operation, outcome, Stopwatch.GetElapsedTime(start).TotalMilliseconds).AsTask().ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        return new(status, value, error);
+    }
+}
+
+public sealed record ApiResult<T>(int Status, T? Value, string? Error)
+{
+    public bool IsSuccess => Status >= 200 && Status <= 299;
+}
+
+public sealed record SessionInfo(string? UserId, string? SessionId, bool IsOwner, string? CsrfToken)
+{
+    public bool Authenticated => UserId is not null;
+}
+public sealed record AccessResult(string? UserId, string? SessionId, string? CsrfToken, string? TripId, string? RecoveryToken);
+public sealed record InviteResult(string? Token, string? TripId, string? Role);
+public sealed record TripsResult(TripSummary[] Trips);
+public sealed record TripSummary(string Id, string? Slug, string? Title, long? Revision, string? Role)
+{
+    public string? Name => Title ?? Slug;
+}
+public sealed record ErrorEnvelope(string? Message, ErrorDetail? Error);
+public sealed record ErrorDetail(string? Code, string? Message);
+public sealed record CollaborationMessageView(string Id, string TripId, string AuthorId, string Kind, string Body, long Revision, string CreatedAt, string UpdatedAt);
+public sealed record CollaborationMessages(CollaborationMessageView[] Messages, CollaborationMessageView[] Suggestions);
+public sealed record CollaborationHistory(CollaborationHistoryItem[] History);
+public sealed record CollaborationHistoryItem(string Id, string? ActorId, string Action, long? Revision, string CreatedAt);
+public sealed record CollaborationConflicts(CollaborationConflict[] Conflicts);
+public sealed record CollaborationConflict(string Id, string ResourceId, string Operation, long ExpectedRevision, long CurrentRevision, string CreatedAt);
+public sealed record ExternalIdentities(ExternalIdentityView[] Identities);
+public sealed record ExternalIdentityView(string Id, string Provider, string LinkedAt);
+public sealed record ExternalIdentityLinkResult(string Id, string UserId, string Provider, bool Linked);
+public sealed record ItineraryResult(OfflineEntry[] Itinerary);
+public sealed record OfflineEntry(string Title, string? Kind, string? Status, string? Day, int Position);
+public sealed record OfflineItinerary(string Trip, OfflineEntry[] Entries);
+public sealed record OfflineState(bool Enabled, int Pending, bool Conflict);
+public sealed record QueuedMutation(string Key, string Operation, JsonElement Payload, bool Conflict);

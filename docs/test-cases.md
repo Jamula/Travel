@@ -1,0 +1,149 @@
+# Test cases: Jamula Travel
+
+**Status:** Approved planning document (2026-12-21); specifications and local verification status. Real-device and production gates remain open.
+
+**Date:** 2026-12-21
+
+**Decision owner:** @cyrusjamula
+
+**Related:** [Architecture](architecture.md) | [Design and requirements](design.md) | [Project README](../README.md)
+
+## 1. Baseline and execution policy
+
+- Repository baseline: only `README.md`, `LICENSE` and `.gitignore` were tracked at the initial audit. M01-M05 now have local implementations and tests; no live deployment or production test result is claimed.
+- GitHub baseline (2026-12-21): the initial audit found no issues or milestones; [issue #2](https://github.com/Jamula/Travel/issues/2) was subsequently observed open and unmapped. No GitHub milestones were observed. M01-M07 are README roadmap labels, not GitHub milestone IDs.
+- These case IDs are proposed traceability identifiers, not GitHub issue IDs. The tables describe expected behavior; the local verification summary below is separate.
+- **P00**: release-blocking privacy, authorization, data integrity, or explicitly requested approval gate. **P01**: milestone gate. **P02**: later regression/operational depth, not a substitute for P00/P01.
+- Proposed gates: unit/contract plus relevant integration/security tests on every PR; E2E for user-facing flows; synthetic data and fakes for default CI; live-provider tests opt-in only. Local .NET, Worker and roadmap checks exist; GitHub CI has not been observed as green.
+- No real trip data, booking references, passenger details, passport details, tokens or family messages belong in Git or test logs. Use synthetic values and dedicated disposable resources. Logs and failure reports must be checked for synthetic PII/token sentinels.
+- The design document's exact HTTP status conventions, role names, date boundaries and state names are proposals for owner approval; if changed, update both docs and the linked cases before implementation.
+- Implemented .NET tests use MSTest and disposable D1/R2 emulation; FluentAssertions/Moq remain optional recommendations. The current integrated solution ran **33 API tests and 4 web tests** successfully; 7 Worker tests and 3 roadmap tests passed separately. No real-device E2E or live Cloudflare verification is claimed.
+
+## 2. Proposed test layers and fixtures
+
+| Layer | Responsibility | Proposed setup |
+| --- | --- | --- |
+| Unit | State transitions, dates/timezones, import rules, validation, source status and retry decisions | Fixed clock and in-memory fakes; no credentials/network. |
+| Integration | D1 migrations/rollback, per-trip data isolation, import repeatability, private R2 authorization and recovery | Disposable D1/R2 or local platform emulation; separate preview/production resources. |
+| Contract | Versioned HTTP/MCP shapes, authorization boundaries, idempotency and provider adapters | Schema assertions plus recorded or synthetic provider fixtures; live-provider tests are opt-in. |
+| E2E and PWA | Family flows, accessibility, installation/offline and responsive behavior | iPhone/Android/desktop targets; synthetic users and data; fresh browser profiles. |
+| Security / privacy | Anonymous, expired, revoked and cross-trip access; private caches, audit and sensitive log sentinels | Two distinct family/trip fixtures, explicit access/deny matrices and no real PII. |
+| OTel / observability | Logs, metrics, distributed traces and business-operation coverage | In-memory/test OTLP collector and synthetic PII/token sentinels; no external telemetry service in default tests. |
+
+Shared fixture proposals: `FAMILY-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `FAMILY-B` with `OWNER-B`; `TRIP-A` and `TRIP-B` distinct; a synthetic `SG-TEST` trip with 2 reservations, 3 itinerary entries and 1 document metadata record. Use fixed UTC/`Asia/Singapore` dates (including an explicit `2027-04-02T09:30+08:00` = `2027-04-02T01:30Z`), plus a second time zone and a DST boundary for conversion tests. No real Singapore source is supplied or verified.
+
+## 3. Milestone case catalog
+
+### M01: Bootstrap and secure family access
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M01-U01 | P00 / unit | Start with a missing required secret or invalid environment config. | Startup or protected operation fails closed, with no secret or PII in the diagnostic. | M01-01 |
+| M01-I01 | P00 / integration | Apply migrations to disposable D1 twice and run the health check. | Migrations are repeatable; health reports status without trip data, tokens or PII. | M01-01, M01-03 |
+| M01-S01 | P00 / security | Anonymous, expired and revoked sessions request `TRIP-A`; authorized owner requests it; `OWNER-B` requests `TRIP-A`. | `401` for invalid sessions, `200` for the authorized owner, `404` for inaccessible trip; revocation takes effect on the next request. | M01-02 |
+| M01-S02 | P00 / security | Editor, viewer and owner attempt content edits and membership changes; anonymous user requests a private document. | Editor can edit content; viewer cannot; only owner can manage membership; no public document access. | M01-02, M01-03 |
+| M01-S03 | P00 / security | Send protected mutation with missing/wrong origin and replay a consumed single-use invite or recovery token. | Origin/CSRF mismatch and consumed invite/recovery token are denied; no mutation occurs; ordinary session reuse is allowed until expiry/revocation. | M01-02, M01-03, M01-08 |
+| M01-C01 | P01 / contract | Exercise protected API error and success responses with a synthetic token/PII sentinel. | Stable versioned response shape and machine-readable errors; no token/PII in response or logs. | M01-03 |
+| M01-I02 | P00 / integration | Backup/export synthetic data, delete disposable storage, restore it, and compare records and access. | Data and access are restored without secrets or private document leakage; procedure and results are recorded before production family data. | M01-01, M01-03 |
+| M01-E01 | P01 / E2E | Synthetic family member with no ChatGPT account follows the approved access flow. | Access to the authorized trip succeeds without a ChatGPT account; protected trip still requires family authorization. | M01-04 |
+| M01-O01 | P00 / observability | Trigger successful and failed synthetic API requests and inspect the test OTLP collector. | At least one structured log, request metric and span are emitted for each outcome; operation and status are safe and observable. | M01-05 |
+| M01-O02 | P00 / security / observability | Send synthetic names, booking references, document URLs, token and raw query sentinels through an instrumented API operation. | Sentinels are absent from logs, metrics and traces; allowed attributes and trace correlation remain present. | M01-05, M01-03 |
+| M01-O03 | P00 / integration / observability | Follow a synthetic edge-to-.NET API-to-D1/R2 operation on deployed preview/disposable bindings, using a test collector and known W3C trace context. | Edge, API and data-boundary spans share a trace ID and parent relationships; safe route/operation names are present. | M01-05, M01-06 |
+| M01-C02 | P01 / contract | Inspect the proposed solution and project manifests in a clean checkout once implemented. | Core API and PWA are .NET; Worker TypeScript/JavaScript is confined to Cloudflare edge/bindings; the .NET OTel SDK is referenced. | M01-05, M01-06 |
+| M01-E02 | P00 / E2E | Bootstrap the first owner and onboard a family member via the approved flow; test expired/consumed invites if invite-based and verify owner recovery. | Owner bootstrap and onboarding succeed without a ChatGPT account; when invite-based, expired/consumed invites are denied; recovery verifies owner control. | M01-04, M01-07 |
+| M01-S04 | P00 / security | Reuse a valid session, then logout and revoke another session; try recovery without owner verification. | Valid session is reusable until expiry/revocation; logout/revocation affect the next protected request; unverified recovery is denied. | M01-08 |
+| M01-S05 | P00 / security | Run owner/editor/viewer/nonmember operations against API/PWA for membership, content and document reads. | Only owner manages membership; editor writes content; viewer reads; nonmember denied; API/PWA share the same policy. | M01-09 |
+| M01-I03 | P00 / integration | Through deployed .NET -> Worker -> D1/R2, commit and roll back a synthetic transaction, then request a private document without access. | Both D1 commit/rollback behavior and private R2 denial are proven through the real binding path; errors surface without PII. | M01-01, M01-06, M02-02 |
+
+### M02: Singapore migration and reconciliation
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M02-I01 | P00 / integration | Import synthetic `SG-TEST` fixture once into disposable D1/R2. | Exactly 1 trip, 2 reservations, 3 itinerary entries and 1 document metadata record; relationships, source references and status preserved. | M02-01 |
+| M02-I02 | P00 / integration | Rerun import unchanged; then retry a partially failed import. | Zero duplicate records; unchanged IDs and stable source/relationship references; failed rows do not commit. | M02-02 |
+| M02-I03 | P00 / integration | Introduce a malformed row, missing trip reference and conflicting source for the same reservation. | Atomic rollback for malformed input; actionable redacted errors; conflicts remain explicit and are not silently confirmed. | M02-02, M02-03 |
+| M02-U01 | P01 / unit | Convert `2027-04-02T09:30+08:00`; group date-only and timed events across day boundaries and a DST transition. | Exactly `2027-04-02T01:30Z`; day grouping and displayed zone follow explicit input rules; date-only entries are not silently converted. | M02-01, M02-03 |
+| M02-E01 | P01 / E2E | `VIEWER-A` opens reconciled itinerary; `OWNER-B` attempts same trip; viewer attempts a mutation. | Authorized viewer sees itinerary with source status; different family cannot see it; viewer mutation is denied. | M02-03, M01-02 |
+| M02-S01 | P00 / security | Compare import and document access with public/anonymous access and a revoked session; check Git/test logs for fixture sentinels. | Documents remain private; revoked sessions cannot access them; no sensitive sentinel in Git or logs. | M02-04, M01-03 |
+| M02-M01 | P00 / manual gate | Owner reviews real source inventory, expected counts, conflicts, document inclusion and recovery procedure. | Real import is blocked until owner signs off; synthetic success never substitutes for real-data approval. | M02-04 |
+| M02-U02 | P01 / unit | Synthetic dietary requirement, overlapping events and an insufficient transportation buffer; entry requirement with and without an official source. | Suitable alternatives and conflicts surface; inadequate transfer buffer is flagged; unsourced entry claim is unverified, not confirmed. | M02-05 |
+| M02-E02 | P01 / E2E | Open an itinerary with a dietary requirement and an entry requirement with an official source. | Suitable options and transfer buffers are visible; entry requirement shows official source link and freshness. | M02-05 |
+| M02-O01 | P01 / observability | Import the synthetic fixture once, repeat it, then inject a conflict. | OTel records import count, duplicate count and conflict outcome without source contents or booking references. | M02-02, M02-05 |
+| M02-S02 | P00 / security | Owner imports synthetic data; editor/viewer attempt import or source management; a revoked member requests a document. | Only owner imports/manages sources; editor/viewer denied; revoked member receives no document. | M02-06 |
+
+### M03: Multi-trip dashboard and lifecycle
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M03-U01 | P01 / unit | Fixed clock: before, at start, at end and after end; a trip with no dates; end earlier than start. | Upcoming, active, active, not active and explicit unscheduled, respectively; invalid date range rejected. | M03-01, M03-02 |
+| M03-I01 | P00 / integration | Seed three trips for `FAMILY-A` and one for `FAMILY-B`; request lists as each owner. | Each sees only authorized trips in the correct lists; no other family's trip IDs/data returned. | M03-01 |
+| M03-I02 | P00 / integration | Create two trips from the same template; mutate one; include a PII/booking/document sentinel in template input. | New independent IDs/data; mutations do not affect template or sibling; sentinel data is excluded. | M03-03, M03-04 |
+| M03-E01 | P01 / E2E | Owner archives and restores a trip; viewer attempts archive; perform an invalid transition. | Records survive archive/restore; viewer is denied; invalid transition is rejected without loss. | M03-04 |
+| M03-C01 | P01 / contract | Request dashboard with no trips and an inaccessible trip ID. | Empty list is explicit, not a failure; inaccessible trip returns the same `404` as unknown. | M03-01 |
+| M03-C02 | P01 / contract | Editor updates budget, zone and non-sensitive traveler preferences; viewer attempts to edit; another family requests data. | Editor change persists, viewer is denied, and another family cannot disclose the trip's data. | M03-05 |
+| M03-O01 | P01 / observability | Exercise dashboard, template creation and archive/restore with synthetic trips. | OTel records each operation/outcome in aggregate without trip IDs, names, budgets or private preferences. | M03-01, M03-03, M03-04 |
+| M03-S01 | P00 / security | Owner adds/removes a member and changes roles; attempt last-owner removal; inspect access to another trip. | Next protected request reflects removal/role change; last owner cannot be removed; another trip is unaffected. | M03-06 |
+
+### M04: Installable PWA and family collaboration
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M04-E01 | P01 / E2E | Install and reopen on iPhone, Android and desktop; explicitly cache an approved itinerary and go offline. | Install/reopen succeeds; approved itinerary remains readable offline; no sensitive document is present by default. | M04-01, M04-02 |
+| M04-S01 | P00 / security | Visit private trip, then logout; inspect browser caches/storage and reopen as anonymous. | Private cached data is absent after logout; protected documents were never cached by default; anonymous user sees no private content. | M04-02 |
+| M04-E02 | P01 / E2E | Editor submits a suggestion/message; viewer reads; other family requests same trip. | Authorized trip members see persisted content; other family is denied; change is auditable. | M04-03 |
+| M04-O01 | P00 / integration | Edit offline, reconnect and retry; two clients edit same revision. | No duplicate mutations; conflict surfaces under the approved policy; no silent loss or overwrite. | M04-04 |
+| M04-O02 | P01 / integration | Disconnect/reconnect two clients; refresh and inspect history. | Both converge on the persisted/audited state after reconnect; conflict status remains visible when unresolved. | M04-04 |
+| M04-A01 | P01 / E2E | Keyboard-only and screen-reader navigation through trip, suggestions and error state; mobile viewport. | Focus is visible, controls are named, key flows work without a mouse, and mobile content has no horizontal overflow. | M04-01, M04-03 |
+| M04-O03 | P01 / observability | Trigger client flow timings, offline replay and a conflict; inspect an in-memory/browser test collector. | OTel-compatible client measurements are present without PII or content; replay/conflict counters are safe and correlate when supported. | M04-01, M04-03, M04-04 |
+| M04-S02 | P00 / security | Remove a member while offline, reconnect and replay queued edits/messages; try to read shared history. | Removal takes effect; queued mutations and message access are denied on reconnect; no cached private content is exposed. | M04-05 |
+| M04-A02 | P00 / E2E / security | Link an existing invite-based family account to external identity B (provider fake until selected); then try a new external identity without membership. | Existing account retains trip roles/membership; a new identity cannot gain trip access by itself; provider selection remains open. | M04-06 |
+
+### M05: Authenticated MCP
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M05-C01 | P00 / contract | Discover tools and call them without authentication, with wrong trip and with an out-of-scope operation. | Discovery/call requires auth; wrong trip/out-of-scope access denied without data; valid scopes succeed. | M05-01 |
+| M05-S01 | P00 / security | Replay, expire or revoke auth; attempt cross-trip read/write and a write with read-only scope. | No unauthorized data or mutation; revocation and read/write scope apply on next call. | M05-01, M05-03 |
+| M05-I01 | P00 / integration | Invoke a consequential action without approval, after rejection and after approval for a different target; then approve the exact action. | First three cases make zero external calls; exact approval allows at most the specified action and is auditable. | M05-02 |
+| M05-I02 | P00 / integration | Replay an approved duplicate mutation or retry after timeout. | One mutation and one audit record; no duplicate external effect. | M05-03 |
+| M05-I03 | P01 / integration | Request a sourced AI itinerary suggestion; attempt a trip write outside granted scope and an external booking without approval. | Suggestion remains distinct from confirmation, references source and causes no unauthorized mutation or external booking. | M05-04, M05-02 |
+| M05-O01 | P01 / observability | Exercise read/write tool calls, denied scope and consequential approval/denial. | OTel emits operation and outcome counts without tool arguments, trip IDs, tokens or assistant content. | M05-01, M05-02 |
+| M05-S02 | P00 / security | Remove a trip member or downgrade to viewer; replay MCP write and attempt a broader scope. | MCP uses M01/M03 authorization; no write or elevation is allowed; there is no separate account bypass. | M05-05 |
+
+### M06: Email, calendar, travel, loyalty and credit-card integrations
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M06-C01 | P01 / contract | Stub email, calendar, travel, loyalty and credit-card success and invalid-signature fixtures. | Each adapter has isolated fixture/contract coverage; invalid signature is denied, never mapped to a confirmed booking. | M06-01, M06-02 |
+| M06-I01 | P00 / integration | Replay duplicate events, send out of order, then send a newer valid update. | No duplicates; old event cannot regress current state; latest valid event persists. | M06-02 |
+| M06-S01 | P00 / security | Send a provider token sentinel through an adapter; revoke credential and retry access. | No token in client, Git or logs; revocation stops access and failure surfaces. | M06-02, M06-03 |
+| M06-I02 | P01 / integration | Stub `429`, timeout and `5xx`; retry until recovery or exhausted budget. | Explicit surfaced failure, bounded backoff and no duplicate effect; booking is never silently confirmed. | M06-03 |
+| M06-C02 | P01 / contract | Request benefit/credit eligibility and spending suggestions with and without applicable source. | Sourced and unsourced recommendations are distinguishable; unsourced is unverified; no spending or benefit guarantee is executed. | M06-04 |
+| M06-O01 | P01 / observability | Stub successful and failed provider calls, retry and a revoked credential. | OTel captures dependency latency, retries and safe failure categories; provider tokens and payloads are absent. | M06-02, M06-03 |
+| M06-C03 | P01 / contract | Owner selects an import-only fallback for an unavailable provider; attempt to mark it automatically synced. | The import is explicitly labeled with source and freshness; automatic sync is not claimed. | M06-05 |
+
+### M07: Reminders, freshness, reliability and archive
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M07-U01 | P01 / unit | Fixed-clock reminder before, at and after deadline; cross timezone/day boundary and retry delivery. | Due exactly at the deadline instant; no early delivery or duplicate retry; timezone rollover preserves instant. | M07-01 |
+| M07-U02 | P01 / unit | Mark source stale; show stale/unverified and confirmed data side by side. | Stale source shows last verification timestamp; it is not presented as confirmed. | M07-02 |
+| M07-I01 | P00 / integration | Fail notification, retry, then recover; archive, export and restore synthetic trips. | Failure is visible and retried without duplicates; restore preserves expected authorized records and excludes secrets. | M07-02, M07-03 |
+| M07-E01 | P00 / E2E | Family A views an archived trip and requests export; Family B attempts same trip and export. | Only authorized archive data is visible/exported; no cross-trip/family data or secret fields. | M07-03 |
+| M07-E02 | P01 / E2E | Authorized family member views archived memories/lessons; another trip's viewer requests them. | Authorized member sees them; out-of-trip user cannot view or export them. | M07-04 |
+| M07-O01 | P01 / observability | Trigger a due reminder, failed/retried delivery, and archive/export/restore. | OTel records each operation/outcome and failure, not notification contents, trip IDs or exported data. | M07-01, M07-02, M07-03 |
+
+## 4. Release gates and traceability
+
+| Gate | Required evidence |
+| --- | --- |
+| Document approval, before coding | @cyrusjamula approved [architecture](architecture.md), [design](design.md) and [test cases](test-cases.md) on 2026-12-21. No application code, migrations or CI were created in this planning phase. |
+| M01 secure foundation | All M01 P00 cases pass, including onboarding/recovery, session/role security, deployed binding M01-O03/I03, restore M01-I02 and OTel M01-O01/O02; environment and access assumptions are verified before production family data. |
+| M02 real-data import | Synthetic M02 P00 cases pass and `M02-M01` owner checklist is complete; expected real counts and conflicts are reconciled without committing real data. |
+| M03 multi-trip | Isolation and template P00 cases pass; lifecycle, empty and invalid state cases pass. |
+| M04 PWA/collaboration | Offline privacy P00 and conflict/idempotency P00 cases pass; device/browser and accessibility checks are recorded. |
+| M05 MCP | Authentication, scope, replay and exact consequential-approval P00 tests pass. |
+| M06 integrations | Default tests use synthetic adapters; each live provider needs owner-approved scope/credentials and separate opt-in verification. |
+| M07 reliability/archive | Reminder failure, restoration and authorization P00 tests pass; FamilyHub delivery contract is verified and no provider or access secrets appear in exports. |
+
+Coverage is a proposal: later milestones are not marked complete merely because earlier gates pass. Add/renumber cases when the owner changes requirements; do not invent GitHub issue IDs to substitute for the currently absent issue/milestone inventory.
