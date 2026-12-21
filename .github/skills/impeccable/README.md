@@ -1,6 +1,6 @@
 # Impeccable in Jamula/Travel
 
-This directory vendors Impeccable 4.0.3 by Paul Bakaus under Apache-2.0. The original `LICENSE` and `NOTICE.md` are retained; command paths in the Markdown playbooks were adapted to this repository and minor whitespace was normalized. The bundled `modern-screenshot` dependency has its MIT license retained in `licenses/`. No upstream source code or notices were otherwise changed.
+This directory vendors Impeccable 4.0.3 by Paul Bakaus under Apache-2.0. The original `LICENSE` and `NOTICE.md` are retained; command paths in the Markdown playbooks were adapted to this repository and minor whitespace was normalized. The bundled `modern-screenshot` dependency has its MIT license retained in `licenses/`. The directory is marked as vendored for GitHub language statistics. No upstream source code or notices were otherwise changed.
 
 From the repository root:
 
