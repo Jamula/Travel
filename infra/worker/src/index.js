@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { gatewayFetch, internalHost, publicFetch, telemetryFetch, telemetryHost } from "./core.mjs";
+import { gatewayFetch, internalHost, publicFetch, registerBindings, telemetryFetch, telemetryHost } from "./core.mjs";
 
 export class DataGateway extends WorkerEntrypoint {
   fetch(request) { return gatewayFetch(request, this.env); }
@@ -26,8 +26,7 @@ export class TravelApiContainer extends DurableObject {
   async start() {
     const container = this.ctx.container;
     if (!container.running) {
-      await container.interceptOutboundHttp(internalHost, this.ctx.exports.DataGateway);
-      if (this.env.OTEL_ENDPOINT) await container.interceptOutboundHttp(telemetryHost, this.ctx.exports.TelemetryGateway);
+      await registerBindings(container, this.ctx.exports, this.env.OTEL_ENDPOINT);
       container.start({ image: container.images.base, instance: "lite", enableInternet: false, env: {
         ASPNETCORE_URLS: "http://0.0.0.0:8080",
         Travel__GatewayUrl: `http://${internalHost}`,
@@ -39,11 +38,11 @@ export class TravelApiContainer extends DurableObject {
     const port = container.getTcpPort(8080);
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
-        const response = await port.fetch("http://container/api/v1/auth/session", { signal: AbortSignal.timeout(1000) });
+        const response = await port.fetch("http://container/healthz", { signal: AbortSignal.timeout(1000) });
         await response.body?.cancel();
-        if (response.status === 401 || response.ok) return;
+        if (response.ok) return;
       } catch { /* The application may still be starting. */ }
-      await scheduler.wait(200);
+      await new Promise(resolve => setTimeout(resolve, 200));
     }
     throw new Error("API readiness timed out");
   }

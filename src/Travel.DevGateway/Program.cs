@@ -6,7 +6,8 @@ using Microsoft.Data.Sqlite;
 
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
-var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Travel");
+var root = Environment.GetEnvironmentVariable("TRAVEL_DEV_DATA") ??
+    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Travel");
 Directory.CreateDirectory(root);
 var database = Path.Combine(root, "dev.db");
 var documents = Path.Combine(root, "documents");

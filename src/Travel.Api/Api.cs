@@ -41,6 +41,11 @@ public static class Api
             context.RequestServices.GetRequiredService<IWorkerGateway>(), context.RequestServices.GetRequiredService<TimeProvider>(),
             context.RequestServices.GetRequiredService<IOptions<TravelOptions>>(), context.RequestServices.GetRequiredService<ILoggerFactory>()));
         app.UseRateLimiter();
+        app.MapGet("/healthz", async (HttpContext context, IWorkerGateway gateway, CancellationToken token) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return await gateway.Health(token) ? Http.Json(new { status = "ok" }) : Http.Error(Http.Unavailable);
+        });
         var api = app.MapGroup("/api/v1");
         api.MapTripImport();
         api.MapMultiTrip();

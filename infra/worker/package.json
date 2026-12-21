@@ -4,10 +4,13 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:e2e": "playwright test --config playwright.config.js",
     "check": "wrangler deploy --dry-run --env preview --containers-rollout none",
     "check:container": "wrangler deploy --dry-run --env preview"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "jsonc-parser": "^3.3.1",
     "wrangler": "4.173.1"
   }
 }

@@ -1,0 +1,73 @@
+name: Deploy Travel
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Cloudflare environment
+        type: choice
+        required: true
+        default: preview
+        options: [preview, production]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: inputs.environment == 'preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: infra/worker/package-lock.json
+      - name: Verify source
+        run: |
+          dotnet restore Travel.sln
+          dotnet build Travel.sln --no-restore
+          dotnet test Travel.sln --no-build --no-restore
+      - name: Publish PWA
+        run: dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
+      - name: Install and test Worker
+        run: |
+          npm --prefix infra/worker ci
+          npm --prefix infra/worker test
+      - name: Configure Wrangler
+        working-directory: infra/worker
+        env:
+          TRAVEL_D1_ID: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_D1_ID || vars.TRAVEL_PREVIEW_D1_ID }}
+          TRAVEL_PUBLIC_ORIGIN: ${{ inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_ORIGIN || 'https://travel.jamula.net' }}
+          TRAVEL_OTEL_ENDPOINT: ${{ vars.TRAVEL_OTEL_ENDPOINT }}
+        run: node configure-release.mjs "${{ inputs.environment }}"
+      - name: Apply D1 migrations
+        working-directory: infra/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 migrations apply "travel-${{ inputs.environment }}" --remote --env "${{ inputs.environment }}" --config wrangler.release.json
+      - name: Configure private runtime secrets
+        working-directory: infra/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TRAVEL_BOOTSTRAP_SECRET: ${{ secrets.TRAVEL_BOOTSTRAP_SECRET }}
+          TRAVEL_OTEL_AUTH: ${{ secrets.TRAVEL_OTEL_AUTH }}
+        run: |
+          if [ -z "$TRAVEL_BOOTSTRAP_SECRET" ]; then echo "TRAVEL_BOOTSTRAP_SECRET is required" >&2; exit 1; fi
+          printf '%s' "$TRAVEL_BOOTSTRAP_SECRET" | npx wrangler secret put BOOTSTRAP_SECRET --env "${{ inputs.environment }}" --config wrangler.release.json
+          if [ -n "$TRAVEL_OTEL_AUTH" ]; then
+            printf '%s' "$TRAVEL_OTEL_AUTH" | npx wrangler secret put OTEL_AUTH --env "${{ inputs.environment }}" --config wrangler.release.json
+          fi
+      - name: Deploy Cloudflare Worker and container
+        working-directory: infra/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --env "${{ inputs.environment }}" --config wrangler.release.json

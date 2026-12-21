@@ -155,6 +155,8 @@ The [roadmap workflow](.github/workflows/roadmap.yml) refreshes this README and 
 - [Design and milestone requirements](docs/design.md)
 - [Test cases and release gates](docs/test-cases.md)
 - [Checkpoint skill](.github/skills/checkpoint/SKILL.md) for progress review, GitHub tracking, CI triage, and retrospectives.
+- [Family setup and trip guide](docs/family-setup.md) and [MCP connection guide](docs/mcp-setup.md).
+- [Deployment and first-run verification](docs/deployment.md).
 
 These planning documents were approved by @cyrusjamula on 2026-12-21. .NET is the owner preference, OpenTelemetry is required, and Cloudflare Containers / Workers Paid is selected; account and cost verification remain open. Invite-based family access comes first; external identity follows.
 

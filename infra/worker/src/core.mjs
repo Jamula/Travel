@@ -1,4 +1,4 @@
-const safePath = /^\/(?:$|index\.html$|(?:trips|login)(?:\/[^/]+)?$|_framework\/[^?#]+$|css\/[^?#]+$|(?:app\.js|manifest\.webmanifest|service-worker(?:-assets)?\.js|icon(?:-192\.png|-512\.png|\.svg))$)/;
+const safePath = /^\/(?:$|index\.html$|help$|(?:trips|login)(?:\/[^/]+)?$|_framework\/[^?#]+$|css\/[^?#]+$|(?:app\.js|manifest\.webmanifest|service-worker(?:-assets)?\.js|icon(?:-192\.png|-512\.png|\.svg))$)/;
 const tracePattern = /^(?!ff)[0-9a-f]{2}-(?!00000000000000000000000000000000)[0-9a-f]{32}-(?!0000000000000000)[0-9a-f]{16}-[0-9a-f]{2}$/;
 const statePattern = /^[\x20-\x7e]{1,512}$/;
 const keyPattern = /^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,511}$/;
@@ -7,11 +7,17 @@ const safeContentType = /^(?:application\/(?:octet-stream|pdf|json)|image\/(?:pn
 export const internalHost = "travel-data.internal";
 export const telemetryHost = "travel-otel.internal";
 
+export async function registerBindings(container, exports, telemetry) {
+  await container.interceptOutboundHttp(internalHost, exports.DataGateway());
+  if (telemetry) await container.interceptOutboundHttp(telemetryHost, exports.TelemetryGateway());
+}
+
 export function error(status, code) {
   return Response.json({ error: { code, message: code } }, { status, headers: { "Cache-Control": "no-store" } });
 }
 
 export function operation(path) {
+  if (path === "/healthz") return "health";
   if (path === "/mcp" || path.startsWith("/mcp/") || path === "/api/v1/mcp" || path.startsWith("/api/v1/mcp/")) return "mcp";
   if (path === "/api/v1/auth/session") return "session";
   if (path === "/api/v1/auth/bootstrap") return "bootstrap";
@@ -57,8 +63,9 @@ export async function publicFetch(request, env, ctx) {
   const url = new URL(request.url);
   if (url.hostname === internalHost) return error(404, "not_found");
   const mcp = url.pathname === "/mcp" || url.pathname.startsWith("/mcp/");
-  if (mcp || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
-    if (!mcp && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");
+  const health = url.pathname === "/healthz";
+  if (mcp || health || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+    if (!mcp && !health && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");
     const start = Date.now();
     const headers = new Headers(request.headers);
     const trace = traceHeaders(request);
@@ -81,7 +88,7 @@ export async function publicFetch(request, env, ctx) {
   }
   if (!["GET", "HEAD"].includes(request.method)) return error(405, "method_not_allowed");
   if (!safePath.test(url.pathname)) return error(404, "not_found");
-  if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/login" || url.pathname === "/trips" || url.pathname.startsWith("/trips/")) {
+  if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/help" || url.pathname === "/login" || url.pathname === "/trips" || url.pathname.startsWith("/trips/")) {
     const target = new URL("/index.html", url);
     const response = await env.ASSETS.fetch(new Request(target, request));
     const headers = new Headers(response.headers);

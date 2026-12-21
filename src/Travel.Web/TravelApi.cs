@@ -10,6 +10,8 @@ namespace Travel.Web;
 public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
 {
     private string? csrfToken;
+    public string McpEndpoint => new UriBuilder(http.BaseAddress ?? new Uri("https://travel.jamula.net"))
+        { Path = "/mcp", Query = "", Fragment = "" }.Uri.AbsoluteUri;
 
     public async Task<ApiResult<SessionInfo>> SessionAsync()
     {
@@ -58,6 +60,10 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         SendAsync<ExternalIdentityLinkResult>(HttpMethod.Post, "api/v1/auth/external-identities/link", new { provider, proof });
     public Task<ApiResult<ExternalIdentityLinkResult>> UnlinkIdentityAsync(string provider) =>
         SendAsync<ExternalIdentityLinkResult>(HttpMethod.Delete, $"api/v1/auth/external-identities/{Uri.EscapeDataString(provider)}");
+    public Task<ApiResult<McpGrant>> GrantMcpAsync(string trip, string scope) =>
+        SendAsync<McpGrant>(HttpMethod.Post, "api/v1/mcp/authorizations", new { tripId = trip, scope, expiresInSeconds = 3600 });
+    public Task<ApiResult<McpRevocation>> RevokeMcpAsync(string id) =>
+        SendAsync<McpRevocation>(HttpMethod.Delete, $"api/v1/mcp/authorizations/{Uri.EscapeDataString(id)}");
 
     public async Task<ApiResult<OfflineItinerary>> ItineraryAsync(string trip)
     {
@@ -237,6 +243,8 @@ public sealed record CollaborationConflict(string Id, string ResourceId, string 
 public sealed record ExternalIdentities(ExternalIdentityView[] Identities);
 public sealed record ExternalIdentityView(string Id, string Provider, string LinkedAt);
 public sealed record ExternalIdentityLinkResult(string Id, string UserId, string Provider, bool Linked);
+public sealed record McpGrant(string? Id, string? Token, string? TripId, string? Scope, string? ExpiresAt);
+public sealed record McpRevocation(string? Id, bool Revoked);
 public sealed record ItineraryResult(OfflineEntry[] Itinerary);
 public sealed record OfflineEntry(string Title, string? Kind, string? Status, string? Day, int Position);
 public sealed record OfflineItinerary(string Trip, OfflineEntry[] Entries);
