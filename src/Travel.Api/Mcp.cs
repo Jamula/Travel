@@ -495,9 +495,14 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         return false;
     }
 
-    private static bool JsonContent(string? value) => MediaTypeHeaderValue.TryParse(value, out var media) &&
-        media.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) &&
-        (media.Charset.Length == 0 || media.Charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase));
+    private static bool JsonContent(string? value)
+    {
+        if (!MediaTypeHeaderValue.TryParse(value, out var media) ||
+            !media.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)) return false;
+        var charset = media.Charset.ToString();
+        if (charset.Length >= 2 && charset[0] == '"' && charset[^1] == '"') charset = charset[1..^1];
+        return charset.Length == 0 || charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static bool Property(JsonElement value, string property, out string text)
     {
@@ -525,20 +530,23 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
 
     private string? Challenge(HttpContext context)
     {
-        var value = "Bearer";
+        var parameters = new List<string>();
         if (context.Request.Headers.Authorization.Count > 0 || context.Request.Headers["X-Travel-MCP-Authorization"].Count > 0)
-            value += " error=\"invalid_token\"";
+            parameters.Add("error=\"invalid_token\"");
         var configuration = options.Value;
-        if (configuration.McpAuthorizationServers.Length == 0) return value;
-        var path = context.Request.Path.Value;
-        var resource = path == "/mcp" ? "/mcp" : path == "/api/mcp" ? "/api/mcp" : null;
-        if (resource is null) return value;
+        if (configuration.McpAuthorizationServers.Length == 0) return Bearer(parameters);
+        var path = context.Request.Path.Value?.TrimEnd('/');
+        var resource = string.Equals(path, "/mcp", StringComparison.OrdinalIgnoreCase) ? "/mcp" :
+            string.Equals(path, "/api/mcp", StringComparison.OrdinalIgnoreCase) ? "/api/mcp" : null;
+        if (resource is null) return Bearer(parameters);
         var origin = new Uri(configuration.McpPublicOrigin!).GetLeftPart(UriPartial.Authority);
         var metadata = resource == "/api/mcp" ? resource + Discovery : Discovery + resource;
-        value += $" resource_metadata=\"{origin}{metadata}\"";
-        if (configuration.McpOAuthScopes.Length > 0) value += $" scope=\"{string.Join(' ', configuration.McpOAuthScopes)}\"";
-        return value;
+        parameters.Add($"resource_metadata=\"{origin}{metadata}\"");
+        if (configuration.McpOAuthScopes.Length > 0) parameters.Add($"scope=\"{string.Join(' ', configuration.McpOAuthScopes)}\"");
+        return Bearer(parameters);
     }
+
+    private static string Bearer(List<string> parameters) => parameters.Count == 0 ? "Bearer" : "Bearer " + string.Join(", ", parameters);
 
     private IResult Unauthorized(HttpContext context)
     {

@@ -52,6 +52,10 @@ public sealed class McpDiscoveryTests
         Assert.AreEqual(".well-known/oauth-protected-resource/{*path}", trigger.Route);
         Assert.AreEqual(AuthorizationLevel.Anonymous, trigger.AuthLevel);
         CollectionAssert.AreEqual(new[] { "get" }, trigger.Methods);
+        using var host = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "host.json")));
+        var prefix = host.RootElement.GetProperty("extensions").GetProperty("http").GetProperty("routePrefix").GetString();
+        Assert.AreEqual("api", prefix);
+        Assert.AreEqual("/api/.well-known/oauth-protected-resource/api/mcp", "/" + prefix + "/" + trigger.Route!.Replace("{*path}", "api/mcp"));
     }
 
     [TestMethod]

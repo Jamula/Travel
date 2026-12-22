@@ -86,7 +86,7 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
         if (options.McpAuthorizationServers.Length > 0 && options.McpPublicOrigin is null)
             errors.Add("Travel:McpPublicOrigin is required when MCP authorization servers are configured.");
         if (options.McpOAuthScopes.Any(scope => string.IsNullOrEmpty(scope) ||
-            !System.Text.RegularExpressions.Regex.IsMatch(scope, @"^[\x21\x23-\x5B\x5D-\x7E]+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) ||
+            !System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) ||
             options.McpOAuthScopes.Distinct(StringComparer.Ordinal).Count() != options.McpOAuthScopes.Length ||
             options.McpOAuthScopes.Length > 0 && options.McpAuthorizationServers.Length == 0)
             errors.Add("Travel:McpOAuthScopes must contain distinct OAuth scope tokens and requires MCP authorization servers.");

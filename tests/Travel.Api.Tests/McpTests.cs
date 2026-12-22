@@ -86,15 +86,24 @@ public sealed class McpTests
         Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.Status);
         using var direct = await host.Send("GET", "/mcp", null, host: "attacker.test");
         Assert.AreEqual(HttpStatusCode.Unauthorized, direct.StatusCode);
-        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/.well-known/oauth-protected-resource/mcp\" scope=\"travel:read travel:write\"",
+        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/.well-known/oauth-protected-resource/mcp\", scope=\"travel:read travel:write\"",
             direct.Headers.WwwAuthenticate.ToString());
         using var azure = await host.Send("GET", "/api/mcp", null, host: "attacker.test");
-        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\" scope=\"travel:read travel:write\"",
+        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\", scope=\"travel:read travel:write\"",
             azure.Headers.WwwAuthenticate.ToString());
+        foreach (var path in new[] { "/api/mcp/", "/API/MCP", "/Api/Mcp/" })
+        {
+            using var equivalent = await host.Send("GET", path, null, host: "attacker.test");
+            Assert.AreEqual(HttpStatusCode.Unauthorized, equivalent.StatusCode);
+            Assert.AreEqual(azure.Headers.WwwAuthenticate.ToString(), equivalent.Headers.WwwAuthenticate.ToString());
+        }
+        using var directEquivalent = await host.Send("GET", "/MCP/", null, host: "attacker.test");
+        Assert.AreEqual(direct.Headers.WwwAuthenticate.ToString(), directEquivalent.Headers.WwwAuthenticate.ToString());
         using var invalid = await host.Send("POST", "/api/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
             authorization: "Bearer " + TokenService.NewToken(), host: "attacker.test");
         Assert.AreEqual(HttpStatusCode.Unauthorized, invalid.StatusCode);
-        StringAssert.StartsWith(invalid.Headers.WwwAuthenticate.ToString(), "Bearer error=\"invalid_token\" resource_metadata=");
+        Assert.AreEqual("Bearer error=\"invalid_token\", resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\", scope=\"travel:read travel:write\"",
+            invalid.Headers.WwwAuthenticate.ToString());
         Assert.IsFalse(invalid.Headers.WwwAuthenticate.ToString().Contains("attacker.test", StringComparison.Ordinal));
         var owner = await host.Bootstrap();
         var grant = await host.Grant(owner, owner.Trip, "read");
@@ -124,6 +133,9 @@ public sealed class McpTests
         using var supported = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
             authorization: "bEaReR   " + grant.Token, accept: "application/json, text/event-stream", contentType: "application/json; charset=utf-8");
         Assert.AreEqual(HttpStatusCode.OK, supported.StatusCode);
+        using var quoted = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            authorization: "Bearer " + grant.Token, contentType: "application/json; charset=\"utf-8\"");
+        Assert.AreEqual(HttpStatusCode.OK, quoted.StatusCode);
         Assert.AreEqual("Bearer", (await host.Send("DELETE", "/mcp", null)).Headers.WwwAuthenticate.ToString());
     }
 
@@ -218,8 +230,12 @@ public sealed class McpTests
         valid.McpPublicOrigin = "https://travel.test";
         valid.McpOAuthScopes = ["bad scope"];
         Assert.IsTrue(validator.Validate(null, valid).Failed);
-        valid.McpAuthorizationServers = [];
+        valid.McpOAuthScopes = ["travel:read\n"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthScopes = ["travel:read\r\n"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
         valid.McpOAuthScopes = ["travel:read"];
+        valid.McpAuthorizationServers = [];
         Assert.IsTrue(validator.Validate(null, valid).Failed);
         valid.McpOAuthScopes = [];
         Assert.IsTrue(validator.Validate(null, valid).Succeeded);
