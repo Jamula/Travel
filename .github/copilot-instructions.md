@@ -28,6 +28,14 @@
 - Do not close an issue or milestone without explicit owner authorization or a clear repository policy and conclusive acceptance evidence. Record remaining gates instead of silently narrowing scope.
 - For Azure, distinguish public DNS/routing from authenticated Cosmos, OTel, recovery and release-account verification. Global owner bootstrap and one-time recovery tokens belong to the operator; never bootstrap a real owner automatically or expose recovery material.
 
+## Scope discoveries and blockers
+
+- First try to finish the current issue's bounded acceptance criteria without adding scope. If a defect is caused by the current change, fix it in the current issue/PR rather than creating a duplicate issue.
+- When work is a separate deliverable, cannot be finished safely within the current issue, or materially expands scope, create a new cohesive GitHub issue instead of silently widening the current issue. Search existing issues and PRs first; link an existing issue when it already covers the work.
+- Give the new issue a single outcome, binary entry/exit criteria, an owner when known, and an expected one or few PRs. Assign it to the same milestone as the related work unless the owner explicitly chooses another milestone.
+- Link the originating issue/PR and the new issue in both directions. Use a parent/sub-issue relationship when appropriate; add an explicit blocker/dependency link when the new work prevents the current issue from finishing. Do not claim the parent is complete while a required blocker remains.
+- Keep the original issue/PR scoped to its existing acceptance criteria. Continue feasible work in parallel, and report the new issue, dependency and next measurable action instead of stopping silently.
+
 ## Agent coordination and human blockers
 
 - When work is independent, spawn bounded parallel agents with explicit scopes, isolated worktrees and a coordinator. Do not duplicate another agent's lane; integrate overlapping changes and preserve uncommitted work.
@@ -40,3 +48,5 @@
 Reviewed 22 available local Travel sessions, including archived milestone lanes and the parent coordination session. The owner repeatedly asked to **rebase to `main`**, **address review comments**, **fix failing checks**, **keep making progress**, **not stop before milestone goals are met**, and **actually create the PR**. The same feedback recurred across the parent and milestone sessions; it is a standing workflow requirement, not a one-off preference.
 
 The recurring failure was stopping at local implementation, agent launch, or a blocked PR instead of following through to publication and verification. The corrective behavior is explicit above: publish the work, resolve reviews, rebase, rerun checks, keep agents moving, and report only genuine human gates. Public PRs such as #11, #25, #26, #27, #28, #29, #32 and #34 provide repository evidence for this pattern; do not infer milestone closure from those PRs alone.
+
+The owner also requires scope discoveries to become separate, linked GitHub issues with explicit blockers when needed, rather than silently expanding a long-running issue. Use judgment: finish bounded work first; create tracking only when the additional work is genuinely separate or cannot be completed safely in scope.
