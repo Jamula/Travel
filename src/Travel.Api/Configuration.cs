@@ -31,6 +31,9 @@ public sealed class TravelOptions
     public bool FeedbackGitHubConfigured { get; set; }
     public string? FeedbackOrigin { get; set; }
     public OidcOptions Oidc { get; set; } = new();
+    public string? McpPublicOrigin { get; set; }
+    public string[] McpAuthorizationServers { get; set; } = [];
+    public string[] McpOAuthScopes { get; set; } = [];
 }
 
 public sealed class OidcOptions
@@ -160,6 +163,22 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                     errors.Add("Travel:Oidc:Providers ClientAuthenticationMethod must be client_secret_post, client_secret_basic or query.");
             }
         }
+        if (options.McpPublicOrigin is not null && (!Uri.TryCreate(options.McpPublicOrigin, UriKind.Absolute, out var mcpOrigin) ||
+            mcpOrigin.AbsolutePath != "/" || options.McpPublicOrigin.Contains('?') || options.McpPublicOrigin.Contains('#') ||
+            mcpOrigin.UserInfo.Length != 0 || (mcpOrigin.Scheme != "https" && !(environment.IsDevelopment() && mcpOrigin.Scheme == "http" && mcpOrigin.IsLoopback))))
+            errors.Add("Travel:McpPublicOrigin must be an explicit HTTPS origin, except development localhost.");
+        if (options.McpAuthorizationServers.Any(issuer => !Uri.TryCreate(issuer, UriKind.Absolute, out var uri) ||
+            issuer.Contains('?') || issuer.Contains('#') || uri.UserInfo.Length != 0 ||
+            (uri.Scheme != "https" && !(environment.IsDevelopment() && uri.Scheme == "http" && uri.IsLoopback))) ||
+            options.McpAuthorizationServers.Distinct(StringComparer.Ordinal).Count() != options.McpAuthorizationServers.Length)
+            errors.Add("Travel:McpAuthorizationServers must contain distinct HTTPS issuer URLs without credentials, queries or fragments, except development localhost.");
+        if (options.McpAuthorizationServers.Length > 0 && options.McpPublicOrigin is null)
+            errors.Add("Travel:McpPublicOrigin is required when MCP authorization servers are configured.");
+        if (options.McpOAuthScopes.Any(scope => string.IsNullOrEmpty(scope) ||
+            !System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) ||
+            options.McpOAuthScopes.Distinct(StringComparer.Ordinal).Count() != options.McpOAuthScopes.Length ||
+            options.McpOAuthScopes.Length > 0 && options.McpAuthorizationServers.Length == 0)
+            errors.Add("Travel:McpOAuthScopes must contain distinct OAuth scope tokens and requires MCP authorization servers.");
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
 

@@ -38,10 +38,6 @@ function readServerInfo() {
   return record.info;
 }
 
-export function buildPollReplyPayload(token, { id, type, message, file, data, sourceEventType }) {
-  return { token, id, type, message, file, data, sourceEventType };
-}
-
 export function manualApplyPollBanner(event = {}) {
   const id = event.id || 'EVENT_ID';
   return [
@@ -111,27 +107,40 @@ export function requiresAgentReply(event) {
   return EVENT_TYPES_NEEDING_AGENT_REPLY.has(event?.type);
 }
 
-export async function postReply(base, token, reply) {
-  const res = await fetch(`${base}/poll`, {
+function authenticationError() {
+  const err = new Error(
+    'Live authentication failed. The helper may be outdated or its token may have changed.\n'
+    + `Restart with: ${scriptCmd('live-server.mjs')} stop && ${scriptCmd('live.mjs')}\n`
+    + 'Reload the app, then retry.'
+  );
+  err.code = 'AUTH_FAILED';
+  return err;
+}
+
+export async function postReply(base, token, { id, type, message, file, data, sourceEventType }, { signal } = {}) {
+  const url = new URL('/poll', base);
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password) {
+    throw new Error('Live poll replies require a loopback HTTP endpoint.');
+  }
+  const res = await fetch(url, {
     method: 'POST',
     redirect: 'error',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(buildPollReplyPayload(token, reply)),
+    signal,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ id, type, message, file, data, sourceEventType }),
   });
+  if (res.status === 401) throw authenticationError();
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     const parts = [body.error || res.statusText, body.reason, body.hint].filter(Boolean);
     throw new Error(parts.join(': '));
   }
+  if ((await res.json())?.ok !== true) throw new Error('Invalid Live poll acknowledgement.');
 }
 
 export async function fetchServerStatus(base, token) {
   const res = await fetch(`${base}/status?${new URLSearchParams({ token })}`, { redirect: 'error' });
-  if (res.status === 401) {
-    const err = new Error('Authentication failed. The server token may have changed.');
-    err.code = 'AUTH_FAILED';
-    throw err;
-  }
+  if (res.status === 401) throw authenticationError();
   if (!res.ok) {
     throw new Error(`Status failed: ${res.status} ${res.statusText}`);
   }
@@ -181,11 +190,7 @@ export async function fetchNextEvent(base, token, {
     if (normalizedTypes.length > 0) query.set('types', normalizedTypes.join(','));
     const res = await fetch(`${base}/poll?${query}`, { signal, redirect: 'error' });
 
-    if (res.status === 401) {
-      const err = new Error('Authentication failed. The server token may have changed.');
-      err.code = 'AUTH_FAILED';
-      throw err;
-    }
+    if (res.status === 401) throw authenticationError();
 
     if (!res.ok) {
       throw new Error(`Poll failed: ${res.status} ${res.statusText}`);
@@ -313,7 +318,6 @@ export async function runPollStream(base, token, {
 function handlePollError(err) {
   if (err.code === 'AUTH_FAILED') {
     console.error(err.message);
-    console.error(`Try restarting: ${scriptCmd('live-server.mjs')} stop && ${scriptCmd('live.mjs')}`);
     process.exit(1);
   }
   if (err.cause?.code === 'ECONNREFUSED') {

@@ -35,6 +35,9 @@ public sealed class McpTests
         Assert.AreEqual(HttpStatusCode.OK, list.Status);
         var tools = list.Body.GetProperty("result").GetProperty("tools").EnumerateArray().ToArray();
         Assert.AreEqual(6, tools.Length);
+        Assert.IsTrue(tools.All(tool => !string.IsNullOrWhiteSpace(tool.GetProperty("title").GetString()) &&
+            tool.GetProperty("outputSchema").GetProperty("type").GetString() == "object" &&
+            !tool.GetProperty("outputSchema").GetProperty("additionalProperties").GetBoolean()));
         Assert.IsTrue(tools.Any(tool => tool.GetProperty("name").GetString() == "travel.external_action" &&
             tool.GetProperty("annotations").GetProperty("destructiveHint").GetBoolean() &&
             tool.GetProperty("inputSchema").GetProperty("required").EnumerateArray().Any(value => value.GetString() == "approvalId")));
@@ -48,6 +51,204 @@ public sealed class McpTests
         Assert.AreEqual(HttpStatusCode.MethodNotAllowed, (await host.Send("GET", "/mcp", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(owner, "tools/list", new { }, "/api/v1/mcp")).Status);
         await host.Gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0005_m05.sql")), [], default);
+    }
+
+    [TestMethod]
+    public async Task OAuth_discovery_is_opt_in_public_and_bound_to_the_explicit_origin()
+    {
+        await using var host = await Host.Start(oauth: true);
+        host.Gateway.Statements.Clear();
+        var cases = new Dictionary<string, string>
+        {
+            ["/.well-known/oauth-protected-resource"] = "/api/mcp",
+            ["/.well-known/oauth-protected-resource/mcp"] = "/mcp",
+            ["/.well-known/oauth-protected-resource/api/mcp"] = "/api/mcp",
+            ["/api/.well-known/oauth-protected-resource"] = "/api/mcp",
+            ["/api/.well-known/oauth-protected-resource/mcp"] = "/mcp",
+            ["/api/.well-known/oauth-protected-resource/api/mcp"] = "/api/mcp",
+            ["/mcp/.well-known/oauth-protected-resource"] = "/mcp",
+            ["/api/mcp/.well-known/oauth-protected-resource"] = "/api/mcp"
+        };
+        foreach (var (path, resource) in cases)
+        {
+            using var response = await host.Send("GET", path, null, host: "attacker.test");
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("no-store", response.Headers.CacheControl!.ToString());
+            var metadata = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.AreEqual("https://travel.test" + resource, metadata.GetProperty("resource").GetString());
+            CollectionAssert.AreEqual(new[] { "https://issuer.test/tenant" }, metadata.GetProperty("authorization_servers").EnumerateArray().Select(value => value.GetString()).ToArray());
+            CollectionAssert.AreEqual(new[] { "header" }, metadata.GetProperty("bearer_methods_supported").EnumerateArray().Select(value => value.GetString()).ToArray());
+            CollectionAssert.AreEqual(new[] { "travel:read", "travel:write" }, metadata.GetProperty("scopes_supported").EnumerateArray().Select(value => value.GetString()).ToArray());
+            Assert.AreEqual("Travel MCP", metadata.GetProperty("resource_name").GetString());
+        }
+        Assert.AreEqual(0, host.Gateway.Statements.Count);
+        var anonymous = await host.Rpc(null, "tools/list", new { });
+        Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.Status);
+        using var direct = await host.Send("GET", "/mcp", null, host: "attacker.test");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, direct.StatusCode);
+        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/.well-known/oauth-protected-resource/mcp\", scope=\"travel:read travel:write\"",
+            direct.Headers.WwwAuthenticate.ToString());
+        using var azure = await host.Send("GET", "/api/mcp", null, host: "attacker.test");
+        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\", scope=\"travel:read travel:write\"",
+            azure.Headers.WwwAuthenticate.ToString());
+        foreach (var path in new[] { "/api/mcp/", "/API/MCP", "/Api/Mcp/" })
+        {
+            using var equivalent = await host.Send("GET", path, null, host: "attacker.test");
+            Assert.AreEqual(HttpStatusCode.Unauthorized, equivalent.StatusCode);
+            Assert.AreEqual(azure.Headers.WwwAuthenticate.ToString(), equivalent.Headers.WwwAuthenticate.ToString());
+        }
+        using var directEquivalent = await host.Send("GET", "/MCP/", null, host: "attacker.test");
+        Assert.AreEqual(direct.Headers.WwwAuthenticate.ToString(), directEquivalent.Headers.WwwAuthenticate.ToString());
+        using var invalid = await host.Send("POST", "/api/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            authorization: "Bearer " + TokenService.NewToken(), host: "attacker.test");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, invalid.StatusCode);
+        Assert.AreEqual("Bearer error=\"invalid_token\", resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\", scope=\"travel:read travel:write\"",
+            invalid.Headers.WwwAuthenticate.ToString());
+        Assert.IsFalse(invalid.Headers.WwwAuthenticate.ToString().Contains("attacker.test", StringComparison.Ordinal));
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(grant, "travel.get_trip", new { tripId = owner.Trip })).Status);
+    }
+
+    [TestMethod]
+    public async Task Static_tokens_remain_supported_without_advertising_an_unconfigured_OAuth_provider()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read");
+        using var discovery = await host.Send("GET", "/.well-known/oauth-protected-resource/api/mcp", null);
+        Assert.AreEqual(HttpStatusCode.NotFound, discovery.StatusCode);
+        using var alias = await host.Send("GET", "/api/mcp/.well-known/oauth-protected-resource", null);
+        Assert.AreEqual(HttpStatusCode.NotFound, alias.StatusCode);
+        using var anonymous = await host.Send("GET", "/mcp", null);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        Assert.AreEqual("Bearer", anonymous.Headers.WwwAuthenticate.ToString());
+        using var invalid = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            authorization: "Basic ignored");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, invalid.StatusCode);
+        Assert.AreEqual("Bearer error=\"invalid_token\"", invalid.Headers.WwwAuthenticate.ToString());
+        using var oauthToken = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            authorization: "Bearer opaque.oauth.token");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, oauthToken.StatusCode);
+        using var supported = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            authorization: "bEaReR   " + grant.Token, accept: "application/json, text/event-stream", contentType: "application/json; charset=utf-8");
+        Assert.AreEqual(HttpStatusCode.OK, supported.StatusCode);
+        using var quoted = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            authorization: "Bearer " + grant.Token, contentType: "application/json; charset=\"utf-8\"");
+        Assert.AreEqual(HttpStatusCode.OK, quoted.StatusCode);
+        Assert.AreEqual("Bearer", (await host.Send("DELETE", "/mcp", null)).Headers.WwwAuthenticate.ToString());
+    }
+
+    [TestMethod]
+    public async Task Transport_preserves_json_and_validates_request_identity_and_acceptable_media()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        using var standard = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            accept: "application/json, text/event-stream");
+        Assert.AreEqual(HttpStatusCode.OK, standard.StatusCode);
+        using var wrongContent = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            contentType: "application/jsonjunk");
+        Assert.AreEqual(HttpStatusCode.BadRequest, wrongContent.StatusCode);
+        using var unacceptable = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            accept: "application/json;q=0, text/event-stream");
+        Assert.AreEqual(HttpStatusCode.NotAcceptable, unacceptable.StatusCode);
+        using var excluded = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            accept: "application/json;q=0, */*");
+        Assert.AreEqual(HttpStatusCode.NotAcceptable, excluded.StatusCode);
+        using var wrongCharset = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", id = 1, method = "ping" },
+            contentType: "application/json; charset=iso-8859-1");
+        Assert.AreEqual(HttpStatusCode.BadRequest, wrongCharset.StatusCode);
+        using var missingId = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", method = "ping" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, missingId.StatusCode);
+        Assert.AreEqual(-32600, (await missingId.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetProperty("code").GetInt32());
+        using var invalidOrigin = await host.Send("GET", "/mcp", owner, origin: "https://wrong.test");
+        Assert.AreEqual(HttpStatusCode.Forbidden, invalidOrigin.StatusCode);
+        using var unauthenticated = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 9, method = "ping" },
+            contentType: "text/plain", accept: "text/plain");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
+        Assert.AreEqual("Bearer", unauthenticated.Headers.WwwAuthenticate.ToString());
+        Assert.AreEqual(9, (await unauthenticated.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task Tool_output_schemas_describe_the_structured_results()
+    {
+        await using var host = await Host.Start(feedback: true);
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "write");
+        var list = await host.Rpc(grant, "tools/list", new { });
+        var schemas = list.Body.GetProperty("result").GetProperty("tools").EnumerateArray()
+            .ToDictionary(tool => tool.GetProperty("name").GetString()!, tool => tool.GetProperty("outputSchema"));
+        var trip = await host.Tool(grant, "travel.get_trip", new { tripId = owner.Trip });
+        var update = await host.Tool(grant, "travel.update_trip", new { tripId = owner.Trip, title = "New title", revision = 1, idempotencyKey = "schema" });
+        var suggestions = await host.Tool(grant, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        var approval = await host.Tool(grant, "travel.approve_action", new { tripId = owner.Trip, action = "booking", target = "hotel", idempotencyKey = "approve-schema" });
+        var external = await host.Tool(grant, "travel.external_action", new { tripId = owner.Trip, action = "booking", target = "hotel",
+            approvalId = approval.Structured.GetProperty("approvalId").GetString(), idempotencyKey = "external-schema" });
+        var rejection = await host.Tool(grant, "travel.approve_action", new { tripId = owner.Trip, action = "payment", target = "hotel",
+            decision = "reject", idempotencyKey = "reject-schema" });
+        var feedback = await host.Tool(grant, "travel.send_feedback", new { kind = "General", title = "Synthetic feedback", details = "Synthetic public feedback.", publish = true });
+        AssertOutput(schemas["travel.get_trip"], trip);
+        AssertOutput(schemas["travel.update_trip"], update);
+        AssertOutput(schemas["travel.suggest_itinerary"], suggestions);
+        AssertOutput(schemas["travel.approve_action"], approval);
+        AssertOutput(schemas["travel.approve_action"], rejection);
+        AssertOutput(schemas["travel.external_action"], external);
+        AssertOutput(schemas["travel.send_feedback"], feedback);
+        Assert.AreEqual("uri", schemas["travel.send_feedback"].GetProperty("properties").GetProperty("issueUrl").GetProperty("format").GetString());
+        Assert.AreEqual(JsonValueKind.Array, schemas["travel.get_trip"].GetProperty("properties").GetProperty("startDate").GetProperty("type").ValueKind);
+    }
+
+    [TestMethod]
+    public void OAuth_configuration_rejects_unsafe_or_incomplete_discovery()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        var validator = new TravelOptionsValidator(builder.Environment, builder.Configuration);
+        var valid = new TravelOptions
+        {
+            BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001",
+            McpPublicOrigin = "https://travel.test",
+            McpAuthorizationServers = ["https://issuer.test/tenant"],
+            McpOAuthScopes = ["travel:read"]
+        };
+        Assert.IsTrue(validator.Validate(null, valid).Succeeded);
+        valid.McpPublicOrigin = "https://attacker.test@travel.test";
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpPublicOrigin = "https://travel.test/path";
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpPublicOrigin = "https://travel.test/?query";
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpPublicOrigin = "https://travel.test";
+        valid.McpAuthorizationServers = ["https://issuer.test/tenant", "https://issuer.test/tenant"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpAuthorizationServers = ["https://issuer.test/tenant#fragment"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpAuthorizationServers = ["https://issuer.test/tenant"];
+        valid.McpPublicOrigin = null;
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpPublicOrigin = "https://travel.test";
+        valid.McpOAuthScopes = ["bad scope"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthScopes = ["travel:read\n"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthScopes = ["travel:read\r\n"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthScopes = ["travel:read"];
+        valid.McpAuthorizationServers = [];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthScopes = [];
+        Assert.IsTrue(validator.Validate(null, valid).Succeeded);
+    }
+
+    private static void AssertOutput(JsonElement schema, Response response)
+    {
+        Assert.AreEqual(HttpStatusCode.OK, response.Status);
+        Assert.AreEqual(JsonValueKind.Object, response.Structured.ValueKind);
+        var required = schema.GetProperty("required").EnumerateArray().Select(value => value.GetString()).ToArray();
+        CollectionAssert.AreEquivalent(required, response.Structured.EnumerateObject().Select(value => value.Name).ToArray());
+        foreach (var field in response.Structured.EnumerateObject())
+            Assert.IsTrue(schema.GetProperty("properties").TryGetProperty(field.Name, out _), field.Name);
     }
 
     [TestMethod]
@@ -116,6 +317,66 @@ public sealed class McpTests
         using var revoked = await host.Send("POST", "/api/v1/auth/logout", owner);
         Assert.AreEqual(HttpStatusCode.OK, revoked.StatusCode);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(owner, "ping", new { })).Status);
+    }
+
+    [TestMethod]
+    public async Task Authentication_classifies_methods_before_transport_checks()
+    {
+        using var telemetry = new McpTelemetry();
+        await using var host = await Host.Start();
+        host.Gateway.Statements.Clear();
+        var methods = new (string Method, string Operation)[]
+        {
+            ("initialize", "mcp.initialize"), ("tools/list", "mcp.tools.list"), ("tools/call", "mcp.tools.call"),
+            ("ping", "mcp.ping"), ("notifications/initialized", "mcp.initialized"), ("notifications/cancelled", "mcp.cancelled"),
+            ("notifications/SENTINEL-METHOD", "mcp.notification"), ("unsafe/SENTINEL\nMETHOD", "mcp.unknown")
+        };
+        foreach (var (method, operation) in methods)
+        {
+            using var response = await host.Send("POST", "/mcp", null, new
+            {
+                jsonrpc = "2.0", id = 7, method,
+                @params = new { name = "travel.get_trip", arguments = new { tripId = "SENTINEL-TRIP" } }
+            }, contentType: "text/plain", accept: "text/plain");
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode, method);
+            Assert.AreEqual("Bearer", response.Headers.WwwAuthenticate.ToString());
+            var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.AreEqual(7, error.GetProperty("id").GetInt32());
+            Assert.AreEqual(-32001, error.GetProperty("error").GetProperty("code").GetInt32());
+            Assert.IsTrue(telemetry.Calls.Contains((operation, "unauthorized")), method);
+            Assert.IsTrue(telemetry.Activities.Contains((operation, "unauthorized")), method);
+        }
+        using var missing = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 8 }, accept: "text/plain");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, missing.StatusCode);
+        using var nonString = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 9, method = 42 }, contentType: "text/plain");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, nonString.StatusCode);
+        Assert.AreEqual(3, telemetry.Calls.Count(value => value == ("mcp.unknown", "unauthorized")));
+        Assert.AreEqual(3, telemetry.Activities.Count(value => value == ("mcp.unknown", "unauthorized")));
+        Assert.AreEqual(methods.Length + 2, telemetry.Calls.Count);
+        Assert.AreEqual(methods.Length + 2, telemetry.Activities.Count);
+        var operations = methods.Select(value => value.Operation).Distinct().ToArray();
+        Assert.AreEqual(operations.Length, telemetry.Calls.Select(value => value.Operation).Distinct().Count());
+        Assert.AreEqual(operations.Length, telemetry.Activities.Select(value => value.Operation).Distinct().Count());
+        Assert.IsTrue(telemetry.Calls.Concat(telemetry.Activities).All(value => value.Outcome == "unauthorized" && operations.Contains(value.Operation)));
+        Assert.AreEqual(0, host.Gateway.Statements.Count);
+    }
+
+    [TestMethod]
+    public async Task Discovery_records_fixed_outcomes_without_querying_data()
+    {
+        using var telemetry = new McpTelemetry();
+        await using var enabled = await Host.Start(oauth: true);
+        enabled.Gateway.Statements.Clear();
+        using var configured = await enabled.Send("GET", "/api/mcp/.well-known/oauth-protected-resource", null);
+        Assert.AreEqual(HttpStatusCode.OK, configured.StatusCode);
+        Assert.AreEqual("https://travel.test/api/mcp", (await configured.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("resource").GetString());
+        Assert.AreEqual(0, enabled.Gateway.Statements.Count);
+        await using var disabled = await Host.Start();
+        disabled.Gateway.Statements.Clear();
+        using var unconfigured = await disabled.Send("GET", "/.well-known/oauth-protected-resource/api/mcp", null);
+        Assert.AreEqual(HttpStatusCode.NotFound, unconfigured.StatusCode);
+        Assert.AreEqual(0, disabled.Gateway.Statements.Count);
+        CollectionAssert.AreEquivalent(new[] { ("mcp.discovery", "ok"), ("mcp.discovery", "not_found") }, telemetry.Calls.ToArray());
     }
 
     [TestMethod]
@@ -323,6 +584,51 @@ public sealed class McpTests
         Assert.IsFalse(metrics.Concat(activities).Any(value => value.Contains("SENTINEL", StringComparison.Ordinal) || value.Contains(owner.Trip, StringComparison.Ordinal) || value.Contains(grant.Token, StringComparison.Ordinal)));
     }
 
+    private sealed class McpTelemetry : IDisposable
+    {
+        private readonly MeterListener meter = new();
+        private readonly ActivityListener listener;
+        public ConcurrentBag<(string? Operation, string? Outcome)> Calls { get; } = [];
+        public ConcurrentBag<(string? Operation, string? Outcome)> Activities { get; } = [];
+
+        public McpTelemetry()
+        {
+            meter.InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == Observability.Source && instrument.Name == "travel.mcp.count")
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            meter.SetMeasurementEventCallback<long>((instrument, value, tags, state) =>
+            {
+                string? operation = null, outcome = null;
+                foreach (var tag in tags)
+                {
+                    if (tag.Key == "operation") operation = tag.Value?.ToString();
+                    if (tag.Key == "outcome") outcome = tag.Value?.ToString();
+                }
+                Calls.Add((operation, outcome));
+            });
+            meter.Start();
+            listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == Observability.Source,
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) => ActivitySamplingResult.AllData,
+                ActivityStopped = activity =>
+                {
+                    if (activity.OperationName == "mcp.request")
+                        Activities.Add((activity.GetTagItem("operation")?.ToString(), activity.GetTagItem("outcome")?.ToString()));
+                }
+            };
+            ActivitySource.AddActivityListener(listener);
+        }
+
+        public void Dispose()
+        {
+            meter.Dispose();
+            listener.Dispose();
+        }
+    }
+
     private sealed class Fake : IMcpExternalAction
     {
         private int calls;
@@ -371,7 +677,7 @@ public sealed class McpTests
         private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback)
         { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; }
 
-        public static async Task<Host> Start(bool feedback = false)
+        public static async Task<Host> Start(bool feedback = false, bool oauth = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -381,6 +687,14 @@ public sealed class McpTests
                 ["Travel:AllowedOrigins:0"] = "https://travel.test",
                 ["Travel:FeedbackGitHubToken"] = feedback ? "synthetic-github-feedback-token" : null
             });
+            if (oauth)
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Travel:McpPublicOrigin"] = "https://travel.test",
+                    ["Travel:McpAuthorizationServers:0"] = "https://issuer.test/tenant",
+                    ["Travel:McpOAuthScopes:0"] = "travel:read",
+                    ["Travel:McpOAuthScopes:1"] = "travel:write"
+                });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             builder.Services.AddMcp();
             var gateway = new TestGateway();
@@ -441,18 +755,24 @@ public sealed class McpTests
         }
 
         public async Task<HttpResponseMessage> Send(string method, string path, object? auth, object? body = null, bool bootstrap = false,
-            string? contentType = null, string? accept = null)
+            string? contentType = null, string? accept = null, string? authorization = null, string? host = null, string? origin = "https://travel.test")
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
-            if (body is not null) request.Content = contentType is null ? JsonContent.Create(body) : new StringContent("{}", System.Text.Encoding.UTF8, contentType);
+            if (body is not null)
+            {
+                request.Content = contentType is null ? JsonContent.Create(body) : new StringContent(JsonSerializer.Serialize(body), System.Text.Encoding.UTF8);
+                if (contentType is not null) request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
+            }
             if (accept is not null) request.Headers.Add("Accept", accept);
+            if (authorization is not null) request.Headers.TryAddWithoutValidation("Authorization", authorization);
+            if (host is not null) request.Headers.Host = host;
             if (auth is Session session)
             {
                 request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
                 request.Headers.Add(Http.CsrfHeader, session.Csrf);
             }
             if (auth is Grant grant) request.Headers.Add("Authorization", $"Bearer {grant.Token}");
-            request.Headers.Add("Origin", "https://travel.test");
+            if (origin is not null) request.Headers.Add("Origin", origin);
             if (bootstrap) request.Headers.Add(Http.BootstrapHeader, "synthetic-bootstrap-secret-for-test-only-0001");
             return await client.SendAsync(request);
         }

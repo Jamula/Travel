@@ -9,7 +9,7 @@ Travel exposes a stateless MCP Streamable HTTP endpoint. It is **not** an stdio 
 | Local Aspire | `http://localhost:5080/mcp` |
 | Azure (when deployed) | `https://travel.jamula.net/api/mcp` (or `<azure-generated-origin>/api/mcp`) |
 
-Azure Static Web Apps forwards managed Functions under `/api`; `/mcp` remains a direct Functions/local alias, and `/api/v1/mcp` remains a cookie/CSRF compatibility alias for the PWA. The transport supports JSON-RPC `POST`, not SSE subscriptions or session creation: `GET` and `DELETE` at the MCP root return `405` for an authenticated caller. An assistant must support remote HTTP MCP and static bearer headers; no OAuth discovery is implemented.
+Azure Static Web Apps forwards managed Functions under `/api`; `/mcp` remains a direct Functions/local alias, and `/api/v1/mcp` remains a cookie/CSRF compatibility alias for the PWA, not an OAuth resource. The transport supports JSON-RPC `POST`, not SSE subscriptions or session creation: `GET` and `DELETE` at the MCP root return `405` for an authenticated caller. An assistant must support remote HTTP MCP and static bearer headers, or an owner-approved OAuth integration that can issue tokens this API actually accepts. DNS, TLS and M01 live routing are verified for `travel.jamula.net`; the anonymous MCP endpoint now returns `401`, not `404`. Local tests and anonymous live routing do not establish a live ChatGPT connection.
 
 ## 2. Obtain a trip-scoped token
 
@@ -55,13 +55,25 @@ For a VS Code workspace that supports remote HTTP MCP, an example `.vscode/mcp.j
 
 Use `http://localhost:5080/mcp` instead for local Aspire. Do not paste the token into the JSON itself. Other clients may call this a remote HTTP/SSE setting; select HTTP transport and enter the header through their secret mechanism. The API only implements the stateless POST transport; no stdio command or SSE connection is provided.
 
+ChatGPT's connector/account UI and client registration, if required, must be verified by an owner with a ChatGPT account. The API advertises OAuth discovery only when an owner explicitly configures an authorization server; it does not implement OAuth token issuance or accept arbitrary provider-issued access tokens. Do not configure an issuer merely to make a connector appear connected: static trip-scoped grants remain the only supported bearer tokens until token interoperability and the existing traveler/trip/session mapping are separately implemented and verified. No provider, client ID, client secret, or OAuth credential is bundled with Travel.
+
+When an owner has selected a real authorization server, the provider-neutral app settings are:
+
+| Setting | Value |
+| --- | --- |
+| `Travel__McpPublicOrigin` | The explicit public HTTPS origin, for example `https://travel.jamula.net`; never a path, query, fragment or embedded credentials. Development localhost HTTP is allowed. |
+| `Travel__McpAuthorizationServers__0` | The exact HTTPS issuer URL advertised by the owner-approved provider (including its tenant path, if present); distinct issuer URLs can be added at indexes `1`, `2`, etc. |
+| `Travel__McpOAuthScopes__0` | Optional, exact OAuth scope token approved for this resource; add distinct scopes at further indexes. Omit if no scope is agreed. These are not automatically the `read`/`write` grant scopes below. |
+
+Without an authorization server configured, anonymous requests return `401` with `WWW-Authenticate: Bearer`; discovery returns `404` rather than inventing a provider. When configured, `/mcp` advertises `/.well-known/oauth-protected-resource/mcp` and `/api/mcp` advertises `/api/mcp/.well-known/oauth-protected-resource` in the challenge. The Azure-prefixed URL is intentionally advertised so it stays under the managed Functions `/api` boundary. Canonical RFC 9728 metadata is also served at `/.well-known/oauth-protected-resource/api/mcp` and `/.well-known/oauth-protected-resource` (root defaults to the `/api/mcp` resource) by the API and a dedicated Azure Functions discovery route. M01 implements same-origin `302` redirects from those two public root paths to the matching `/api/.well-known/oauth-protected-resource/...` Functions routes, preserving the PWA fallback for ordinary routes. The same resource-specific metadata is available under `/api/.well-known/oauth-protected-resource/...` for a managed Functions redirect that changes the request path. No forwarded host is trusted to construct metadata.
+
 To test without a client, use PowerShell. The token must come from a protected variable; do not put it in command history:
 
 ```powershell
 $token = Read-Host "Travel MCP token" -MaskInput
 $headers = @{
   Authorization = "Bearer $token"
-  Accept = "application/json"
+  Accept = "application/json, text/event-stream"
   "MCP-Protocol-Version" = "2025-11-25"
 }
 $base = "http://localhost:5080/mcp"
@@ -103,4 +115,12 @@ Feedback is an explicit public side effect, not a trip operation. Call `travel.s
 - `409`: revision conflict or idempotency key reused for different content. Refresh the trip and use a new key for a new operation.
 - `503`: data service unavailable; check deployment/gateway health.
 
+Monitoring records discovery as `mcp.discovery` with `ok` or `not_found` when OAuth is unconfigured. Protocol authentication failures record `unauthorized` under fixed operations such as `mcp.initialize`, `mcp.tools.list` and `mcp.tools.call`; unknown methods use `mcp.unknown`.
+
 Never share a grant token, use a production token against a local instance, or put tokens into prompts, public issues or screenshots.
+
+### Owner verification for issue #24
+
+1. Public routing is verified: `https://travel.jamula.net/` and `/api/live` return `200`; `/api/v1/auth/session` and anonymous `GET /api/mcp` return `401`. Anonymous `POST /api/mcp` with `initialize` returns JSON-RPC `401` with code `-32001`. The canonical `/.well-known/oauth-protected-resource/api/mcp` redirects `302` to `/api/.well-known/oauth-protected-resource/api/mcp`, which currently returns `404` because no OAuth issuer is configured; the deployed build did not yet include M05's `WWW-Authenticate` challenge. Reverify the challenge after deploying M05. Use `https://travel.jamula.net` as the public origin for ChatGPT, not a generated Functions hostname or an untrusted forwarded host.
+2. Choose and approve a provider/issuer and the client registration mechanism (pre-registered client or provider-supported registration), if OAuth is required. Do not enter real credentials here. The API must separately support the selected provider's token validation and preserve traveler identity, trip binding, role, revocation and session expiry before OAuth-based access can be claimed.
+3. With the owner's ChatGPT account, create a connector and verify `initialize`, `tools/list` and `travel.get_trip` against a disposable/synthetic trip. Confirm wrong-trip denial, that a viewer cannot write, revocation takes effect on the next request, and a consequential action still requires the exact live approval. Record only redacted evidence: connector mode and app/account permission, date, origin, tool names, HTTP status/error codes, and pass/fail for each gate. Do not include credentials, tokens, private trip data or screenshot contents containing them. The owner must explicitly authorize real account access; this has not been performed here.

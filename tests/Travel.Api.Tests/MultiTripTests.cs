@@ -17,9 +17,11 @@ namespace Travel.Api.Tests;
 public sealed class MultiTripTests
 {
     [TestMethod]
-    public async Task Dashboard_is_private_and_inclusive_at_fixed_boundaries()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Dashboard_is_private_and_inclusive_at_fixed_boundaries(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos);
         var owner = await host.Bootstrap();
         var active = await host.Create(owner, "active", "2026-12-21", "2026-12-21");
         var upcoming = await host.Create(owner, "upcoming", "2026-12-22", "2026-12-24");
@@ -57,9 +59,11 @@ public sealed class MultiTripTests
     }
 
     [TestMethod]
-    public async Task Templates_exclude_sensitive_inputs_and_clone_independent_ids()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Templates_exclude_sensitive_inputs_and_clone_independent_ids(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos);
         var owner = await host.Bootstrap();
         var created = await host.Body(await host.Send("POST", "/api/v1/templates", owner, new { name = "Reusable", travelerName = "PII sentinel",
             entries = new[] { new { title = "Museum", dayOffset = 1, sortOrder = 0, category = "culture", bookingReference = "BOOKING-SENTINEL", privateDocument = "DOC-SENTINEL" } } }));
@@ -175,9 +179,11 @@ public sealed class MultiTripTests
     }
 
     [TestMethod]
-    public async Task Editor_settings_are_private_and_archive_restore_retains_data()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Editor_settings_are_private_and_archive_restore_retains_data(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos);
         var owner = await host.Bootstrap();
         var trip = await host.Create(owner, "managed");
         var editor = await host.User("Editor", "editor", owner, trip);
@@ -215,9 +221,11 @@ public sealed class MultiTripTests
     }
 
     [TestMethod]
-    public async Task Membership_add_change_remove_and_last_owner_are_trip_scoped()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Membership_add_change_remove_and_last_owner_are_trip_scoped(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos);
         var owner = await host.Bootstrap();
         var second = await host.Create(owner, "second");
         var member = await host.User("Member", "editor", owner, owner.Trip);
@@ -231,6 +239,74 @@ public sealed class MultiTripTests
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{second}/members/{member.UserId}", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{second}", member)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}", member)).StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Distinct_trip_owners_keep_groups_private_through_membership_role_changes_and_revocation(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var ownerA = await host.Bootstrap();
+        var tripA = await host.Create(ownerA, "group-a");
+        var tripB = await host.Create(ownerA, "group-b");
+        var ownerB = await host.User("Owner B", "viewer", ownerA, ownerA.Trip);
+        var member = $"/api/v1/trips/{tripA}/members/{ownerB.UserId}";
+        var pathA = $"/api/v1/trips/{tripA}";
+        var pathB = $"/api/v1/trips/{tripB}";
+
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{tripB}/members", ownerA,
+            new { userId = ownerB.UserId, role = "owner" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{tripB}/members/{ownerA.UserId}", ownerA)).StatusCode);
+        Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathB, ownerB))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", pathA, ownerB)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", pathB, ownerA)).StatusCode);
+        var dashboardA = await host.Body(await host.Send("GET", "/api/v1/trips", ownerA));
+        var dashboardB = await host.Body(await host.Send("GET", "/api/v1/trips", ownerB));
+        var idsA = dashboardA.GetProperty("trips").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray();
+        var idsB = dashboardB.GetProperty("trips").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray();
+        Assert.Contains(tripA, idsA);
+        Assert.DoesNotContain(tripB, idsA);
+        Assert.Contains(tripB, idsB);
+        Assert.DoesNotContain(tripA, idsB);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("DELETE", $"/api/v1/trips/{tripB}/members/{ownerB.UserId}", ownerB)).StatusCode);
+
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{tripA}/members", ownerA,
+            new { userId = ownerB.UserId, role = "viewer" })).StatusCode);
+        var viewer = await host.Body(await host.Send("GET", pathA, ownerB));
+        Assert.AreEqual("viewer", viewer.GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"{pathA}/settings", ownerB,
+            new { revision = 1, budget = 1 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"{pathA}/archive", ownerB, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", $"/api/v1/trips/{tripA}/members", ownerB)).StatusCode);
+
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", member, ownerA, new { role = "editor" })).StatusCode);
+        var edited = await host.Send("PATCH", $"{pathA}/settings", ownerB, new { revision = 1, budget = 15 });
+        Assert.AreEqual(HttpStatusCode.OK, edited.StatusCode, await edited.Content.ReadAsStringAsync());
+        Assert.AreEqual(15m, (await host.Body(edited)).GetProperty("budget").GetDecimal());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", $"/api/v1/trips/{tripA}/members", ownerB)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", member, ownerA, new { role = "owner" })).StatusCode);
+        Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathA, ownerB))).GetProperty("role").GetString());
+        var members = await host.Body(await host.Send("GET", $"/api/v1/trips/{tripA}/members", ownerB));
+        Assert.AreEqual("owner", members.GetProperty("members").EnumerateArray().Single(row =>
+            row.GetProperty("userId").GetString() == ownerB.UserId).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", member, ownerA, new { role = "viewer" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"{pathA}/settings", ownerB,
+            new { revision = 2, budget = 20 })).StatusCode);
+        Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathB, ownerB))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", member, ownerA)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", pathA, ownerB)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", pathB, ownerA)).StatusCode);
+        var after = await host.Body(await host.Send("GET", "/api/v1/trips", ownerB));
+        var afterIds = after.GetProperty("trips").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray();
+        Assert.Contains(tripB, afterIds);
+        Assert.DoesNotContain(tripA, afterIds);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{pathA}/archive", ownerA, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{pathA}/restore", ownerA, new { })).StatusCode);
+        var restored = await host.Body(await host.Send("GET", pathA, ownerA));
+        Assert.AreEqual(15m, restored.GetProperty("budget").GetDecimal());
+        Assert.AreEqual("unscheduled", restored.GetProperty("state").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", pathA, ownerB)).StatusCode);
     }
 
     private sealed class Host : IAsyncDisposable
