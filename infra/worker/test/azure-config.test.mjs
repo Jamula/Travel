@@ -69,7 +69,8 @@ function global:Invoke-RestMethod {
     $global:protectedCertificate = $payload.properties['Travel__CosmosClientCertificate']
     $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($global:protectedCertificate), $null, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
     $privateKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($certificate)
-    $global:certificateHasPrivateKey = $certificate.HasPrivateKey -and $privateKey.KeySize -eq 2048
+    # RSA.KeySize is write-only in PowerShell 7.4 on Linux; inspect the public modulus instead.
+    $global:certificateHasPrivateKey = $certificate.HasPrivateKey -and $privateKey.ExportParameters($false).Modulus.Length -eq 256
     $privateKey.Dispose()
     $certificate.Dispose()
     $call.body = @{}
