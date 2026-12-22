@@ -1,0 +1,338 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Azure.Cosmos;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+namespace Travel.Api.Data;
+
+public sealed record CosmosItem(string Id, string Type, string? TripId, JsonElement Data, string? ETag = null);
+public sealed record CosmosWrite(CosmosItem Item, bool Delete = false);
+
+public interface ICosmosStore
+{
+    Task<bool> Health(CancellationToken token);
+    Task<CosmosItem?> Get(string id, CancellationToken token);
+    Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
+    Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token);
+}
+
+public sealed class CosmosStore(Container container) : ICosmosStore
+{
+    public const string Partition = "travel";
+    private static readonly PartitionKey Key = new(Partition);
+    private static readonly QueryRequestOptions Options = new() { PartitionKey = Key, MaxItemCount = 100 };
+
+    public async Task<bool> Health(CancellationToken token)
+    {
+        try { await container.ReadContainerAsync(cancellationToken: token); return true; }
+        catch (CosmosException) { return false; }
+        catch (HttpRequestException) { return false; }
+        catch (TaskCanceledException) when (!token.IsCancellationRequested) { return false; }
+    }
+
+    public async Task<CosmosItem?> Get(string id, CancellationToken token)
+    {
+        try
+        {
+            var result = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, cancellationToken: token);
+            return Decode(result.Resource, result.ETag);
+        }
+        catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+    }
+
+    public async Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
+    {
+        var query = new QueryDefinition("SELECT * FROM c WHERE c.type = @type" + (tripId is null ? "" : " AND c.tripId = @trip"))
+            .WithParameter("@type", type);
+        if (tripId is not null) query = query.WithParameter("@trip", tripId);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: Options);
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+        }
+        return result;
+    }
+
+    public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
+    {
+        if (writes.Count is < 1 or > 100) throw new DataUnavailableException();
+        var batch = container.CreateTransactionalBatch(Key);
+        foreach (var write in writes)
+        {
+            if (write.Delete)
+                batch.DeleteItem(write.Item.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = write.Item.ETag });
+            else if (write.Item.ETag is null)
+                batch.CreateItem(Encode(write.Item));
+            else
+                batch.ReplaceItem(write.Item.Id, Encode(write.Item), new TransactionalBatchItemRequestOptions { IfMatchEtag = write.Item.ETag });
+        }
+        using var response = await batch.ExecuteAsync(cancellationToken: token);
+        if (response.IsSuccessStatusCode) return true;
+        if (response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed or HttpStatusCode.TooManyRequests) return false;
+        if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.FailedDependency)
+            for (var index = 0; index < writes.Count; index++)
+                if (response.GetOperationResultAtIndex<Dictionary<string, string>>(index).StatusCode is
+                    HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed or HttpStatusCode.TooManyRequests) return false;
+        throw new DataUnavailableException();
+    }
+
+    private static Dictionary<string, string> Encode(CosmosItem item)
+    {
+        var value = new Dictionary<string, string> { ["id"] = item.Id, ["partitionKey"] = Partition, ["type"] = item.Type, ["data"] = item.Data.GetRawText() };
+        if (item.TripId is not null) value["tripId"] = item.TripId;
+        return value;
+    }
+
+    private static CosmosItem Decode(Dictionary<string, string> value, string? etag)
+    {
+        using var data = JsonDocument.Parse(value["data"]);
+        return new(value["id"], value["type"], value.GetValueOrDefault("tripId"), data.RootElement.Clone(), etag);
+    }
+}
+
+public static class CosmosRegistration
+{
+    public static IServiceCollection AddCosmosGateway(this IServiceCollection services, string database, string container)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(database);
+        ArgumentException.ThrowIfNullOrWhiteSpace(container);
+        services.TryAddSingleton<ICosmosStore>(provider => new CosmosStore(provider.GetRequiredService<CosmosClient>().GetContainer(database, container)));
+        services.RemoveAll<IWorkerGateway>();
+        services.AddSingleton<IWorkerGateway, CosmosGateway>();
+        return services;
+    }
+}
+
+public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
+{
+    public static bool IsSupported(string sql) => CosmosCommands.IsSupported(sql);
+    public static bool IsSupported(string sql, int parameterCount) => CosmosCommands.IsSupported(sql, parameterCount);
+
+    public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("query");
+        activity?.SetTag("data.system", "cosmos");
+        if (!CosmosCommands.TryResolve(sql, parameters, out var command))
+        {
+            Observability.DataResult(activity, "query_unsupported", "failure");
+            throw new DataUnavailableException();
+        }
+        try
+        {
+            var result = command.Read ? await Read(command, parameters, cancellationToken) : await Mutate(command, parameters, cancellationToken);
+            Observability.DataResult(activity, "query", "ok");
+            return result;
+        }
+        catch (Exception exception) when (exception is CosmosException or HttpRequestException or JsonException or InvalidOperationException ||
+            exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            Observability.DataResult(activity, "query", "failure");
+            throw new DataUnavailableException();
+        }
+        catch (DataUnavailableException)
+        {
+            Observability.DataResult(activity, "query", "failure");
+            throw;
+        }
+    }
+
+    public async Task<bool> Health(CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("health");
+        activity?.SetTag("data.system", "cosmos");
+        var available = await store.Health(cancellationToken);
+        Observability.DataResult(activity, "health", available ? "ok" : "failure");
+        return available;
+    }
+
+    public async Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("document_get");
+        activity?.SetTag("data.system", "cosmos");
+        try
+        {
+            if (string.IsNullOrWhiteSpace(key)) throw new DataUnavailableException();
+            var row = await store.Get(CosmosRow.Id("blob", key), cancellationToken);
+            if (row is null) { Observability.DataResult(activity, "document_get", "not_found"); return null; }
+            var content = Convert.FromBase64String(row.Data.GetProperty("content").GetString()!);
+            Observability.DataResult(activity, "document_get", "ok");
+            return content;
+        }
+        catch (Exception exception) when (exception is CosmosException or HttpRequestException or FormatException or InvalidOperationException or JsonException ||
+            exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            Observability.DataResult(activity, "document_get", "failure");
+            throw new DataUnavailableException();
+        }
+    }
+
+    public async Task PutDocument(string key, byte[] content, CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("document_put");
+        activity?.SetTag("data.system", "cosmos");
+        if (string.IsNullOrWhiteSpace(key) || content is null || content.Length > 1_048_576) throw new DataUnavailableException();
+        try
+        {
+            for (var attempt = 0; attempt < 10; attempt++)
+            {
+                var row = await store.Get(CosmosRow.Id("blob", key), cancellationToken);
+                var value = CosmosRow.Json(new Dictionary<string, object?> { ["content"] = Convert.ToBase64String(content) });
+                var item = new CosmosItem(CosmosRow.Id("blob", key), "blob", null, value, row?.ETag);
+                if (await store.Commit([new(item)], cancellationToken)) { Observability.DataResult(activity, "document_put", "ok"); return; }
+            }
+            throw new DataUnavailableException();
+        }
+        catch (Exception exception) when (exception is CosmosException or HttpRequestException ||
+            exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            Observability.DataResult(activity, "document_put", "failure");
+            throw new DataUnavailableException();
+        }
+    }
+
+    private async Task<QueryResult> Read(CosmosCommand command, object?[] args, CancellationToken token)
+    {
+        if (command.Name == "health") return await store.Health(token) ? CosmosRow.Result(CosmosRow.Map(("ok", 1))) : new([]);
+        var context = new CosmosContext(store, token);
+        return CosmosRow.Result(await CosmosCommands.Read(command, args, context));
+    }
+
+    private async Task<QueryResult> Mutate(CosmosCommand command, object?[] args, CancellationToken token)
+    {
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            var context = new CosmosContext(store, token);
+            var coordinator = await context.Read("coordinator", "global");
+            if (coordinator is null)
+                coordinator = context.New("coordinator", ["global"], CosmosRow.Map(("revision", 0L)));
+            var rows = await CosmosCommands.Write(command, args, context);
+            if (context.Writes.Count == 0) return CosmosRow.Result(rows);
+            coordinator.Values["revision"] = CosmosRow.Number(coordinator, "revision") + 1;
+            context.Put(coordinator);
+            if (await store.Commit(context.Writes, token)) return CosmosRow.Result(rows);
+        }
+        throw new DataUnavailableException();
+    }
+}
+
+internal sealed class CosmosRow(string id, string type, string? tripId, Dictionary<string, object?> values, string? etag = null)
+{
+    public string Key { get; } = id;
+    public string Type { get; } = type;
+    public string? TripId { get; } = tripId;
+    public Dictionary<string, object?> Values { get; } = values;
+    public string? ETag { get; } = etag;
+    public string? Text(string name) => Values.GetValueOrDefault(name) as string;
+    public long Number(string name) => Number(this, name);
+    public bool Flag(string name) => Number(name) != 0;
+    public CosmosItem Item => new(Key, Type, TripId, Json(Values), ETag);
+
+    public static string Id(string type, params string[] keys) =>
+        type + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\0', keys)))).ToLowerInvariant();
+    public static Dictionary<string, object?> Map(params (string, object?)[] fields) => fields.ToDictionary(field => field.Item1, field => field.Item2);
+    public static JsonElement Json(object? value) => JsonSerializer.SerializeToElement(value);
+    public static QueryResult Result(params object?[] rows) => new(rows.Where(row => row is not null)
+        .Select(row => row is CosmosRow value ? Json(value.Values) : Json(row)).ToArray());
+    public static QueryResult Result(IEnumerable<object?> rows) => Result(rows.ToArray());
+    public static Dictionary<string, object?> ValuesOf(JsonElement value) => (Dictionary<string, object?>)ConvertValue(value)!;
+    public static object? ConvertValue(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().ToDictionary(field => field.Name, field => ConvertValue(field.Value)),
+        JsonValueKind.Array => value.EnumerateArray().Select(ConvertValue).ToArray(),
+        JsonValueKind.String => value.GetString(),
+        JsonValueKind.Number => value.TryGetInt64(out var number) ? (object)number : value.GetDecimal(),
+        JsonValueKind.True => true, JsonValueKind.False => false, _ => null
+    };
+    public static string? Text(object? value) => value as string;
+    public static long? OptionalNumber(object? value) => value switch
+    {
+        long number => number, int small => small, decimal exact when exact == decimal.Truncate(exact) => (long)exact,
+        JsonElement json when json.ValueKind == JsonValueKind.Number => json.GetInt64(), _ => null
+    };
+    public static long Number(CosmosRow row, string name) => OptionalNumber(row.Values.GetValueOrDefault(name)) ?? 0;
+    public static bool Equal(object? left, object? right) => Equals(left, right);
+    public static string[] Keys(params string?[] keys) => keys.Select(key => key ?? "").ToArray();
+}
+
+internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
+{
+    private readonly Dictionary<string, CosmosRow?> items = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CosmosWrite> writes = new(StringComparer.Ordinal);
+    public IReadOnlyList<CosmosWrite> Writes => writes.Values.ToArray();
+
+    public async Task<CosmosRow?> Read(string type, params string[] keys)
+    {
+        var id = CosmosRow.Id(type, keys);
+        if (items.TryGetValue(id, out var cached)) return cached;
+        var item = await store.Get(id, token);
+        var row = item is null ? null : new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
+        items[id] = row;
+        return row;
+    }
+
+    public async Task<IReadOnlyList<CosmosRow>> List(string type, string? trip = null)
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.List(type, trip, token))
+        {
+            if (items.TryGetValue(item.Id, out var cached))
+            {
+                if (cached is not null) result.Add(cached);
+                continue;
+            }
+            var row = new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
+            items[item.Id] = row;
+            result.Add(row);
+        }
+        foreach (var change in writes.Values.Where(write => write.Item.Type == type && (trip is null || write.Item.TripId == trip) && !write.Delete))
+            if (result.All(row => row.Key != change.Item.Id))
+                result.Add(items[change.Item.Id]!);
+        return result.Where(row => !writes.TryGetValue(row.Key, out var change) || !change.Delete).ToArray();
+    }
+
+    public CosmosRow New(string type, string[] keys, Dictionary<string, object?> values, string? trip = null)
+    {
+        var row = new CosmosRow(CosmosRow.Id(type, keys), type, trip, values);
+        items[row.Key] = row;
+        writes[row.Key] = new(row.Item);
+        return row;
+    }
+
+    public void Put(CosmosRow row) => writes[row.Key] = new(row.Item);
+    public void Delete(CosmosRow row)
+    {
+        if (row.ETag is null) throw new DataUnavailableException();
+        items[row.Key] = null;
+        writes[row.Key] = new(row.Item, true);
+    }
+
+    public async Task<CosmosRow?> User(string? id) => id is null ? null : await Read("user", id);
+    public async Task<CosmosRow?> Trip(string? id) => id is null ? null : await Read("trip", id);
+    public async Task<CosmosRow?> Member(string? trip, string? user) => trip is null || user is null ? null : await Read("member", trip, user);
+    public async Task<CosmosRow?> Session(string? id) => id is null ? null : await Read("session", id);
+    public async Task<CosmosRow?> Invite(string? hash) => hash is null ? null : await Read("invite", hash);
+    public async Task<CosmosRow?> Recovery(string? hash) => hash is null ? null : await Read("recovery", hash);
+    public async Task<bool> Slug(string slug) => await Read("slug", slug) is not null;
+    public void Reserve(string slug, string trip) => New("slug", [slug], CosmosRow.Map(("trip_id", trip)));
+    public async Task<bool> Owner(string? trip, string? user) => (await Member(trip, user))?.Text("role") == "owner";
+    public async Task<bool> Editor(string? trip, string? user) => (await Member(trip, user))?.Text("role") is "owner" or "editor";
+    public async Task<int> Owners(string trip) => (await List("member", trip)).Count(row => row.Text("role") == "owner");
+    public async Task<bool> Command(string id)
+    {
+        var row = await Read("command", id);
+        if (row is not null) return false;
+        New("command", [id], CosmosRow.Map(("id", id)));
+        return true;
+    }
+    public async Task<bool> SessionHash(string hash) => (await List("session")).Any(row => row.Text("token_hash") == hash);
+    public void Audit(string actor, string? trip, string action, string now, long? revision = null)
+    {
+        var id = Guid.NewGuid().ToString("D");
+        New("audit", [id], CosmosRow.Map(("id", id), ("actor_id", actor), ("trip_id", trip), ("action", action),
+            ("revision", revision), ("created_at", now)), trip);
+    }
+}
