@@ -78,6 +78,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 function arg(name, fallback = null) {
@@ -300,6 +301,13 @@ function loadRound(json) {
 try { loadRound(raw); } catch (error) { console.error(`serve-question: ${error.message}`); process.exit(1); }
 const detachedKey = hasFlag('detached-serve') ? arg('key') : null;
 const nextFile = () => detachedKey ? path.join(QUESTION_DIR, `${detachedKey}.next.json`) : null;
+let questionNonce = randomBytes(24).toString('hex');
+let questionOrigins = new Set();
+
+function sameNonce(value) {
+  return typeof value === 'string' && /^[a-f0-9]{48}$/.test(value)
+    && timingSafeEqual(Buffer.from(value), Buffer.from(questionNonce));
+}
 
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -603,12 +611,14 @@ function page() {
   ${payload.canon && !payload.canonCard ? '<button id="canon" title="Skip the roll: build the page this category ships, executed impeccably">Play it straight</button>' : ''}
 </footer>
 <script>
+  const questionNonce = ${JSON.stringify(questionNonce)};
   const steer = () => document.getElementById('steer')?.value || '';
   const beat = () => { try { navigator.sendBeacon('/heartbeat'); } catch { fetch('/heartbeat', { method: 'POST' }); } };
   beat();
   setInterval(beat, 5000);
   async function answer(optionId) {
-    await fetch('/answer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ optionId, steer: steer() }) });
+    const response = await fetch('/answer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ optionId, steer: steer(), nonce: questionNonce }) });
+    if (!response.ok) return;
     document.body.innerHTML = '<div class="done"><svg viewBox="0 0 24 24" width="38" height="38" fill="oklch(84% 0.19 80.46)" aria-hidden="true"><path d="M5 2.5 L13.5 2.5 L5.5 21.5 L5 21.5 Q2.5 21.5 2.5 19 L2.5 5 Q2.5 2.5 5 2.5 Z"/><path d="M16.5 2.5 L19 2.5 Q21.5 2.5 21.5 5 L21.5 19 Q21.5 21.5 19 21.5 L8.5 21.5 Z"/></svg>Choice recorded. The agent is resuming; you can close this tab.</div>';
   }
   document.querySelectorAll('button.choose').forEach(b => b.addEventListener('click', () => answer(b.dataset.id)));
@@ -764,7 +774,8 @@ function page() {
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !lightbox.hidden) closeLightbox(); });
   document.getElementById('canon')?.addEventListener('click', () => answer('canon'));
   document.getElementById('reroll')?.addEventListener('click', async () => {
-    await fetch('/answer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ optionId: 'reroll', steer: steer() }) });
+    const response = await fetch('/answer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ optionId: 'reroll', steer: steer(), nonce: questionNonce }) });
+    if (!response.ok) return;
     const grid = document.querySelector('.grid');
     const cardsNow = [...grid.querySelectorAll('.card')];
     const g = grid.getBoundingClientRect();
@@ -796,9 +807,13 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/') {
     const pending = nextFile();
     if (pending && fs.existsSync(pending)) {
-      try { loadRound(fs.readFileSync(pending, 'utf8')); fs.rmSync(pending); } catch { /* keep current round */ }
+      try {
+        loadRound(fs.readFileSync(pending, 'utf8'));
+        fs.rmSync(pending);
+        questionNonce = randomBytes(24).toString('hex');
+      } catch { /* keep current round */ }
     }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(page());
     return;
   }
@@ -837,13 +852,24 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.method === 'POST' && req.url === '/answer') {
+    const origin = req.headers.origin;
+    if (typeof origin !== 'string' || !questionOrigins.has(origin)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end('{"error":"invalid_origin"}');
+      return;
+    }
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
+      let parsed = {};
+      try { parsed = JSON.parse(body); } catch { /* invalid request */ }
+      if (!parsed || !sameNonce(parsed.nonce)) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end('{"error":"invalid_nonce"}');
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{"ok":true}');
-      let parsed = {};
-      try { parsed = JSON.parse(body); } catch { /* empty steer */ }
       const chosen = options.find((o) => o.id === parsed.optionId);
       const answer = JSON.stringify({
         optionId: parsed.optionId ?? null,
@@ -870,6 +896,7 @@ const server = http.createServer((req, res) => {
 server.listen(portArg, '127.0.0.1', () => {
   const { port } = server.address();
   const url = `http://127.0.0.1:${port}/`;
+  questionOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
   if (hasFlag('detached-serve')) {
     fs.mkdirSync(QUESTION_DIR, { recursive: true });
     fs.writeFileSync(stateFile(arg('key')), JSON.stringify({ pid: process.pid, port, url }));

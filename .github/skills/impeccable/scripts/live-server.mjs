@@ -33,6 +33,7 @@ import { runGenerationPreflight } from './live/generation-preflight.mjs';
 import { validateEvent } from './live/event-validation.mjs';
 import { DEFAULT_POLL_TIMEOUT, parsePollDuration, selectAvailablePendingEvent } from './live/poll-lanes.mjs';
 import { createManualEditRoutes } from './live/manual-edit-routes.mjs';
+import { withSourceLockSync } from './live/source-lock.mjs';
 import { LIVE_COMMANDS } from './live/vocabulary.mjs';
 import {
   getDesignSidecarPath,
@@ -1454,9 +1455,14 @@ if (existingRecord?.info) {
 
 state.token = randomUUID();
 state.sessionStore = createLiveSessionStore({ cwd: process.cwd() });
-manualApply.rollbackTransaction({
-  reason: 'manual_edit_server_start_recovered_abandoned_transaction',
-});
+try {
+  withSourceLockSync('manual-edit-commit', 'manual-edit-startup', () => manualApply.rollbackTransaction({
+    reason: 'manual_edit_server_start_recovered_abandoned_transaction',
+    recover: true,
+  }), { cwd: process.cwd() });
+} catch (err) {
+  if (err?.code !== 'SOURCE_LOCKED') throw err;
+}
 applyLegacyDeferredAcceptsOnStartup();
 restorePendingEventsFromStore();
 manualApply.pruneStaleEvidence();

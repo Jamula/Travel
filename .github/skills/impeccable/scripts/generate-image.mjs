@@ -216,7 +216,8 @@ const quality = arg('quality', 'medium');
 const response = await fetch('https://api.openai.com/v1/images/generations', {
   method: 'POST',
   headers: { Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-  body: JSON.stringify({ model: 'gpt-image-2', prompt, size, quality, n: 1 }), // lgtm[js/file-access-to-http] -- --prompt-file explicitly sends a user-selected prompt to OpenAI.
+  // codeql[js/file-access-to-http] -- --prompt-file explicitly sends only the user-selected prompt to OpenAI.
+  body: JSON.stringify({ model: 'gpt-image-2', prompt, size, quality, n: 1 }),
 });
 if (!response.ok) {
   console.error(`generate-image: API error ${response.status}: ${(await response.text()).slice(0, 300)}`);
@@ -228,5 +229,6 @@ if (!b64) {
   console.error('generate-image: no image in response');
   process.exit(1);
 }
-fs.writeFileSync(out, Buffer.from(b64, 'base64')); // lgtm[js/http-to-file-access] -- --out explicitly saves the requested OpenAI-generated image.
+// codeql[js/http-to-file-access] -- --out explicitly saves the requested OpenAI-generated image.
+fs.writeFileSync(out, Buffer.from(b64, 'base64'));
 console.log(`IMAGE: ${out} (${size}, ${quality}, gpt-image-2, billed to your OpenAI key)`);

@@ -67,7 +67,37 @@ test("failed feedback preserves entered text and resets verification", async ({ 
   await dialog.getByRole("checkbox").check();
   await dialog.getByRole("button", { name: "Submit feedback" }).click();
   await expect(dialog.getByText(/Issue creation is unavailable/)).toBeVisible();
+  await expect(dialog.getByRole("link", { name: "Use GitHub directly if submission keeps failing" })).toHaveAttribute("href", "https://github.com/Jamula/Travel/issues/new");
   await expect(dialog.getByLabel("Feedback title", { exact: true })).toHaveValue("Preserve this title");
   await dialog.getByRole("button", { name: "Submit feedback" }).click();
   await expect(dialog.getByText("Complete the spam prevention challenge before submitting.")).toBeVisible();
+});
+
+test("reopening feedback ignores an older pending availability request", async ({ page }) => {
+  await setup(page);
+  let release;
+  let requests = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/v1/feedback", async route => {
+    requests++;
+    if (requests === 1) await pending;
+    await route.fulfill({ json: { enabled: true, siteKey: "synthetic-site-key" } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Send feedback" }).click();
+  await expect.poll(() => requests).toBe(1);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: "Send feedback" }).click();
+  await expect.poll(() => requests).toBe(2);
+  await dialog.getByLabel("Feedback title", { exact: true }).fill("Current opening");
+  await dialog.getByLabel("Description and reproduction steps").fill("Current opening must remain usable.");
+  await dialog.getByRole("checkbox").check();
+  await expect(dialog.getByRole("button", { name: "Submit feedback" })).toBeEnabled();
+  const stale = page.waitForResponse(response => response.url().endsWith("/api/v1/feedback") && response.request().method() === "GET");
+  release();
+  await stale;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(dialog.getByRole("button", { name: "Submit feedback" })).toBeEnabled();
+  await expect(dialog.getByText(/In-app feedback is unavailable/)).toHaveCount(0);
 });

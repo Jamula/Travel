@@ -13,6 +13,8 @@ import {
 } from './manual-apply.mjs';
 import { buildManualEditEvidence } from '../live-manual-edit-evidence.mjs';
 import { commitManualEdits } from '../live-commit-manual-edits.mjs';
+import { acquireSourceLockSync } from './source-lock.mjs';
+import { isManualApplyTransactionOwnerActive } from './manual-apply.mjs';
 
 export function createManualEditRoutes({
   getToken,
@@ -96,31 +98,59 @@ export function createManualEditRoutes({
       const pageUrl = url.searchParams.get('pageUrl');
       const asyncMode = /^(1|true|yes)$/i.test(url.searchParams.get('async') || '');
       const repairOnly = /^(1|true|yes)$/i.test(url.searchParams.get('repair') || '');
-      const existingTransaction = manualApply.readTransaction();
-      if (repairOnly && !existingTransaction) {
-        sendJson(res, 409, { error: 'manual_edit_repair_transaction_missing' });
+      let releaseLock;
+      try {
+        releaseLock = acquireSourceLockSync('manual-edit-commit', 'manual-edit-commit', { cwd: projectCwd() });
+      } catch (err) {
+        if (err?.code !== 'SOURCE_LOCKED') throw err;
+        sendJson(res, 409, { error: 'manual_edit_commit_in_progress' });
         return true;
       }
-      const recoveredTransaction = repairOnly ? null : manualApply.rollbackTransaction({
-        pageUrl,
-        reason: 'manual_edit_commit_recovered_abandoned_transaction',
-      });
-      const before = getManualEditStatus();
-      const pendingCount = pageUrl ? (before.perPage[pageUrl] || 0) : before.totalCount;
-      recordManualEditActivity('manual_edit_commit_started', {
-        pageUrl,
-        repairOnly,
-        pendingCount,
-        totalCount: before.totalCount,
-        recoveredTransaction: recoveredTransaction ? {
-          id: recoveredTransaction.id,
-          reason: recoveredTransaction.reason,
-          skipped: recoveredTransaction.skipped,
-          rolledBackFiles: recoveredTransaction.rolledBackFiles,
-          rollbackFailures: summarizeManualDiagnostics(recoveredTransaction.rollbackFailures, projectCwd()),
-        } : null,
-        ...summarizePendingManualEditBatch(projectCwd(), pageUrl),
-      });
+      let existingTransaction;
+      let before;
+      let pendingCount;
+      try {
+        existingTransaction = manualApply.readTransaction();
+        if (repairOnly && !existingTransaction) {
+          sendJson(res, 409, { error: 'manual_edit_repair_transaction_missing' });
+          releaseLock();
+          return true;
+        }
+        if (!repairOnly && isManualApplyTransactionOwnerActive(existingTransaction)) {
+          sendJson(res, 409, { error: 'manual_edit_transaction_active' });
+          releaseLock();
+          return true;
+        }
+        const recoveredTransaction = repairOnly ? null : manualApply.rollbackTransaction({
+          pageUrl,
+          reason: 'manual_edit_commit_recovered_abandoned_transaction',
+          recover: true,
+        });
+        if (recoveredTransaction?.skipped === 'owner_active') {
+          sendJson(res, 409, { error: 'manual_edit_transaction_active' });
+          releaseLock();
+          return true;
+        }
+        before = getManualEditStatus();
+        pendingCount = pageUrl ? (before.perPage[pageUrl] || 0) : before.totalCount;
+        recordManualEditActivity('manual_edit_commit_started', {
+          pageUrl,
+          repairOnly,
+          pendingCount,
+          totalCount: before.totalCount,
+          recoveredTransaction: recoveredTransaction ? {
+            id: recoveredTransaction.id,
+            reason: recoveredTransaction.reason,
+            skipped: recoveredTransaction.skipped,
+            rolledBackFiles: recoveredTransaction.rolledBackFiles,
+            rollbackFailures: summarizeManualDiagnostics(recoveredTransaction.rollbackFailures, projectCwd()),
+          } : null,
+          ...summarizePendingManualEditBatch(projectCwd(), pageUrl),
+        });
+      } catch (err) {
+        releaseLock();
+        throw err;
+      }
       if (asyncMode) {
         sendJson(res, 202, {
           status: 'started',
@@ -129,7 +159,7 @@ export function createManualEditRoutes({
           perPage: before.perPage,
         });
       }
-      (async () => {
+      const run = async () => {
         let result;
         let routedProvider = 'subprocess';
         let transaction = null;
@@ -224,7 +254,8 @@ export function createManualEditRoutes({
         if (!asyncMode) {
           sendJson(res, 200, { ...result, totalCount, perPage });
         }
-      })();
+      };
+      void run().finally(releaseLock);
       return true;
     }
 

@@ -37,7 +37,6 @@ const ROOT_ROUTE_CANDIDATES = [
 
 const START_PACKAGES = [
   '@tanstack/react-start',
-  '@tanstack/solid-start',
   '@tanstack/start',
 ];
 
@@ -65,21 +64,23 @@ export function applyTanStackLiveAdapter({ cwd = process.cwd(), port, token, pro
   const componentBody = buildTanStackLiveRootComponent(Number(port), token);
   const componentExisted = fs.existsSync(componentAbs);
   if (componentExisted && !isManagedComponent(fs.readFileSync(componentAbs, 'utf-8'))) {
-    // A non-Impeccable file already sits at our managed path — refuse to clobber.
-    return {
-      file: project.componentFile,
-      error: 'tanstack_component_conflict',
-      hint: `${project.componentFile} already exists and is not managed by Impeccable Live`,
-    };
+    return tanstackComponentConflict(project);
   }
-  fs.mkdirSync(path.dirname(componentAbs), { recursive: true });
-  fs.writeFileSync(componentAbs, componentBody, 'utf-8');
 
   // Patch the root document to import + render the mount component.
   const rootAbs = path.join(cwd, project.rootRoute);
   const before = fs.readFileSync(rootAbs, 'utf-8');
+  if (hasConflictingRootImport(before, project.componentImport)) {
+    return {
+      file: project.rootRoute,
+      error: 'tanstack_import_conflict',
+      hint: 'ImpeccableLiveRoot is already imported from a different path',
+    };
+  }
   const after = patchTanStackRoot(before, project.componentImport);
   const changed = after !== before;
+  fs.mkdirSync(path.dirname(componentAbs), { recursive: true });
+  fs.writeFileSync(componentAbs, componentBody, 'utf-8');
   if (changed) fs.writeFileSync(rootAbs, after, 'utf-8');
 
   return {
@@ -95,18 +96,22 @@ export function removeTanStackLiveAdapter({ cwd = process.cwd(), project = detec
   if (!project) return { error: 'tanstack_not_detected' };
   let removed = false;
 
+  const componentAbs = path.join(cwd, project.componentFile);
+  const componentExists = fs.existsSync(componentAbs);
+  const componentManaged = componentExists && isManagedComponent(fs.readFileSync(componentAbs, 'utf-8'));
+  if (componentExists && !componentManaged) return tanstackComponentConflict(project);
+
   const rootAbs = path.join(cwd, project.rootRoute);
   if (fs.existsSync(rootAbs)) {
     const before = fs.readFileSync(rootAbs, 'utf-8');
-    const after = unpatchTanStackRoot(before);
+    const after = unpatchTanStackRoot(before, componentManaged ? project.componentImport : null);
     if (after !== before) {
       fs.writeFileSync(rootAbs, after, 'utf-8');
       removed = true;
     }
   }
 
-  const componentAbs = path.join(cwd, project.componentFile);
-  if (fs.existsSync(componentAbs)) {
+  if (componentManaged) {
     fs.rmSync(componentAbs, { force: true });
     removed = true;
   }
@@ -149,7 +154,7 @@ export function patchTanStackRoot(content, componentImport) {
   return out;
 }
 
-export function unpatchTanStackRoot(content) {
+export function unpatchTanStackRoot(content, componentImport = 'managed') {
   let out = String(content || '');
   // Remove exactly the inserted block (open marker → component → close marker →
   // trailing newline + the indent that leads back to the anchor). Leaving the
@@ -163,11 +168,18 @@ export function unpatchTanStackRoot(content) {
     'g',
   );
   out = out.replace(blockRe, '');
-  // Remove only the managed import line — not any following blank line.
-  out = out.replace(
-    new RegExp("^import ImpeccableLiveRoot from '[^']*';[ \\t]*\\r?\\n", 'gm'),
-    '',
-  );
+  // A managed mount proves the import belongs to us even if the component
+  // was manually removed. If there is no mount, require the managed file to
+  // still exist before touching an otherwise ambiguous import.
+  if (componentImport || out !== String(content || '')) {
+    const importPath = componentImport && componentImport !== 'managed'
+      ? escapeRegExp(componentImport)
+      : "(?:\\.\\.?/)+impeccable/ImpeccableLiveRoot";
+    out = out.replace(
+      new RegExp(`^import ImpeccableLiveRoot from ['"]${importPath}['"];?[ \\t]*\\r?\\n`, 'gm'),
+      '',
+    );
+  }
   return out;
 }
 
@@ -215,7 +227,20 @@ export default function ImpeccableLiveRoot() {
 // The managed mount component carries the `impeccable-live-tanstack` marker in
 // its leading comment and its script data-attribute; user files never do.
 function isManagedComponent(content) {
-  return String(content || '').includes('impeccable-live-tanstack');
+  return String(content || '').replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] === '/* impeccable-live-tanstack-start */';
+}
+
+function tanstackComponentConflict(project) {
+  return {
+    file: project.componentFile,
+    error: 'tanstack_component_conflict',
+    hint: `${project.componentFile} already exists and is not managed by Impeccable Live`,
+  };
+}
+
+function hasConflictingRootImport(content, componentImport) {
+  const imports = String(content || '').matchAll(/^\s*import\s+ImpeccableLiveRoot\s+from\s+['"]([^'"]+)['"]/gm);
+  return [...imports].some((match) => match[1] !== componentImport);
 }
 
 function findRootRouteFile(cwd) {
@@ -235,6 +260,7 @@ function packageHasTanStackStart(cwd) {
       ...(pkg.devDependencies || {}),
       ...(pkg.peerDependencies || {}),
     };
+    if (deps['@tanstack/solid-start'] || (deps['@tanstack/solid-router'] && !deps['@tanstack/react-start'])) return false;
     return START_PACKAGES.some((name) => Boolean(deps[name]));
   } catch {
     return false;
@@ -250,16 +276,78 @@ function relativeImportSpecifier(fromFile, toFile) {
 }
 
 function insertAfterLastImport(content, importStatement) {
-  const importRe = /^import\b[^\n]*\n/gm;
   let lastEnd = -1;
-  let m;
-  while ((m = importRe.exec(content)) !== null) {
-    lastEnd = m.index + m[0].length;
+  let offset = 0;
+  let quote = null;
+  let blockComment = false;
+  let depth = 0;
+  let active = null;
+  const lines = String(content).split(/(?<=\n)/);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const start = line.match(/^[ \t]*import\b/);
+    const remainder = start ? line.slice(start[0].length).trimStart() : '';
+    if (!quote && !blockComment && depth === 0 && !active && start && !/^[.(]/.test(remainder)) {
+      active = { from: false, source: false, require: false, complete: false };
+    }
+    const next = lines[index + 1] || '';
+    const continuation = /^\s*(?:(?:with|assert)\s*(?:\{|$)|;)/.test(next);
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i];
+      const after = line[i + 1];
+      if (blockComment) {
+        if (char === '*' && after === '/') { blockComment = false; i++; }
+        continue;
+      }
+      if (quote) {
+        if (char === '\\') { i++; continue; }
+        if (char === quote) {
+          quote = null;
+          if (active && depth === 0 && (active.from || !active.binding)) active.source = true;
+        }
+        continue;
+      }
+      if (char === '/' && after === '*') { blockComment = true; i++; continue; }
+      if (char === '/' && after === '/') break;
+      if (char === '"' || char === "'" || char === '`') {
+        quote = char;
+        if (active && depth === 0 && !active.from && !active.binding) active.source = false;
+        continue;
+      }
+      if (active && depth === 0) {
+        const word = line.slice(i).match(/^[A-Za-z_$][\w$]*/)?.[0];
+        if (word) {
+          if (word === 'from') active.from = true;
+          if (word === 'require') active.require = true;
+          if (word !== 'import' && word !== 'from' && word !== 'type') active.binding = true;
+          i += word.length - 1;
+          continue;
+        }
+      }
+      if (char === '{' || char === '(' || char === '[') {
+        if (active && depth === 0) active.binding = true;
+        depth++;
+      } else if (char === '}' || char === ')' || char === ']') {
+        depth = Math.max(0, depth - 1);
+        if (active && depth === 0 && char === ')' && active.require) active.complete = true;
+      } else if (char === ';' && depth === 0 && active) {
+        active.complete = true;
+        active.semicolon = true;
+      }
+    }
+    if (active && depth === 0 && !quote && !blockComment
+      && (active.semicolon || (active.source && !continuation) || active.complete)) {
+      lastEnd = offset + line.length;
+      active = null;
+    }
+    offset += line.length;
   }
   if (lastEnd === -1) {
     return `${importStatement}\n${content}`;
   }
-  return content.slice(0, lastEnd) + importStatement + '\n' + content.slice(lastEnd);
+  const separator = content[lastEnd - 1] === '\n' ? '' : '\n';
+  const newline = content.includes('\r\n') ? '\r\n' : '\n';
+  return content.slice(0, lastEnd) + separator + importStatement + newline + content.slice(lastEnd);
 }
 
 function pruneEmptyDir(dir, stopDir) {

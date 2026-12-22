@@ -80,9 +80,8 @@
     private async Task Grant()
     {
         busy = true;
-        grant = null;
         var result = await Api.GrantMcpAsync(trip, scope);
-        grant = result.Value;
+        if (result.IsSuccess) grant = result.Value;
         message = result.IsSuccess ? null : result.Error;
         busy = false;
     }

@@ -21,7 +21,10 @@
         <div class="feedback-turnstile" aria-label="Spam prevention verification"></div>
         @if (status is not null) { <p role="status" class="@(failed ? "feedback-error" : null)">@status</p> }
         @if (issueUrl is not null) { <p><a href="@issueUrl" target="_blank" rel="noopener noreferrer">View created GitHub issue</a></p> }
-        @if (!checking && !available) { <p><a href="https://github.com/Jamula/Travel/issues/new" target="_blank" rel="noopener noreferrer">Use GitHub directly until in-app submission is available</a></p> }
+        @if (!checking && (!available || failed))
+        {
+            <p><a href="https://github.com/Jamula/Travel/issues/new" target="_blank" rel="noopener noreferrer">@(failed ? "Use GitHub directly if submission keeps failing" : "Use GitHub directly until in-app submission is available")</a></p>
+        }
         <div class="feedback-actions">
             <button type="button" class="secondary" @onclick="Close">Close</button>
             <button type="submit" disabled="@(!CanSubmit)">@(sending ? "Submitting…" : "Submit feedback")</button>
@@ -34,10 +37,12 @@
     private string kind = "Bug", title = "", details = "";
     private string? status, issueUrl;
     private bool approved, available, checking, sending, failed;
+    private int opening;
     private bool CanSubmit => available && approved && !sending && title.Trim().Length is >= 3 and <= 120 && details.Trim().Length is >= 10 and <= 4000;
 
     private async Task Open()
     {
+        var generation = ++opening;
         checking = true;
         available = false;
         failed = false;
@@ -46,15 +51,19 @@
         try
         {
             var config = await JS.InvokeAsync<FeedbackConfig>("TravelFeedback.open", dialog, Api.FeedbackEndpoint);
+            if (generation != opening || config.Stale) return;
             available = config.Enabled;
         }
-        catch (JSException) { available = false; }
-        finally { checking = false; }
+        catch (JSException) { if (generation == opening) available = false; }
+        finally { if (generation == opening) checking = false; }
+        if (generation != opening) return;
         if (!available) status = "In-app feedback is unavailable because secure submission is not configured or could not be reached.";
     }
 
     private async Task Close()
     {
+        opening++;
+        checking = false;
         try { await JS.InvokeVoidAsync("TravelFeedback.close", dialog); }
         catch (JSException) { /* The native dialog can still be closed by Escape. */ }
     }
@@ -83,5 +92,5 @@
         finally { sending = false; }
     }
 
-    private sealed record FeedbackConfig(bool Enabled);
+    private sealed record FeedbackConfig(bool Enabled, bool Stale = false);
 }

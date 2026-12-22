@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const SVELTE_LIVE_ROOT_COMPONENT = 'src/lib/impeccable/ImpeccableLiveRoot.svelte';
+export const SVELTE_ROOT_MARKER = '<!-- impeccable-live-svelte-root: managed by Impeccable Live -->';
 export const SVELTE_LAYOUT_MARKER_OPEN = '<!-- impeccable-live-svelte-start -->';
 export const SVELTE_LAYOUT_MARKER_CLOSE = '<!-- impeccable-live-svelte-end -->';
 export const SVELTE_ROOT_IMPORT = "import ImpeccableLiveRoot from '$lib/impeccable/ImpeccableLiveRoot.svelte';";
@@ -43,7 +44,9 @@ export function applySvelteKitLiveAdapter({ cwd = process.cwd(), port, token, co
   const detected = detectSvelteKitProject(cwd, config);
   if (!detected) return null;
 
-  ensureSvelteLiveRootComponent(cwd, Number(port), token);
+  if (!ensureSvelteLiveRootComponent(cwd, Number(port), token)) {
+    return svelteComponentConflict();
+  }
 
   const layoutRel = detected.layoutFile;
   const layoutAbs = path.join(cwd, layoutRel);
@@ -66,19 +69,25 @@ export function removeSvelteKitLiveAdapter({ cwd = process.cwd(), config = null 
   const detected = detectSvelteKitProject(cwd, config);
   if (!detected) return null;
 
+  const rootAbs = path.join(cwd, SVELTE_LIVE_ROOT_COMPONENT);
+  const rootExists = fs.existsSync(rootAbs);
+  const rootManaged = rootExists && isManagedSvelteRoot(fs.readFileSync(rootAbs, 'utf-8'));
+  if (rootExists && !rootManaged) {
+    return svelteComponentConflict();
+  }
+
   const layoutAbs = path.join(cwd, detected.layoutFile);
   let removed = false;
   if (fs.existsSync(layoutAbs)) {
     const before = fs.readFileSync(layoutAbs, 'utf-8');
-    const after = unpatchSvelteLayout(before);
+    const after = unpatchSvelteLayout(before, rootManaged);
     if (after !== before) {
       fs.writeFileSync(layoutAbs, after, 'utf-8');
       removed = true;
     }
   }
 
-  const rootAbs = path.join(cwd, SVELTE_LIVE_ROOT_COMPONENT);
-  if (fs.existsSync(rootAbs)) {
+  if (rootManaged) {
     fs.rmSync(rootAbs, { force: true });
     removed = true;
   }
@@ -121,7 +130,7 @@ export function patchSvelteLayout(content) {
   return out;
 }
 
-export function unpatchSvelteLayout(content) {
+export function unpatchSvelteLayout(content, rootManaged = true) {
   let out = String(content || '');
   const blockRe = new RegExp(
     '([ \\t]*)' + escapeRegExp(SVELTE_LAYOUT_MARKER_OPEN)
@@ -131,13 +140,16 @@ export function unpatchSvelteLayout(content) {
     'g',
   );
   out = out.replace(blockRe, '$1');
-  out = out.replace(new RegExp('^\\s*' + escapeRegExp(SVELTE_ROOT_IMPORT) + '\\s*\\n?', 'gm'), '');
+  if (rootManaged || out !== String(content || '')) {
+    out = out.replace(new RegExp('^\\s*' + escapeRegExp(SVELTE_ROOT_IMPORT) + '\\s*\\n?', 'gm'), '');
+  }
   out = out.replace(/<script>\s*<\/script>\s*\n?/g, '');
   return out.replace(/\n{3,}/g, '\n\n');
 }
 
 export function ensureSvelteLiveRootComponent(cwd, port, token) {
   const file = path.join(cwd, SVELTE_LIVE_ROOT_COMPONENT);
+  if (fs.existsSync(file) && !isManagedSvelteRoot(fs.readFileSync(file, 'utf-8'))) return null;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, buildSvelteLiveRootComponent(port, token), 'utf-8');
   return file;
@@ -146,7 +158,8 @@ export function ensureSvelteLiveRootComponent(cwd, port, token) {
 export function buildSvelteLiveRootComponent(port, token) {
   const liveUrl = 'http://localhost:' + Number(port) + '/live.js'
     + (token ? '?token=' + encodeURIComponent(token) : '');
-  return `<script>
+  return `${SVELTE_ROOT_MARKER}
+<script>
   import { onMount } from 'svelte';
 
   const LIVE_URL = '${liveUrl}';
@@ -204,6 +217,18 @@ export function buildSvelteLiveRootComponent(port, token) {
   });
 </script>
 `;
+}
+
+function isManagedSvelteRoot(content) {
+  return String(content || '').replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] === SVELTE_ROOT_MARKER;
+}
+
+function svelteComponentConflict() {
+  return {
+    file: SVELTE_LIVE_ROOT_COMPONENT,
+    error: 'sveltekit_component_conflict',
+    hint: `${SVELTE_LIVE_ROOT_COMPONENT} already exists and is not managed by Impeccable Live`,
+  };
 }
 
 function findSvelteKitAppHtml(cwd, config) {

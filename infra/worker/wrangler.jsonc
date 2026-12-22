@@ -13,7 +13,7 @@
   },
   "containers": [
     {
-      "name": "travel-api",
+      "name": "travel-api-preview",
       "class_name": "TravelApiContainer",
       "scheduling_policy": "durable_object",
       "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } }
@@ -29,7 +29,7 @@
     { "binding": "DOCUMENTS", "bucket_name": "travel-documents-preview" }
   ],
   "exports": {
-    "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api" },
+    "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api-preview" },
     "DataGateway": { "type": "worker" },
     "TelemetryGateway": { "type": "worker" },
     "FeedbackGateway": { "type": "worker" }
@@ -45,10 +45,10 @@
         "run_worker_first": true,
         "not_found_handling": "none"
       },
-      "containers": [{ "name": "travel-api", "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
+      "containers": [{ "name": "travel-api-preview", "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
       "durable_objects": { "bindings": [{ "name": "API_CONTAINER", "class_name": "TravelApiContainer" }] },
       "exports": {
-        "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api" },
+        "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api-preview" },
         "DataGateway": { "type": "worker" },
         "TelemetryGateway": { "type": "worker" },
         "FeedbackGateway": { "type": "worker" }
@@ -67,10 +67,10 @@
         "run_worker_first": true,
         "not_found_handling": "none"
       },
-      "containers": [{ "name": "travel-api", "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
+      "containers": [{ "name": "travel-api-production", "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
       "durable_objects": { "bindings": [{ "name": "API_CONTAINER", "class_name": "TravelApiContainer" }] },
       "exports": {
-        "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api" },
+        "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api-production" },
         "DataGateway": { "type": "worker" },
         "TelemetryGateway": { "type": "worker" },
         "FeedbackGateway": { "type": "worker" }

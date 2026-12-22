@@ -139,7 +139,8 @@ Output (JSON):
   if (args.includes('--remove')) {
     if (svelteKit) {
       const adapterResult = removeSvelteKitLiveAdapter({ cwd: process.cwd(), config });
-      console.log(JSON.stringify({ ok: true, adapter: 'sveltekit', results: [adapterResult] }));
+      console.log(JSON.stringify({ ok: !adapterResult?.error, adapter: 'sveltekit', results: [adapterResult] }));
+      if (adapterResult?.error) process.exitCode = 1;
       return;
     }
     if (tanstack) {
@@ -190,7 +191,8 @@ Output (JSON):
 
   if (svelteKit) {
     const adapterResult = applySvelteKitLiveAdapter({ cwd: process.cwd(), port, token, config });
-    console.log(JSON.stringify({ ok: true, port, adapter: 'sveltekit', gitIgnore, results: [adapterResult] }));
+    console.log(JSON.stringify({ ok: !adapterResult?.error, port, adapter: 'sveltekit', gitIgnore, results: [adapterResult] }));
+    if (adapterResult?.error) process.exitCode = 1;
     return;
   }
   if (tanstack) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { feedbackFetch, gatewayFetch, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
+import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
 
 const trace = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
 const privateUrl = "http://travel-data.internal";
@@ -86,6 +86,55 @@ test("container registers instantiated Worker entrypoints and optional telemetry
   calls.length = 0;
   await registerBindings(container, exports, false);
   assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback]]);
+});
+
+test("container readiness is cached and invalidated when the container stops or restarts", async () => {
+  const state = new ContainerReadiness();
+  const stops = [];
+  const container = { running: true, monitor() { return new Promise(resolve => stops.push(resolve)); } };
+  let checks = 0, starts = 0;
+  const probe = async () => { checks++; return true; };
+  const start = async () => { starts++; container.running = true; };
+  await Promise.all([state.ensure(container, start, probe), state.ensure(container, start, probe)]);
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 1);
+  assert.equal(starts, 0);
+  assert.equal(stops.length, 1);
+  stops[0]();
+  await Promise.resolve();
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 2);
+  container.running = false;
+  await state.ensure(container, start, probe);
+  assert.equal(starts, 1);
+  assert.equal(checks, 3);
+  stops[1]();
+  await Promise.resolve();
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 3);
+  stops[2]();
+  await Promise.resolve();
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 4);
+});
+
+test("container retries failed readiness and does not mark 503 as ready", async () => {
+  const state = new ContainerReadiness();
+  const container = { running: true };
+  let checks = 0;
+  const probe = async () => ++checks > 1;
+  await state.ensure(container, () => {}, probe);
+  await state.ensure(container, () => {}, probe);
+  assert.equal(checks, 2);
+  assert.equal(state.ready, true);
+});
+
+test("origin normalization matches the browser but does not accept credentials or non-origins", () => {
+  assert.equal(canonicalOrigin("HTTPS://TRAVEL.JAMULA.NET:443/"), "https://travel.jamula.net");
+  assert.equal(canonicalOrigin("https://PREVIEW.test:8443"), "https://preview.test:8443");
+  for (const origin of ["https://user@travel.test", "https://travel.test/path", "https://travel.test?", "https://travel.test#"]) {
+    assert.throws(() => canonicalOrigin(origin), /HTTPS origin/);
+  }
 });
 
 test("private feedback gateway only forwards fixed endpoints and injects server secrets", async () => {

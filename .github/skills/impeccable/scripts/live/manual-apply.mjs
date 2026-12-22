@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getLiveDir } from '../lib/impeccable-paths.mjs';
+import { getLiveDir, isLiveServerPidReachable } from '../lib/impeccable-paths.mjs';
 import { readBuffer as readManualEditsBuffer } from './manual-edits-buffer.mjs';
 
 const APPLY_EVENT_HARD_TIMEOUT_MS = Number(process.env.IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS || 150_000);
@@ -803,6 +803,7 @@ export function readManualApplyTransaction(cwd = process.cwd(), transactionDir) 
       || !/^[a-f0-9]{8}$/.test(transaction.id)
       || !Array.isArray(transaction.entryIds)
       || !transaction.entryIds.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 128)
+      || (transaction.ownerPid !== undefined && (!Number.isInteger(transaction.ownerPid) || transaction.ownerPid <= 0))
       || !Array.isArray(transaction.files)
       || transaction.files.length > MAX_MANUAL_APPLY_TRANSACTION_FILES
       || !transaction.files.every((item) => (
@@ -820,6 +821,11 @@ export function readManualApplyTransaction(cwd = process.cwd(), transactionDir) 
   }
 }
 
+export function isManualApplyTransactionOwnerActive(transaction) {
+  return Number.isInteger(transaction?.ownerPid) && transaction.ownerPid > 0
+    && isLiveServerPidReachable(transaction.ownerPid);
+}
+
 export function writeManualApplyTransaction({ cwd = process.cwd(), pageUrl = null, batch, transactionDir }) {
   const file = manualApplyTransactionPath(cwd, transactionDir);
   const files = collectManualApplyFiles(batch, [], cwd);
@@ -831,6 +837,7 @@ export function writeManualApplyTransaction({ cwd = process.cwd(), pageUrl = nul
     id: randomUUID().replace(/-/g, '').slice(0, 8),
     createdAt: new Date().toISOString(),
     projectRoot: fs.realpathSync(cwd),
+    ownerPid: process.pid,
     pageUrl,
     entryIds: (batch?.entries || []).map((entry) => entry.id).filter(Boolean),
     files: files.map((relativeFile) => {
@@ -871,10 +878,16 @@ export function rollbackManualApplyTransaction({
   reason = 'manual_edit_transaction_rollback',
   recordManualEditActivity = null,
   transactionDir,
+  recover = false,
 } = {}) {
   const transaction = readManualApplyTransaction(cwd, transactionDir);
   if (!transaction) return null;
   if (pageUrl && transaction.pageUrl && transaction.pageUrl !== pageUrl) return null;
+  // Legacy transactions have no owner field; retain their recovery behavior.
+  // New transactions are only recovered once their recorded writer is gone.
+  if (recover && isManualApplyTransactionOwnerActive(transaction)) {
+    return { id: transaction.id, reason, rolledBackFiles: [], rollbackFailures: [], skipped: 'owner_active' };
+  }
 
   let pendingIds = new Set();
   try {

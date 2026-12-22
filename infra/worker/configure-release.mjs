@@ -1,7 +1,8 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { parse } from "jsonc-parser";
+import { canonicalOrigin } from "./src/core.mjs";
 
 const source = new URL("./wrangler.jsonc", import.meta.url);
 const output = new URL("./wrangler.release.json", import.meta.url);
@@ -15,14 +16,8 @@ export function configure(text, environment, databaseId, origin, telemetry, feed
   if (errors.length || !config.env?.[environment]) throw new Error("Invalid Wrangler configuration.");
   const selected = config.env[environment];
   selected.d1_databases[0].database_id = databaseId;
-  if (origin) {
-    const url = new URL(origin);
-    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
-      throw new Error("PUBLIC_ORIGIN must be an HTTPS origin with no credentials, path, query or fragment.");
-    selected.vars.PUBLIC_ORIGIN = origin.replace(/\/$/, "");
-  } else if (environment === "preview") {
-    throw new Error("TRAVEL_PREVIEW_ORIGIN is required for preview deployment.");
-  }
+  if (!origin) throw new Error(`TRAVEL_${environment.toUpperCase()}_ORIGIN is required for ${environment} deployment.`);
+  selected.vars.PUBLIC_ORIGIN = canonicalOrigin(origin);
   if (telemetry) {
     const url = new URL(telemetry);
     if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash)
@@ -41,4 +36,5 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   const config = configure(await readFile(source, "utf8"), environment, process.env.TRAVEL_D1_ID,
     process.env.TRAVEL_PUBLIC_ORIGIN, process.env.TRAVEL_OTEL_ENDPOINT, process.env.TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY);
   await writeFile(output, `${JSON.stringify(config, null, 2)}\n`);
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `origin=${config.env[environment].vars.PUBLIC_ORIGIN}\n`);
 }

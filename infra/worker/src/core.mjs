@@ -8,6 +8,54 @@ export const internalHost = "travel-data.internal";
 export const telemetryHost = "travel-otel.internal";
 export const feedbackHost = "travel-feedback.internal";
 
+export function canonicalOrigin(origin) {
+  if (typeof origin !== "string" || /[\u0000-\u0020\u007f]/.test(origin))
+    throw new Error("PUBLIC_ORIGIN must be an HTTPS origin with no credentials, path, query or fragment.");
+  let url;
+  try { url = new URL(origin); } catch { throw new Error("PUBLIC_ORIGIN must be an HTTPS origin with no credentials, path, query or fragment."); }
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || origin.includes("?") || origin.includes("#"))
+    throw new Error("PUBLIC_ORIGIN must be an HTTPS origin with no credentials, path, query or fragment.");
+  return url.origin;
+}
+
+export class ContainerReadiness {
+  ready = false;
+  starting;
+  watching = false;
+
+  async ensure(container, start, probe) {
+    if (!container.running && (this.ready || this.watching)) this.invalidate();
+    if (this.ready) return;
+    this.starting ??= this.run(container, start, probe).finally(() => { this.starting = undefined; });
+    await this.starting;
+  }
+
+  invalidate() {
+    this.ready = false;
+    this.watching = false;
+  }
+
+  async run(container, start, probe) {
+    if (!container.running) await start();
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await probe()) {
+        this.ready = true;
+        if (!this.watching && typeof container.monitor === "function") {
+          const watch = {};
+          this.watching = watch;
+          try {
+            const stopped = () => { if (this.watching === watch) this.invalidate(); };
+            container.monitor().then(stopped, stopped);
+          } catch { if (this.watching === watch) this.invalidate(); }
+        }
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    throw new Error("API readiness timed out");
+  }
+}
+
 export async function registerBindings(container, exports, telemetry) {
   await container.interceptOutboundHttp(internalHost, exports.DataGateway());
   await container.interceptOutboundHttp(feedbackHost, exports.FeedbackGateway());
