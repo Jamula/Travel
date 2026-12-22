@@ -5,7 +5,7 @@ register live providers, fetch external data, execute spending, or book travel.
 No provider tokens are stored in Git, D1, client responses or integration logs.
 
 [Issue #14: Plan travel loyalty, miles, points and provider access](https://github.com/Jamula/Travel/issues/14)
-is open in [M06: Integrations and travel rewards](https://github.com/Jamula/Travel/milestone/6).
+is tracked in [M06: Integrations and travel rewards](https://github.com/Jamula/Travel/milestone/6).
 It explicitly does **not** authorize provider access, data transfer, spending or
 release. The local foundation and synthetic fixtures below are not live
 verification: no live provider is configured, and no live access or provider
@@ -14,6 +14,27 @@ travel loyalty provider scope; unrelated lifestyle rewards, financial-card and
 employer-benefit work remains in Andreja. The Travel credit-card integration
 boundary in this document is limited to generic credit/spending suggestions;
 it does not authorize that separate work or any provider access.
+
+## Owner-approved completion scope (2026-12-22)
+
+Owner @cyrusjamula explicitly accepted manual-only completion: no live
+provider, provider qualification out of scope for M06, and closure when
+evidence is recorded. This is a scope decision, not authorization for live
+access, credentials, real account data, spending, transfer or release. The
+owner-approved manual path uses supplied account facts and itinerary reward
+estimates; the existing fallback persists only selected metadata and never
+claims automatic sync. The provider-specific G1–G7 live gates below remain
+documented but are deferred, not satisfied or represented as provider
+qualification. Any future live provider needs separate owner approval and
+evidence; do not infer it from this decision.
+
+Completion evidence: the owner-only planning and all-five-kind adapter/fallback
+contracts pass synthetic tests; HTTP coverage verifies explicit unverified,
+freshness and expiry labels and rejects unsupported action/credential fields.
+The full API suite passed 118 tests with one skipped retained-container Cosmos
+emulator test (`TRAVEL_TEST_COSMOS` was not configured); targeted M06/Cosmos
+tests passed 36/36. The open PR records exact revisions and validation. No
+browser/assistive-technology or live-provider verification is claimed.
 
 ## Wiring
 
