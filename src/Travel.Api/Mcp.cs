@@ -97,7 +97,11 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     {
         Headers(context);
         var configuration = options.Value;
-        if (configuration.McpAuthorizationServers.Length == 0) return Http.Error(Http.NotFound);
+        if (configuration.McpAuthorizationServers.Length == 0)
+        {
+            Measure("mcp.discovery", "not_found");
+            return Http.Error(Http.NotFound);
+        }
         var origin = new Uri(configuration.McpPublicOrigin!).GetLeftPart(UriPartial.Authority);
         var metadata = new Dictionary<string, object>
         {
@@ -107,6 +111,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             ["resource_name"] = "Travel MCP"
         };
         if (configuration.McpOAuthScopes.Length > 0) metadata["scopes_supported"] = configuration.McpOAuthScopes;
+        Measure("mcp.discovery", "ok");
         return Http.Json(metadata);
     }
 
@@ -162,11 +167,21 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         try
         {
             var body = await Body(context, token);
-            if (body is { ValueKind: JsonValueKind.Object } preliminaryRoot && preliminaryRoot.TryGetProperty("id", out var preliminaryId) &&
-                (preliminaryId.ValueKind == JsonValueKind.String || preliminaryId.ValueKind == JsonValueKind.Number &&
-                preliminaryId.TryGetInt64(out _) && !preliminaryId.GetRawText().Contains('.') &&
-                !preliminaryId.GetRawText().Contains('E') && !preliminaryId.GetRawText().Contains('e')))
-                id = preliminaryId;
+            if (body is { ValueKind: JsonValueKind.Object } preliminaryRoot)
+            {
+                if (preliminaryRoot.TryGetProperty("id", out var preliminaryId) &&
+                    (preliminaryId.ValueKind == JsonValueKind.String || preliminaryId.ValueKind == JsonValueKind.Number &&
+                    preliminaryId.TryGetInt64(out _) && !preliminaryId.GetRawText().Contains('.') &&
+                    !preliminaryId.GetRawText().Contains('E') && !preliminaryId.GetRawText().Contains('e')))
+                    id = preliminaryId;
+                if (Property(preliminaryRoot, "method", out var preliminary))
+                    operation = preliminary switch
+                    {
+                        "initialize" => "mcp.initialize", "ping" => "mcp.ping", "tools/list" => "mcp.tools.list",
+                        "tools/call" => "mcp.tools.call", "notifications/initialized" => "mcp.initialized",
+                        "notifications/cancelled" => "mcp.cancelled", _ => preliminary.StartsWith("notifications/", StringComparison.Ordinal) ? "mcp.notification" : "mcp.unknown"
+                    };
+            }
             var authenticated = await Authenticate(context, token);
             if (!authenticated)
             {
@@ -183,13 +198,6 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 candidate.ValueKind == JsonValueKind.Number && (!candidate.TryGetInt64(out _) || candidate.GetRawText().Contains('.') || candidate.GetRawText().Contains('E') || candidate.GetRawText().Contains('e'))))
                 return Rpc(null, -32600, "Invalid JSON-RPC request.", 400);
             if (root.TryGetProperty("id", out var identifier)) id = identifier;
-            if (Property(root, "method", out var preliminary))
-                operation = preliminary switch
-                {
-                    "initialize" => "mcp.initialize", "ping" => "mcp.ping", "tools/list" => "mcp.tools.list",
-                    "tools/call" => "mcp.tools.call", "notifications/initialized" => "mcp.initialized",
-                    "notifications/cancelled" => "mcp.cancelled", _ => preliminary.StartsWith("notifications/", StringComparison.Ordinal) ? "mcp.notification" : "mcp.unknown"
-                };
             if (!Origin(context, options.Value) || context.Request.Cookies.ContainsKey(Http.SessionCookie) && !Http.SafeMutation(context, options.Value))
             {
                 outcome = "forbidden";

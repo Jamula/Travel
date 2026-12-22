@@ -115,6 +115,8 @@ Feedback is an explicit public side effect, not a trip operation. Call `travel.s
 - `409`: revision conflict or idempotency key reused for different content. Refresh the trip and use a new key for a new operation.
 - `503`: data service unavailable; check deployment/gateway health.
 
+Monitoring records discovery as `mcp.discovery` with `ok` or `not_found` when OAuth is unconfigured. Protocol authentication failures record `unauthorized` under fixed operations such as `mcp.initialize`, `mcp.tools.list` and `mcp.tools.call`; unknown methods use `mcp.unknown`.
+
 Never share a grant token, use a production token against a local instance, or put tokens into prompts, public issues or screenshots.
 
 ### Owner verification for issue #24

@@ -320,6 +320,66 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    public async Task Authentication_classifies_methods_before_transport_checks()
+    {
+        using var telemetry = new McpTelemetry();
+        await using var host = await Host.Start();
+        host.Gateway.Statements.Clear();
+        var methods = new (string Method, string Operation)[]
+        {
+            ("initialize", "mcp.initialize"), ("tools/list", "mcp.tools.list"), ("tools/call", "mcp.tools.call"),
+            ("ping", "mcp.ping"), ("notifications/initialized", "mcp.initialized"), ("notifications/cancelled", "mcp.cancelled"),
+            ("notifications/SENTINEL-METHOD", "mcp.notification"), ("unsafe/SENTINEL\nMETHOD", "mcp.unknown")
+        };
+        foreach (var (method, operation) in methods)
+        {
+            using var response = await host.Send("POST", "/mcp", null, new
+            {
+                jsonrpc = "2.0", id = 7, method,
+                @params = new { name = "travel.get_trip", arguments = new { tripId = "SENTINEL-TRIP" } }
+            }, contentType: "text/plain", accept: "text/plain");
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode, method);
+            Assert.AreEqual("Bearer", response.Headers.WwwAuthenticate.ToString());
+            var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.AreEqual(7, error.GetProperty("id").GetInt32());
+            Assert.AreEqual(-32001, error.GetProperty("error").GetProperty("code").GetInt32());
+            Assert.IsTrue(telemetry.Calls.Contains((operation, "unauthorized")), method);
+            Assert.IsTrue(telemetry.Activities.Contains((operation, "unauthorized")), method);
+        }
+        using var missing = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 8 }, accept: "text/plain");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, missing.StatusCode);
+        using var nonString = await host.Send("POST", "/mcp", null, new { jsonrpc = "2.0", id = 9, method = 42 }, contentType: "text/plain");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, nonString.StatusCode);
+        Assert.AreEqual(3, telemetry.Calls.Count(value => value == ("mcp.unknown", "unauthorized")));
+        Assert.AreEqual(3, telemetry.Activities.Count(value => value == ("mcp.unknown", "unauthorized")));
+        Assert.AreEqual(methods.Length + 2, telemetry.Calls.Count);
+        Assert.AreEqual(methods.Length + 2, telemetry.Activities.Count);
+        var operations = methods.Select(value => value.Operation).Distinct().ToArray();
+        Assert.AreEqual(operations.Length, telemetry.Calls.Select(value => value.Operation).Distinct().Count());
+        Assert.AreEqual(operations.Length, telemetry.Activities.Select(value => value.Operation).Distinct().Count());
+        Assert.IsTrue(telemetry.Calls.Concat(telemetry.Activities).All(value => value.Outcome == "unauthorized" && operations.Contains(value.Operation)));
+        Assert.AreEqual(0, host.Gateway.Statements.Count);
+    }
+
+    [TestMethod]
+    public async Task Discovery_records_fixed_outcomes_without_querying_data()
+    {
+        using var telemetry = new McpTelemetry();
+        await using var enabled = await Host.Start(oauth: true);
+        enabled.Gateway.Statements.Clear();
+        using var configured = await enabled.Send("GET", "/api/mcp/.well-known/oauth-protected-resource", null);
+        Assert.AreEqual(HttpStatusCode.OK, configured.StatusCode);
+        Assert.AreEqual("https://travel.test/api/mcp", (await configured.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("resource").GetString());
+        Assert.AreEqual(0, enabled.Gateway.Statements.Count);
+        await using var disabled = await Host.Start();
+        disabled.Gateway.Statements.Clear();
+        using var unconfigured = await disabled.Send("GET", "/.well-known/oauth-protected-resource/api/mcp", null);
+        Assert.AreEqual(HttpStatusCode.NotFound, unconfigured.StatusCode);
+        Assert.AreEqual(0, disabled.Gateway.Statements.Count);
+        CollectionAssert.AreEquivalent(new[] { ("mcp.discovery", "ok"), ("mcp.discovery", "not_found") }, telemetry.Calls.ToArray());
+    }
+
+    [TestMethod]
     public async Task Trip_role_scope_and_session_revocation_are_enforced_on_every_call()
     {
         await using var host = await Host.Start();
@@ -522,6 +582,51 @@ public sealed class McpTests
         Assert.IsTrue(activities.Any(value => value == "operation=travel.approve_action"));
         Assert.IsTrue(activities.Any(value => value == "outcome=ok"));
         Assert.IsFalse(metrics.Concat(activities).Any(value => value.Contains("SENTINEL", StringComparison.Ordinal) || value.Contains(owner.Trip, StringComparison.Ordinal) || value.Contains(grant.Token, StringComparison.Ordinal)));
+    }
+
+    private sealed class McpTelemetry : IDisposable
+    {
+        private readonly MeterListener meter = new();
+        private readonly ActivityListener listener;
+        public ConcurrentBag<(string? Operation, string? Outcome)> Calls { get; } = [];
+        public ConcurrentBag<(string? Operation, string? Outcome)> Activities { get; } = [];
+
+        public McpTelemetry()
+        {
+            meter.InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == Observability.Source && instrument.Name == "travel.mcp.count")
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            meter.SetMeasurementEventCallback<long>((instrument, value, tags, state) =>
+            {
+                string? operation = null, outcome = null;
+                foreach (var tag in tags)
+                {
+                    if (tag.Key == "operation") operation = tag.Value?.ToString();
+                    if (tag.Key == "outcome") outcome = tag.Value?.ToString();
+                }
+                Calls.Add((operation, outcome));
+            });
+            meter.Start();
+            listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == Observability.Source,
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) => ActivitySamplingResult.AllData,
+                ActivityStopped = activity =>
+                {
+                    if (activity.OperationName == "mcp.request")
+                        Activities.Add((activity.GetTagItem("operation")?.ToString(), activity.GetTagItem("outcome")?.ToString()));
+                }
+            };
+            ActivitySource.AddActivityListener(listener);
+        }
+
+        public void Dispose()
+        {
+            meter.Dispose();
+            listener.Dispose();
+        }
     }
 
     private sealed class Fake : IMcpExternalAction
