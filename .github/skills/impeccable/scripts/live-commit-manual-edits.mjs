@@ -18,6 +18,7 @@
 import { buildManualEditEvidence } from './live-manual-edit-evidence.mjs';
 import { readBuffer, readBufferStrict, writeBuffer, countByPage } from './live/manual-edits-buffer.mjs';
 import { isGeneratedFile } from './lib/is-generated.mjs';
+import { acquireSourceLockSync } from './live/source-lock.mjs';
 import {
   runCopyEditBatchAgent,
   runCopyEditPostApplyChecks,
@@ -1223,13 +1224,28 @@ async function main() {
     process.exit(0);
   }
 
-  const result = await commitManualEdits({
-    cwd: process.cwd(),
-    pageUrl: argVal(args, '--page-url'),
-    provider: argVal(args, '--provider') || undefined,
-    timeoutMs: Number(process.env.IMPECCABLE_LIVE_COPY_AGENT_TIMEOUT_MS || 120000),
-  });
-  console.log(JSON.stringify(result));
+  let release;
+  try {
+    release = acquireSourceLockSync('manual-edit-commit', 'manual-edit-commit-cli', { cwd: process.cwd() });
+  } catch (err) {
+    if (err?.code === 'SOURCE_LOCKED') {
+      console.error(JSON.stringify({ error: 'manual_edit_commit_in_progress' }));
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+  try {
+    const result = await commitManualEdits({
+      cwd: process.cwd(),
+      pageUrl: argVal(args, '--page-url'),
+      provider: argVal(args, '--provider') || undefined,
+      timeoutMs: Number(process.env.IMPECCABLE_LIVE_COPY_AGENT_TIMEOUT_MS || 120000),
+    });
+    console.log(JSON.stringify(result));
+  } finally {
+    release();
+  }
 }
 
 if (process.argv[1]?.endsWith('live-commit-manual-edits.mjs')) {

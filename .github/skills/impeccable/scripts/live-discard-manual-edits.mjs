@@ -16,7 +16,8 @@
  * Output JSON: { discarded: N, entries: [...discardedEntries], totalCount: N }
  */
 
-import { readBuffer, removeEntries, truncateBuffer } from './live/manual-edits-buffer.mjs';
+import { readBufferStrict, removeEntries, truncateBuffer } from './live/manual-edits-buffer.mjs';
+import { withSourceLockSync } from './live/source-lock.mjs';
 
 function argVal(args, name) {
   const prefix = name + '=';
@@ -36,16 +37,27 @@ if (args.includes('--help') || args.includes('-h')) {
 const pageUrlFilter = argVal(args, '--page-url');
 const cwd = process.cwd();
 
-let discarded;
-let entries;
-const buffer = readBuffer(cwd);
-if (pageUrlFilter) {
-  entries = buffer.entries.filter((entry) => entry.pageUrl === pageUrlFilter);
-  discarded = removeEntries(cwd, (entry) => entry.pageUrl === pageUrlFilter);
-} else {
-  entries = buffer.entries;
-  discarded = truncateBuffer(cwd);
+try {
+  const result = withSourceLockSync('manual-edit-commit', 'manual-edit-discard-cli', () => {
+    const buffer = readBufferStrict(cwd);
+    let entries;
+    let discarded;
+    if (pageUrlFilter) {
+      entries = buffer.entries.filter((entry) => entry.pageUrl === pageUrlFilter);
+      discarded = removeEntries(cwd, (entry) => entry.pageUrl === pageUrlFilter);
+    } else {
+      entries = buffer.entries;
+      discarded = truncateBuffer(cwd);
+    }
+    const remaining = readBufferStrict(cwd).entries.reduce((n, e) => n + e.ops.length, 0);
+    return { discarded, entries, totalCount: remaining };
+  }, { cwd });
+  console.log(JSON.stringify(result));
+} catch (err) {
+  if (err?.code === 'SOURCE_LOCKED') {
+    console.error(JSON.stringify({ error: 'manual_edit_commit_in_progress' }));
+    process.exitCode = 1;
+  } else {
+    throw err;
+  }
 }
-
-const remaining = readBuffer(cwd).entries.reduce((n, e) => n + e.ops.length, 0);
-console.log(JSON.stringify({ discarded, entries, totalCount: remaining }));

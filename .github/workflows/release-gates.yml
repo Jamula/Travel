@@ -87,6 +87,8 @@ jobs:
         run: npm --prefix infra/worker ci
       - name: Worker and release configuration tests
         run: npm --prefix infra/worker test
+      - name: Impeccable tooling tests
+        run: node --test .github/skills/impeccable/scripts/lib/*.test.mjs
       - name: Install Playwright Chromium
         working-directory: infra/worker
         run: npx playwright install --with-deps chromium

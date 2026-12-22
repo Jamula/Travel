@@ -102,6 +102,7 @@ test("deploy waits for an explicit first-run browser gate before migrations", as
   assert.match(deploy, /needs: release-gates\s+if: \$\{\{ needs\.release-gates\.result == 'success'/);
   assert.match(gates, /name: First-run browser workflow\s+run: npm --prefix infra\/worker run test:e2e -- --grep "first owner can bootstrap"/);
   assert.match(gates, /name: Browser, MCP compatibility and performance gates\s+run: npm --prefix infra\/worker run test:release/);
+  assert.match(gates, /name: Impeccable tooling tests\s+run: node --test \.github\/skills\/impeccable\/scripts\/lib\/\*\.test\.mjs/);
   assert.ok(gates.indexOf("First-run browser workflow") < gates.indexOf("Browser, MCP compatibility and performance gates"));
   assert.ok(deploy.indexOf("needs: release-gates") < deploy.indexOf("name: Apply D1 migrations"));
 });

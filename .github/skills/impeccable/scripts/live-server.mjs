@@ -160,7 +160,9 @@ async function leaseEvent(entry, leaseMs) {
   // entries whose lease is in the future — an unclaimed entry would be handed
   // to a second poll in that window and generated twice.
   entry.leaseUntil = Date.now() + leaseMs;
+  if (generationLeaseIsRetired(entry)) return { type: 'timeout' };
   await prepareGenerateEventForLease(entry);
+  if (generationLeaseIsRetired(entry)) return { type: 'timeout' };
   if (!entry.event?.id) {
     const idx = state.pendingEvents.indexOf(entry);
     if (idx !== -1) state.pendingEvents.splice(idx, 1);
@@ -173,6 +175,14 @@ async function leaseEvent(entry, leaseMs) {
   scheduleLeaseFlush();
   broadcastAgentPollingIfChanged();
   return entry.event;
+}
+
+function generationLeaseIsRetired(entry) {
+  if (entry?.event?.type !== 'generate') return false;
+  if (!state.pendingEvents.includes(entry)) return true;
+  if (!generationIsFenced(entry.event.id)) return false;
+  retirePendingGeneration(entry.event.id);
+  return true;
 }
 
 function recordGenerateDelivery(entry) {
@@ -194,6 +204,8 @@ async function prepareGenerateEventForLease(entry) {
     cwd: process.cwd(),
     scriptsDir: __dirname,
   });
+  // Accept/Discard can retire the entry while the child process is running.
+  if (generationLeaseIsRetired(entry)) return;
   entry.event = {
     ...event,
     scaffoldAttempted: true,
