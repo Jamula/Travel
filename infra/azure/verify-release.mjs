@@ -1,27 +1,54 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { readFileSync, writeFileSync } from "node:fs";
 
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
+const buildPattern = /^[0-9a-f]{64}$/i;
+const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 
 export async function verify({
-  origin, previewOrigin, session, csrf, tripId, mcpToken, requireApi = true, fetchImpl = fetch,
+  origin, previewOrigin, productionOrigin, session, csrf, tripId, mcpToken, buildId, environment, preflight = false,
+  initialBootstrap = false, baselineAvailable = false, mintToken = false, tokenFile, requireApi = true, fetchImpl = fetch,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console,
 }) {
   requireApi = requireApi !== false && requireApi !== "false";
+  preflight = preflight === true || preflight === "true";
+  initialBootstrap = initialBootstrap === true || initialBootstrap === "true";
+  baselineAvailable = baselineAvailable === true || baselineAvailable === "true";
+  mintToken = mintToken === true || mintToken === "true";
   if (typeof origin !== "string" || !origin) throw new Error("The Azure public origin is required");
-  const publicUrl = new URL(origin);
-  if (publicUrl.protocol !== "https:" || publicUrl.username || publicUrl.password || publicUrl.pathname !== "/" ||
-    publicUrl.search || publicUrl.hash) throw new Error("The Azure public origin must be HTTPS without a path, query or fragment");
-  if (previewOrigin && new URL(previewOrigin).origin === publicUrl.origin)
+  const parseOrigin = value => {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+      throw new Error("The Azure public origin must be HTTPS without a path, query or fragment");
+    return url;
+  };
+  const publicUrl = parseOrigin(origin);
+  if (previewOrigin && parseOrigin(previewOrigin).origin === publicUrl.origin ||
+    productionOrigin && parseOrigin(productionOrigin).origin === publicUrl.origin)
     throw new Error("Production and preview must have distinct Azure public origins");
-  if (requireApi && (!session || !csrf || !tripId || !mcpToken))
+  if (environment === "production" && !previewOrigin)
+    throw new Error("Production preflight requires the distinct preview public origin");
+  if (typeof buildId !== "string" || !buildPattern.test(buildId))
+    throw new Error("A 64-character Azure release build identifier is required");
+  buildId = buildId.toLowerCase();
+  if (initialBootstrap && baselineAvailable)
+    throw new Error("Initial owner bootstrap is only available when no verified production baseline exists");
+  const credentials = [session, csrf, tripId];
+  const emptyBootstrap = initialBootstrap && credentials.every(value => !value) && !mcpToken;
+  if (initialBootstrap && !emptyBootstrap && credentials.some(value => !value))
+    throw new Error("Initial owner bootstrap requires either no release credentials or all of RELEASE_SESSION, RELEASE_CSRF and RELEASE_TRIP_ID");
+  if (emptyBootstrap) requireApi = false;
+  if (requireApi && (credentials.some(value => !value) || (!mintToken && !mcpToken)))
     throw new Error("Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID and RELEASE_MCP_TOKEN");
+  if (preflight && requireApi && mintToken && !tokenFile)
+    throw new Error("Preflight token acquisition requires a private token file");
 
   const root = publicUrl.origin;
   const cookie = `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`;
   const auth = { Cookie: cookie };
   const mcpHeaders = { "Content-Type": "application/json", Accept: "application/json" };
-  const bearer = { ...mcpHeaders, Authorization: `Bearer ${mcpToken}` };
+  const bearer = token => ({ ...mcpHeaders, Authorization: `Bearer ${token}` });
   const call = async (path, options = {}) => {
     const response = await fetchImpl(`${root}${path}`, { ...options, redirect: "manual", signal: AbortSignal.timeout(10000) });
     const text = await response.text();
@@ -36,16 +63,14 @@ export async function verify({
     expected(response.body?.jsonrpc === "2.0" && response.body.id === id && !response.body.error && response.body.result, `${label}: invalid JSON-RPC success`);
     return response.body.result;
   };
-  const once = async () => {
-    const home = await call("/");
-    status(home, 200, "PWA");
-    const live = await call("/api/live");
-    status(live, 200, "Azure liveness");
-    expected(live.body?.status === "alive", "Azure liveness: expected status alive");
-    if (!requireApi) return;
+  const build = (response, label) => expected(typeof response.body?.buildId === "string" &&
+    response.body.buildId.toLowerCase() === buildId, `${label}: deployed build identifier does not match the gated commit`);
+  const anonymous = async () => {
     status(await call("/api/v1/auth/session"), 401, "Anonymous auth");
     status(await call("/api/mcp", { method: "POST", headers: mcpHeaders,
       body: JSON.stringify(mcp(1, "tools/list")) }), 401, "Anonymous MCP");
+  };
+  const authenticated = async token => {
     const sessionResult = await call("/api/v1/auth/session", { headers: auth });
     status(sessionResult, 200, "Authenticated session");
     expected(typeof sessionResult.body?.userId === "string" && typeof sessionResult.body?.sessionId === "string" &&
@@ -53,18 +78,60 @@ export async function verify({
     const readiness = await call("/api/v1/health", { headers: auth });
     status(readiness, 200, "Persistence readiness");
     expected(readiness.body?.status === "ok", "Persistence readiness: expected status ok");
-    const tools = rpc(await call("/api/mcp", { method: "POST", headers: bearer, body: JSON.stringify(mcp(2, "tools/list")) }), 2, "Authenticated MCP tools");
+    const tools = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token), body: JSON.stringify(mcp(2, "tools/list")) }), 2, "Authenticated MCP tools");
     expected(Array.isArray(tools.tools) && tools.tools.some(tool => tool.name === "travel.get_trip"), "Authenticated MCP tools: travel.get_trip missing");
     expected(tools.tools.some(tool => tool.name === "travel.send_feedback"), "Authenticated MCP tools: travel.send_feedback missing");
-    const trip = rpc(await call("/api/mcp", { method: "POST", headers: bearer,
+    const trip = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token),
       body: JSON.stringify(mcp(3, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 3, "Authenticated MCP trip");
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");
+  };
+  const once = async () => {
+    if (preflight && emptyBootstrap) {
+      log.log("Azure initial owner-bootstrap preflight passed; release credentials are intentionally absent");
+      return;
+    }
+    if (!preflight) {
+      status(await call("/"), 200, "PWA");
+      const staticBuild = await call("/build.json");
+      status(staticBuild, 200, "PWA build identifier");
+      build(staticBuild, "PWA build identifier");
+    }
+    const live = await call("/api/live");
+    status(live, 200, "Azure liveness");
+    expected(live.body?.status === "alive", "Azure liveness: expected status alive");
+    if (!preflight) build(live, "Azure API build identifier");
+    if (initialBootstrap && !requireApi) {
+      if (!preflight) {
+        await anonymous();
+        status(await call("/api/v1/auth/bootstrap", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ displayName: "" }) }), 403, "Owner bootstrap");
+      }
+      return;
+    }
+    if (!requireApi) return;
+    await anonymous();
+    if (mintToken && preflight) {
+      const current = await call("/api/v1/auth/session", { headers: auth });
+      status(current, 200, "Authenticated session");
+      expected(typeof current.body?.userId === "string" && typeof current.body?.sessionId === "string" &&
+        current.body.csrfToken === csrf, "Authenticated session: expected matching session and CSRF");
+      const grant = await call("/api/v1/mcp/authorizations", { method: "POST",
+        headers: { ...auth, "Content-Type": "application/json", Origin: root, "X-Travel-CSRF": csrf },
+        body: JSON.stringify({ tripId, scope: "read" }) });
+      status(grant, 201, "Fresh release MCP token");
+      expected(typeof grant.body?.token === "string" && tokenPattern.test(grant.body.token) &&
+        grant.body.tripId === tripId && grant.body.scope === "read", "Fresh release MCP token: expected a trip-scoped read token");
+      await authenticated(grant.body.token);
+      writeFileSync(tokenFile, grant.body.token, { mode: 0o600, flag: "w" });
+      return;
+    }
+    await authenticated(mcpToken);
   };
 
   for (let attempt = 1; attempt <= 18; attempt++) {
     try {
       await once();
-      log.log(`Azure ${requireApi ? "API and persistence" : "liveness"} verification passed on attempt ${attempt}`);
+      log.log(`Azure ${preflight ? "preflight" : "verification"} ${requireApi ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
       return;
     } catch (error) {
       log.error(`Azure verification attempt ${attempt}: ${error.message}`);
@@ -75,13 +142,26 @@ export async function verify({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  let mcpToken = process.env.RELEASE_MCP_TOKEN;
+  if (process.env.RELEASE_MCP_TOKEN_FILE && process.env.RELEASE_MODE !== "preflight") {
+    try { mcpToken = readFileSync(process.env.RELEASE_MCP_TOKEN_FILE, "utf8").trim(); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
   await verify({
     origin: process.env.PUBLIC_ORIGIN,
     previewOrigin: process.env.RELEASE_ENVIRONMENT === "production" ? process.env.PREVIEW_ORIGIN : undefined,
+    productionOrigin: process.env.RELEASE_ENVIRONMENT === "preview" ? process.env.PRODUCTION_ORIGIN : undefined,
     session: process.env.RELEASE_SESSION,
     csrf: process.env.RELEASE_CSRF,
     tripId: process.env.RELEASE_TRIP_ID,
-    mcpToken: process.env.RELEASE_MCP_TOKEN,
+    mcpToken,
+    buildId: process.env.EXPECTED_BUILD_ID,
+    environment: process.env.RELEASE_ENVIRONMENT,
+    preflight: process.env.RELEASE_MODE === "preflight",
+    initialBootstrap: process.env.INITIAL_BOOTSTRAP,
+    baselineAvailable: process.env.BASELINE_AVAILABLE,
+    mintToken: process.env.RELEASE_MODE === "preflight" && process.env.RELEASE_MCP_TOKEN_FILE !== undefined,
+    tokenFile: process.env.RELEASE_MCP_TOKEN_FILE,
     requireApi: process.env.REQUIRE_TRAVEL_API,
   }).catch(error => { console.error(error.message); process.exitCode = 1; });
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
+import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, operation, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
 
 const trace = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
 const privateUrl = "http://travel-data.internal";
@@ -49,6 +49,66 @@ test("public Worker proxies versioned API and W3C context, not data bindings", a
   assert.equal(new URL(seen.at(-1).url).pathname, "/mcp");
   assert.equal((await publicFetch(new Request("https://travel.test/healthz"), env)).status, 200);
   assert.equal(new URL(seen.at(-1).url).pathname, "/healthz");
+});
+
+test("MCP aliases forward unchanged on the configured legacy hostname without exposing other API routes", async () => {
+  const seen = [], measurements = [];
+  const origin = "https://travel.jamula.net";
+  const env = {
+    PUBLIC_ORIGIN: origin,
+    API_CONTAINER: { getByName(name) {
+      assert.equal(name, "travel-api");
+      return { fetch: async request => {
+        const url = new URL(request.url);
+        seen.push({ url, method: request.method, headers: request.headers, body: await request.text() });
+        return Response.json({ endpoint: url.pathname }, { status: 401, headers: { "Cache-Control": "public", "X-Container": "synthetic" } });
+      } };
+    } },
+    ASSETS: { fetch: async () => { assert.fail("MCP must not reach assets"); } }
+  };
+  const ctx = { waitUntil(promise) { measurements.push(promise); } };
+  const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  for (const path of ["/api/mcp", "/mcp", "/api/v1/mcp", "/api/mcp/authorizations", "/mcp/authorizations", "/api/v1/mcp/authorizations"]) {
+    const request = new Request(`${origin}${path}?client=synthetic`, {
+      method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer synthetic", "MCP-Protocol-Version": "2025-11-25", "traceparent": trace }, body: payload
+    });
+    const response = await publicFetch(request, env, ctx);
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { endpoint: path });
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("pragma"), "no-cache");
+    assert.equal(response.headers.get("x-container"), "synthetic");
+    assert.equal(response.headers.get("location"), null);
+    const forwarded = seen.at(-1);
+    assert.equal(forwarded.url.origin, origin);
+    assert.equal(forwarded.url.pathname, path);
+    assert.equal(forwarded.url.search, "?client=synthetic");
+    assert.equal(forwarded.method, "POST");
+    assert.equal(forwarded.headers.get("authorization"), "Bearer synthetic");
+    assert.equal(forwarded.headers.get("content-type"), "application/json");
+    assert.equal(forwarded.headers.get("mcp-protocol-version"), "2025-11-25");
+    assert.equal(forwarded.headers.get("traceparent").split("-")[1], trace.split("-")[1]);
+    assert.equal(forwarded.headers.get("x-forwarded-proto"), "https");
+    assert.equal(forwarded.body, payload);
+    assert.equal(operation(path), "mcp");
+  }
+  await Promise.all(measurements);
+  assert.equal(measurements.length, 6);
+  for (const path of ["/api", "/api/private", "/api/mcp-like", "/api/mcpx", "/api/v2/mcp"]) {
+    const response = await publicFetch(new Request(`${origin}${path}`, { method: "POST" }), env);
+    assert.equal(response.status, 404, path);
+  }
+  for (const path of ["/query", "/documents/private"]) {
+    assert.equal((await publicFetch(new Request(`${origin}${path}`), env)).status, 404, path);
+  }
+  assert.equal(seen.length, 6);
+  assert.equal((await publicFetch(new Request(`${origin}/api/v1/mcp-like`, { method: "POST" }), env)).status, 401);
+  assert.equal(seen.length, 7);
+  assert.equal(seen.at(-1).url.pathname, "/api/v1/mcp-like");
+  assert.equal(operation("/api/mcp-like"), "api");
+  assert.equal(operation("/api/v1/mcp-like"), "api");
+  assert.equal((await publicFetch(new Request("http://travel-data.internal/api/mcp"), env)).status, 404);
+  assert.equal(seen.length, 7);
 });
 
 test("telemetry gateway never exposes a public proxy or arbitrary outbound routes", async () => {

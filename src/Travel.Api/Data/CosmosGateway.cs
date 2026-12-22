@@ -201,7 +201,7 @@ internal static class ReminderIndex
         var definition = new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c " +
             "WHERE c.type = @type" + (tripId is null ? "" : " AND c.tripId = @trip") + " AND c.reminderState = @state AND " +
             (interrupted ? "IS_STRING(c.reminderClaimedAt) AND " : "") + "c." + field + " <= @threshold" +
-            " ORDER BY c." + field + " ASC,c.reminderId ASC")
+            " ORDER BY c.type ASC," + (tripId is null ? "" : "c.tripId ASC,") + "c.reminderState ASC,c." + field + " ASC,c.reminderId ASC")
             .WithParameter("@limit", limit).WithParameter("@type", "reminder")
             .WithParameter("@state", interrupted ? "submitting" : "pending").WithParameter("@threshold", threshold);
         return tripId is null ? definition : definition.WithParameter("@trip", tripId);

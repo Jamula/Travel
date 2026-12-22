@@ -82,6 +82,7 @@ try {
 $principalParameter = if ($Preview) { 'previewCosmosPrincipalId' } else { 'cosmosPrincipalId' }
 $siteParameter = if ($Preview) { 'previewSiteName' } else { 'siteName' }
 $containerParameter = if ($Preview) { 'previewCosmosContainerName' } else { 'cosmosContainerName' }
-az deployment group create --name travel-cosmos --resource-group $ResourceGroup --template-file (Join-Path $PSScriptRoot 'main.bicep') --parameters "cosmosAccountName=$CosmosAccountName" "cosmosDatabaseName=$Database" "$principalParameter=$principalId" "$siteParameter=$SiteName" "$containerParameter=$Container" --output none --only-show-errors
+$environment = if ($Preview) { 'preview' } else { 'production' }
+az deployment group create --name travel-cosmos --resource-group $ResourceGroup --template-file (Join-Path $PSScriptRoot 'main.bicep') --parameters "cosmosAccountName=$CosmosAccountName" "cosmosDatabaseName=$Database" "deploymentEnvironment=$environment" "$principalParameter=$principalId" "$siteParameter=$SiteName" "$containerParameter=$Container" --output none --only-show-errors
 if ($LASTEXITCODE -ne 0) { throw 'Cosmos data role could not be assigned; retry after Microsoft Entra propagation.' }
 Write-Output "Configured $PrincipalName with container-scoped Cosmos access for $SiteName. The credential is stored only in Azure app settings."

@@ -295,6 +295,11 @@ public sealed class TravelHttpTests
         response.Body.Position = 0;
         using var body = await JsonDocument.ParseAsync(response.Body);
         Assert.AreEqual("alive", body.RootElement.GetProperty("status").GetString());
+        var revision = typeof(Health).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+').Last();
+        if (revision is not null && System.Text.RegularExpressions.Regex.IsMatch(revision, "^[0-9a-fA-F]{64}$"))
+            Assert.AreEqual(revision.ToLowerInvariant(), body.RootElement.GetProperty("buildId").GetString());
+        else
+            Assert.AreEqual(JsonValueKind.Null, body.RootElement.GetProperty("buildId").ValueKind);
     }
 
     private static HttpTriggerAttribute Trigger(Type type, string method) => type.GetMethod(method)!.GetParameters()[0]

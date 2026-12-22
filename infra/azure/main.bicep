@@ -4,6 +4,14 @@ param siteName string = 'travel-web'
 @description('Name of the dedicated Free preview Static Web App.')
 param previewSiteName string = 'travel-web-preview'
 
+@description('Resources to deploy: both for initial provisioning, or only the selected environment for role configuration.')
+@allowed([
+  'both'
+  'production'
+  'preview'
+])
+param deploymentEnvironment string = 'both'
+
 @description('Azure region for the managed API.')
 param location string = resourceGroup().location
 
@@ -29,11 +37,57 @@ param cosmosPrincipalId string = ''
 @description('Optional Microsoft Entra object ID for the separate preview API service principal.')
 param previewCosmosPrincipalId string = ''
 
+var deployProduction = deploymentEnvironment != 'preview'
+var deployPreview = deploymentEnvironment != 'production'
+
+var cosmosIndexingPolicy = {
+  automatic: true
+  indexingMode: 'consistent'
+  includedPaths: [
+    {
+      path: '/*'
+    }
+  ]
+  excludedPaths: [
+    {
+      path: '/data/?'
+    }
+  ]
+  compositeIndexes: [
+    [
+      { path: '/type', order: 'ascending' }
+      { path: '/reminderState', order: 'ascending' }
+      { path: '/reminderDueAt', order: 'ascending' }
+      { path: '/reminderId', order: 'ascending' }
+    ]
+    [
+      { path: '/type', order: 'ascending' }
+      { path: '/reminderState', order: 'ascending' }
+      { path: '/reminderClaimedAt', order: 'ascending' }
+      { path: '/reminderId', order: 'ascending' }
+    ]
+    [
+      { path: '/type', order: 'ascending' }
+      { path: '/tripId', order: 'ascending' }
+      { path: '/reminderState', order: 'ascending' }
+      { path: '/reminderDueAt', order: 'ascending' }
+      { path: '/reminderId', order: 'ascending' }
+    ]
+    [
+      { path: '/type', order: 'ascending' }
+      { path: '/tripId', order: 'ascending' }
+      { path: '/reminderState', order: 'ascending' }
+      { path: '/reminderClaimedAt', order: 'ascending' }
+      { path: '/reminderId', order: 'ascending' }
+    ]
+  ]
+}
+
 resource site 'Microsoft.Web/staticSites@2024-11-01' existing = {
   name: siteName
 }
 
-resource previewSite 'Microsoft.Web/staticSites@2024-11-01' = {
+resource previewSite 'Microsoft.Web/staticSites@2024-11-01' = if (deployPreview) {
   name: previewSiteName
   location: location
   sku: {
@@ -89,7 +143,7 @@ resource database 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2025-04-15
   }
 }
 
-resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2025-04-15' = {
+resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2025-04-15' = if (deployProduction) {
   parent: database
   name: cosmosContainerName
   properties: {
@@ -100,53 +154,12 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
         kind: 'Hash'
         version: 2
       }
-      indexingPolicy: {
-        automatic: true
-        indexingMode: 'consistent'
-        includedPaths: [
-          {
-            path: '/*'
-          }
-        ]
-        excludedPaths: [
-          {
-            path: '/data/?'
-          }
-        ]
-        compositeIndexes: [
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderDueAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderClaimedAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/tripId', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderDueAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/tripId', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderClaimedAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-        ]
-      }
+      indexingPolicy: cosmosIndexingPolicy
     }
   }
 }
 
-resource previewContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2025-04-15' = {
+resource previewContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2025-04-15' = if (deployPreview) {
   parent: database
   name: previewCosmosContainerName
   properties: {
@@ -157,53 +170,12 @@ resource previewContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/co
         kind: 'Hash'
         version: 2
       }
-      indexingPolicy: {
-        automatic: true
-        indexingMode: 'consistent'
-        includedPaths: [
-          {
-            path: '/*'
-          }
-        ]
-        excludedPaths: [
-          {
-            path: '/data/?'
-          }
-        ]
-        compositeIndexes: [
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderDueAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderClaimedAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/tripId', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderDueAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-          [
-            { path: '/type', order: 'ascending' }
-            { path: '/tripId', order: 'ascending' }
-            { path: '/reminderState', order: 'ascending' }
-            { path: '/reminderClaimedAt', order: 'ascending' }
-            { path: '/reminderId', order: 'ascending' }
-          ]
-        ]
-      }
+      indexingPolicy: cosmosIndexingPolicy
     }
   }
 }
 
-resource dataRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2025-04-15' = if (!empty(cosmosPrincipalId)) {
+resource dataRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2025-04-15' = if (deployProduction && !empty(cosmosPrincipalId)) {
   parent: cosmos
   name: guid(site.id, cosmos.id, 'travel-data-contributor')
   properties: {
@@ -216,7 +188,7 @@ resource dataRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2025
   ]
 }
 
-resource previewDataRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2025-04-15' = if (!empty(previewCosmosPrincipalId)) {
+resource previewDataRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2025-04-15' = if (deployPreview && !empty(previewCosmosPrincipalId)) {
   parent: cosmos
   name: guid(previewSite.id, cosmos.id, 'travel-preview-data-contributor')
   properties: {
@@ -229,8 +201,8 @@ resource previewDataRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignmen
   ]
 }
 
-output defaultHostname string = site.properties.defaultHostname
-output previewHostname string = previewSite.properties.defaultHostname
+output defaultHostname string = deployProduction ? site.properties.defaultHostname : ''
+output previewHostname string = deployPreview ? previewSite!.properties.defaultHostname : ''
 output cosmosEndpoint string = cosmos.properties.documentEndpoint
 output cosmosDatabase string = cosmosDatabaseName
 output cosmosContainer string = cosmosContainerName

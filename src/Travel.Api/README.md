@@ -23,6 +23,8 @@ $env:Travel__CosmosConnectionString = '<Aspire emulator connection string>'
 dotnet run --project src/Travel.Api --urls https://localhost:5001
 ```
 
+Aspire provisions the `travel` database and `data` container. On every local start it also reconciles the container's indexing policy, including an existing `travel-cosmos` named volume; the API waits for the emulator's provisioning callback. The local and Azure policies index the reminder equality-filter prefixes (`type`, optional `tripId`, `reminderState`) before the due/claim timestamp and ID, and exclude the private `data` blob from indexing. If the emulator reports index transformation progress, startup waits for it before releasing the API.
+
 The configured bootstrap key is mandatory at startup, including tests (tests use a synthetic value); no default key is shipped. HTTPS is required for origin configuration except explicit development localhost. In production, set `ASPNETCORE_ENVIRONMENT=Production` and `Travel__BootstrapSecret` through protected runtime configuration. Set `Travel__AllowedOrigins__0` to the exact public origin (default `https://travel.jamula.net`); multiple origins are numbered `__1`, `__2`, etc. `Travel__OtelEndpoint` optionally selects an owner-approved OTLP endpoint (HTTP(S), no embedded credentials). With no endpoint, OTel SDK instrumentation remains active but does not export externally. For a container, build from the repository root: `docker build -f src/Travel.Api/Dockerfile -t travel-api .`.
 
 ## HTTP API

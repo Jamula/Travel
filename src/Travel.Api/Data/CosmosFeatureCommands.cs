@@ -17,6 +17,8 @@ internal static class CosmosFeatureCommands
             case "template-entries" or "cloned-entries":
                 var owner = await c.Read(n == "template-entries" ? "template" : "trip", S(a[0])!);
                 return SortedEntries(owner, n == "template-entries" ? "entries" : "cloned_entries");
+            case "template-itinerary" or "template-start" or "template-source":
+                return await CosmosTemplateItinerary.Read(n, a, c);
             case "integration-trip":
                 return await c.Trip(S(a[0])) is { } trip ? [CosmosRow.Map(("id", trip.Text("id")))] : [];
             case "integration-revoked":
@@ -131,8 +133,12 @@ internal static class CosmosFeatureCommands
                 var slugItem = await c.Read("slug", rollback.Text("slug")!);
                 if (slugItem is not null) c.Delete(slugItem);
                 foreach (var row in await c.List("member", S(a[0]))) c.Delete(row);
+                var itinerary = await c.Read("template-itinerary", S(a[0])!);
+                if (itinerary is not null) c.Delete(itinerary);
                 c.Delete(rollback);
                 return [CosmosRow.Map(("id", a[0]))];
+            case "template-source-create" or "template-copy" or "template-cleanup-entries" or "template-cleanup-source":
+                return await CosmosTemplateItinerary.Write(n, a, c);
             case "integration-revoke":
                 var credential = await c.Read("integration-credential", S(a[0])!, S(a[2])!, S(a[3])!);
                 if (credential is null) c.New("integration-credential", [S(a[0])!, S(a[2])!, S(a[3])!],

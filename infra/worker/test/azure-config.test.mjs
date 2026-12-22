@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -191,13 +192,13 @@ test("Cosmos configuration stops before mutation when existing app settings cann
   }
 });
 
-test("service principal deploys the selected container and site parameters for each environment", () => {
-  for (const [options, site, container, siteParameter, containerParameter, principalParameter] of [
-    [{}, "travel-web", "data", "siteName", "cosmosContainerName", "cosmosPrincipalId"],
-    [{ Preview: true }, "travel-web-preview", "preview-data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId"],
-    [{ SiteName: "custom-web", Container: "custom-data" }, "custom-web", "custom-data", "siteName", "cosmosContainerName", "cosmosPrincipalId"],
-    [{ Preview: true, SiteName: "custom-preview", Container: "custom-preview-data" }, "custom-preview", "custom-preview-data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId"],
-    [{ Preview: true, SiteName: "travel-web", Container: "data" }, "travel-web", "data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId"]
+test("service principal deploys only the selected container and site for each environment", () => {
+  for (const [options, site, container, siteParameter, containerParameter, principalParameter, environment] of [
+    [{}, "travel-web", "data", "siteName", "cosmosContainerName", "cosmosPrincipalId", "production"],
+    [{ Preview: true }, "travel-web-preview", "preview-data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId", "preview"],
+    [{ SiteName: "custom-web", Container: "custom-data" }, "custom-web", "custom-data", "siteName", "cosmosContainerName", "cosmosPrincipalId", "production"],
+    [{ Preview: true, SiteName: "custom-preview", Container: "custom-preview-data" }, "custom-preview", "custom-preview-data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId", "preview"],
+    [{ Preview: true, SiteName: "travel-web", Container: "data" }, "travel-web", "data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId", "preview"]
   ]) {
     const { calls, http, settings, failure, output, secretInArgs, secretInOutput, certificateHasPrivateKey } = run("configure-service-principal", { ResourceGroup: "custom-rg", CosmosAccountName: "cosmos", Database: "custom-db", ...options }, {
       ...app(site, { "AZURE_TENANT_ID": "old-tenant", "AZURE_CLIENT_ID": "old-client", "Travel__CosmosClientCertificate": "old-pfx" })
@@ -231,10 +232,43 @@ test("service principal deploys the selected container and site parameters for e
     assert.equal(deployments[0][deployments[0].indexOf("--resource-group") + 1], "custom-rg");
     assert.match(deployments[0][deployments[0].indexOf("--template-file") + 1].replaceAll("\\", "/"), /\/main\.bicep$/);
     assert.deepEqual(parameters(deployments[0]), {
-      cosmosAccountName: "cosmos", cosmosDatabaseName: "custom-db", [siteParameter]: site,
+      cosmosAccountName: "cosmos", cosmosDatabaseName: "custom-db", deploymentEnvironment: environment, [siteParameter]: site,
       [containerParameter]: container, [principalParameter]: "principal-id"
     });
   }
+});
+
+test("Azure template defaults to both environments and guards unselected sites, containers and roles", async () => {
+  const bicep = await readFile(new URL("../../azure/main.bicep", import.meta.url), "utf8");
+  assert.match(bicep, /param siteName string = 'travel-web'/);
+  assert.match(bicep, /param previewSiteName string = 'travel-web-preview'/);
+  assert.match(bicep, /param cosmosContainerName string = 'data'/);
+  assert.match(bicep, /param previewCosmosContainerName string = 'preview-data'/);
+  assert.match(bicep, /@allowed\(\[\s*'both'\s*'production'\s*'preview'\s*\]\)\s*param deploymentEnvironment string = 'both'/);
+  assert.match(bicep, /var deployProduction = deploymentEnvironment != 'preview'/);
+  assert.match(bicep, /var deployPreview = deploymentEnvironment != 'production'/);
+  assert.match(bicep, /resource site '[^']+' existing = \{\s*name: siteName/);
+  assert.match(bicep, /resource previewSite '[^']+' = if \(deployPreview\)/);
+  assert.match(bicep, /resource container '[^']+' = if \(deployProduction\)/);
+  assert.match(bicep, /resource previewContainer '[^']+' = if \(deployPreview\)/);
+  assert.match(bicep, /resource dataRole '[^']+' = if \(deployProduction && !empty\(cosmosPrincipalId\)\)/);
+  assert.match(bicep, /resource previewDataRole '[^']+' = if \(deployPreview && !empty\(previewCosmosPrincipalId\)\)/);
+  assert.match(bicep, /output defaultHostname string = deployProduction \? site\.properties\.defaultHostname : ''/);
+  assert.match(bicep, /output previewHostname string = deployPreview \? previewSite!\.properties\.defaultHostname : ''/);
+});
+
+test("Azure hosting documents operator-first bootstrap and a separate invited release account", async () => {
+  const docs = await readFile(new URL("../../../docs/azure-hosting.md", import.meta.url), "utf8");
+  assert.match(docs, /production and preview apps now each have their own protected key/);
+  assert.match(docs, /operator.*first performs `POST \/api\/v1\/auth\/bootstrap`/);
+  assert.match(docs, /second call returns `409`/);
+  assert.match(docs, /create a dedicated trip via `POST \/api\/v1\/trips`/);
+  assert.match(docs, /`POST \/api\/v1\/auth\/invites` as the operator/);
+  assert.match(docs, /`POST \/api\/v1\/auth\/accept-invite`/);
+  assert.match(docs, /does not acquire global `is_owner=1` or recovery privileges/);
+  assert.match(docs, /invited account's\*\* session\/CSRF values/);
+  assert.match(docs, /From that same account's session, mint a `read` MCP token/);
+  assert.match(docs, /never use bootstrap to obtain a release session/);
 });
 
 test("service principal accepts raw settings and never sends an existing credential on failure", () => {

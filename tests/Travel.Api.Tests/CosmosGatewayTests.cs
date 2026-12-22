@@ -228,6 +228,7 @@ public sealed class CosmosGatewayTests
     {
         var gateway = new CosmosGateway(new FakeCosmosStore());
         foreach (var type in new[] { ("Sql", "Travel.Api.Data"), ("ImportSql", "Travel.Api.Data"), ("IntegrationSql", "Travel.Api.Data"),
+            ("TemplateItinerarySql", "Travel.Api"),
             ("M03Sql", "Travel.Api"), ("M04Sql", "Travel.Api"), ("McpSql", "Travel.Api"), ("M07Sql", "Travel.Api") })
         {
             var sqlType = typeof(MultiTrip).Assembly.GetType(type.Item2 + "." + type.Item1)!;
@@ -243,6 +244,47 @@ public sealed class CosmosGatewayTests
         }
     }
 
+    [TestMethod]
+    public async Task Cosmos_template_adapter_copy_is_atomic_and_uses_the_existing_source()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, "2027-01-01T00:00:00Z");
+        var target = TokenService.NewId();
+        var tripCreate = SqlText("M03Sql", "TripCreate");
+        var sourceSql = SqlText("TemplateItinerarySql", "Source");
+        var itinerarySql = SqlText("ImportSql", "Itinerary", "Travel.Api.Data");
+        await gateway.Query(tripCreate, [TokenService.NewId(), owner, target, "Target", "target", "2027-05-10", "2027-05-11", now, "target"], default);
+        var adapter = new TripTemplateItinerary(gateway);
+        var entries = new[] { new TemplateEntry("First", 0, 1), new TemplateEntry("Second", 1, 2) };
+        await adapter.CopyAsync(target, entries, default);
+        var source = (await gateway.Query(sourceSql, [target], default)).First!.Value.Text("id");
+        await adapter.CopyAsync(target, entries, default);
+        Assert.AreEqual(source, (await gateway.Query(sourceSql, [target], default)).First!.Value.Text("id"));
+        var rows = (await gateway.Query(itinerarySql, [target], default)).Rows;
+        Assert.AreEqual(2, rows.Count);
+        CollectionAssert.AreEqual(new[] { "First", "Second" }, rows.Select(row => row.Text("title")).ToArray());
+        var freshness = SqlText("M07Sql", "Freshness");
+        await gateway.Query(freshness, [TokenService.NewId(), 1, 60, null, now, target, "template", owner], default);
+        var sourceView = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [target, "template"], default)).First!.Value;
+        Assert.AreEqual(1L, sourceView.Number("freshness_stale"));
+        Assert.AreEqual(60L, sourceView.Number("freshness_max_age_seconds"));
+        await gateway.Query(SqlText("ImportSql", "UpdateSource", "Travel.Api.Data"), [now, now, target, "template", target, owner], default);
+        sourceView = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [target, "template"], default)).First!.Value;
+        Assert.AreEqual(0L, sourceView.Number("freshness_stale"));
+        Assert.AreEqual(now, sourceView.Text("checked_at"));
+        var failed = TokenService.NewId();
+        await gateway.Query(tripCreate, [TokenService.NewId(), owner, failed, "Failed", "failed", "2027-05-10", "2027-05-11", now, "failed"], default);
+        store.FailTemplateCopy = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => adapter.CopyAsync(failed, [new("Third", 0, 3)], default));
+        Assert.AreEqual(0, (await gateway.Query(itinerarySql, [failed], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(sourceSql, [failed], default)).Rows.Count);
+        Assert.AreEqual(2, (await gateway.Query(itinerarySql, [target], default)).Rows.Count);
+    }
+
     private static string SqlText(string type, string field, string space = "Travel.Api") =>
         (string)typeof(MultiTrip).Assembly.GetType(space + "." + type)!.GetField(field, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
 
@@ -256,13 +298,14 @@ public sealed class CosmosGatewayTests
     private static async Task Invite(CosmosGateway gateway, string id, string trip, string owner, string? target, string role, string hash, string now, string expiry) =>
         Assert.AreEqual(1, (await gateway.Query(Sql.Invite, [id, trip, owner, target, role, hash, expiry, now, trip, owner, target, target, target, role, trip, target, trip], default)).Rows.Count);
 
-    private sealed class FakeCosmosStore : ICosmosStore
+    internal sealed class FakeCosmosStore : ICosmosStore
     {
         private readonly ConcurrentDictionary<string, CosmosItem> items = new();
         private readonly SemaphoreSlim gate = new(1, 1);
         private int revision;
         public bool Available { get; set; } = true;
         public int Conflicts { get; set; }
+        public bool FailTemplateCopy { get; set; }
         public int Reads { get; private set; }
         public int Commits { get; private set; }
         public List<int> BatchSizes { get; } = [];
@@ -287,6 +330,9 @@ public sealed class CosmosGatewayTests
             {
                 Commits++; BatchSizes.Add(writes.Count);
                 if (Conflicts > 0) { Conflicts--; return false; }
+                if (FailTemplateCopy && writes.Any(write => write.Item.Type == "template-itinerary" &&
+                    write.Item.Data.GetProperty("entries").GetArrayLength() > 0))
+                { FailTemplateCopy = false; throw new DataUnavailableException(); }
                 if (writes.Any(write => items.GetValueOrDefault(write.Item.Id)?.ETag != write.Item.ETag)) return false;
                 foreach (var write in writes)
                     if (write.Delete) items.TryRemove(write.Item.Id, out _);

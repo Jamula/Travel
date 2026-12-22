@@ -66,9 +66,13 @@ export function error(status, code) {
   return Response.json({ error: { code, message: code } }, { status, headers: { "Cache-Control": "no-store" } });
 }
 
+function mcpPath(path) {
+  return ["/mcp", "/api/mcp", "/api/v1/mcp"].some(base => path === base || path.startsWith(`${base}/`));
+}
+
 export function operation(path) {
   if (path === "/healthz") return "health";
-  if (path === "/mcp" || path.startsWith("/mcp/") || path === "/api/v1/mcp" || path.startsWith("/api/v1/mcp/")) return "mcp";
+  if (mcpPath(path)) return "mcp";
   if (path === "/api/v1/auth/session") return "session";
   if (path === "/api/v1/auth/bootstrap") return "bootstrap";
   if (path === "/api/v1/auth/invites") return "invite";
@@ -112,7 +116,7 @@ export function measure(operation, status, duration, trace) {
 export async function publicFetch(request, env, ctx) {
   const url = new URL(request.url);
   if (url.hostname === internalHost) return error(404, "not_found");
-  const mcp = url.pathname === "/mcp" || url.pathname.startsWith("/mcp/");
+  const mcp = mcpPath(url.pathname);
   const health = url.pathname === "/healthz";
   if (mcp || health || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
     if (!mcp && !health && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");

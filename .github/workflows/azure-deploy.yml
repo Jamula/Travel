@@ -9,6 +9,10 @@ on:
         required: true
         default: preview
         options: [preview, production]
+      initial_bootstrap:
+        description: Explicit owner-first rollout for an empty environment (does not create owner credentials)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +46,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Publish Azure packages
+        env:
+          RESOLVED_SHA: ${{ needs.release-gates.outputs.resolved_sha }}
         run: |
           pwsh -NoProfile -File infra/azure/publish.ps1
           cp infra/azure/deploy.sh infra/azure/verify-release.mjs artifacts/azure/
@@ -53,6 +59,7 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 7
+          overwrite: true
   preview:
     needs: [release-gates, package]
     runs-on: ubuntu-latest
@@ -66,6 +73,24 @@ jobs:
         with:
           name: azure-release-${{ needs.release-gates.outputs.resolved_sha }}
           path: artifacts/azure
+      - name: Preflight preview Azure configuration and credentials
+        env:
+          DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN }}
+          RELEASE_MODE: preflight
+          RELEASE_ENVIRONMENT: preview
+          INITIAL_BOOTSTRAP: ${{ inputs.initial_bootstrap }}
+          EXPECTED_BUILD_ID: ${{ needs.release-gates.outputs.resolved_sha }}
+          REQUIRE_TRAVEL_API: ${{ inputs.environment == 'production' && 'true' || (vars.AZURE_TRAVEL_REQUIRE_API || 'true') }}
+          PUBLIC_ORIGIN: ${{ vars.AZURE_TRAVEL_PREVIEW_URL }}
+          PRODUCTION_ORIGIN: ${{ vars.AZURE_TRAVEL_PRODUCTION_URL || 'https://blue-flower-061bd8910.5.azurestaticapps.net' }}
+          RELEASE_SESSION: ${{ secrets.AZURE_TRAVEL_RELEASE_SESSION }}
+          RELEASE_CSRF: ${{ secrets.AZURE_TRAVEL_RELEASE_CSRF }}
+          RELEASE_TRIP_ID: ${{ vars.AZURE_TRAVEL_RELEASE_TRIP_ID }}
+          RELEASE_MCP_TOKEN: ${{ secrets.AZURE_TRAVEL_RELEASE_MCP_TOKEN }}
+          RELEASE_MCP_TOKEN_FILE: ${{ runner.temp }}/azure-preview-mcp-token
+        run: |
+          : "${DEPLOYMENT_TOKEN:?The preview Azure deployment token is required}"
+          node artifacts/azure/verify-release.mjs
       - name: Deploy Azure preview
         env:
           DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN }}
@@ -75,12 +100,16 @@ jobs:
         timeout-minutes: 6
         env:
           RELEASE_ENVIRONMENT: preview
+          INITIAL_BOOTSTRAP: ${{ inputs.initial_bootstrap }}
+          EXPECTED_BUILD_ID: ${{ needs.release-gates.outputs.resolved_sha }}
           REQUIRE_TRAVEL_API: ${{ inputs.environment == 'production' && 'true' || (vars.AZURE_TRAVEL_REQUIRE_API || 'true') }}
           PUBLIC_ORIGIN: ${{ vars.AZURE_TRAVEL_PREVIEW_URL }}
+          PRODUCTION_ORIGIN: ${{ vars.AZURE_TRAVEL_PRODUCTION_URL || 'https://blue-flower-061bd8910.5.azurestaticapps.net' }}
           RELEASE_SESSION: ${{ secrets.AZURE_TRAVEL_RELEASE_SESSION }}
           RELEASE_CSRF: ${{ secrets.AZURE_TRAVEL_RELEASE_CSRF }}
           RELEASE_TRIP_ID: ${{ vars.AZURE_TRAVEL_RELEASE_TRIP_ID }}
           RELEASE_MCP_TOKEN: ${{ secrets.AZURE_TRAVEL_RELEASE_MCP_TOKEN }}
+          RELEASE_MCP_TOKEN_FILE: ${{ runner.temp }}/azure-preview-mcp-token
         run: node artifacts/azure/verify-release.mjs
   production:
     needs: [release-gates, package, preview]
@@ -138,12 +167,40 @@ jobs:
               echo "::warning::Ignoring incomplete Azure production artifact ${artifact}."
               continue
             fi
+            if [[ ! -f artifacts/rollback/web/wwwroot/build.json || ! -f artifacts/rollback/api/build.json ]]; then
+              echo "::warning::Ignoring Azure production artifact ${artifact} without revision identifiers."
+              continue
+            fi
+            if ! node -e 'const fs = require("node:fs"); const id = process.argv[1].toLowerCase(); for (const path of process.argv.slice(2)) { if (JSON.parse(fs.readFileSync(path)).buildId?.toLowerCase() !== id) process.exit(1); }' "$sha" artifacts/rollback/web/wwwroot/build.json artifacts/rollback/api/build.json; then
+              echo "::warning::Ignoring Azure production artifact ${artifact} with mismatched revision identifiers."
+              continue
+            fi
             echo 'available=true' >> "$GITHUB_OUTPUT"
+            printf 'sha=%s\n' "${sha,,}" >> "$GITHUB_OUTPUT"
             echo "Previous verified production artifact: $artifact"
             exit 0
           done <<< "$candidates"
           echo 'available=false' >> "$GITHUB_OUTPUT"
           echo '::warning::No previous verified production artifact is available; automatic rollback is not possible.'
+      - name: Preflight production Azure configuration and credentials
+        env:
+          DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          RELEASE_MODE: preflight
+          RELEASE_ENVIRONMENT: production
+          INITIAL_BOOTSTRAP: ${{ inputs.initial_bootstrap }}
+          BASELINE_AVAILABLE: ${{ steps.baseline.outputs.available }}
+          EXPECTED_BUILD_ID: ${{ needs.release-gates.outputs.resolved_sha }}
+          REQUIRE_TRAVEL_API: 'true'
+          PUBLIC_ORIGIN: ${{ vars.AZURE_TRAVEL_PRODUCTION_URL || 'https://blue-flower-061bd8910.5.azurestaticapps.net' }}
+          PREVIEW_ORIGIN: ${{ vars.AZURE_TRAVEL_PREVIEW_URL }}
+          RELEASE_SESSION: ${{ secrets.AZURE_TRAVEL_RELEASE_SESSION }}
+          RELEASE_CSRF: ${{ secrets.AZURE_TRAVEL_RELEASE_CSRF }}
+          RELEASE_TRIP_ID: ${{ vars.AZURE_TRAVEL_RELEASE_TRIP_ID }}
+          RELEASE_MCP_TOKEN: ${{ secrets.AZURE_TRAVEL_RELEASE_MCP_TOKEN }}
+          RELEASE_MCP_TOKEN_FILE: ${{ runner.temp }}/azure-production-mcp-token
+        run: |
+          : "${DEPLOYMENT_TOKEN:?The production Azure deployment token is required}"
+          node artifacts/azure/verify-release.mjs
       - name: Deploy Azure production
         id: deploy
         env:
@@ -154,6 +211,9 @@ jobs:
         timeout-minutes: 6
         env:
           RELEASE_ENVIRONMENT: production
+          INITIAL_BOOTSTRAP: ${{ inputs.initial_bootstrap }}
+          BASELINE_AVAILABLE: ${{ steps.baseline.outputs.available }}
+          EXPECTED_BUILD_ID: ${{ needs.release-gates.outputs.resolved_sha }}
           REQUIRE_TRAVEL_API: 'true'
           PUBLIC_ORIGIN: ${{ vars.AZURE_TRAVEL_PRODUCTION_URL || 'https://blue-flower-061bd8910.5.azurestaticapps.net' }}
           PREVIEW_ORIGIN: ${{ vars.AZURE_TRAVEL_PREVIEW_URL }}
@@ -161,18 +221,20 @@ jobs:
           RELEASE_CSRF: ${{ secrets.AZURE_TRAVEL_RELEASE_CSRF }}
           RELEASE_TRIP_ID: ${{ vars.AZURE_TRAVEL_RELEASE_TRIP_ID }}
           RELEASE_MCP_TOKEN: ${{ secrets.AZURE_TRAVEL_RELEASE_MCP_TOKEN }}
+          RELEASE_MCP_TOKEN_FILE: ${{ runner.temp }}/azure-production-mcp-token
         run: node artifacts/azure/verify-release.mjs
       - name: Restore the last verified production artifact
-        if: ${{ failure() && steps.deploy.outcome == 'success' && steps.verify.outcome == 'failure' && steps.baseline.outputs.available == 'true' }}
+        if: ${{ failure() && (steps.deploy.outcome == 'failure' || steps.verify.outcome == 'failure') && steps.baseline.outputs.available == 'true' }}
         env:
           DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
           AZURE_PACKAGE_ROOT: ${{ github.workspace }}/artifacts/rollback
         run: bash artifacts/azure/deploy.sh
       - name: Verify restored Azure surface
-        if: ${{ failure() && steps.deploy.outcome == 'success' && steps.verify.outcome == 'failure' && steps.baseline.outputs.available == 'true' }}
+        if: ${{ failure() && (steps.deploy.outcome == 'failure' || steps.verify.outcome == 'failure') && steps.baseline.outputs.available == 'true' }}
         timeout-minutes: 6
         env:
           RELEASE_ENVIRONMENT: production
+          EXPECTED_BUILD_ID: ${{ steps.baseline.outputs.sha }}
           REQUIRE_TRAVEL_API: 'true'
           PUBLIC_ORIGIN: ${{ vars.AZURE_TRAVEL_PRODUCTION_URL || 'https://blue-flower-061bd8910.5.azurestaticapps.net' }}
           PREVIEW_ORIGIN: ${{ vars.AZURE_TRAVEL_PREVIEW_URL }}
@@ -180,9 +242,10 @@ jobs:
           RELEASE_CSRF: ${{ secrets.AZURE_TRAVEL_RELEASE_CSRF }}
           RELEASE_TRIP_ID: ${{ vars.AZURE_TRAVEL_RELEASE_TRIP_ID }}
           RELEASE_MCP_TOKEN: ${{ secrets.AZURE_TRAVEL_RELEASE_MCP_TOKEN }}
+          RELEASE_MCP_TOKEN_FILE: ${{ runner.temp }}/azure-production-mcp-token
         run: node artifacts/azure/verify-release.mjs
       - name: Save verified production artifact for recovery
-        if: ${{ success() && steps.verify.outcome == 'success' }}
+        if: ${{ success() && steps.verify.outcome == 'success' && inputs.initial_bootstrap != true }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: azure-production-known-good-${{ github.run_id }}-${{ github.run_attempt }}

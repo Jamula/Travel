@@ -234,21 +234,36 @@ public sealed class ReminderSchedulerTests
         var queryMethod = index.GetMethod("Query", BindingFlags.Static | BindingFlags.NonPublic)!;
         var due = (QueryDefinition)queryMethod.Invoke(null, [CosmosReminderQuery.Due, "now", null, 100])!;
         var interrupted = (QueryDefinition)queryMethod.Invoke(null, [CosmosReminderQuery.Interrupted, "threshold", "trip", 99])!;
+        var scopedDue = (QueryDefinition)queryMethod.Invoke(null, [CosmosReminderQuery.Due, "now", "trip", 1])!;
+        var globalInterrupted = (QueryDefinition)queryMethod.Invoke(null, [CosmosReminderQuery.Interrupted, "threshold", null, 1])!;
         StringAssert.Contains(due.QueryText, "SELECT TOP @limit");
         StringAssert.Contains(due.QueryText, "c.reminderState = @state");
         StringAssert.Contains(due.QueryText, "c.reminderDueAt <= @threshold");
-        StringAssert.Contains(due.QueryText, "ORDER BY c.reminderDueAt ASC,c.reminderId ASC");
+        StringAssert.Contains(due.QueryText, "ORDER BY c.type ASC,c.reminderState ASC,c.reminderDueAt ASC,c.reminderId ASC");
         StringAssert.Contains(due.QueryText, "c.data");
         Assert.IsFalse(due.QueryText.Contains("c.tripId = @trip", StringComparison.Ordinal));
         Assert.IsFalse(due.QueryText.Contains("CONTAINS", StringComparison.Ordinal));
         StringAssert.Contains(interrupted.QueryText, "IS_STRING(c.reminderClaimedAt)");
         StringAssert.Contains(interrupted.QueryText, "c.reminderClaimedAt <= @threshold");
         StringAssert.Contains(interrupted.QueryText, "c.tripId = @trip");
-        StringAssert.Contains(interrupted.QueryText, "ORDER BY c.reminderClaimedAt ASC,c.reminderId ASC");
+        StringAssert.Contains(interrupted.QueryText, "ORDER BY c.type ASC,c.tripId ASC,c.reminderState ASC,c.reminderClaimedAt ASC,c.reminderId ASC");
+        StringAssert.Contains(scopedDue.QueryText, "ORDER BY c.type ASC,c.tripId ASC,c.reminderState ASC,c.reminderDueAt ASC,c.reminderId ASC");
+        StringAssert.Contains(globalInterrupted.QueryText, "ORDER BY c.type ASC,c.reminderState ASC,c.reminderClaimedAt ASC,c.reminderId ASC");
+        Assert.IsFalse(globalInterrupted.QueryText.Contains("c.tripId = @trip", StringComparison.Ordinal));
+        var policy = CosmosIndexing.CreatePolicy();
+        foreach (var query in new[] { due, interrupted, scopedDue, globalInterrupted })
+        {
+            var order = query.QueryText.Split("ORDER BY ")[1].Split(',').Select(path => path.Trim().Split(' ')[0].Replace("c.", "/")).ToArray();
+            Assert.IsTrue(policy.CompositeIndexes.Any(index => index.Select(path => path.Path).SequenceEqual(order)), query.QueryText);
+        }
         CollectionAssert.AreEqual(new[] { ("@limit", (object)100), ("@type", (object)"reminder"), ("@state", (object)"pending"), ("@threshold", (object)"now") },
             due.GetQueryParameters().ToArray());
         CollectionAssert.AreEqual(new[] { ("@limit", (object)99), ("@type", (object)"reminder"), ("@state", (object)"submitting"), ("@threshold", (object)"threshold"), ("@trip", (object)"trip") },
             interrupted.GetQueryParameters().ToArray());
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)1), ("@type", (object)"reminder"), ("@state", (object)"pending"), ("@threshold", (object)"now"), ("@trip", (object)"trip") },
+            scopedDue.GetQueryParameters().ToArray());
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)1), ("@type", (object)"reminder"), ("@state", (object)"submitting"), ("@threshold", (object)"threshold") },
+            globalInterrupted.GetQueryParameters().ToArray());
         var encode = typeof(CosmosStore).GetMethod("Encode", BindingFlags.Static | BindingFlags.NonPublic)!;
         var data = JsonSerializer.SerializeToElement(new { id = "id", state = "submitting", due_at = "due", claimed_at = "claimed" });
         var encoded = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("physical", "reminder", "trip", data)])!;
