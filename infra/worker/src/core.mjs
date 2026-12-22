@@ -70,6 +70,7 @@ export function mcpOAuthConfig(value) {
   if (!Array.isArray(parsed) || parsed.length > 16) throw new Error("MCP_OAUTH_CONFIG must be an explicit issuer array.");
   return parsed.map(item => {
     if (!item || typeof item.issuer !== "string" || (item.jwksUri !== undefined && typeof item.jwksUri !== "string") ||
+        (item.tokenAudience !== undefined && typeof item.tokenAudience !== "string") ||
         (item.algorithms !== undefined && (!Array.isArray(item.algorithms) || item.algorithms.some(value => !["RS256", "ES256", "PS256"].includes(value)))))
       throw new Error("MCP_OAUTH_CONFIG contains an invalid issuer.");
     return item;

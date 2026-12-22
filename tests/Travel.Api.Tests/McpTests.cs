@@ -187,6 +187,35 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    public async Task Per_issuer_token_audience_is_exact_while_resource_and_proof_path_stay_canonical()
+    {
+        const string canonical = "https://travel.test/api/mcp";
+        const string tokenAudience = "11111111-2222-4333-8444-555555555555";
+        await using var host = await Host.Start(oauth: true, external: true, audience: canonical, tokenAudience: tokenAudience, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read", subject: "subject");
+        var token = host.OAuth.Jwt("subject", null, audience: tokenAudience, claims: new() { ["scp"] = "read" });
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(token, "ping", new { }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(host.OAuth.Jwt("subject", "travel:read", audience: canonical), "ping", new { }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(host.OAuth.Jwt("subject", "travel:read", audience: "22222222-2222-4222-8222-222222222222"), "ping", new { }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(host.OAuth.Jwt("subject", "travel:read", claims: new() { ["aud"] = new[] { tokenAudience, canonical } }), "ping", new { }, "/api/mcp")).Status);
+        var metadata = await host.Send("GET", "/api/mcp/.well-known/oauth-protected-resource", null);
+        Assert.AreEqual(canonical, (await metadata.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("resource").GetString());
+        var invalidProof = await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "subject", proof = host.OAuth.Jwt("subject", "travel:read", audience: canonical) });
+        Assert.AreEqual(HttpStatusCode.BadRequest, invalidProof.StatusCode);
+        var validProof = await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "subject", proof = token });
+        Assert.AreEqual(HttpStatusCode.OK, validProof.StatusCode);
+        await using var uriHost = await Host.Start(oauth: true, external: true, audience: canonical, tokenAudience: "api://11111111-2222-4333-8444-555555555555", jwks: "https://issuer.test/keys");
+        var uriOwner = await uriHost.Bootstrap();
+        await uriHost.Grant(uriOwner, uriOwner.Trip, "read", subject: "subject");
+        var uriToken = uriHost.OAuth.Jwt("subject", "travel:read", audience: "api://11111111-2222-4333-8444-555555555555");
+        Assert.AreEqual(HttpStatusCode.OK, (await uriHost.Rpc(uriToken, "ping", new { }, "/api/mcp")).Status);
+    }
+
+    [TestMethod]
     public async Task Protocol_is_authenticated_and_discovers_schemas()
     {
         await using var host = await Host.Start();
@@ -410,6 +439,17 @@ public sealed class McpTests
         valid.McpAuthorizationServers = ["https://issuer.test/tenant"];
         valid.McpOAuthIssuers = [new() { Issuer = "https://issuer.test/tenant", JwksUri = "https://keys.test/jwks", Algorithms = ["RS256"] }];
         Assert.IsTrue(validator.Validate(null, valid).Succeeded);
+        foreach (var tokenAudience in new[] { "11111111-2222-4333-8444-555555555555", "api://11111111-2222-4333-8444-555555555555", "https://api.test/resource", "urn:travel:api" })
+        {
+            valid.McpOAuthIssuers[0].TokenAudience = tokenAudience;
+            Assert.IsTrue(validator.Validate(null, valid).Succeeded, tokenAudience);
+        }
+        foreach (var tokenAudience in new[] { "*", "plain-name", "https://api.test/resource?query", "https://api.test/resource#fragment", "http://api.test", "https://user@api.test", "https://api.test/white space" })
+        {
+            valid.McpOAuthIssuers[0].TokenAudience = tokenAudience;
+            Assert.IsTrue(validator.Validate(null, valid).Failed, tokenAudience);
+        }
+        valid.McpOAuthIssuers[0].TokenAudience = null;
         valid.McpOAuthAudience = "https://attacker.test/api/mcp";
         Assert.IsTrue(validator.Validate(null, valid).Failed);
         valid.McpOAuthAudience = "https://travel.test/api/mcp";
@@ -863,14 +903,15 @@ public sealed class McpTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { issuer = "https://issuer.test/tenant", jwks_uri = "https://issuer.test/keys" }) });
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }
-        public string Jwt(string subject, string scope, string issuer = "https://issuer.test/tenant", string audience = "https://travel.test",
+        public string Jwt(string subject, string? scope, string issuer = "https://issuer.test/tenant", string audience = "https://travel.test",
             long? expiry = null, long? nbf = null, string algorithm = "RS256", string? kid = null, bool wrongSignature = false,
             Dictionary<string, object?>? headers = null, Dictionary<string, object?>? claims = null)
         {
             var head = new Dictionary<string, object?> { ["alg"] = algorithm, ["kid"] = kid ?? Kid, ["typ"] = "JWT" };
             if (headers is not null) foreach (var pair in headers) head[pair.Key] = pair.Value;
-            var body = new Dictionary<string, object?> { ["iss"] = issuer, ["sub"] = subject, ["aud"] = audience, ["scope"] = scope,
+            var body = new Dictionary<string, object?> { ["iss"] = issuer, ["sub"] = subject, ["aud"] = audience,
                 ["exp"] = expiry ?? new DateTimeOffset(2026, 12, 21, 12, 10, 0, TimeSpan.Zero).ToUnixTimeSeconds() };
+            if (scope is not null) body["scope"] = scope;
             if (nbf.HasValue) body["nbf"] = nbf.Value;
             if (claims is not null) foreach (var pair in claims) body[pair.Key] = pair.Value;
             var data = Encode(JsonSerializer.SerializeToUtf8Bytes(head)) + "." + Encode(JsonSerializer.SerializeToUtf8Bytes(body));
@@ -899,10 +940,11 @@ public sealed class McpTests
         public FeedbackHandler Feedback { get; }
         public OAuthHandler OAuth { get; }
         public string Audience { get; }
-        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback, OAuthHandler oauth, string audience)
-        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; OAuth = oauth; Audience = audience; }
+        public string TokenAudience { get; }
+        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback, OAuthHandler oauth, string audience, string tokenAudience)
+        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; OAuth = oauth; Audience = audience; TokenAudience = tokenAudience; }
 
-        public static async Task<Host> Start(bool feedback = false, bool oauth = false, bool external = false, string? audience = null, string? jwks = null)
+        public static async Task<Host> Start(bool feedback = false, bool oauth = false, bool external = false, string? audience = null, string? jwks = null, string? tokenAudience = null)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -923,11 +965,12 @@ public sealed class McpTests
             if (external)
             {
                 builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:McpOAuthAudience"] = audience ?? "https://travel.test" });
-                if (jwks is not null)
+                if (jwks is not null || tokenAudience is not null)
                     builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
                     {
                         ["Travel:McpOAuthIssuers:0:Issuer"] = "https://issuer.test/tenant",
-                        ["Travel:McpOAuthIssuers:0:JwksUri"] = jwks
+                        ["Travel:McpOAuthIssuers:0:JwksUri"] = jwks,
+                        ["Travel:McpOAuthIssuers:0:TokenAudience"] = tokenAudience
                     });
             }
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
@@ -946,7 +989,7 @@ public sealed class McpTests
             app.UseTravelApi();
             app.MapMcp();
             await app.StartAsync();
-            return new Host(app, gateway, clock, fake, feedbackHandler, oauthHandler, audience ?? "https://travel.test");
+            return new Host(app, gateway, clock, fake, feedbackHandler, oauthHandler, audience ?? "https://travel.test", tokenAudience ?? audience ?? "https://travel.test");
         }
 
         public async Task<Session> Bootstrap()
@@ -976,13 +1019,13 @@ public sealed class McpTests
         {
             var response = await Send("POST", "/mcp/authorizations", session, new { tripId = trip, scope, expiresInSeconds = seconds,
                 issuer = subject is null ? null : "https://issuer.test/tenant", subject,
-                proof = subject is null ? null : OAuth.Jwt(subject, "travel:read", audience: Audience) });
+                proof = subject is null ? null : OAuth.Jwt(subject, "travel:read", audience: TokenAudience) });
             Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
             var result = await response.Content.ReadFromJsonAsync<JsonElement>();
             return new(result.GetProperty("id").GetString()!, result.GetProperty("token").GetString()!);
         }
 
-        public Task<Response> Tool(object? auth, string name, object args) => Rpc(auth, "tools/call", new { name, arguments = args });
+        public Task<Response> Tool(object? auth, string name, object args, string path = "/mcp") => Rpc(auth, "tools/call", new { name, arguments = args }, path);
 
         public async Task<Response> Rpc(object? auth, string method, object parameters, string path = "/mcp", bool notification = false)
         {

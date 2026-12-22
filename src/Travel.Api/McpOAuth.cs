@@ -23,6 +23,17 @@ internal static class McpOAuthConfiguration
         return audience == canonical || audience == canonical + "/mcp" || audience == canonical + "/api/mcp";
     }
 
+    internal static bool TokenAudience(string value)
+    {
+        if (Guid.TryParseExact(value, "D", out _)) return true;
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 2048 || value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '*') ||
+            !Uri.TryCreate(value, UriKind.Absolute, out var uri) || value.Contains('?') || value.Contains('#') || uri.UserInfo.Length != 0)
+            return false;
+        return uri.Scheme == "https" && uri.Host.Length > 0 ||
+            uri.Scheme == "api" && uri.Host.Length > 0 ||
+            uri.Scheme == "urn" && value.Length > 4 && value[4..].Length > 0;
+    }
+
     internal static bool MatchesResource(string audience, string origin, string? path)
     {
         if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
@@ -62,6 +73,9 @@ public sealed class McpJwtValidator(IOptions<TravelOptions> options, IHttpClient
             using var headerJson = JsonDocument.Parse(headerBytes);
             using var claimsJson = JsonDocument.Parse(claimsBytes);
             var header = headerJson.RootElement; var claims = claimsJson.RootElement;
+            var issuer = "";
+            if (claims.ValueKind == JsonValueKind.Object && Unique(claims)) Text(claims, "iss", out issuer);
+            var policy = configuration.McpOAuthIssuers.FirstOrDefault(item => item.Issuer == issuer);
             if (header.ValueKind != JsonValueKind.Object || claims.ValueKind != JsonValueKind.Object || !Unique(header) || !Unique(claims) ||
                 !Text(header, "alg", out var algorithm) || !McpOAuthConfiguration.AllowedAlgorithms.Contains(algorithm, StringComparer.Ordinal) ||
                 !Text(header, "kid", out var kid) || kid.Length is < 1 or > 256 || kid.Any(char.IsControl) ||
@@ -69,12 +83,11 @@ public sealed class McpJwtValidator(IOptions<TravelOptions> options, IHttpClient
                 header.TryGetProperty("b64", out var b64) && (b64.ValueKind is not JsonValueKind.True) ||
                 header.TryGetProperty("jku", out _) || header.TryGetProperty("jwk", out _) || header.TryGetProperty("x5u", out _) ||
                 header.TryGetProperty("x5c", out _) ||
-                !Text(claims, "iss", out var issuer) || !McpOAuthConfiguration.Issuer(issuer, configuration) ||
+                !Text(claims, "iss", out issuer) || !McpOAuthConfiguration.Issuer(issuer, configuration) ||
                 !McpOAuthConfiguration.MatchesResource(configuration.McpOAuthAudience, configuration.McpPublicOrigin!, path) ||
                 !Text(claims, "sub", out var subject) || subject.Length is < 1 or > 256 || string.IsNullOrWhiteSpace(subject) || subject.Any(char.IsControl) ||
-                !Audience(claims, configuration.McpOAuthAudience) || !Scope(claims, out var scope))
+                !Audience(claims, policy?.TokenAudience ?? configuration.McpOAuthAudience) || !Scope(claims, out var scope))
                 return null;
-            var policy = configuration.McpOAuthIssuers.FirstOrDefault(item => item.Issuer == issuer);
             if (policy?.Algorithms.Length > 0 && !policy.Algorithms.Contains(algorithm, StringComparer.Ordinal)) return null;
             var now = clock.GetUtcNow().ToUnixTimeSeconds();
             if (!Number(claims, "exp", out var expiry) || expiry <= now ||

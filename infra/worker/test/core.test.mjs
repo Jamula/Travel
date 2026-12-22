@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, mcpOAuthFetch, operation, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
+import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, mcpOAuthConfig, mcpOAuthFetch, operation, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
 
 const trace = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
 const privateUrl = "http://travel-data.internal";
@@ -137,7 +137,8 @@ test("private gateway binds parameterized SQL and redacts failures", async () =>
 });
 
 test("private OAuth gateway fetches only explicitly approved issuer and JWKS destinations", async t => {
-  const env = { MCP_OAUTH_CONFIG: JSON.stringify([{ issuer: "https://issuer.test/tenant", jwksUri: "https://keys.test/jwks" }]) };
+  const env = { MCP_OAUTH_CONFIG: JSON.stringify([{ issuer: "https://issuer.test/tenant", jwksUri: "https://keys.test/jwks", tokenAudience: "11111111-2222-4333-8444-555555555555" }]) };
+  assert.equal(mcpOAuthConfig(env.MCP_OAUTH_CONFIG)[0].tokenAudience, "11111111-2222-4333-8444-555555555555");
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
     calls.push([url.toString(), options]);

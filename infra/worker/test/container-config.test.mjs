@@ -15,4 +15,5 @@ test("the retained Worker container explicitly selects its private Worker gatewa
   const source = await readFile(new URL("../src/index.js", import.meta.url), "utf8");
   assert.match(source, /Travel__DataProvider:\s*"worker"/);
   assert.match(source, /Travel__GatewayUrl:\s*`http:\/\/\$\{internalHost\}`/);
+  assert.match(source, /Travel__McpOAuthIssuers__\$\{index\}__TokenAudience/);
 });

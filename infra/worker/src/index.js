@@ -54,6 +54,7 @@ export class TravelApiContainer extends DurableObject {
         if (this.env.MCP_OAUTH_AUDIENCE) {
           oauth[`Travel__McpOAuthIssuers__${index}__Issuer`] = item.issuer;
           if (item.jwksUri) oauth[`Travel__McpOAuthIssuers__${index}__JwksUri`] = item.jwksUri;
+          if (item.tokenAudience) oauth[`Travel__McpOAuthIssuers__${index}__TokenAudience`] = item.tokenAudience;
           if (item.algorithms) for (const [position, algorithm] of item.algorithms.entries())
             oauth[`Travel__McpOAuthIssuers__${index}__Algorithms__${position}`] = algorithm;
         }

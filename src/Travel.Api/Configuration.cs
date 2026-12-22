@@ -43,6 +43,7 @@ public sealed class McpOAuthIssuerOptions
 {
     public string Issuer { get; set; } = "";
     public string? JwksUri { get; set; }
+    public string? TokenAudience { get; set; }
     public string[] Algorithms { get; set; } = [];
 }
 
@@ -196,11 +197,12 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
         if (options.McpOAuthIssuers.Any(issuer => string.IsNullOrWhiteSpace(issuer.Issuer) ||
             !options.McpAuthorizationServers.Contains(issuer.Issuer, StringComparer.Ordinal) ||
             issuer.JwksUri is not null && !McpOAuthConfiguration.Https(issuer.JwksUri, environment.IsDevelopment()) ||
+            issuer.TokenAudience is not null && !McpOAuthConfiguration.TokenAudience(issuer.TokenAudience) ||
             issuer.Algorithms.Any(algorithm => !McpOAuthConfiguration.AllowedAlgorithms.Contains(algorithm, StringComparer.Ordinal)) ||
             issuer.Algorithms.Distinct(StringComparer.Ordinal).Count() != issuer.Algorithms.Length) ||
             options.McpOAuthIssuers.Select(issuer => issuer.Issuer).Distinct(StringComparer.Ordinal).Count() != options.McpOAuthIssuers.Length ||
             options.McpOAuthIssuers.Length > 0 && options.McpOAuthAudience is null)
-            errors.Add("Travel:McpOAuthIssuers must be distinct advertised issuers with safe HTTPS JWKS URLs and approved algorithms, and requires an audience.");
+            errors.Add("Travel:McpOAuthIssuers must be distinct advertised issuers with safe HTTPS JWKS URLs, optional exact token audiences (URI or GUID), and approved algorithms, and requires a canonical audience.");
         if (options.McpOAuthGatewayUrl is not null && (options.DataProvider != "worker" ||
             !string.Equals(options.McpOAuthGatewayUrl, "http://travel-mcp-oauth.internal", StringComparison.Ordinal) &&
             !(environment.IsDevelopment() && Uri.TryCreate(options.McpOAuthGatewayUrl, UriKind.Absolute, out var oauth) &&
