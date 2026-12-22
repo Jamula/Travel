@@ -3,13 +3,14 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
-test("published service worker deduplicates shell assets and never caches private API or trip navigation", async () => {
-  const source = await readFile(new URL("../../../src/Travel.Web/wwwroot/service-worker.published.js", import.meta.url), "utf8");
+for (const file of ["service-worker.js", "service-worker.published.js"]) test(`${file} separates public shell fallback from private requests`, async () => {
+  const source = await readFile(new URL(`../../../src/Travel.Web/wwwroot/${file}`, import.meta.url), "utf8");
   const handlers = new Map();
   let cached;
+  let offline = false;
   const self = {
     location: new URL("https://travel.test/service-worker.js"),
-    assetsManifest: { version: "test", assets: [{ url: "index.html" }, { url: "app.js" }] },
+    assetsManifest: { version: "test", assets: [{ url: "index.html" }, { url: "app.js" }, { url: "/api/v1/auth/session" }, { url: "/documents/private" }] },
     importScripts() {},
     skipWaiting() {},
     clients: { claim() {} },
@@ -18,19 +19,115 @@ test("published service worker deduplicates shell assets and never caches privat
   const caches = {
     async open() { return { async addAll(urls) { cached = urls; assert.equal(new Set(urls).size, urls.length); } }; },
     async keys() { return []; },
-    async match() { return new Response("shell"); }
+    async match(url) { return new Response(url === "https://travel.test/index.html" ? "public shell" : "asset"); }
   };
-  vm.runInNewContext(source, { self, caches, URL, Set, Response, fetch: async () => new Response("network") });
+  vm.runInNewContext(source, { self, caches, URL, Set, Response, fetch: async () => {
+    if (offline) throw new Error("offline");
+    return new Response("network");
+  } });
   let installation;
   handlers.get("install")({ waitUntil(promise) { installation = promise; } });
   await installation;
   assert.deepEqual([...cached].sort(), ["https://travel.test/app.js", "https://travel.test/index.html"]);
-  let intercepted = false;
-  const event = (path, mode = "cors") => ({ request: { method: "GET", url: `https://travel.test${path}`, mode, headers: new Headers() }, respondWith() { intercepted = true; } });
-  handlers.get("fetch")(event("/api/v1/trips"));
-  assert.equal(intercepted, false);
-  handlers.get("fetch")(event("/trips/id", "navigate"));
-  assert.equal(intercepted, false);
-  handlers.get("fetch")(event("/app.js"));
-  assert.equal(intercepted, true);
+  const event = (path, mode = "cors", headers = {}, method = "GET", origin = "https://travel.test") => {
+    let response;
+    handlers.get("fetch")({ request: { method, url: `${origin}${path}`, mode, headers: new Headers(headers) }, respondWith(value) { response = value; } });
+    return response;
+  };
+  assert.equal(event("/api/v1/trips"), undefined);
+  assert.equal(event("/api/v1/auth/oidc/callback", "navigate"), undefined);
+  assert.equal(event("/documents/private"), undefined);
+  assert.equal(event("/trips/id", "navigate"), undefined);
+  assert.equal(event("/app.js", "cors", { Authorization: "Bearer synthetic" }), undefined);
+  assert.equal(event("/app.js", "cors", { Cookie: "synthetic" }), undefined);
+  assert.equal(event("/app.js", "cors", {}, "POST"), undefined);
+  assert.equal(event("/app.js", "cors", {}, "GET", "https://different.test"), undefined);
+  assert.equal(await (await event("/app.js")).text(), "asset");
+  offline = true;
+  assert.equal(await (await event("/trips/00000000-0000-0000-0000-000000000001", "navigate")).text(), "public shell");
+  assert.equal(event("/api/v1/trips"), undefined);
 });
+
+test("private offline data is opt-in, isolated across users, and purged with revoked queues", async () => {
+  const source = await readFile(new URL("../../../src/Travel.Web/wwwroot/app.js", import.meta.url), "utf8");
+  const indexedDB = fakeIndexedDB();
+  const global = { indexedDB, navigator: {}, addEventListener() {}, location: { protocol: "http:", hostname: "travel.test" }, Blazor: { start() {} } };
+  vm.runInNewContext(source, { globalThis: global, indexedDB, location: global.location, Blazor: global.Blazor, Date, Set, Promise, Error });
+  const api = global.Travel;
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(await api.offlineState("trip")), { enabled: false, pending: 0, conflict: false });
+  assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), true);
+  await api.setUser("owner");
+  assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), false);
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), false);
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  assert.equal(await api.itinerary("trip"), undefined);
+  await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
+  assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
+  assert.deepEqual(plain(await api.offlineState("trip")), { enabled: true, pending: 1, conflict: false });
+  await api.markConflict("owner", "trip", "key");
+  assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), true);
+  assert.deepEqual(plain(await api.offlineState("trip")), { enabled: true, pending: 1, conflict: true });
+  assert.equal(await api.enqueue("guest", "trip", "other", "message", { body: "private" }), true);
+  assert.deepEqual(plain(await api.queue("guest", "trip")), []);
+  await api.dequeue("guest", "trip", "key");
+  await api.markConflict("guest", "trip", "key");
+  await api.clearQueue("guest", "trip");
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  await api.setUser("guest");
+  assert.deepEqual(plain(await api.queue("owner", "trip")), []);
+  assert.equal(await api.itinerary("trip"), undefined);
+  assert.deepEqual(plain(await api.offlineState("trip")), { enabled: false, pending: 0, conflict: false });
+  await api.saveItinerary("guest", "trip", [{ title: "Guest itinerary" }]);
+  assert.equal(await api.enqueue("guest", "trip", "key", "message", { body: "guest" }), false);
+  await api.forgetTrip("trip");
+  assert.equal(await api.itinerary("trip"), undefined);
+  assert.deepEqual(plain(await api.queue("guest", "trip")), []);
+  await api.saveItinerary("guest", "trip", [{ title: "Guest itinerary" }]);
+  await api.clearPrivate();
+  assert.equal(await api.itinerary("trip"), null);
+  assert.deepEqual(plain(await api.queue("guest", "trip")), []);
+});
+
+function fakeIndexedDB() {
+  const stores = new Map();
+  const database = {
+    objectStoreNames: { contains: name => stores.has(name) },
+    createObjectStore(name) { stores.set(name, new Map()); },
+    transaction(name) {
+      const data = stores.get(name);
+      const transaction = { objectStore: () => ({
+        get(key) { return operation(() => data.get(key)); },
+        put(value, key) { return operation(() => data.set(key, value)); },
+        delete(key) { return operation(() => data.delete(key)); },
+        clear() { return operation(() => data.clear()); },
+        getAll() { return operation(() => [...data.values()]); },
+        openCursor() {
+          const request = {};
+          const keys = [...data.keys()];
+          let index = 0;
+          const advance = () => {
+            const key = keys[index++];
+            request.result = key === undefined ? null : { value: data.get(key), delete: () => data.delete(key), continue: () => queueMicrotask(advance) };
+            if (request.onsuccess) request.onsuccess();
+          };
+          queueMicrotask(advance);
+          return request;
+        }
+      }) };
+      setTimeout(() => { if (transaction.oncomplete) transaction.oncomplete(); }, 0);
+      return transaction;
+    }
+  };
+  function operation(action) {
+    const request = {};
+    queueMicrotask(() => { request.result = action(); if (request.onsuccess) request.onsuccess(); });
+    return request;
+  }
+  return { open() {
+    const request = { result: database };
+    queueMicrotask(() => { if (request.onupgradeneeded) request.onupgradeneeded(); if (request.onsuccess) request.onsuccess(); });
+    return request;
+  } };
+}

@@ -30,6 +30,51 @@ public sealed class TravelOptions
     public bool FeedbackConfigured { get; set; }
     public bool FeedbackGitHubConfigured { get; set; }
     public string? FeedbackOrigin { get; set; }
+    public OidcOptions Oidc { get; set; } = new();
+}
+
+public sealed class OidcOptions
+{
+    public bool Enabled { get; set; }
+    public Dictionary<string, OidcProviderOptions> Providers { get; set; } = new(StringComparer.Ordinal);
+    public string? UiOrigin { get; set; }
+    // Legacy single-provider shape remains supported; named providers take precedence when present.
+    public string Provider { get; set; } = "oidc";
+    public string? Authority { get; set; }
+    public string? Issuer { get; set; }
+    public string? ClientId { get; set; }
+    public string? ClientSecret { get; set; }
+    public string? RedirectUri { get; set; }
+    public string ClientAuthenticationMethod { get; set; } = "client_secret_post";
+    public string? DisplayName { get; set; }
+
+    public IReadOnlyDictionary<string, OidcProviderOptions> ConfiguredProviders()
+    {
+        if (Providers.Count != 0) return Providers;
+        return new Dictionary<string, OidcProviderOptions>(StringComparer.Ordinal)
+        {
+            [Provider] = new() { Authority = Authority, Issuer = Issuer, ClientId = ClientId, ClientSecret = ClientSecret,
+                RedirectUri = RedirectUri, ClientAuthenticationMethod = ClientAuthenticationMethod, DisplayName = DisplayName }
+        };
+    }
+}
+
+public sealed class OidcProviderOptions
+{
+    public bool Enabled { get; set; } = true;
+    public string? DisplayName { get; set; }
+    public string? Authority { get; set; }
+    public string? Issuer { get; set; }
+    public string? AuthorizationEndpoint { get; set; }
+    public string? TokenEndpoint { get; set; }
+    public string? JwksUri { get; set; }
+    public string? ResponseMode { get; set; }
+    public string? TokenEndpointMethod { get; set; }
+    public bool SendClientSecret { get; set; } = true;
+    public string? ClientId { get; set; }
+    public string? ClientSecret { get; set; }
+    public string? RedirectUri { get; set; }
+    public string ClientAuthenticationMethod { get; set; } = "client_secret_post";
 }
 
 public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfiguration configuration) : IValidateOptions<TravelOptions>
@@ -71,6 +116,55 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             origin.AbsolutePath != "/" || origin.Query.Length != 0 || origin.Fragment.Length != 0 || origin.UserInfo.Length != 0 ||
             (origin.Scheme != "https" && !(environment.IsDevelopment() && origin.Scheme == "http" && origin.IsLoopback))))
             errors.Add("Travel:FeedbackOrigin must be an explicit HTTPS origin, except development localhost.");
+        if (options.Oidc.Enabled)
+        {
+            if (!Uri.TryCreate(options.Oidc.UiOrigin, UriKind.Absolute, out var ui) || ui.AbsolutePath != "/" || ui.Query.Length != 0 ||
+                ui.Fragment.Length != 0 || ui.UserInfo.Length != 0 || !options.AllowedOrigins.Contains(options.Oidc.UiOrigin, StringComparer.Ordinal))
+                errors.Add("Travel:Oidc:UiOrigin must be an exact allowlisted browser origin.");
+            var providers = options.Oidc.ConfiguredProviders();
+            if (providers.Count == 0 || providers.Count > 32 || !providers.Any(provider => provider.Value.Enabled))
+                errors.Add("Travel:Oidc:Providers must contain between 1 and 32 entries and at least one enabled provider.");
+            var redirects = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (key, provider) in providers)
+            {
+                if (!OidcService.ValidProvider(key)) errors.Add("Travel:Oidc:Providers keys must be stable lowercase identifiers (1-64 characters).");
+                if (!provider.Enabled) continue;
+                if (provider.DisplayName is not null && (string.IsNullOrWhiteSpace(provider.DisplayName) || provider.DisplayName.Length > 64 || provider.DisplayName.Any(char.IsControl)))
+                    errors.Add("Travel:Oidc:Providers display names must contain 1-64 printable characters.");
+                if (!Https(provider.Authority, environment) || provider.Issuer is not null && !Https(provider.Issuer, environment))
+                    errors.Add("Travel:Oidc:Providers Authority and optional Issuer must be absolute HTTPS URLs without credentials, query or fragment (development localhost may use HTTP).");
+                if (provider.AuthorizationEndpoint is not null && !Https(provider.AuthorizationEndpoint, environment) ||
+                    provider.TokenEndpoint is not null && !Https(provider.TokenEndpoint, environment) || provider.JwksUri is not null && !Https(provider.JwksUri, environment))
+                    errors.Add("Travel:Oidc:Providers explicit endpoints must be absolute HTTPS URLs without credentials, query or fragment.");
+                if (provider.ResponseMode is not null && provider.ResponseMode is not ("form_post" or "query"))
+                    errors.Add("Travel:Oidc:Providers ResponseMode must be form_post or query.");
+                if (provider.TokenEndpointMethod is not null && provider.TokenEndpointMethod is not ("post" or "get"))
+                    errors.Add("Travel:Oidc:Providers TokenEndpointMethod must be post or get.");
+                if (provider.TokenEndpointMethod == "get" && provider.SendClientSecret && provider.ClientAuthenticationMethod != "query")
+                    errors.Add("Travel:Oidc:Providers get token exchange must use query client authentication or disable SendClientSecret.");
+                if (provider.ClientAuthenticationMethod == "query" && (provider.TokenEndpointMethod != "get" || !provider.SendClientSecret))
+                    errors.Add("Travel:Oidc:Providers query client authentication is only valid with GET and SendClientSecret enabled.");
+                if (provider.AuthorizationEndpoint is not null || provider.TokenEndpoint is not null || provider.JwksUri is not null)
+                {
+                    if (provider.AuthorizationEndpoint is null || provider.TokenEndpoint is null || provider.JwksUri is null)
+                        errors.Add("Travel:Oidc:Providers explicit protocol requires AuthorizationEndpoint, TokenEndpoint and JwksUri together.");
+                }
+                if (string.IsNullOrWhiteSpace(provider.ClientId) || provider.ClientId.Length > 256 || provider.ClientSecret is not { Length: >= 1 and <= 4096 } ||
+                    string.IsNullOrWhiteSpace(provider.ClientSecret))
+                    errors.Add("Travel:Oidc:Providers ClientId and ClientSecret must be configured (a confidential client is required).");
+                if (!Https(provider.RedirectUri, environment) || !Uri.TryCreate(provider.RedirectUri, UriKind.Absolute, out var redirect) ||
+                    redirect.AbsolutePath != OidcService.ProviderCallback(key) && (key != "oidc" || redirect.AbsolutePath != OidcService.CallbackPath))
+                    errors.Add("Travel:Oidc:Providers RedirectUri must end in that provider's exact /api/v1/auth/oidc/callback/{provider} path (legacy oidc may use /callback).");
+                if (provider.RedirectUri is not null && !redirects.Add(provider.RedirectUri)) errors.Add("Travel:Oidc:Providers RedirectUri must be unique per provider.");
+                if (provider.ClientAuthenticationMethod is not ("client_secret_post" or "client_secret_basic" or "query"))
+                    errors.Add("Travel:Oidc:Providers ClientAuthenticationMethod must be client_secret_post, client_secret_basic or query.");
+            }
+        }
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
+
+    private static bool Https(string? value, IHostEnvironment environment) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Host.Length != 0 && uri.UserInfo.Length == 0 &&
+        uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
+        (uri.Scheme == "https" || environment.IsDevelopment() && uri.Scheme == "http" && uri.IsLoopback);
 }

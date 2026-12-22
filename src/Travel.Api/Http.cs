@@ -56,6 +56,7 @@ public static class Http
 
     public static bool SafeMutation(HttpContext context, TravelOptions options)
     {
+        if (OidcService.IsCallback(context.Request.Path.Value ?? "")) return true;
         var origin = context.Request.Headers.Origin.ToString();
         if (origin.Length > 0 && !options.AllowedOrigins.Contains(origin, StringComparer.Ordinal)) return false;
         if (Cookie(context, SessionCookie) is null) return true;
@@ -76,7 +77,8 @@ public static class Http
     }
 
     public static bool Public(string path) => path is "/api/v1/auth/bootstrap" or "/api/v1/auth/accept-invite" or
-        "/api/v1/auth/invites/redeem" or "/api/v1/auth/recovery" or "/api/v1/feedback";
+        "/api/v1/auth/invites/redeem" or "/api/v1/auth/recovery" or "/api/v1/feedback" or "/api/v1/auth/oidc" or
+        "/api/v1/auth/oidc/signin" || path.StartsWith("/api/v1/auth/oidc/signin/", StringComparison.Ordinal) || OidcService.IsCallback(path);
 
     public static bool Mutation(string method) => method is "POST" or "PUT" or "PATCH" or "DELETE";
 
@@ -104,7 +106,7 @@ public static class Http
         using var activity = Observability.Activities.StartActivity("http.request", ActivityKind.Server);
         try
         {
-            if (Mutation(context.Request.Method) && context.Request.Headers.Origin.Count > 1)
+            if (Mutation(context.Request.Method) && !OidcService.IsCallback(path) && context.Request.Headers.Origin.Count > 1)
             {
                 outcome = "forbidden";
                 Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "origin"));
