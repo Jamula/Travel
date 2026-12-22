@@ -67,7 +67,7 @@ internal sealed class IntegrationLoyaltyTimestampConverter : JsonConverter<DateT
 
 internal static class IntegrationLoyaltyPlanning
 {
-    private static readonly Regex Label = new(@"^[\p{L}\p{N}][\p{L}\p{N} _&+'.-]{0,63}$", RegexOptions.CultureInvariant);
+    private static readonly Regex Label = new(@"\A[\p{L}\p{N}][\p{L}\p{N} _&+'.-]{0,63}\z", RegexOptions.CultureInvariant);
 
     internal static bool Valid(IntegrationLoyaltyPlanRequest request)
     {

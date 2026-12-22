@@ -580,6 +580,32 @@ public sealed class IntegrationTests
     }
 
     [TestMethod]
+    public async Task Loyalty_planning_rejects_control_characters_in_programs_and_statuses()
+    {
+        await using var fixture = await Fixture.Start();
+        await Itinerary(fixture.Gateway, Trip, "arrival", "fixture:arrival", null);
+        var account = new IntegrationLoyaltyAccountRequest("loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles);
+        var reward = new IntegrationLoyaltyRewardRequest("arrival", "loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles, 1);
+        foreach (var suffix in new[] { "\n", "\r\n", "\r", "\t" })
+        {
+            var invalidProgram = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts: [account with { Program = "Air Miles" + suffix }]));
+            Assert.AreEqual(IntegrationFailure.InvalidRequest, invalidProgram.Failure);
+            Assert.IsNull(invalidProgram.Value);
+            var invalidStatus = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts: [account with { Status = "Gold" + suffix }]));
+            Assert.AreEqual(IntegrationFailure.InvalidRequest, invalidStatus.Failure);
+            Assert.IsNull(invalidStatus.Value);
+            var invalidReward = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Rewards: [reward with { Program = "Air Miles" + suffix }]));
+            Assert.AreEqual(IntegrationFailure.InvalidRequest, invalidReward.Failure);
+            Assert.IsNull(invalidReward.Value);
+        }
+        var valid = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts: [account with { Status = "Gold" }], Rewards: [reward]));
+        Assert.IsTrue(valid.Succeeded);
+        Assert.AreEqual("Air Miles", valid.Value!.Accounts.Single().Program);
+        Assert.AreEqual("Gold", valid.Value.Accounts.Single().Status);
+        Assert.AreEqual("Air Miles", valid.Value.Itinerary.Single().Rewards.Single().Program);
+    }
+
+    [TestMethod]
     public async Task Loyalty_planning_marks_absent_invalid_and_future_sources_unverified_and_dates_active()
     {
         await using var fixture = await Fixture.Start();

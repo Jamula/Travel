@@ -97,6 +97,8 @@ public sealed class IntegrationHttpTests
     {
         using var gateway = await IntegrationMigrationFixture.Start();
         var transport = new Transport();
+        var clock = new TestClock();
+        clock.Advance(TimeSpan.FromHours(12) - TimeSpan.FromSeconds(1));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
         builder.WebHost.UseTestServer();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -108,12 +110,14 @@ public sealed class IntegrationHttpTests
         builder.Services.RemoveAll<IWorkerGateway>();
         builder.Services.AddSingleton<IWorkerGateway>(gateway);
         builder.Services.AddSingleton<IIntegrationProviderTransport>(transport);
+        builder.Services.RemoveAll<TimeProvider>();
+        builder.Services.AddSingleton<TimeProvider>(clock);
         await using var app = builder.Build();
         app.UseTravelApi();
         await app.StartAsync();
         var token = TokenService.NewToken();
         var csrf = TokenService.NewToken();
-        var now = DateTimeOffset.UtcNow;
+        var now = clock.GetUtcNow();
         var today = DateOnly.FromDateTime(now.UtcDateTime).ToString("yyyy-MM-dd");
         await gateway.Query("INSERT INTO users(id,display_name,is_owner,created_at) VALUES(?,?,1,?)", [Owner, "Owner", Http.Stamp(now)], default);
         await gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES(?,?,?,?,?)", [Trip, "integration-http", "HTTP trip", Http.Stamp(now), Http.Stamp(now)], default);
@@ -152,6 +156,11 @@ public sealed class IntegrationHttpTests
         Assert.AreEqual("ExpiresToday", account.GetProperty("statusExpiry").GetProperty("state").GetString());
         Assert.AreEqual("Unknown", account.GetProperty("balanceExpiry").GetProperty("state").GetString());
         Assert.AreEqual(JsonValueKind.Null, account.GetProperty("balanceExpiry").GetProperty("date").ValueKind);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var nextDay = await Send(client, path, request, token, csrf);
+        Assert.AreEqual(HttpStatusCode.OK, nextDay.StatusCode);
+        var nextPlan = await nextDay.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual("Expired", nextPlan.GetProperty("value").GetProperty("accounts")[0].GetProperty("statusExpiry").GetProperty("state").GetString());
         var entry = plan.GetProperty("itinerary").EnumerateArray().Single(item => item.GetProperty("key").GetString() == "arrival");
         Assert.AreEqual("2027-04-02", entry.GetProperty("localDate").GetString());
         Assert.AreEqual("2027-04-02T01:30:00Z", entry.GetProperty("startsAtUtc").GetString());
