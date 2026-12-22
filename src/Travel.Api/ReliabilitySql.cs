@@ -2,6 +2,9 @@ namespace Travel.Api;
 
 internal static class M07Sql
 {
+    // The global Cosmos coordinator occupies one of the 100 transaction slots.
+    private const string InterruptedBatchLimit = "99";
+    internal static int InterruptedBatchSize { get; } = int.Parse(InterruptedBatchLimit, System.Globalization.CultureInfo.InvariantCulture);
     internal const string Access = "SELECT role FROM trip_members WHERE trip_id=? AND user_id=?";
     internal const string Trip = """
         SELECT t.id,t.slug,t.title,l.start_date,l.end_date,l.archived_at FROM trips t
@@ -35,7 +38,11 @@ internal static class M07Sql
         """;
     internal const string Interrupted = """
         UPDATE m07_reminders SET state='failed',last_failure='interrupted',claimed_at=NULL,updated_at=?
-        WHERE state='submitting' AND claimed_at<=? AND (? IS NULL OR trip_id=?)
+        WHERE id IN (SELECT id FROM m07_reminders WHERE state='submitting' AND claimed_at<=? AND (? IS NULL OR trip_id=?)
+          ORDER BY claimed_at,id LIMIT
+        """ + " " + InterruptedBatchLimit + " " + """
+          )
+          AND state='submitting'
         RETURNING id
         """;
     internal const string Sources = """

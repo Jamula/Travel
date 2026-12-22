@@ -18,6 +18,14 @@ public static class Observability
     public static readonly Counter<long> Denials = Meter.CreateCounter<long>("travel.auth.denied");
     public static readonly Counter<long> DataRequests = Meter.CreateCounter<long>("travel.data.count");
     public static readonly Histogram<double> DataDuration = Meter.CreateHistogram<double>("travel.data.duration", "ms");
+    private static readonly ObservableGauge<long> WorkingSet = Meter.CreateObservableGauge("travel.process.working_set",
+        () => Environment.WorkingSet, "By");
+    private static readonly ObservableGauge<long> ManagedMemory = Meter.CreateObservableGauge("travel.process.managed_memory",
+        () => GC.GetTotalMemory(false), "By");
+    private static readonly ObservableGauge<double> ProcessorTime = Meter.CreateObservableGauge("travel.process.cpu_time",
+        () => { using var process = Process.GetCurrentProcess(); return process.TotalProcessorTime.TotalSeconds; }, "s");
+    private static readonly ObservableGauge<long> Threads = Meter.CreateObservableGauge("travel.process.threads",
+        () => (long)ThreadPool.ThreadCount, "{thread}");
 
     public static Activity? Data(string operation)
     {

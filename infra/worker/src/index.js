@@ -39,6 +39,7 @@ export class TravelApiContainer extends DurableObject {
     await registerBindings(container, this.ctx.exports, this.env.OTEL_ENDPOINT);
     container.start({ image: container.images.base, instance: "lite", enableInternet: false, env: {
       ASPNETCORE_URLS: "http://0.0.0.0:8080",
+      Travel__DataProvider: "worker",
       Travel__GatewayUrl: `http://${internalHost}`,
       Travel__BootstrapSecret: this.env.BOOTSTRAP_SECRET ?? "",
       Travel__AllowedOrigins__0: origin,
@@ -46,6 +47,7 @@ export class TravelApiContainer extends DurableObject {
       ...(this.env.FEEDBACK_TURNSTILE_SITE_KEY ? { Travel__FeedbackTurnstileSiteKey: this.env.FEEDBACK_TURNSTILE_SITE_KEY } : {}),
       Travel__FeedbackGatewayUrl: `http://${feedbackHost}`,
       Travel__FeedbackConfigured: Boolean(this.env.FEEDBACK_TURNSTILE_SECRET && this.env.GITHUB_FEEDBACK_TOKEN) ? "true" : "false",
+      Travel__FeedbackGitHubConfigured: Boolean(this.env.GITHUB_FEEDBACK_TOKEN) ? "true" : "false",
       ...(this.env.OTEL_ENDPOINT ? { Travel__OtelEndpoint: `http://${telemetryHost}` } : {})
     } });
   }

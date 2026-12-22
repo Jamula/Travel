@@ -50,9 +50,68 @@ public sealed class TravelHttpTests
         Assert.AreEqual("Authorization, Cookie", mcp.Response.Headers.Vary.ToString());
         Assert.AreEqual(0, gateway.Queries);
 
+        var azureMcp = Request("POST", "/api/mcp", """{"jsonrpc":"2.0","id":4,"method":"ping"}""");
+        await functions.AzureMcp(azureMcp.Request);
+        Assert.AreEqual(401, azureMcp.Response.StatusCode);
+        Assert.AreEqual("2.0", Body(azureMcp).GetProperty("jsonrpc").GetString());
+        Assert.AreEqual(-32001, Body(azureMcp).GetProperty("error").GetProperty("code").GetInt32());
+        Assert.AreEqual("Authorization, Cookie", azureMcp.Response.Headers.Vary.ToString());
+        Assert.AreEqual(0, gateway.Queries);
+
         var unknown = Request("GET", "/api/v1/not-a-route");
         await functions.Api(unknown.Request);
         Assert.AreEqual(401, unknown.Response.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Azure_mcp_accepts_a_trip_scoped_bearer_without_cookies_or_csrf()
+    {
+        var gateway = new Gateway();
+        await using var pipeline = Pipeline(gateway);
+        var functions = new TravelHttp(pipeline);
+        var bootstrap = Request("POST", "/api/v1/auth/bootstrap", """{"displayName":"Azure owner","tripTitle":"Azure trip","tripSlug":"azure-trip"}""");
+        bootstrap.Request.Headers[Travel.Api.Http.BootstrapHeader] = Secret;
+        bootstrap.Request.Headers.Origin = Origin;
+        await functions.Api(bootstrap.Request);
+        Assert.AreEqual(201, bootstrap.Response.StatusCode);
+        var owner = Body(bootstrap);
+        var trip = owner.GetProperty("tripId").GetString()!;
+        var cookie = string.Join("; ", bootstrap.Response.Headers.SetCookie.Select(value => value!.Split(';')[0]));
+        var grant = Request("POST", "/api/v1/mcp/authorizations", $$"""{"tripId":"{{trip}}","scope":"read"}""");
+        grant.Request.Headers.Cookie = cookie;
+        grant.Request.Headers[Travel.Api.Http.CsrfHeader] = owner.GetProperty("csrfToken").GetString();
+        grant.Request.Headers.Origin = Origin;
+        await functions.Api(grant.Request);
+        Assert.AreEqual(201, grant.Response.StatusCode);
+        var token = Body(grant).GetProperty("token").GetString()!;
+        Assert.IsTrue(TokenService.IsToken(token));
+
+        var list = Request("POST", "/api/mcp", """{"jsonrpc":"2.0","id":5,"method":"tools/list"}""");
+        list.Request.Headers.Authorization = "Bearer " + token;
+        await functions.AzureMcp(list.Request);
+        Assert.AreEqual(200, list.Response.StatusCode);
+        Assert.IsTrue(Body(list).GetProperty("result").GetProperty("tools").EnumerateArray()
+            .Any(tool => tool.GetProperty("name").GetString() == "travel.get_trip"));
+
+        var call = Request("POST", "/api/mcp", JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0", id = 6, method = "tools/call", @params = new { name = "travel.get_trip", arguments = new { tripId = trip } }
+        }));
+        call.Request.Headers.Authorization = "Bearer " + token;
+        call.Request.Headers["MCP-Protocol-Version"] = "2025-11-25";
+        await functions.AzureMcp(call.Request);
+        Assert.AreEqual(200, call.Response.StatusCode);
+        var result = Body(call).GetProperty("result");
+        Assert.IsFalse(result.GetProperty("isError").GetBoolean());
+        Assert.AreEqual(trip, result.GetProperty("structuredContent").GetProperty("tripId").GetString());
+        Assert.AreEqual("Azure trip", result.GetProperty("structuredContent").GetProperty("title").GetString());
+        Assert.AreEqual(0, call.Response.Headers.SetCookie.Count);
+
+        var invalid = Request("POST", "/api/mcp", """{"jsonrpc":"2.0","id":7,"method":"tools/list"}""");
+        invalid.Request.Headers.Authorization = "Bearer " + TokenService.NewToken();
+        await functions.AzureMcp(invalid.Request);
+        Assert.AreEqual(401, invalid.Response.StatusCode);
+        Assert.AreEqual(-32001, Body(invalid).GetProperty("error").GetProperty("code").GetInt32());
     }
 
     [TestMethod]
@@ -209,14 +268,16 @@ public sealed class TravelHttpTests
         CollectionAssert.AreEqual(new[] { "get" }, live.Methods);
         Assert.AreEqual("api/v1/{*path}", Trigger(typeof(TravelHttp), nameof(TravelHttp.Api)).Route);
         Assert.AreEqual("mcp/{*path}", Trigger(typeof(TravelHttp), nameof(TravelHttp.Mcp)).Route);
+        Assert.AreEqual("api/mcp/{*path}", Trigger(typeof(TravelHttp), nameof(TravelHttp.AzureMcp)).Route);
         Assert.AreEqual("healthz", Trigger(typeof(TravelHttp), nameof(TravelHttp.Readiness)).Route);
-        foreach (var method in new[] { nameof(TravelHttp.Api), nameof(TravelHttp.Mcp), nameof(TravelHttp.Readiness) })
+        foreach (var method in new[] { nameof(TravelHttp.Api), nameof(TravelHttp.Mcp), nameof(TravelHttp.AzureMcp), nameof(TravelHttp.Readiness) })
         {
             Assert.AreEqual(AuthorizationLevel.Anonymous, Trigger(typeof(TravelHttp), method).AuthLevel);
             Assert.IsNotNull(typeof(TravelHttp).GetMethod(method)!.GetCustomAttribute<FunctionAttribute>());
         }
         Assert.IsNull(Trigger(typeof(TravelHttp), nameof(TravelHttp.Api)).Methods);
         Assert.IsNull(Trigger(typeof(TravelHttp), nameof(TravelHttp.Mcp)).Methods);
+        Assert.IsNull(Trigger(typeof(TravelHttp), nameof(TravelHttp.AzureMcp)).Methods);
         using var host = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "host.json")));
         Assert.AreEqual("", host.RootElement.GetProperty("extensions").GetProperty("http").GetProperty("routePrefix").GetString());
     }
@@ -234,6 +295,11 @@ public sealed class TravelHttpTests
         response.Body.Position = 0;
         using var body = await JsonDocument.ParseAsync(response.Body);
         Assert.AreEqual("alive", body.RootElement.GetProperty("status").GetString());
+        var revision = typeof(Health).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+').Last();
+        if (revision is not null && System.Text.RegularExpressions.Regex.IsMatch(revision, "^[0-9a-fA-F]{64}$"))
+            Assert.AreEqual(revision.ToLowerInvariant(), body.RootElement.GetProperty("buildId").GetString());
+        else
+            Assert.AreEqual(JsonValueKind.Null, body.RootElement.GetProperty("buildId").ValueKind);
     }
 
     private static HttpTriggerAttribute Trigger(Type type, string method) => type.GetMethod(method)!.GetParameters()[0]
@@ -290,7 +356,7 @@ public sealed class TravelHttpTests
     {
         public bool Available { get; set; } = true;
         public int Queries { get; private set; }
-        private string? sessionHash, sessionId, userId, csrfHash, tripId;
+        private string? sessionHash, sessionId, userId, csrfHash, tripId, grantHash;
         private readonly Dictionary<string, byte[]> documents = [];
 
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
@@ -310,6 +376,17 @@ public sealed class TravelHttpTests
                 return Task.FromResult(Rows(new { id = sessionId, user_id = userId, csrf_hash = csrfHash, is_owner = true }));
             if (sql == Sql.Member && tripId == (string)parameters[0]!)
                 return Task.FromResult(Rows(new { role = "owner" }));
+            if (sql.StartsWith("INSERT INTO mcp_grants", StringComparison.Ordinal))
+            {
+                grantHash = (string)parameters[4]!;
+                return Task.FromResult(Rows(new { id = parameters[0], expires_at = parameters[7] }));
+            }
+            if (sql.Contains("FROM mcp_grants g", StringComparison.Ordinal) && grantHash == (string)parameters[0]!)
+                return Task.FromResult(Rows(new { actor_id = userId, trip_id = tripId, scope = "read", session_id = sessionId,
+                    csrf_hash = csrfHash, is_owner = true }));
+            if (sql.Contains("FROM trips t JOIN trip_members m", StringComparison.Ordinal) &&
+                userId == (string)parameters[0]! && tripId == (string)parameters[1]!)
+                return Task.FromResult(Rows(new { title = "Azure trip", slug = "azure-trip", revision = 1, role = "owner" }));
             if (sql == Sql.Document)
                 return Task.FromResult(Rows(new { object_key = parameters[0] + "." + parameters[1] }));
             if (sql == Sql.SaveDocument)

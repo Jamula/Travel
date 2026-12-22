@@ -27,18 +27,26 @@ test("feedback is public, consent-gated, and creates a GitHub issue without priv
   await expect(submit).toBeDisabled();
   await dialog.getByLabel("Feedback type").selectOption("Feature");
   await dialog.getByLabel("Feedback title", { exact: true }).fill("Synthetic feature");
-  await dialog.getByLabel("Description and reproduction steps").fill("Synthetic feedback for a family planning feature.");
+  await dialog.getByLabel("Description and reproduction steps").fill("Synthetic feedback for a trip planning feature.");
   await expect(submit).toBeDisabled();
   await dialog.getByRole("checkbox").check();
   await expect(submit).toBeEnabled();
   const request = page.waitForRequest(value => value.url().endsWith("/api/v1/feedback") && value.method() === "POST");
   await submit.click();
   const payload = (await request).postDataJSON();
-  expect(payload).toEqual({ kind: "Feature", title: "Synthetic feature", details: "Synthetic feedback for a family planning feature.", token: "synthetic.challenge-token" });
+  expect(payload).toEqual({ kind: "Feature", title: "Synthetic feature", details: "Synthetic feedback for a trip planning feature.", token: "synthetic.challenge-token" });
   await expect(dialog.getByRole("link", { name: "View created GitHub issue" })).toHaveAttribute("href", "https://github.com/Jamula/Travel/issues/42");
   await dialog.getByRole("button", { name: "Close" }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByRole("button", { name: "Send feedback" })).toBeFocused();
+});
+
+test("MCP help explains explicit public feedback consent", async ({ page }) => {
+  await setup(page);
+  await page.goto("/help");
+  await expect(page.getByText("travel.send_feedback", { exact: true })).toBeVisible();
+  await expect(page.getByText("publish=true", { exact: true })).toBeVisible();
+  await expect(page.getByText(/never includes trip data/)).toBeVisible();
 });
 
 test("unavailable feedback stays usable on mobile and offers GitHub directly", async ({ page }) => {

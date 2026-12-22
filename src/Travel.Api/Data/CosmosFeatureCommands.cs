@@ -17,6 +17,8 @@ internal static class CosmosFeatureCommands
             case "template-entries" or "cloned-entries":
                 var owner = await c.Read(n == "template-entries" ? "template" : "trip", S(a[0])!);
                 return SortedEntries(owner, n == "template-entries" ? "entries" : "cloned_entries");
+            case "template-itinerary" or "template-start" or "template-source":
+                return await CosmosTemplateItinerary.Read(n, a, c);
             case "integration-trip":
                 return await c.Trip(S(a[0])) is { } trip ? [CosmosRow.Map(("id", trip.Text("id")))] : [];
             case "integration-revoked":
@@ -37,10 +39,9 @@ internal static class CosmosFeatureCommands
                     (await c.List("reminder", S(a[0]))).FirstOrDefault(row => row.Text("key") == S(a[1]));
                 return reminder is null ? [] : [ReminderOutput(reminder)];
             case "reminders" or "due":
-                var reminders = await c.List("reminder", n == "reminders" ? S(a[0]) : S(a[1]));
-                if (n == "due") reminders = reminders.Where(row => row.Text("state") == "pending" && Compare(row.Text("due_at"), S(a[0])) <= 0)
-                    .OrderBy(row => row.Text("due_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal).Take((int)N(a[3])).ToArray();
-                else reminders = reminders.OrderBy(row => row.Text("due_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal).ToArray();
+                var reminders = n == "due" ? await c.Reminders(CosmosReminderQuery.Due, S(a[0])!, S(a[1]), (int)N(a[3])) :
+                    (await c.List("reminder", S(a[0]))).OrderBy(row => row.Text("due_at"), StringComparer.Ordinal)
+                        .ThenBy(row => row.Text("id"), StringComparer.Ordinal).ToArray();
                 return reminders.Select(row => (object?)ReminderOutput(row)).ToArray();
             case "entries" or "entry":
                 var entries = await c.List("archive", S(a[0]));
@@ -132,8 +133,12 @@ internal static class CosmosFeatureCommands
                 var slugItem = await c.Read("slug", rollback.Text("slug")!);
                 if (slugItem is not null) c.Delete(slugItem);
                 foreach (var row in await c.List("member", S(a[0]))) c.Delete(row);
+                var itinerary = await c.Read("template-itinerary", S(a[0])!);
+                if (itinerary is not null) c.Delete(itinerary);
                 c.Delete(rollback);
                 return [CosmosRow.Map(("id", a[0]))];
+            case "template-source-create" or "template-copy" or "template-cleanup-entries" or "template-cleanup-source":
+                return await CosmosTemplateItinerary.Write(n, a, c);
             case "integration-revoke":
                 var credential = await c.Read("integration-credential", S(a[0])!, S(a[2])!, S(a[3])!);
                 if (credential is null) c.New("integration-credential", [S(a[0])!, S(a[2])!, S(a[3])!],
@@ -190,15 +195,14 @@ internal static class CosmosFeatureCommands
         if (n == "interrupted")
         {
             var rows = new List<object?>();
-            foreach (var item in await c.List("reminder", S(a[2])))
-                if (item.Text("state") == "submitting" && Compare(item.Text("claimed_at"), S(a[1])) <= 0)
-                {
-                    item.Values["state"] = "failed"; item.Values["last_failure"] = "interrupted"; item.Values["claimed_at"] = null; item.Values["updated_at"] = a[0];
-                    if (item.Values.GetValueOrDefault("attempt_history") is Dictionary<string, object?> history &&
-                        history.GetValueOrDefault(item.Number("attempts").ToString()) is Dictionary<string, object?> failed)
-                    { failed["state"] = "failed"; failed["failure"] = "interrupted"; failed["finished_at"] = a[0]; }
-                    c.Put(item); rows.Add(CosmosRow.Map(("id", item.Text("id"))));
-                }
+            foreach (var item in await c.Reminders(CosmosReminderQuery.Interrupted, S(a[1])!, S(a[2]), M07Sql.InterruptedBatchSize))
+            {
+                item.Values["state"] = "failed"; item.Values["last_failure"] = "interrupted"; item.Values["claimed_at"] = null; item.Values["updated_at"] = a[0];
+                if (item.Values.GetValueOrDefault("attempt_history") is Dictionary<string, object?> history &&
+                    history.GetValueOrDefault(item.Number("attempts").ToString()) is Dictionary<string, object?> failed)
+                { failed["state"] = "failed"; failed["failure"] = "interrupted"; failed["finished_at"] = a[0]; }
+                c.Put(item); rows.Add(CosmosRow.Map(("id", item.Text("id"))));
+            }
             return rows;
         }
         var trip = S(a[n == "finish" ? 3 : 4]);

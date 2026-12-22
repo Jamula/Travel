@@ -2,8 +2,8 @@
 @inject TravelApi Api
 @inject NavigationManager Navigation
 
-<PageTitle>Family access | Jamula Travel</PageTitle>
-<div class="page-heading"><h1>Family access</h1><p>Use your family invitation to access trips shared with you. No ChatGPT account is required.</p></div>
+<PageTitle>Traveler access | Jamula Travel</PageTitle>
+<div class="page-heading"><h1>Traveler access</h1><p>Use your invitation to access trips shared with you. No ChatGPT account is required.</p></div>
 
 @if (loading)
 {
@@ -16,7 +16,7 @@ else if (session?.Authenticated == true)
     <button type="button" @onclick="LogoutAsync" disabled="@busy">Sign out</button>
     @if (session.IsOwner && trips is { Length: > 0 })
     {
-        <h2>Invite a family member</h2>
+        <h2>Invite a traveler</h2>
         <form @onsubmit="InviteAsync" @onsubmit:preventDefault>
             <label for="trip">Trip</label>
             <select id="trip" @bind="inviteTrip">
@@ -66,7 +66,7 @@ else
 }
 @if (inviteToken is not null)
 {
-    <p role="status">Share this invitation only with the intended family member. It is single-use.</p>
+    <p role="status">Share this invitation only with the intended traveler. It is single-use.</p>
     <code>@inviteToken</code>
     <p><a href="@InviteUrl">Invitation link</a></p>
 }

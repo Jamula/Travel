@@ -144,33 +144,33 @@ public static class TripImport
         }
         if (kind == "itinerary")
         {
-            var entries = (await data.Query(ImportSql.Itinerary, [tripId], token)).Rows.Select(ItineraryView).ToArray();
+            var entries = (await data.Query(ImportSql.Itinerary, [tripId], token)).Rows.Select(row => ItineraryView(row, Clock(context))).ToArray();
             var days = entries.GroupBy(entry => entry.Day).Select(group => new { day = group.Key, entries = group.ToArray() }).ToArray();
             return Http.Json(new { itinerary = entries, days });
         }
         if (kind == "reservations")
         {
-            var reservations = (await data.Query(ImportSql.Reservations, [tripId], token)).Rows.Select(ReservationView).ToArray();
+            var reservations = (await data.Query(ImportSql.Reservations, [tripId], token)).Rows.Select(row => ReservationView(row, Clock(context))).ToArray();
             var conflicts = (await data.Query(ImportSql.Conflicts, [tripId], token)).Rows.Select(ConflictView).ToArray();
             return Http.Json(new { reservations, conflicts });
         }
         if (kind == "sources")
-            return Http.Json(new { sources = (await data.Query(ImportSql.Sources, [tripId], token)).Rows.Select(SourceView).ToArray() });
-        return Http.Json(new { documents = (await data.Query(ImportSql.Documents, [tripId], token)).Rows.Select(DocumentView).ToArray() });
+            return Http.Json(new { sources = (await data.Query(ImportSql.Sources, [tripId], token)).Rows.Select(row => SourceView(row, Clock(context))).ToArray() });
+        return Http.Json(new { documents = (await data.Query(ImportSql.Documents, [tripId], token)).Rows.Select(row => DocumentView(row, Clock(context))).ToArray() });
     }
 
     private static async Task<IResult> Document(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
     {
         if (await Access(tripId, context, data, token) is null || !Key.IsMatch(key)) return Http.Error(Http.NotFound);
         var row = (await data.Query(ImportSql.Document, [tripId, key], token)).First;
-        return row is { } result ? Http.Json(DocumentView(result)) : Http.Error(Http.NotFound);
+        return row is { } result ? Http.Json(DocumentView(result, Clock(context))) : Http.Error(Http.NotFound);
     }
 
     private static async Task<IResult> Source(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
     {
         if (await Access(tripId, context, data, token) is null || !Key.IsMatch(key)) return Http.Error(Http.NotFound);
         var row = (await data.Query(ImportSql.Source, [tripId, key], token)).First;
-        return row is { } result ? Http.Json(SourceView(result)) : Http.Error(Http.NotFound);
+        return row is { } result ? Http.Json(SourceView(result, Clock(context))) : Http.Error(Http.NotFound);
     }
 
     private static async Task<IResult> UpdateSource(string tripId, string key, ImportSourceRequest body, HttpContext context,
@@ -182,8 +182,15 @@ public static class TripImport
         if (!Key.IsMatch(key)) return Http.Error(Http.NotFound);
         if ((await data.Query(ImportSql.Source, [tripId, key], token)).First is null) return Http.Error(Http.NotFound);
         if (body.CheckedAt is null || !Timestamp(body.CheckedAt)) return Invalid("invalid_freshness", "Source freshness must be a timestamp with an explicit offset.");
-        var row = (await data.Query(ImportSql.UpdateSource, [UtcText(ToUtc(body.CheckedAt)), tripId, key, tripId, Http.Principal(context).UserId], token)).First;
-        return row is { } result ? Http.Json(SourceView(result)) : Http.Error(Http.NotFound);
+        var checkedAt = ToUtc(body.CheckedAt);
+        var clock = Clock(context);
+        if (checkedAt > clock.GetUtcNow()) return Invalid("invalid_freshness", "Source freshness cannot be in the future.");
+        var timestamp = checkedAt.Ticks % TimeSpan.TicksPerSecond == 0 ? UtcText(checkedAt) :
+            checkedAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+        var row = (await data.Query(ImportSql.UpdateSource, [timestamp, Http.Stamp(clock.GetUtcNow()), tripId, key, tripId, Http.Principal(context).UserId], token)).First;
+        if (row is null) return Http.Error(Http.NotFound);
+        var refreshed = (await data.Query(ImportSql.Source, [tripId, key], token)).First;
+        return refreshed is { } result ? Http.Json(SourceView(result, clock)) : Http.Error(Http.NotFound);
     }
 
     private static async Task<IResult> DeleteSource(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
@@ -213,35 +220,44 @@ public static class TripImport
         return Http.Error(new ApiError(400, code, message));
     }
 
-    private static object SourceView(JsonElement row) => new
-    {
-        id = row.Text("id"), key = row.Text("key"), reference = row.Text("reference"), type = row.Text("type"),
-        status = row.Text("status"), checkedAt = row.OptionalText("checked_at"), url = row.OptionalText("url")
-    };
+    private static TimeProvider Clock(HttpContext context) => context.RequestServices.GetRequiredService<TimeProvider>();
 
-    private static object ReservationView(JsonElement row) => new
+    private static object SourceView(JsonElement row, TimeProvider clock)
+    {
+        var status = row.Text("status");
+        var verified = row.OptionalText("checked_at");
+        var freshness = ReliabilityService.SourceState(status, verified, row, "freshness_stale", "freshness_max_age_seconds", clock);
+        return new { id = row.Text("id"), key = row.Text("key"), reference = row.Text("reference"), type = row.Text("type"),
+            status = freshness.Status, checkedAt = verified, url = row.OptionalText("url"), freshness = freshness.Status,
+            confirmed = freshness.Status == "confirmed", stale = freshness.Stale, lastVerifiedAt = verified };
+    }
+
+    private static string NestedSource(JsonElement row, TimeProvider clock) =>
+        ReliabilityService.SourceState(row.Text("source_status"), row.OptionalText("source_checked_at"), row, "source_stale", "source_max_age_seconds", clock).Status;
+
+    private static object ReservationView(JsonElement row, TimeProvider clock) => new
     {
         id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), category = row.Text("category"), reference = row.Text("reference"),
         status = row.Text("status"), sourceId = row.Text("source_id"), sourceReference = row.Text("source_reference"),
-        sourceStatus = row.Text("source_status"), startsAtUtc = row.OptionalText("starts_at_utc"), endsAtUtc = row.OptionalText("ends_at_utc"),
+        sourceStatus = NestedSource(row, clock), startsAtUtc = row.OptionalText("starts_at_utc"), endsAtUtc = row.OptionalText("ends_at_utc"),
         timeZone = row.OptionalText("time_zone")
     };
 
-    private static ItineraryViewData ItineraryView(JsonElement row)
+    private static ItineraryViewData ItineraryView(JsonElement row, TimeProvider clock)
     {
         var dateOnly = row.Boolean("date_only");
         var starts = row.OptionalText("starts_at_utc");
         var zone = row.OptionalText("time_zone");
         var day = dateOnly ? row.Text("local_date") : LocalDate(ToUtc(starts!), zone!);
         return new(row.Text("id"), row.Text("key"), row.Text("title"), row.Text("kind"), row.Text("status"), row.Text("source_id"),
-            row.Text("source_reference"), row.OptionalText("reservation_id"), row.Text("source_status"), dateOnly, day, starts,
+            row.Text("source_reference"), row.OptionalText("reservation_id"), NestedSource(row, clock), dateOnly, day, starts,
             row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
     }
 
-    private static object DocumentView(JsonElement row) => new
+    private static object DocumentView(JsonElement row, TimeProvider clock) => new
     {
         id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
-        sourceId = row.Text("source_id"), sourceReference = row.Text("source_reference"), sourceStatus = row.Text("source_status")
+        sourceId = row.Text("source_id"), sourceReference = row.Text("source_reference"), sourceStatus = NestedSource(row, clock)
     };
 
     private static object ConflictView(JsonElement row) => new

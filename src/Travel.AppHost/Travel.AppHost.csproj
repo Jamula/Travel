@@ -9,8 +9,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting.AppHost" Version="13.6.5" />
-    <ProjectReference Include="..\Travel.Api\Travel.Api.csproj" />
+    <PackageReference Include="Aspire.Hosting.Azure.CosmosDB" Version="13.6.5" />
+    <ProjectReference Include="..\Travel.Api\Travel.Api.csproj" ReferenceOutputAssembly="true" Private="true" />
     <ProjectReference Include="..\Travel.Web\Travel.Web.csproj" />
-    <ProjectReference Include="..\Travel.DevGateway\Travel.DevGateway.csproj" />
   </ItemGroup>
 </Project>

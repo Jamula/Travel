@@ -2,6 +2,12 @@
   "platform": {
     "apiRuntime": "dotnet-isolated:10.0"
   },
+  "routes": [
+    {
+      "route": "/build.json",
+      "headers": { "Cache-Control": "no-store" }
+    }
+  ],
   "navigationFallback": {
     "rewrite": "/index.html",
     "exclude": [

@@ -1,20 +1,32 @@
 using System.Net;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Data.Common;
+using Azure.Core;
+using Azure.Identity;
 using Microsoft.Azure.Cosmos;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Travel.Api.Data;
 
 public sealed record CosmosItem(string Id, string Type, string? TripId, JsonElement Data, string? ETag = null);
 public sealed record CosmosWrite(CosmosItem Item, bool Delete = false);
+public enum CosmosReminderQuery { Due, Interrupted }
 
 public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
+    async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
+    {
+        if (query is not (CosmosReminderQuery.Due or CosmosReminderQuery.Interrupted)) throw new ArgumentOutOfRangeException(nameof(query));
+        if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
+        return ReminderIndex.Filter(await List("reminder", tripId, token), query, threshold, limit);
+    }
     Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token);
 }
 
@@ -23,6 +35,8 @@ public sealed class CosmosStore(Container container) : ICosmosStore
     public const string Partition = "travel";
     private static readonly PartitionKey Key = new(Partition);
     private static readonly QueryRequestOptions Options = new() { PartitionKey = Key, MaxItemCount = 100 };
+    private readonly SemaphoreSlim reminderIndexLock = new(1, 1);
+    private bool reminderIndexReady;
 
     public async Task<bool> Health(CancellationToken token)
     {
@@ -57,6 +71,59 @@ public sealed class CosmosStore(Container container) : ICosmosStore
         return result;
     }
 
+    public async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
+    {
+        await EnsureReminderIndex(token);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(ReminderIndex.Query(query, threshold, tripId, limit),
+            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = limit });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+        }
+        return result;
+    }
+
+    private async Task EnsureReminderIndex(CancellationToken token)
+    {
+        if (reminderIndexReady) return;
+        await reminderIndexLock.WaitAsync(token);
+        try
+        {
+            if (reminderIndexReady) return;
+            var query = new QueryDefinition("SELECT c.id FROM c WHERE c.type = @type AND " +
+                "(NOT IS_DEFINED(c.reminderId) OR NOT IS_DEFINED(c.reminderState) OR NOT IS_DEFINED(c.reminderDueAt) OR " +
+                "(c.reminderState = @submitting AND NOT IS_DEFINED(c.reminderClaimedAt)))").WithParameter("@type", "reminder")
+                .WithParameter("@submitting", "submitting");
+            using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: Options);
+            while (iterator.HasMoreResults)
+            {
+                var page = await iterator.ReadNextAsync(token);
+                foreach (var item in page) await BackfillReminder(item["id"], token);
+            }
+            reminderIndexReady = true;
+        }
+        finally { reminderIndexLock.Release(); }
+    }
+
+    private async Task BackfillReminder(string id, CancellationToken token)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                var current = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, cancellationToken: token);
+                if (!ReminderIndex.Backfill(current.Resource)) return;
+                await container.ReplaceItemAsync(current.Resource, id, Key, new ItemRequestOptions { IfMatchEtag = current.ETag }, token);
+                return;
+            }
+            catch (CosmosException exception) when (exception.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed) { }
+            catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return; }
+        }
+        throw new DataUnavailableException();
+    }
+
     public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
     {
         if (writes.Count is < 1 or > 100) throw new DataUnavailableException();
@@ -84,6 +151,10 @@ public sealed class CosmosStore(Container container) : ICosmosStore
     {
         var value = new Dictionary<string, string> { ["id"] = item.Id, ["partitionKey"] = Partition, ["type"] = item.Type, ["data"] = item.Data.GetRawText() };
         if (item.TripId is not null) value["tripId"] = item.TripId;
+        if (item.Type == "reminder")
+            foreach (var field in ReminderIndex.Fields)
+                if (item.Data.TryGetProperty(field.Value, out var indexed) && indexed.ValueKind == JsonValueKind.String)
+                    value[field.Key] = indexed.GetString()!;
         return value;
     }
 
@@ -94,8 +165,132 @@ public sealed class CosmosStore(Container container) : ICosmosStore
     }
 }
 
+internal static class ReminderIndex
+{
+    internal static readonly IReadOnlyDictionary<string, string> Fields = new Dictionary<string, string>
+    {
+        ["reminderId"] = "id", ["reminderState"] = "state", ["reminderDueAt"] = "due_at", ["reminderClaimedAt"] = "claimed_at"
+    };
+
+    internal static bool Backfill(Dictionary<string, string> item)
+    {
+        using var data = JsonDocument.Parse(item["data"]);
+        var changed = false;
+        foreach (var field in Fields)
+        {
+            if (data.RootElement.TryGetProperty(field.Value, out var value) && value.ValueKind == JsonValueKind.String)
+            {
+                var text = value.GetString()!;
+                if (!item.TryGetValue(field.Key, out var current) || current != text)
+                {
+                    item[field.Key] = text;
+                    changed = true;
+                }
+            }
+            else if (item.Remove(field.Key)) changed = true;
+        }
+        return changed;
+    }
+
+    internal static QueryDefinition Query(CosmosReminderQuery query, string threshold, string? tripId, int limit)
+    {
+        if (query is not (CosmosReminderQuery.Due or CosmosReminderQuery.Interrupted)) throw new ArgumentOutOfRangeException(nameof(query));
+        if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
+        var interrupted = query == CosmosReminderQuery.Interrupted;
+        var field = interrupted ? "reminderClaimedAt" : "reminderDueAt";
+        var definition = new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c " +
+            "WHERE c.type = @type" + (tripId is null ? "" : " AND c.tripId = @trip") + " AND c.reminderState = @state AND " +
+            (interrupted ? "IS_STRING(c.reminderClaimedAt) AND " : "") + "c." + field + " <= @threshold" +
+            " ORDER BY c.type ASC," + (tripId is null ? "" : "c.tripId ASC,") + "c.reminderState ASC,c." + field + " ASC,c.reminderId ASC")
+            .WithParameter("@limit", limit).WithParameter("@type", "reminder")
+            .WithParameter("@state", interrupted ? "submitting" : "pending").WithParameter("@threshold", threshold);
+        return tripId is null ? definition : definition.WithParameter("@trip", tripId);
+    }
+
+    internal static IReadOnlyList<CosmosItem> Filter(IReadOnlyList<CosmosItem> items, CosmosReminderQuery query, string threshold, int limit)
+    {
+        if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
+        var interrupted = query == CosmosReminderQuery.Interrupted;
+        var state = interrupted ? "submitting" : "pending";
+        var field = interrupted ? "claimed_at" : "due_at";
+        return items.Where(item => item.Type == "reminder" && item.Data.Text("state") == state &&
+                item.Data.OptionalText(field) is { } value && string.CompareOrdinal(value, threshold) <= 0)
+            .OrderBy(item => item.Data.Text(field), StringComparer.Ordinal).ThenBy(item => item.Data.Text("id"), StringComparer.Ordinal).Take(limit).ToArray();
+    }
+}
+
 public static class CosmosRegistration
 {
+    public static IServiceCollection AddTravelDataGateway(this IServiceCollection services, IConfiguration configuration,
+        IHostEnvironment environment, TravelOptions options)
+    {
+        if (options.DataProvider == "worker")
+            return services.AddWorkerGateway();
+        var connection = ResolveConnectionString(configuration, options);
+        var endpoint = options.CosmosEndpoint;
+        if (string.IsNullOrWhiteSpace(endpoint) && string.IsNullOrWhiteSpace(connection))
+            return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
+        var emulator = environment.IsDevelopment() && (IsEmulatorConnection(connection) || IsEmulatorEndpoint(endpoint));
+        if (!string.IsNullOrWhiteSpace(connection) && (!environment.IsDevelopment() || !IsEmulatorConnection(connection)))
+            return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
+        services.AddSingleton<CosmosClient>(_ =>
+        {
+            var clientOptions = new CosmosClientOptions { ApplicationName = "Travel" };
+            if (emulator)
+            {
+                clientOptions.ConnectionMode = ConnectionMode.Gateway;
+                clientOptions.LimitToEndpoint = true;
+                clientOptions.HttpClientFactory = () => new HttpClient(new HttpClientHandler
+                {
+                    ServerCertificateCustomValidationCallback = (request, _, _, _) => request.RequestUri?.IsLoopback == true
+                });
+            }
+            return string.IsNullOrWhiteSpace(connection)
+                ? new CosmosClient(endpoint!, CreateCredential(configuration, options), clientOptions)
+                : new CosmosClient(connection, clientOptions);
+        });
+        return services.AddCosmosGateway(options.CosmosDatabase, options.CosmosContainer);
+    }
+
+    public static string? ResolveConnectionString(IConfiguration configuration, TravelOptions options) =>
+        options.CosmosConnectionString ?? configuration.GetConnectionString("cosmos");
+
+    private static TokenCredential CreateCredential(IConfiguration configuration, TravelOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.CosmosClientCertificate)) return new DefaultAzureCredential();
+        var tenant = configuration["AZURE_TENANT_ID"];
+        var client = configuration["AZURE_CLIENT_ID"];
+        if (string.IsNullOrWhiteSpace(tenant) || string.IsNullOrWhiteSpace(client))
+            throw new InvalidOperationException("Travel Cosmos certificate authentication requires AZURE_TENANT_ID and AZURE_CLIENT_ID.");
+        try
+        {
+            var certificate = X509CertificateLoader.LoadPkcs12(Convert.FromBase64String(options.CosmosClientCertificate),
+                password: null, keyStorageFlags: X509KeyStorageFlags.EphemeralKeySet);
+            if (!certificate.HasPrivateKey) throw new InvalidOperationException("Travel Cosmos certificate authentication requires a private key.");
+            return new ClientCertificateCredential(tenant, client, certificate);
+        }
+        catch (Exception exception) when (exception is FormatException or CryptographicException)
+        {
+            throw new InvalidOperationException("Travel Cosmos certificate authentication requires a valid protected PFX certificate.", exception);
+        }
+    }
+
+    private static bool IsEmulatorEndpoint(string? endpoint) =>
+        Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback && (uri.Scheme == "https" || uri.Scheme == "http");
+
+    public static bool IsEmulatorConnection(string? connection)
+    {
+        if (string.IsNullOrWhiteSpace(connection)) return false;
+        try
+        {
+            var values = new DbConnectionStringBuilder { ConnectionString = connection };
+            return values.TryGetValue("AccountEndpoint", out var endpoint) &&
+                Uri.TryCreate(endpoint?.ToString(), UriKind.Absolute, out var uri) && uri.IsLoopback &&
+                (uri.Scheme == "https" || uri.Scheme == "http");
+        }
+        catch (ArgumentException) { return false; }
+    }
+
     public static IServiceCollection AddCosmosGateway(this IServiceCollection services, string database, string container)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(database);
@@ -278,20 +473,27 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     {
         var result = new List<CosmosRow>();
         foreach (var item in await store.List(type, trip, token))
-        {
-            if (items.TryGetValue(item.Id, out var cached))
-            {
-                if (cached is not null) result.Add(cached);
-                continue;
-            }
-            var row = new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
-            items[item.Id] = row;
-            result.Add(row);
-        }
+            if (Cache(item) is { } row) result.Add(row);
         foreach (var change in writes.Values.Where(write => write.Item.Type == type && (trip is null || write.Item.TripId == trip) && !write.Delete))
             if (result.All(row => row.Key != change.Item.Id))
                 result.Add(items[change.Item.Id]!);
         return result.Where(row => !writes.TryGetValue(row.Key, out var change) || !change.Delete).ToArray();
+    }
+
+    public async Task<IReadOnlyList<CosmosRow>> Reminders(CosmosReminderQuery query, string threshold, string? trip, int limit)
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.Reminders(query, threshold, trip, limit, token))
+            if (Cache(item) is { } row) result.Add(row);
+        return result;
+    }
+
+    private CosmosRow? Cache(CosmosItem item)
+    {
+        if (items.TryGetValue(item.Id, out var cached)) return cached;
+        var row = new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
+        items[item.Id] = row;
+        return row;
     }
 
     public CosmosRow New(string type, string[] keys, Dictionary<string, object?> values, string? trip = null)

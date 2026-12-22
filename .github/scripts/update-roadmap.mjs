@@ -7,8 +7,8 @@ export const roadmap = [
   ["M03", "Multi-trip and membership", "Implemented locally", "active"],
   ["M04", "PWA and collaboration", "Implemented locally; device E2E pending", "active"],
   ["M05", "MCP and approval scopes", "Implemented locally", "active"],
-  ["M06", "Integrations", "Planned", ""],
-  ["M07", "Reminders and archive", "Planned", ""],
+  ["M06", "Integrations", "Local foundations; live provider gates pending", "active"],
+  ["M07", "Reminders and archive", "Local foundations; notification gate pending", "active"],
 ];
 
 const markers = {
@@ -102,7 +102,7 @@ export function ganttBlock(summary) {
     "    dateFormat YYYY-MM-DD",
     "    axisFormat %d %b",
     "    section Foundation",
-    `    M01 .NET, invite auth A, OTel and Cloudflare bindings :crit, ${tag("M01")}m01, 2026-12-21, 14d`,
+    `    M01 .NET, invite auth A, OTel and Azure hosting :crit, ${tag("M01")}m01, 2026-12-21, 14d`,
     "    section Domain",
     `    M02 Singapore synthetic import and auth :${tag("M02")}m02, after m01, 10d`,
     `    M03 Multi-trip and membership :${tag("M03")}m03, after m01, 10d`,
@@ -113,9 +113,9 @@ export function ganttBlock(summary) {
     `    M07 Reminders and archive :${tag("M07")}m07, after m03, 14d`,
     "    section External gates",
     "    Singapore real-data approval and import :sg, after m02, 7d",
-    "    FamilyHub delivery contract and live gate :fh, after m07, 7d",
+    "    Travel notification delivery and live gate :notify, after m07, 7d",
     "    section Release",
-    "    End-to-end integration, QA and release :crit, qa, after m06 fh, 10d",
+    "    End-to-end integration, QA and release :crit, qa, after m06 notify, 10d",
     "```",
   ].join("\n");
 }

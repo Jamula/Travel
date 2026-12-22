@@ -2,7 +2,7 @@
 
 ASP.NET Core on .NET 10 (LTS), MSTest, and OpenTelemetry. M01 provides invite-based family access (A), not external identity (B). M02 supports synthetic Singapore reconciliation only. No real data or secrets belong in this repository. The Worker and PWA live in separate project paths.
 
-For user-facing setup, see [family access and trip setup](../../docs/family-setup.md), [MCP connection instructions](../../docs/mcp-setup.md), and [deployment verification](../../docs/deployment.md).
+For user-facing setup, see [traveler access and trip setup](../../docs/traveler-setup.md), [MCP connection instructions](../../docs/mcp-setup.md), and [Azure hosting](../../docs/azure-hosting.md).
 
 ## Run and verify
 
@@ -14,14 +14,16 @@ dotnet build Travel.sln --no-restore
 dotnet test Travel.sln --no-build --no-restore
 ```
 
-Tests use SQLite in memory as an explicit test fake; there is no production fallback. The API always targets `http://travel-data.internal` in production. The Worker agent owns the private gateway and R2/D1 wiring. To run the API locally against an explicitly configured local gateway, set:
+Tests use SQLite in memory as an explicit test fake; there is no production fallback. Cosmos is the default data provider in production and local Aspire. The legacy Worker gateway is opt-in only (`Travel:DataProvider=worker`). To run the API against an explicit local Cosmos emulator connection, set:
 
 ```powershell
 $env:Travel__BootstrapSecret = '<generate-at-least-32-random-characters>'
 $env:Travel__AllowedOrigins__0 = 'https://localhost:5001'
-$env:Travel__GatewayUrl = 'http://localhost:8788' # Development only; optional
+$env:Travel__CosmosConnectionString = '<Aspire emulator connection string>'
 dotnet run --project src/Travel.Api --urls https://localhost:5001
 ```
+
+Aspire provisions the `travel` database and `data` container. On every local start it also reconciles the container's indexing policy, including an existing `travel-cosmos` named volume; the API waits for the emulator's provisioning callback. The local and Azure policies index the reminder equality-filter prefixes (`type`, optional `tripId`, `reminderState`) before the due/claim timestamp and ID, and exclude the private `data` blob from indexing. If the emulator reports index transformation progress, startup waits for it before releasing the API.
 
 The configured bootstrap key is mandatory at startup, including tests (tests use a synthetic value); no default key is shipped. HTTPS is required for origin configuration except explicit development localhost. In production, set `ASPNETCORE_ENVIRONMENT=Production` and `Travel__BootstrapSecret` through protected runtime configuration. Set `Travel__AllowedOrigins__0` to the exact public origin (default `https://travel.jamula.net`); multiple origins are numbered `__1`, `__2`, etc. `Travel__OtelEndpoint` optionally selects an owner-approved OTLP endpoint (HTTP(S), no embedded credentials). With no endpoint, OTel SDK instrumentation remains active but does not export externally. For a container, build from the repository root: `docker build -f src/Travel.Api/Dockerfile -t travel-api .`.
 

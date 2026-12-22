@@ -100,15 +100,24 @@ public sealed class MultiTripTests
     }
 
     [TestMethod]
-    public async Task Templates_from_M02_itinerary_clone_only_safe_fields()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Templates_from_M02_itinerary_clone_only_safe_fields(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos);
         var owner = await host.Bootstrap();
         Assert.AreEqual(HttpStatusCode.Created, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner,
             new { fixture = "SG-TEST" })).StatusCode);
-        var template = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/template", owner,
-            new { name = "Singapore template" }));
+        var created = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/template", owner, new { name = "Singapore template" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var template = await host.Body(created);
         var templateId = template.GetProperty("id").GetString()!;
+        var saved = await host.Body(await host.Send("GET", $"/api/v1/templates/{templateId}", owner));
+        var snapshot = saved.GetProperty("entries").EnumerateArray().ToArray();
+        CollectionAssert.AreEqual(new[] { "Synthetic arrival", "Synthetic optional activity", "Synthetic unverified planning" },
+            snapshot.Select(entry => entry.GetProperty("title").GetString()).ToArray());
+        CollectionAssert.AreEqual(new[] { 0, 1, 0 }, snapshot.Select(entry => entry.GetProperty("dayOffset").GetInt32()).ToArray());
+        CollectionAssert.AreEqual(new[] { 1, 2, 3 }, snapshot.Select(entry => entry.GetProperty("sortOrder").GetInt32()).ToArray());
         var clone = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
             new { title = "New trip", slug = "new-trip", startDate = "2027-05-10", endDate = "2027-05-12" });
         Assert.AreEqual(HttpStatusCode.Created, clone.StatusCode, await clone.Content.ReadAsStringAsync());
@@ -118,10 +127,51 @@ public sealed class MultiTripTests
         Assert.AreEqual(3, items.Length);
         Assert.AreEqual("2027-05-10", items[0].GetProperty("day").GetString());
         Assert.AreEqual("2027-05-11", items[1].GetProperty("day").GetString());
+        Assert.AreEqual("2027-05-10", items[2].GetProperty("day").GetString());
+        Assert.AreEqual("activity", items[1].GetProperty("kind").GetString());
         Assert.AreEqual("optional", items[0].GetProperty("status").GetString());
+        Assert.AreEqual("suggested", items[0].GetProperty("sourceStatus").GetString());
+        Assert.IsTrue(items[0].GetProperty("dateOnly").GetBoolean());
+        Assert.AreEqual(JsonValueKind.Null, items[0].GetProperty("startsAtUtc").ValueKind);
+        var sources = await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}/sources", owner));
+        var source = sources.GetProperty("sources").EnumerateArray().Single();
+        Assert.AreEqual("template", source.GetProperty("key").GetString());
+        Assert.AreEqual("template", source.GetProperty("reference").GetString());
+        Assert.IsTrue(items.All(item => item.GetProperty("sourceId").GetString() == source.GetProperty("id").GetString()));
         Assert.IsFalse(itinerary.GetRawText().Contains("SG-TEST", StringComparison.Ordinal));
         Assert.IsFalse(itinerary.GetRawText().Contains("reservationId", StringComparison.OrdinalIgnoreCase) &&
             items.Any(item => item.GetProperty("reservationId").ValueKind != JsonValueKind.Null));
+    }
+
+    [TestMethod]
+    public async Task Cosmos_template_adapter_falls_back_to_clone_and_rolls_back_failed_copies()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var template = await host.Body(await host.Send("POST", "/api/v1/templates", owner, new { name = "Reusable",
+            entries = new[] { new { title = "Museum", dayOffset = 1, sortOrder = 2 }, new { title = "Park", dayOffset = 0, sortOrder = 1 } } }));
+        var templateId = template.GetProperty("id").GetString()!;
+        var unscheduled = await host.Clone(owner, templateId, "unscheduled");
+        var empty = await host.Body(await host.Send("GET", $"/api/v1/trips/{unscheduled}/itinerary", owner));
+        Assert.AreEqual(0, empty.GetProperty("itinerary").GetArrayLength());
+        var snapshot = await host.Send("POST", $"/api/v1/trips/{unscheduled}/template", owner, new { name = "From clone" });
+        Assert.AreEqual(HttpStatusCode.Created, snapshot.StatusCode, await snapshot.Content.ReadAsStringAsync());
+        var snapshotId = (await host.Body(snapshot)).GetProperty("id").GetString()!;
+        var snapshotEntries = (await host.Body(await host.Send("GET", $"/api/v1/templates/{snapshotId}", owner))).GetProperty("entries");
+        CollectionAssert.AreEqual(new[] { "Park", "Museum" }, snapshotEntries.EnumerateArray().Select(row => row.GetProperty("title").GetString()).ToArray());
+        host.Cosmos!.FailTemplateCopy = true;
+        var failed = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
+            new { title = "Retryable", slug = "retryable", startDate = "2027-05-10", endDate = "2027-05-11" });
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode, await failed.Content.ReadAsStringAsync());
+        Assert.IsFalse(host.Cosmos.Snapshot().Any(item => item.Type == "template-itinerary"));
+        Assert.IsFalse(host.Cosmos.Snapshot().Any(item => item.Type == "trip" && item.Data.GetProperty("slug").GetString() == "retryable"));
+        var retry = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
+            new { title = "Retryable", slug = "retryable", startDate = "2027-05-10", endDate = "2027-05-11" });
+        Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
+        var trip = (await host.Body(retry)).GetProperty("id").GetString()!;
+        var itinerary = (await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary");
+        CollectionAssert.AreEqual(new[] { "Park", "Museum" }, itinerary.EnumerateArray().Select(row => row.GetProperty("title").GetString()).ToArray());
+        CollectionAssert.AreEqual(new[] { "2027-05-10", "2027-05-11" }, itinerary.EnumerateArray().Select(row => row.GetProperty("day").GetString()).ToArray());
     }
 
     [TestMethod]
@@ -187,25 +237,28 @@ public sealed class MultiTripTests
     {
         private readonly WebApplication app;
         private readonly HttpClient client;
-        public TestGateway Gateway { get; }
+        private readonly TestGateway? sqlite;
+        public CosmosGatewayTests.FakeCosmosStore? Cosmos { get; }
         public TestClock Clock { get; }
-        private Host(WebApplication app, TestGateway gateway, TestClock clock) { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; }
+        private Host(WebApplication app, TestGateway? sqlite, CosmosGatewayTests.FakeCosmosStore? cosmos, TestClock clock)
+        { this.app = app; client = app.GetTestClient(); this.sqlite = sqlite; Cosmos = cosmos; Clock = clock; }
 
-        public static async Task<Host> Start()
+        public static async Task<Host> Start(bool cosmos = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001", ["Travel:AllowedOrigins:0"] = "https://travel.test" });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
-            var gateway = new TestGateway();
-            await gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0003_m03.sql")), [], default);
+            TestGateway? sqlite = cosmos ? null : new TestGateway();
+            CosmosGatewayTests.FakeCosmosStore? store = cosmos ? new() : null;
+            if (sqlite is not null) await sqlite.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0003_m03.sql")), [], default);
             var clock = new TestClock();
-            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
+            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(sqlite is not null ? sqlite : new CosmosGateway(store!));
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
             var app = builder.Build();
             app.UseTravelApi();
             await app.StartAsync();
-            return new Host(app, gateway, clock);
+            return new Host(app, sqlite, store, clock);
         }
 
         public async Task<Session> Bootstrap()
@@ -265,7 +318,7 @@ public sealed class MultiTripTests
             client.Dispose();
             await app.StopAsync();
             await app.DisposeAsync();
-            Gateway.Dispose();
+            sqlite?.Dispose();
         }
     }
 

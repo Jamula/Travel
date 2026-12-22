@@ -1,4 +1,6 @@
-# Deployment and first-run verification
+# Legacy Cloudflare deployment and first-run verification
+
+This guide documents the historical Cloudflare deployment path. Azure Free is the active target; see [Azure hosting](azure-hosting.md) for the current resources, release workflow and remaining gates.
 
 ## Current evidence
 
@@ -57,5 +59,5 @@ On Windows ARM64, if npm omits Wrangler's x64 native binary, install it explicit
 - Open `/` and `/help`; no authentication is required for those public PWA routes.
 - `GET /healthz` must return `200` only when the API can reach D1; it must return `503` when the gateway is unavailable and never expose private data.
 - `GET /api/v1/auth/session` must return `401` without a session.
-- Complete owner bootstrap and family invitation with synthetic data in preview only. Production data must not be committed to Git.
+- Complete owner bootstrap and traveler invitation with synthetic data in preview only. Production data must not be committed to Git.
 - Confirm the deployed commit/tag and inspect Worker/container logs and OTel if a collector was configured.

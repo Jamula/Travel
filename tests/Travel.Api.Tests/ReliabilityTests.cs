@@ -19,6 +19,32 @@ namespace Travel.Api.Tests;
 public sealed class ReliabilityTests
 {
     [TestMethod]
+    public async Task Scheduler_dispatches_due_reminders_without_an_http_request()
+    {
+        await using var host = await Host.Start(seconds: 1);
+        var owner = await host.Bootstrap();
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Delivery.Completion = completion;
+        var scheduled = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders", owner,
+            new { key = "scheduler", kind = "deadline", message = "Synthetic scheduler", dueAt = "2026-12-21T12:00:05Z" }));
+        var id = scheduled.GetProperty("id").GetString();
+        host.Clock.Advance(TimeSpan.FromSeconds(5));
+        await host.Delivery.Submitted.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(id, host.Delivery.Calls.Single().ReminderId);
+        var current = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reminders/{id}", owner));
+        Assert.AreEqual("submitting", current.GetProperty("state").GetString());
+        completion.SetResult();
+        var timeout = Stopwatch.StartNew();
+        while (current.GetProperty("state").GetString() != "accepted" && timeout.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            await Task.Delay(25);
+            current = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reminders/{id}", owner));
+        }
+        Assert.AreEqual("accepted", current.GetProperty("state").GetString());
+        Assert.HasCount(0, await host.Dispatch(owner));
+    }
+
+    [TestMethod]
     public async Task M07_U01_FixedClock_DueExactlyAtInstantAcrossDayBoundariesAndDeduplicates()
     {
         await using var host = await Host.Start();
@@ -77,6 +103,13 @@ public sealed class ReliabilityTests
         Assert.IsFalse(stale.GetProperty("confirmed").GetBoolean());
         Assert.AreEqual("2026-12-21T00:00:00Z", stale.GetProperty("lastVerifiedAt").GetString());
         Assert.AreEqual("2026-12-21T00:00:00Z", stale.GetProperty("checkedAt").GetString());
+        var legacy = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/sources/hotel", owner));
+        Assert.AreEqual("stale", legacy.GetProperty("status").GetString());
+        Assert.IsFalse(legacy.GetProperty("confirmed").GetBoolean());
+        var reservations = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reservations", owner));
+        Assert.AreEqual("stale", reservations.GetProperty("reservations")[1].GetProperty("sourceStatus").GetString());
+        var itinerary = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/itinerary", owner));
+        Assert.AreEqual("stale", itinerary.GetProperty("itinerary")[0].GetProperty("sourceStatus").GetString());
         var listed = (await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/freshness", owner))).GetProperty("sources");
         Assert.AreEqual("stale", listed.EnumerateArray().Single(item => item.GetProperty("key").GetString() == "hotel").GetProperty("status").GetString());
         Assert.AreEqual("unverified", listed.EnumerateArray().Single(item => item.GetProperty("key").GetString() == "flight").GetProperty("status").GetString());
@@ -103,7 +136,7 @@ public sealed class ReliabilityTests
             new { key = "retry", kind = "deadline", message = "Synthetic retry", dueAt = due }));
         var id = created.GetProperty("id").GetString()!;
         var key = created.GetProperty("idempotencyKey").GetString();
-        host.Delivery.Next = FamilyHubDeliveryStatus.Unavailable;
+        host.Delivery.Next = TravelNotificationStatus.Unavailable;
         var failed = (await host.Dispatch(owner))[0];
         Assert.AreEqual("failed", failed.GetProperty("state").GetString());
         Assert.AreEqual("unavailable", failed.GetProperty("failure").GetString());
@@ -111,7 +144,7 @@ public sealed class ReliabilityTests
         Assert.HasCount(0, await host.Dispatch(owner));
         var visible = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reminders/{id}", owner));
         Assert.AreEqual("failed", visible.GetProperty("state").GetString());
-        host.Delivery.Next = FamilyHubDeliveryStatus.Accepted;
+        host.Delivery.Next = TravelNotificationStatus.Accepted;
         var retried = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner, new { attempt = 1 }));
         Assert.AreEqual("accepted", retried.GetProperty("state").GetString());
         Assert.AreEqual(2L, retried.GetProperty("attempts").GetInt64());
@@ -149,7 +182,7 @@ public sealed class ReliabilityTests
     }
 
     [TestMethod]
-    public async Task M07_I01_DefaultFamilyHubBoundary_IsUnavailableAndConcurrentDispatchClaimsOnlyOnce()
+    public async Task M07_I01_DefaultNotificationBoundary_IsUnavailableAndConcurrentDispatchClaimsOnlyOnce()
     {
         await using var host = await Host.Start(false);
         var owner = await host.Bootstrap();
@@ -172,8 +205,8 @@ public sealed class ReliabilityTests
     {
         await using var host = await Host.Start();
         var owner = await host.Bootstrap();
-        var other = await host.Create(owner, "other-family");
-        var viewer = await host.User("Other family", "viewer", owner, other);
+        var other = await host.Create(owner, "other-trip");
+        var viewer = await host.User("Other traveler", "viewer", owner, other);
         var editor = await host.User("Editor", "editor", owner, owner.Trip);
         await host.Import(owner);
         await host.Gateway.PutDocument(owner.Trip + ".private", [1, 2, 3], default);
@@ -280,12 +313,12 @@ public sealed class ReliabilityTests
             ActivityStopped = activity => { if (activity.OperationName == "reliability.operation") activities.Add(activity); }
         };
         ActivitySource.AddActivityListener(activityListener);
-        host.Delivery.Next = FamilyHubDeliveryStatus.Rejected;
+        host.Delivery.Next = TravelNotificationStatus.Rejected;
         var scheduled = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders", owner,
             new { key = "observability", kind = "deadline", message = "PRIVATE-NOTIFICATION-SENTINEL", dueAt = "2026-12-21T12:00:00Z" }));
         var id = scheduled.GetProperty("id").GetString()!;
         await host.Dispatch(owner);
-        host.Delivery.Next = FamilyHubDeliveryStatus.Accepted;
+        host.Delivery.Next = TravelNotificationStatus.Accepted;
         await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner);
         await host.Send("POST", $"/api/v1/trips/{owner.Trip}/archive", owner);
         await host.Send("GET", $"/api/v1/trips/{owner.Trip}/archive/export", owner);
@@ -300,14 +333,19 @@ public sealed class ReliabilityTests
         Assert.IsFalse(activities.Any(activity => activity.TagObjects.Any(tag => tag.Value?.ToString()?.Contains("PRIVATE-NOTIFICATION-SENTINEL", StringComparison.Ordinal) == true)));
     }
 
-    private sealed class FakeDelivery : IFamilyHubDelivery
+    private sealed class FakeDelivery : ITravelNotificationDelivery
     {
-        public FamilyHubDeliveryStatus Next { get; set; } = FamilyHubDeliveryStatus.Accepted;
-        public List<FamilyHubDeliveryRequest> Calls { get; } = [];
-        public Task<FamilyHubDeliveryResult> SubmitAsync(FamilyHubDeliveryRequest request, CancellationToken token)
+        private readonly TaskCompletionSource submitted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TravelNotificationStatus Next { get; set; } = TravelNotificationStatus.Accepted;
+        public TaskCompletionSource? Completion { get; set; }
+        public List<TravelNotificationRequest> Calls { get; } = [];
+        public Task Submitted => submitted.Task;
+        public async Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token)
         {
             Calls.Add(request);
-            return Task.FromResult(new FamilyHubDeliveryResult(Next));
+            submitted.TrySetResult();
+            if (Completion is { } completion) await completion.Task.WaitAsync(token);
+            return new TravelNotificationResult(Next);
         }
     }
 
@@ -320,23 +358,22 @@ public sealed class ReliabilityTests
         public FakeDelivery Delivery { get; }
         private Host(WebApplication app, TestGateway gateway, TestClock clock, FakeDelivery delivery)
         { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Delivery = delivery; }
-        public static async Task<Host> Start(bool fake = true)
+        public static async Task<Host> Start(bool fake = true, int seconds = 0)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
-            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001", ["Travel:AllowedOrigins:0"] = "https://travel.test" });
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
+                ["Travel:AllowedOrigins:0"] = "https://travel.test", ["Travel:ReminderSchedulingSeconds"] = seconds.ToString() });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
-            builder.Services.AddReliability();
             var gateway = new TestGateway();
             await gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0007_m07.sql")), [], default);
             var clock = new TestClock();
             var delivery = new FakeDelivery();
             builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
-            if (fake) builder.Services.AddSingleton<IFamilyHubDelivery>(delivery);
+            if (fake) builder.Services.AddSingleton<ITravelNotificationDelivery>(delivery);
             var app = builder.Build();
             app.UseTravelApi();
-            app.MapReliability();
             await app.StartAsync();
             return new Host(app, gateway, clock, delivery);
         }

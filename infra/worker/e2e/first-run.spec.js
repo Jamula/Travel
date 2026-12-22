@@ -75,7 +75,7 @@ async function measure(action, samples, warmup) {
   return durations[Math.ceil(durations.length * 0.95) - 1];
 }
 
-test("first owner can bootstrap, create a trip and invite a family member", async ({ browser }) => {
+test("first owner can bootstrap, create a trip and invite a traveler", async ({ browser }) => {
   const owner = await browser.newContext();
   const guest = await browser.newContext();
   const page = await owner.newPage();
@@ -94,7 +94,7 @@ test("first owner can bootstrap, create a trip and invite a family member", asyn
   await page.goto("http://localhost:5181/trips");
   await expect(page.getByText("You need to sign in to view your trips.")).toBeVisible();
   await page.getByRole("link", { name: "Sign in with an invitation" }).click();
-  await expect(page.getByRole("heading", { name: "Family access" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Traveler access" })).toBeVisible();
   await page.getByText("First owner setup").click();
   await page.getByLabel("Owner display name").fill("Playwright owner");
   await page.getByLabel("Bootstrap key").fill(key);
@@ -104,28 +104,29 @@ test("first owner can bootstrap, create a trip and invite a family member", asyn
   await expect(page.getByText("You are signed in.")).toBeVisible();
   await page.getByRole("link", { name: "View your trips" }).click();
   await expect(page.getByRole("heading", { name: "Your trips" })).toBeVisible();
-  await expect(page.getByText("Family travel")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Unscheduled (1)" })).toBeVisible();
+  await expect(page.locator(".trip-list a")).toHaveCount(1);
   await page.getByText("Create a trip", { exact: true }).click();
-  await page.getByLabel("Title", { exact: true }).fill("Playwright family trip");
-  await page.getByLabel("Short link slug").fill("playwright-family");
+  await page.getByLabel("Title", { exact: true }).fill("Playwright trip");
+  await page.getByLabel("Short link slug").fill("playwright-trip");
   await page.getByLabel("Start date", { exact: true }).fill("2027-04-02");
   await page.getByLabel("End date", { exact: true }).fill("2027-04-04");
   await page.getByRole("button", { name: "Create trip" }).click();
-  await expect(page.getByRole("link", { name: "Playwright family trip" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Playwright trip" })).toBeVisible();
 
-  await page.getByRole("link", { name: "Family access" }).click();
+  await page.getByRole("link", { name: "Traveler access" }).click();
   await expect(page.getByText("You are signed in.")).toBeVisible();
-  await page.getByLabel("Trip", { exact: true }).selectOption({ label: "Playwright family trip" });
+  await page.getByLabel("Trip", { exact: true }).selectOption({ label: "Playwright trip" });
   await page.getByRole("button", { name: "Create invitation" }).click();
-  await expect(page.getByText("Share this invitation only with the intended family member. It is single-use.")).toBeVisible();
+  await expect(page.getByText("Share this invitation only with the intended traveler. It is single-use.")).toBeVisible();
   const invitation = await page.getByRole("link", { name: "Invitation link" }).getAttribute("href");
   expect(invitation).toBeTruthy();
 
   await member.goto(invitation);
-  await expect(member.getByRole("heading", { name: "Family access" })).toBeVisible();
+  await expect(member.getByRole("heading", { name: "Traveler access" })).toBeVisible();
   await member.getByLabel("Display name", { exact: true }).fill("Playwright guest");
   await member.getByRole("button", { name: "Accept invitation" }).click();
-  await expect(member.getByRole("heading", { name: "Playwright family trip" })).toBeVisible();
+  await expect(member.getByRole("heading", { name: "Playwright trip" })).toBeVisible();
   await expect(member.getByText("Your trip role: viewer")).toBeVisible();
   expect(failures).toEqual([]);
   await owner.close();
@@ -150,16 +151,27 @@ test("MCP release contract, role boundaries and consequential approval are stabl
   expect(list.status()).toBe(200);
   const tools = (await list.json()).result.tools;
   expect(tools.map(tool => tool.name).sort()).toEqual([
-    "travel.approve_action", "travel.external_action", "travel.get_trip", "travel.suggest_itinerary", "travel.update_trip",
+    "travel.approve_action", "travel.external_action", "travel.get_trip", "travel.send_feedback", "travel.suggest_itinerary", "travel.update_trip",
   ]);
   for (const tool of tools) {
     expect(tool.inputSchema.type).toBe("object");
     expect(tool.inputSchema.additionalProperties).toBe(false);
-    expect(tool.inputSchema.required).toContain("tripId");
+    if (tool.name !== "travel.send_feedback") expect(tool.inputSchema.required).toContain("tripId");
   }
   expect(tools.find(tool => tool.name === "travel.external_action").inputSchema.required).toEqual(
     expect.arrayContaining(["tripId", "action", "target", "approvalId", "idempotencyKey"]));
   expect(tools.find(tool => tool.name === "travel.external_action").annotations.destructiveHint).toBe(true);
+  const feedback = tools.find(tool => tool.name === "travel.send_feedback");
+  expect(feedback.inputSchema.required).toEqual(["kind", "title", "details", "publish"]);
+  expect(feedback.inputSchema.properties).not.toHaveProperty("tripId");
+  expect(feedback.inputSchema.properties.publish.const).toBe(true);
+  expect(feedback.annotations).toMatchObject({ destructiveHint: true, openWorldHint: true, idempotentHint: false });
+  const feedbackArgs = { kind: "General", title: "Synthetic feedback", details: "Synthetic public feedback details.", publish: false };
+  const noConsent = await tool(current.context, read, "travel.send_feedback", feedbackArgs);
+  expect(noConsent.status()).toBe(400);
+  expect((await noConsent.json()).error.message).toContain("publish=true");
+  const privateData = await tool(current.context, read, "travel.send_feedback", { ...feedbackArgs, publish: true, tripId });
+  expect(privateData.status()).toBe(400);
 
   const trip = await tool(current.context, read, "travel.get_trip", { tripId });
   expect(trip.status()).toBe(200);

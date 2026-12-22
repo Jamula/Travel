@@ -31,7 +31,7 @@ Choose commands matching the repository; do not install tools merely to inspect 
 | CI | `gh run list`; `gh run view RUN_ID --log-failed` | Reproduce the exact failing command locally when possible. |
 | GitHub security | Dependabot, code scanning and secret scanning APIs or UI | Report unavailable access explicitly; never copy secret values into issues or logs. |
 
-For this repository's Travel context, preserve .NET, Aspire for local orchestration, OpenTelemetry, Cloudflare Workers/D1/R2, and synthetic fixtures. Do not claim live Cloudflare, provider, or family-data validation without credentials and explicit access.
+For this repository's Travel context, preserve .NET, Aspire for local orchestration, OpenTelemetry, legacy Cloudflare Workers/D1/R2, and synthetic fixtures. Do not claim live Azure, provider, or trip-data validation without credentials and explicit access.
 
 ## Copilot instructions
 

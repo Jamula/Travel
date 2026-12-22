@@ -14,6 +14,10 @@ public sealed class TravelHttp(TravelApiPipeline pipeline)
     public Task<IActionResult> Mcp(
         [HttpTrigger(AuthorizationLevel.Anonymous, Route = "mcp/{*path}")] HttpRequest request) => Forward(request);
 
+    [Function(nameof(AzureMcp))]
+    public Task<IActionResult> AzureMcp(
+        [HttpTrigger(AuthorizationLevel.Anonymous, Route = "api/mcp/{*path}")] HttpRequest request) => Forward(request);
+
     [Function(nameof(Readiness))]
     public Task<IActionResult> Readiness(
         [HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "healthz")] HttpRequest request) => Forward(request);

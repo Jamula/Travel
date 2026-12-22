@@ -9,32 +9,52 @@ public sealed class TravelOptions
     public const string DefaultGateway = "http://travel-data.internal";
 
     [Required, MinLength(32)] public string BootstrapSecret { get; set; } = "";
+    public string DataProvider { get; set; } = "cosmos";
     public string GatewayUrl { get; set; } = DefaultGateway;
+    public string? CosmosEndpoint { get; set; }
+    public string? CosmosConnectionString { get; set; }
+    public string? CosmosClientCertificate { get; set; }
+    public string CosmosDatabase { get; set; } = "travel";
+    public string CosmosContainer { get; set; } = "data";
     public string[] AllowedOrigins { get; set; } = ["https://travel.jamula.net"];
     [Range(1, 1440)] public int InviteMinutes { get; set; } = 60;
     [Range(1, 365)] public int SessionDays { get; set; } = 14;
     [Range(1, 3650)] public int RecoveryDays { get; set; } = 365;
+    [Range(0, 3600)] public int ReminderSchedulingSeconds { get; set; } = 30;
+    public bool? UnattendedRemindersEnabled { get; set; }
     public string? OtelEndpoint { get; set; }
     public string? FeedbackTurnstileSiteKey { get; set; }
     public string? FeedbackTurnstileSecret { get; set; }
     public string? FeedbackGitHubToken { get; set; }
     public string? FeedbackGatewayUrl { get; set; }
     public bool FeedbackConfigured { get; set; }
+    public bool FeedbackGitHubConfigured { get; set; }
     public string? FeedbackOrigin { get; set; }
 }
 
-public sealed class TravelOptionsValidator(IHostEnvironment environment) : IValidateOptions<TravelOptions>
+public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfiguration configuration) : IValidateOptions<TravelOptions>
 {
     public ValidateOptionsResult Validate(string? name, TravelOptions options)
     {
         var errors = new List<string>();
         if (string.IsNullOrWhiteSpace(options.BootstrapSecret) || options.BootstrapSecret.Length < 32)
             errors.Add("Travel:BootstrapSecret must contain at least 32 characters.");
-        if (!Uri.TryCreate(options.GatewayUrl, UriKind.Absolute, out var gateway) ||
+        if (options.DataProvider is not ("cosmos" or "worker"))
+            errors.Add("Travel:DataProvider must be cosmos or worker.");
+        if (options.DataProvider == "worker" && (!Uri.TryCreate(options.GatewayUrl, UriKind.Absolute, out var gateway) ||
             (gateway.Scheme != "http" && gateway.Scheme != "https") || gateway.Host.Length == 0 ||
             (environment.IsProduction() && !string.Equals(options.GatewayUrl, TravelOptions.DefaultGateway, StringComparison.Ordinal)) ||
-            (!environment.IsProduction() && !string.Equals(options.GatewayUrl, TravelOptions.DefaultGateway, StringComparison.Ordinal) && !gateway.IsLoopback))
+            (!environment.IsProduction() && !string.Equals(options.GatewayUrl, TravelOptions.DefaultGateway, StringComparison.Ordinal) && !gateway.IsLoopback)))
             errors.Add("Travel:GatewayUrl must be the private virtual host in production.");
+        if (string.IsNullOrWhiteSpace(options.CosmosDatabase) || options.CosmosDatabase.Length > 255 ||
+            string.IsNullOrWhiteSpace(options.CosmosContainer) || options.CosmosContainer.Length > 255)
+            errors.Add("Travel:CosmosDatabase and Travel:CosmosContainer must be nonempty names.");
+        if (options.CosmosEndpoint is not null && (!Uri.TryCreate(options.CosmosEndpoint, UriKind.Absolute, out var cosmos) ||
+            cosmos.UserInfo.Length != 0 || (cosmos.Scheme != "https" && !(environment.IsDevelopment() && cosmos.Scheme == "http" && cosmos.IsLoopback))))
+            errors.Add("Travel:CosmosEndpoint must be HTTPS, except an explicit development localhost endpoint.");
+        var cosmosConnection = Travel.Api.Data.CosmosRegistration.ResolveConnectionString(configuration, options);
+        if (cosmosConnection is not null && (!environment.IsDevelopment() || !Travel.Api.Data.CosmosRegistration.IsEmulatorConnection(cosmosConnection)))
+            errors.Add("Travel:CosmosConnectionString is allowed only for a development localhost emulator; production uses Microsoft Entra identity. This also applies to ConnectionStrings:cosmos.");
         if (options.AllowedOrigins.Length == 0 || options.AllowedOrigins.Any(origin =>
             !Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.AbsolutePath != "/" ||
             !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment) || uri.UserInfo.Length != 0 ||

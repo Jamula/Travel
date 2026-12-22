@@ -44,11 +44,7 @@ public sealed class IntegrationHttpTests
         builder.Services.AddSingleton<IIntegrationProviderTransport>(transport);
         builder.Services.AddIntegrations("travel");
         await using var app = builder.Build();
-        app.UseRouting();
-        app.Use(async (context, next) => await Http.Middleware(context, () => next(context),
-            context.RequestServices.GetRequiredService<IWorkerGateway>(), context.RequestServices.GetRequiredService<TimeProvider>(),
-            context.RequestServices.GetRequiredService<IOptions<TravelOptions>>(), context.RequestServices.GetRequiredService<ILoggerFactory>()));
-        app.MapGroup("/api/v1").MapIntegrations();
+        app.UseTravelApi();
         await app.StartAsync();
         var token = TokenService.NewToken();
         var csrf = TokenService.NewToken();

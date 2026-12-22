@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Travel.Api.Data;
 
 namespace Travel.Api;
@@ -7,10 +8,7 @@ public sealed class TripTemplateItinerary(IWorkerGateway data) : ITripTemplateIt
 {
     public async Task<IReadOnlyList<TemplateEntry>> ReadAsync(string tripId, CancellationToken token)
     {
-        var rows = (await data.Query("""
-            SELECT title,position,local_date,starts_at_utc,time_zone FROM itinerary_entries
-            WHERE trip_id=? ORDER BY position,id
-            """, [tripId], token)).Rows;
+        var rows = (await data.Query(TemplateItinerarySql.Read, [tripId], token)).Rows;
         if (rows.Count == 0)
             return (await data.Query(M03Sql.ClonedEntries, [tripId], token)).Rows
                 .Select(row => new TemplateEntry(row.Text("title"), (int)row.Number("day_offset"), (int)row.Number("sort_order")))
@@ -32,33 +30,49 @@ public sealed class TripTemplateItinerary(IWorkerGateway data) : ITripTemplateIt
     public async Task CopyAsync(string targetTripId, IReadOnlyList<TemplateEntry> entries, CancellationToken token)
     {
         if (entries.Count == 0) return;
-        var lifecycle = (await data.Query("SELECT start_date FROM trip_lifecycle WHERE trip_id=?", [targetTripId], token)).First;
+        var lifecycle = (await data.Query(TemplateItinerarySql.Start, [targetTripId], token)).First;
         if (lifecycle?.OptionalText("start_date") is not { } startText) return;
         var start = DateOnly.ParseExact(startText, "yyyy-MM-dd", CultureInfo.InvariantCulture);
         var sourceId = TokenService.NewId();
-        await data.Query("""
-            INSERT INTO sources(id,trip_id,key,reference,type,status) VALUES(?,?,'template','template','template','suggested')
-            ON CONFLICT(trip_id,key) DO NOTHING
-            """, [sourceId, targetTripId], token);
-        sourceId = (await data.Query("SELECT id FROM sources WHERE trip_id=? AND key='template'", [targetTripId], token)).First!.Value.Text("id");
+        await data.Query(TemplateItinerarySql.SourceCreate, [sourceId, targetTripId], token);
+        sourceId = (await data.Query(TemplateItinerarySql.Source, [targetTripId], token)).First!.Value.Text("id");
         try
         {
-            for (var index = 0; index < entries.Count; index++)
+            var payload = JsonSerializer.Serialize(entries.Select((entry, index) => new
             {
-                var entry = entries[index];
-                await data.Query("""
-                    INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,local_date,date_only,position)
-                    VALUES(?,?,?,?, 'activity','optional',?,'template',?,1,?)
-                    ON CONFLICT(trip_id,key) DO NOTHING
-                    """, [TokenService.NewId(), targetTripId, $"template-{index + 1}", entry.Title, sourceId,
-                    start.AddDays(entry.DayOffset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), entry.SortOrder], token);
-            }
+                id = TokenService.NewId(), key = $"template-{index + 1}", title = entry.Title,
+                localDate = start.AddDays(entry.DayOffset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), position = entry.SortOrder
+            }));
+            await data.Query(TemplateItinerarySql.Copy, [targetTripId, sourceId, payload], token);
         }
         catch (DataUnavailableException)
         {
-            await data.Query("DELETE FROM itinerary_entries WHERE trip_id=? AND source_id=?", [targetTripId, sourceId], token);
-            await data.Query("DELETE FROM sources WHERE trip_id=? AND id=?", [targetTripId, sourceId], token);
+            await data.Query(TemplateItinerarySql.CleanupEntries, [targetTripId, sourceId], token);
+            await data.Query(TemplateItinerarySql.CleanupSource, [targetTripId, sourceId], token);
             throw;
         }
     }
+}
+
+internal static class TemplateItinerarySql
+{
+    internal const string Read = """
+        SELECT title,position,local_date,starts_at_utc,time_zone FROM itinerary_entries
+        WHERE trip_id=? ORDER BY position,id
+        """;
+    internal const string Start = "SELECT start_date FROM trip_lifecycle WHERE trip_id=?";
+    internal const string SourceCreate = """
+        INSERT INTO sources(id,trip_id,key,reference,type,status) VALUES(?,?,'template','template','template','suggested')
+        ON CONFLICT(trip_id,key) DO NOTHING
+        """;
+    internal const string Source = "SELECT id FROM sources WHERE trip_id=? AND key='template'";
+    internal const string Copy = """
+        INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,local_date,date_only,position)
+        SELECT json_extract(value,'$.id'),?,json_extract(value,'$.key'),json_extract(value,'$.title'),'activity','optional',?,'template',
+          json_extract(value,'$.localDate'),1,json_extract(value,'$.position')
+        FROM json_each(?) WHERE 1
+        ON CONFLICT(trip_id,key) DO NOTHING
+        """;
+    internal const string CleanupEntries = "DELETE FROM itinerary_entries WHERE trip_id=? AND source_id=?";
+    internal const string CleanupSource = "DELETE FROM sources WHERE trip_id=? AND id=?";
 }

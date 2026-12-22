@@ -18,13 +18,13 @@ public static class Mcp
         return services;
     }
 
-    /// <summary>Maps stateless Streamable HTTP at /mcp (and /api/v1/mcp on the root). Grouped mapping uses /mcp relative to the group.</summary>
+    /// <summary>Maps stateless Streamable HTTP at /mcp, /api/mcp and /api/v1/mcp on the root. Grouped mapping uses /mcp relative to the group.</summary>
     public static IEndpointRouteBuilder MapMcp(this IEndpointRouteBuilder routes)
     {
         if (routes is RouteGroupBuilder group) return group.MapMcp();
-        var mcp = routes.MapGroup("/mcp");
-        MapRoutes(mcp);
-        // The /api/v1 alias also works with cookie authentication in the M01 middleware. Prefer /mcp for native bearer clients.
+        MapRoutes(routes.MapGroup("/mcp"));
+        MapRoutes(routes.MapGroup("/api/mcp"));
+        // The /api/v1 alias is kept for cookie authentication and grant management in the M01 middleware.
         MapRoutes(routes.MapGroup("/api/v1/mcp"));
         return routes;
     }
@@ -62,9 +62,10 @@ public sealed class FakeMcpExternalAction : IMcpExternalAction
 }
 
 public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions<TravelOptions> options,
-    ILogger<McpService> logger, IMcpExternalAction externalAction)
+    ILogger<McpService> logger, IMcpExternalAction externalAction, FeedbackService feedback)
 {
     private const string Latest = "2025-11-25";
+    private const string FeedbackTool = "travel.send_feedback";
     private const int MaxBody = 65_536;
     private static readonly string[] Versions = ["2025-03-26", "2025-06-18", Latest];
     private static readonly string[] Actions = ["booking", "payment", "seat_change"];
@@ -124,10 +125,16 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         JsonElement? id = null;
         try
         {
+            var body = await Body(context, token);
+            if (body is { ValueKind: JsonValueKind.Object } preliminaryRoot && preliminaryRoot.TryGetProperty("id", out var preliminaryId) &&
+                (preliminaryId.ValueKind == JsonValueKind.String || preliminaryId.ValueKind == JsonValueKind.Number &&
+                preliminaryId.TryGetInt64(out _) && !preliminaryId.GetRawText().Contains('.') &&
+                !preliminaryId.GetRawText().Contains('E') && !preliminaryId.GetRawText().Contains('e')))
+                id = preliminaryId;
+            var authenticated = await Authenticate(context, token);
             if (!Accept(context)) return Rpc(id, -32600, "Accept must include application/json or */*.", 406);
             if (context.Request.ContentType is null || !context.Request.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
                 return Rpc(id, -32700, "A JSON request is required.", 400);
-            var body = await Body(context, token);
             if (body is null) return Rpc(id, -32700, "Invalid JSON.", 400);
             var root = body.Value;
             if (root.ValueKind != JsonValueKind.Object || !Property(root, "jsonrpc", out var version) || version != "2.0" ||
@@ -142,7 +149,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                     "tools/call" => "mcp.tools.call", "notifications/initialized" => "mcp.initialized",
                     "notifications/cancelled" => "mcp.cancelled", _ => preliminary.StartsWith("notifications/", StringComparison.Ordinal) ? "mcp.notification" : "mcp.unknown"
                 };
-            if (!await Authenticate(context, token))
+            if (!authenticated)
             {
                 outcome = "unauthorized";
                 return Rpc(id, -32001, "A valid session or MCP authorization is required.", 401);
@@ -191,7 +198,20 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 if (args.TryGetProperty("arguments", out var arguments) && arguments.ValueKind != JsonValueKind.Object)
                     return Rpc(id, -32602, "Tool arguments must be an object.", 400);
                 var toolArgs = args.TryGetProperty("arguments", out var provided) ? provided : default;
-                if (toolArgs.ValueKind != JsonValueKind.Object || !Property(toolArgs, "tripId", out var trip))
+                var tool = Tools.Single(value => value.Name == name);
+                if (toolArgs.ValueKind != JsonValueKind.Object)
+                    return Rpc(id, -32602, "Tool arguments must be an object.", 400);
+                if (tool.Name == FeedbackTool)
+                {
+                    if (context.Items[typeof(McpGrant)] is McpGrant feedbackGrant && await Role(feedbackGrant.TripId, context, token) is null)
+                        return Rpc(id, -32003, "The MCP authorization is no longer active.", 403);
+                    var feedbackResult = await Feedback(toolArgs, context, token);
+                    outcome = feedbackResult.Outcome;
+                    return feedbackResult.Error is { } feedbackError ? Rpc(id, feedbackError.Code, feedbackError.Message, feedbackError.Status) :
+                        Rpc(id, new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(feedbackResult.Value, JsonOptions) } },
+                            structuredContent = feedbackResult.Value, isError = false });
+                }
+                if (!Property(toolArgs, "tripId", out var trip))
                     return Rpc(id, -32602, "tripId is required.", 400);
                 if (!Id(trip))
                 {
@@ -206,7 +226,6 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                     outcome = "forbidden";
                     return Rpc(id, -32003, "The MCP authorization does not cover this trip.", 403);
                 }
-                var tool = Tools.Single(value => value.Name == name);
                 if (tool.Write && (grant is null || grant.Scope != "write"))
                 {
                     Denied("mcp.scope"); outcome = "forbidden";
@@ -237,6 +256,19 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             activity?.SetTag("outcome", outcome);
             Measure(operation, outcome);
         }
+    }
+
+    private async Task<Invocation> Feedback(JsonElement args, HttpContext context, CancellationToken token)
+    {
+        if (args.EnumerateObject().Any(item => item.Name is not ("kind" or "title" or "details" or "publish")) ||
+            !Property(args, "kind", out var kind) || !Property(args, "title", out var title) ||
+            !Property(args, "details", out var details) || !args.TryGetProperty("publish", out var publish) ||
+            publish.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return Invalid();
+        var submission = await feedback.SubmitMcp(kind, title, details, publish.GetBoolean(), Http.Principal(context).UserId, token);
+        return submission.Status == 201 ? Ok(new { issueUrl = submission.IssueUrl }) :
+            new(null, submission.Status switch { 400 => "invalid", 429 => "limited", 503 => "unavailable", _ => "failure" },
+                new(submission.Status == 400 ? -32602 : -32000, submission.Error!, submission.Status));
     }
 
     private async Task<Invocation> Invoke(Tool tool, JsonElement args, string trip, HttpContext context, CancellationToken token)
@@ -274,7 +306,9 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 if (matching.Length > 0) items = matching;
             }
             var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
-                sourceReference = item.Text("source_reference"), sourceStatus = item.Text("source_status"), status = "suggested", confirmed = false }).ToArray();
+                sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
+                    item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
+                status = "suggested", confirmed = false }).ToArray();
             return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
         }
         if (!Property(args, "idempotencyKey", out var key) || !Key.IsMatch(key)) return Invalid();
@@ -479,7 +513,12 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         new("travel.external_action", "Simulate a consequential action; never books or pays. Requires exact approval for this actor, trip, action and target plus an idempotency key.", true,
             Schema(["tripId", "action", "target", "approvalId", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["action"] = ActionSchema(),
                 ["target"] = new { type = "string", maxLength = 64 }, ["approvalId"] = IdSchema(), ["idempotencyKey"] = KeySchema() }),
-            new { readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false })
+            new { readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false }),
+        new(FeedbackTool, "Create a public GitHub feedback issue. Requires explicit publish=true consent; no trip data is attached. Any authenticated traveler can use it; a read grant is sufficient. Do not include private data. Retries can duplicate issues if GitHub confirmation is lost.", false,
+            Schema(["kind", "title", "details", "publish"], new() { ["kind"] = new { type = "string", @enum = new[] { "Bug", "Feature", "General" } },
+                ["title"] = new { type = "string", minLength = 3, maxLength = 120 }, ["details"] = new { type = "string", minLength = 10, maxLength = 4000 },
+                ["publish"] = new { type = "boolean", @const = true } }),
+            new { readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = true })
     ];
 
     private static object Schema(string[] required, Dictionary<string, object> properties) => new { type = "object", properties, required, additionalProperties = false };
@@ -514,8 +553,10 @@ internal static class McpSql
         ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
         """;
     internal const string Suggestions = """
-        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status FROM itinerary_entries i
+        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
+          f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds FROM itinerary_entries i
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE i.trip_id=? AND (? IS NULL OR s.key=?) ORDER BY i.position,i.key LIMIT 20
         """;
 }

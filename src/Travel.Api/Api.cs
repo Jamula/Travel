@@ -16,10 +16,13 @@ public static class Api
         var options = section.Get<TravelOptions>() ?? new TravelOptions();
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<AccessService>();
-        services.AddWorkerGateway();
+        services.AddTravelDataGateway(configuration, environment, options);
         services.AddHttpClient("feedback", client => client.Timeout = TimeSpan.FromSeconds(10));
         services.AddScoped<FeedbackService>();
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
+        services.AddIntegrations();
+        services.AddReliability();
+        services.AddHostedService<ReminderScheduler>();
         if (environment.IsDevelopment())
             services.AddCors(cors => cors.AddPolicy("local-pwa", policy => policy.WithOrigins(options.AllowedOrigins)
                 .AllowAnyHeader().AllowAnyMethod().AllowCredentials()));
@@ -57,6 +60,8 @@ public static class Api
         api.MapTripImport();
         api.MapMultiTrip();
         api.MapCollaboration();
+        api.MapIntegrations();
+        api.MapReliability();
         api.MapFallback(() => Http.Error(Http.NotFound)).WithMetadata(new OperationName("unmatched"));
         api.MapPost("/auth/bootstrap", (BootstrapRequest body, HttpContext context, AccessService service, CancellationToken token) =>
             service.Bootstrap(body, context, token)).WithMetadata(new OperationName("auth.bootstrap")).RequireRateLimiting("public-auth");
@@ -116,7 +121,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var now = clock.GetUtcNow();
         var result = await data.Query(Sql.Bootstrap, [id, id, tripId, TokenService.Hash(recovery), TokenService.Hash(sessionToken),
             sessionId, TokenService.Hash(csrf), body.DisplayName.Trim(), Http.Stamp(now.AddDays(options.Value.RecoveryDays)),
-            Http.Stamp(now.AddDays(options.Value.SessionDays)), body.TripTitle?.Trim() ?? "Family travel", body.TripSlug ?? "family",
+            Http.Stamp(now.AddDays(options.Value.SessionDays)), body.TripTitle?.Trim() ?? "Starter trip", body.TripSlug ?? "starter",
             TokenService.Hash(recovery), Http.Stamp(now)], token);
         if (result.First is null) return Http.Error(Http.Conflict);
         return Session(context, id, sessionId, csrf, sessionToken, now.AddDays(options.Value.SessionDays), tripId, recovery,
@@ -154,7 +159,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var csrf = TokenService.NewToken();
         var expires = now.AddDays(options.Value.SessionDays);
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
-            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Family member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now)], token);
+            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now)], token);
         if (result.First is not { } row) return Http.Error(Http.Forbidden);
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }

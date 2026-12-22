@@ -10,8 +10,16 @@ namespace Travel.Web;
 public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
 {
     private string? csrfToken;
-    public string McpEndpoint => new UriBuilder(http.BaseAddress ?? new Uri("https://travel.jamula.net"))
-        { Path = "/mcp", Query = "", Fragment = "" }.Uri.AbsoluteUri;
+    public string McpEndpoint
+    {
+        get
+        {
+            var origin = http.BaseAddress ?? new Uri("https://travel.jamula.net");
+            var azure = origin.Host.EndsWith(".azurestaticapps.net", StringComparison.OrdinalIgnoreCase) ||
+                origin.Host.Equals("travel.jamula.net", StringComparison.OrdinalIgnoreCase);
+            return new UriBuilder(origin) { Path = azure ? "/api/mcp" : "/mcp", Query = "", Fragment = "" }.Uri.AbsoluteUri;
+        }
+    }
     public string FeedbackEndpoint => new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), "api/v1/feedback").AbsoluteUri;
 
     public async Task<ApiResult<SessionInfo>> SessionAsync()
