@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 using Travel.Api.Data;
 
 namespace Travel.Api;
@@ -22,8 +23,20 @@ public static class Mcp
     public static IEndpointRouteBuilder MapMcp(this IEndpointRouteBuilder routes)
     {
         if (routes is RouteGroupBuilder group) return group.MapMcp();
-        MapRoutes(routes.MapGroup("/mcp"));
-        MapRoutes(routes.MapGroup("/api/mcp"));
+        routes.MapGet("/.well-known/oauth-protected-resource", (HttpContext context, McpService service) => service.Metadata(context, "/api/mcp"))
+            .WithMetadata(new OperationName("mcp.discovery"));
+        routes.MapGet("/.well-known/oauth-protected-resource/mcp", (HttpContext context, McpService service) => service.Metadata(context, "/mcp"))
+            .WithMetadata(new OperationName("mcp.discovery"));
+        routes.MapGet("/.well-known/oauth-protected-resource/api/mcp", (HttpContext context, McpService service) => service.Metadata(context, "/api/mcp"))
+            .WithMetadata(new OperationName("mcp.discovery"));
+        routes.MapGet("/api/.well-known/oauth-protected-resource", (HttpContext context, McpService service) => service.Metadata(context, "/api/mcp"))
+            .WithMetadata(new OperationName("mcp.discovery"));
+        routes.MapGet("/api/.well-known/oauth-protected-resource/mcp", (HttpContext context, McpService service) => service.Metadata(context, "/mcp"))
+            .WithMetadata(new OperationName("mcp.discovery"));
+        routes.MapGet("/api/.well-known/oauth-protected-resource/api/mcp", (HttpContext context, McpService service) => service.Metadata(context, "/api/mcp"))
+            .WithMetadata(new OperationName("mcp.discovery"));
+        MapRoutes(routes.MapGroup("/mcp"), "/mcp");
+        MapRoutes(routes.MapGroup("/api/mcp"), "/api/mcp");
         // The /api/v1 alias is kept for cookie authentication and grant management in the M01 middleware.
         MapRoutes(routes.MapGroup("/api/v1/mcp"));
         return routes;
@@ -35,7 +48,7 @@ public static class Mcp
         return routes;
     }
 
-    private static void MapRoutes(RouteGroupBuilder routes)
+    private static void MapRoutes(RouteGroupBuilder routes, string? resource = null)
     {
         routes.MapPost("", (HttpContext context, McpService service, CancellationToken token) => service.Protocol(context, token))
             .WithMetadata(new OperationName("mcp.protocol"));
@@ -47,6 +60,9 @@ public static class Mcp
             .WithMetadata(new OperationName("mcp.authorization"));
         routes.MapDelete("/authorizations/{id}", (string id, HttpContext context, McpService service, CancellationToken token) =>
             service.Revoke(id, context, token)).WithMetadata(new OperationName("mcp.authorization.revoke"));
+        if (resource is not null)
+            routes.MapGet("/.well-known/oauth-protected-resource", (HttpContext context, McpService service) => service.Metadata(context, resource))
+                .WithMetadata(new OperationName("mcp.discovery"));
     }
 }
 
@@ -66,6 +82,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
 {
     private const string Latest = "2025-11-25";
     private const string FeedbackTool = "travel.send_feedback";
+    private const string Discovery = "/.well-known/oauth-protected-resource";
     private const int MaxBody = 65_536;
     private static readonly string[] Versions = ["2025-03-26", "2025-06-18", Latest];
     private static readonly string[] Actions = ["booking", "payment", "seat_change"];
@@ -76,9 +93,28 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private string Now => Http.Stamp(clock.GetUtcNow());
 
+    public IResult Metadata(HttpContext context, string resource)
+    {
+        Headers(context);
+        var configuration = options.Value;
+        if (configuration.McpAuthorizationServers.Length == 0) return Http.Error(Http.NotFound);
+        var origin = new Uri(configuration.McpPublicOrigin!).GetLeftPart(UriPartial.Authority);
+        var metadata = new Dictionary<string, object>
+        {
+            ["resource"] = origin + resource,
+            ["authorization_servers"] = configuration.McpAuthorizationServers,
+            ["bearer_methods_supported"] = new[] { "header" },
+            ["resource_name"] = "Travel MCP"
+        };
+        if (configuration.McpOAuthScopes.Length > 0) metadata["scopes_supported"] = configuration.McpOAuthScopes;
+        return Http.Json(metadata);
+    }
+
     public async Task<IResult> Unsupported(HttpContext context, CancellationToken token)
     {
-        if (!await Authenticate(context, token)) return await Failure(context, Http.Unauthorized);
+        Headers(context);
+        if (!await Authenticate(context, token)) return Unauthorized(context);
+        if (!Origin(context, options.Value)) return Http.Error(Http.Forbidden);
         return Results.StatusCode(405);
     }
 
@@ -132,9 +168,14 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 !preliminaryId.GetRawText().Contains('E') && !preliminaryId.GetRawText().Contains('e')))
                 id = preliminaryId;
             var authenticated = await Authenticate(context, token);
+            if (!authenticated)
+            {
+                outcome = "unauthorized";
+                if (Challenge(context) is { } challenge) context.Response.Headers.WWWAuthenticate = challenge;
+                return Rpc(id, -32001, "A valid session or MCP authorization is required.", 401);
+            }
             if (!Accept(context)) return Rpc(id, -32600, "Accept must include application/json or */*.", 406);
-            if (context.Request.ContentType is null || !context.Request.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
-                return Rpc(id, -32700, "A JSON request is required.", 400);
+            if (!JsonContent(context.Request.ContentType)) return Rpc(id, -32700, "A JSON request is required.", 400);
             if (body is null) return Rpc(id, -32700, "Invalid JSON.", 400);
             var root = body.Value;
             if (root.ValueKind != JsonValueKind.Object || !Property(root, "jsonrpc", out var version) || version != "2.0" ||
@@ -149,11 +190,6 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                     "tools/call" => "mcp.tools.call", "notifications/initialized" => "mcp.initialized",
                     "notifications/cancelled" => "mcp.cancelled", _ => preliminary.StartsWith("notifications/", StringComparison.Ordinal) ? "mcp.notification" : "mcp.unknown"
                 };
-            if (!authenticated)
-            {
-                outcome = "unauthorized";
-                return Rpc(id, -32001, "A valid session or MCP authorization is required.", 401);
-            }
             if (!Origin(context, options.Value) || context.Request.Cookies.ContainsKey(Http.SessionCookie) && !Http.SafeMutation(context, options.Value))
             {
                 outcome = "forbidden";
@@ -172,6 +208,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 outcome = "ok";
                 return Results.StatusCode(202);
             }
+            if (!id.HasValue) return Rpc(null, -32600, "A request ID is required.", 400);
             if (method == "initialize")
             {
                 if (!Property(args, "protocolVersion", out var requested) || !args.TryGetProperty("capabilities", out var caps) || caps.ValueKind != JsonValueKind.Object ||
@@ -395,8 +432,11 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         var cookie = context.Request.Cookies.ContainsKey(Http.SessionCookie);
         if (cookie && !await CookiePrincipal(context, token)) return false;
         if (bearer is null) return cookie;
-        if (!bearer.StartsWith("Bearer ", StringComparison.Ordinal) || !TokenService.IsToken(bearer[7..])) return false;
-        var row = (await data.Query(McpSql.Authenticate, [TokenService.Hash(bearer[7..]), Now, Now], token)).First;
+        var space = bearer.IndexOf(' ');
+        if (space < 0 || !bearer[..space].Equals("Bearer", StringComparison.OrdinalIgnoreCase)) return false;
+        var secret = bearer[space..].TrimStart(' ');
+        if (!TokenService.IsToken(secret)) return false;
+        var row = (await data.Query(McpSql.Authenticate, [TokenService.Hash(secret), Now, Now], token)).First;
         if (row is null) return false;
         var principal = new Principal(row.Value.Text("actor_id"), row.Value.Text("session_id"), row.Value.Text("csrf_hash"), row.Value.Boolean("is_owner"));
         if (cookie && (Http.Principal(context).UserId != principal.UserId || Http.Principal(context).SessionId != principal.SessionId)) return false;
@@ -445,8 +485,19 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     {
         var values = context.Request.Headers.Accept;
         if (values.Count == 0) return true;
-        return values.SelectMany(value => (value ?? "").Split(',')).Any(value => value.Split(';')[0].Trim() is "application/json" or "*/*" or "application/*");
+        var media = values.SelectMany(value => (value ?? "").Split(',')).Select(value =>
+            MediaTypeHeaderValue.TryParse(value, out var parsed) ? parsed : null).Where(value => value is not null).ToArray();
+        foreach (var type in new[] { "application/json", "application/*", "*/*" })
+        {
+            var matching = media.Where(value => value!.MediaType.Equals(type, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matching.Length > 0) return matching.Any(value => value!.Quality != 0);
+        }
+        return false;
     }
+
+    private static bool JsonContent(string? value) => MediaTypeHeaderValue.TryParse(value, out var media) &&
+        media.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) &&
+        (media.Charset.Length == 0 || media.Charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase));
 
     private static bool Property(JsonElement value, string property, out string text)
     {
@@ -472,10 +523,32 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         context.Response.Headers.Vary = "Authorization, Cookie";
     }
 
+    private string? Challenge(HttpContext context)
+    {
+        var value = "Bearer";
+        if (context.Request.Headers.Authorization.Count > 0 || context.Request.Headers["X-Travel-MCP-Authorization"].Count > 0)
+            value += " error=\"invalid_token\"";
+        var configuration = options.Value;
+        if (configuration.McpAuthorizationServers.Length == 0) return value;
+        var path = context.Request.Path.Value;
+        var resource = path == "/mcp" ? "/mcp" : path == "/api/mcp" ? "/api/mcp" : null;
+        if (resource is null) return value;
+        var origin = new Uri(configuration.McpPublicOrigin!).GetLeftPart(UriPartial.Authority);
+        var metadata = resource == "/api/mcp" ? resource + Discovery : Discovery + resource;
+        value += $" resource_metadata=\"{origin}{metadata}\"";
+        if (configuration.McpOAuthScopes.Length > 0) value += $" scope=\"{string.Join(' ', configuration.McpOAuthScopes)}\"";
+        return value;
+    }
+
+    private IResult Unauthorized(HttpContext context)
+    {
+        if (Challenge(context) is { } challenge) context.Response.Headers.WWWAuthenticate = challenge;
+        return Http.Error(Http.Unauthorized);
+    }
+
     private static IResult Rpc(JsonElement? id, object result) => Results.Json(new { jsonrpc = "2.0", id, result });
     private static IResult Rpc(JsonElement? id, int code, string message, int status) => Results.Json(new
         { jsonrpc = "2.0", id, error = new { code, message } }, statusCode: status);
-    private static Task<IResult> Failure(HttpContext context, ApiError error) => Task.FromResult(Http.Error(error));
     private static Invocation Invalid() => new(null, "invalid", new(-32602, "Invalid tool arguments.", 400));
     private static Invocation Ok(object value) => new(value, "ok", null);
     private static Invocation Cached(JsonElement row) => new(JsonSerializer.Deserialize<JsonElement>(row.Text("result")), "ok", null);
@@ -491,37 +564,68 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private sealed record McpGrant(string TripId, string Scope);
     private sealed record Invocation(object? Value, string Outcome, McpError? Error);
     private sealed record McpError(int Code, string Message, int Status);
-    private sealed record Tool(string Name, string Description, bool Write, object InputSchema, object Annotations);
+    private sealed record Tool(string Name, string Title, string Description, bool Write, object InputSchema, object OutputSchema, object Annotations);
 
     private static readonly Tool[] Tools =
     [
-        new("travel.get_trip", "Read a trip. Requires read scope (cookie sessions default to read).", false,
-            Schema(["tripId"], new() { ["tripId"] = IdSchema() }), new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-        new("travel.update_trip", "Update a trip title. Requires a trip-bound write grant, editor/owner role, revision and an idempotency key.", true,
+        new("travel.get_trip", "Read a trip", "Read a trip. Requires read scope (cookie sessions default to read).", false,
+            Schema(["tripId"], new() { ["tripId"] = IdSchema() }),
+            Schema(["tripId", "title", "slug", "revision", "role", "startDate", "endDate", "archivedAt", "timeZone"], new()
+            {
+                ["tripId"] = IdSchema(), ["title"] = StringSchema(), ["slug"] = StringSchema(), ["revision"] = new { type = "integer" },
+                ["role"] = new { type = "string", @enum = new[] { "owner", "editor", "viewer" } }, ["startDate"] = NullableString(),
+                ["endDate"] = NullableString(), ["archivedAt"] = NullableString(), ["timeZone"] = NullableString()
+            }), new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+        new("travel.update_trip", "Update a trip title", "Update a trip title. Requires a trip-bound write grant, editor/owner role, revision and an idempotency key.", true,
             Schema(["tripId", "title", "revision", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["title"] = new { type = "string", minLength = 1, maxLength = 120 },
                 ["revision"] = new { type = "integer", minimum = 1 }, ["idempotencyKey"] = KeySchema() }),
+            Schema(["tripId", "title", "revision"], new() { ["tripId"] = IdSchema(), ["title"] = StringSchema(), ["revision"] = new { type = "integer" } }),
             new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-        new("travel.suggest_itinerary", "Read sourced planning suggestions; never confirms or books a reservation. Optional sourceKey is a trip-local source key; prompt can narrow results.", false,
+        new("travel.suggest_itinerary", "Read itinerary suggestions", "Read sourced planning suggestions; never confirms or books a reservation. Optional sourceKey is a trip-local source key; prompt can narrow results.", false,
             Schema(["tripId"], new() { ["tripId"] = IdSchema(), ["sourceKey"] = new { type = "string", maxLength = 64 },
                 ["prompt"] = new { type = "string", maxLength = 500 } }),
+            Schema(["tripId", "status", "confirmed", "suggestions"], new()
+            {
+                ["tripId"] = IdSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested", "unverified" } },
+                ["confirmed"] = new { type = "boolean" }, ["suggestions"] = new { type = "array", items = Schema(
+                    ["title", "sourceId", "sourceReference", "sourceStatus", "status", "confirmed"], new()
+                    {
+                        ["title"] = StringSchema(), ["sourceId"] = StringSchema(), ["sourceReference"] = StringSchema(),
+                        ["sourceStatus"] = StringSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested" } },
+                        ["confirmed"] = new { type = "boolean" }
+                    }) }
+            }),
             new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-        new("travel.approve_action", "Explicitly approve or reject exactly one simulated action and target for this actor and trip. Approval expires in ten minutes and is single-use. Rejection invalidates pending exact approvals. Requires write scope.", true,
+        new("travel.approve_action", "Approve or reject an action", "Explicitly approve or reject exactly one simulated action and target for this actor and trip. Approval expires in ten minutes and is single-use. Rejection invalidates pending exact approvals. Requires write scope.", true,
             Schema(["tripId", "action", "target", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["action"] = ActionSchema(),
                 ["target"] = new { type = "string", maxLength = 64 }, ["idempotencyKey"] = KeySchema(),
                 ["decision"] = new { type = "string", @enum = new[] { "approve", "reject" } }, ["approved"] = new { type = "boolean" }, ["approvalId"] = IdSchema() }),
+            Schema(["approvalId", "tripId", "action", "target", "decision", "expiresAt"], new()
+            {
+                ["approvalId"] = IdSchema(), ["tripId"] = IdSchema(), ["action"] = ActionSchema(), ["target"] = StringSchema(),
+                ["decision"] = new { type = "string", @enum = new[] { "approved", "rejected" } }, ["expiresAt"] = StringSchema()
+            }),
             new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-        new("travel.external_action", "Simulate a consequential action; never books or pays. Requires exact approval for this actor, trip, action and target plus an idempotency key.", true,
+        new("travel.external_action", "Simulate a consequential action", "Simulate a consequential action; never books or pays. Requires exact approval for this actor, trip, action and target plus an idempotency key.", true,
             Schema(["tripId", "action", "target", "approvalId", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["action"] = ActionSchema(),
                 ["target"] = new { type = "string", maxLength = 64 }, ["approvalId"] = IdSchema(), ["idempotencyKey"] = KeySchema() }),
+            Schema(["tripId", "action", "target", "effectId", "simulated"], new()
+            {
+                ["tripId"] = IdSchema(), ["action"] = ActionSchema(), ["target"] = StringSchema(), ["effectId"] = IdSchema(),
+                ["simulated"] = new { type = "boolean", @const = true }
+            }),
             new { readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false }),
-        new(FeedbackTool, "Create a public GitHub feedback issue. Requires explicit publish=true consent; no trip data is attached. Any authenticated traveler can use it; a read grant is sufficient. Do not include private data. Retries can duplicate issues if GitHub confirmation is lost.", false,
+        new(FeedbackTool, "Publish feedback", "Create a public GitHub feedback issue. Requires explicit publish=true consent; no trip data is attached. Any authenticated traveler can use it; a read grant is sufficient. Do not include private data. Retries can duplicate issues if GitHub confirmation is lost.", false,
             Schema(["kind", "title", "details", "publish"], new() { ["kind"] = new { type = "string", @enum = new[] { "Bug", "Feature", "General" } },
                 ["title"] = new { type = "string", minLength = 3, maxLength = 120 }, ["details"] = new { type = "string", minLength = 10, maxLength = 4000 },
                 ["publish"] = new { type = "boolean", @const = true } }),
+            Schema(["issueUrl"], new() { ["issueUrl"] = new { type = "string", format = "uri" } }),
             new { readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = true })
     ];
 
     private static object Schema(string[] required, Dictionary<string, object> properties) => new { type = "object", properties, required, additionalProperties = false };
+    private static object StringSchema() => new { type = "string" };
+    private static object NullableString() => new { type = new[] { "string", "null" } };
     private static object IdSchema() => new { type = "string", format = "uuid" };
     private static object KeySchema() => new { type = "string", pattern = "^[A-Za-z0-9_-]{1,128}$" };
     private static object ActionSchema() => new { type = "string", @enum = Actions };
