@@ -129,7 +129,7 @@ export function patchTanStackRoot(content, componentImport) {
   let out = String(content || '');
   const importStatement = `import ImpeccableLiveRoot from '${componentImport}';`;
 
-  if (!out.includes(importStatement)) {
+  if (!managedRootImportPattern(componentImport).test(out)) {
     out = insertAfterLastImport(out, importStatement);
   }
 
@@ -172,13 +172,7 @@ export function unpatchTanStackRoot(content, componentImport = 'managed') {
   // was manually removed. If there is no mount, require the managed file to
   // still exist before touching an otherwise ambiguous import.
   if (componentImport || out !== String(content || '')) {
-    const importPath = componentImport && componentImport !== 'managed'
-      ? escapeRegExp(componentImport)
-      : "(?:\\.\\.?/)+impeccable/ImpeccableLiveRoot";
-    out = out.replace(
-      new RegExp(`^import ImpeccableLiveRoot from ['"]${importPath}['"];?[ \\t]*\\r?\\n`, 'gm'),
-      '',
-    );
+    out = out.replace(managedRootImportPattern(componentImport), '');
   }
   return out;
 }
@@ -241,6 +235,13 @@ function tanstackComponentConflict(project) {
 function hasConflictingRootImport(content, componentImport) {
   const imports = String(content || '').matchAll(/^\s*import\s+ImpeccableLiveRoot\s+from\s+['"]([^'"]+)['"]/gm);
   return [...imports].some((match) => match[1] !== componentImport);
+}
+
+function managedRootImportPattern(componentImport) {
+  const importPath = componentImport && componentImport !== 'managed'
+    ? escapeRegExp(componentImport)
+    : "(?:\\.\\.?/)+impeccable/ImpeccableLiveRoot";
+  return new RegExp(`^[ \\t]*import\\s+ImpeccableLiveRoot\\s+from\\s+(['"])${importPath}\\1[ \\t]*;?[ \\t]*(?:\\r?\\n|$)`, 'gm');
 }
 
 function findRootRouteFile(cwd) {

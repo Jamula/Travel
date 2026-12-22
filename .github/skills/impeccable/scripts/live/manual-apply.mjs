@@ -806,6 +806,7 @@ export function readManualApplyTransaction(cwd = process.cwd(), transactionDir) 
       || (transaction.ownerPid !== undefined && (!Number.isInteger(transaction.ownerPid) || transaction.ownerPid <= 0))
       || !Array.isArray(transaction.files)
       || transaction.files.length > MAX_MANUAL_APPLY_TRANSACTION_FILES
+      || (transaction.rollbackFailures !== undefined && !Array.isArray(transaction.rollbackFailures))
       || !transaction.files.every((item) => (
         item
         && typeof item === 'object'
@@ -828,6 +829,12 @@ export function isManualApplyTransactionOwnerActive(transaction) {
 
 export function writeManualApplyTransaction({ cwd = process.cwd(), pageUrl = null, batch, transactionDir }) {
   const file = manualApplyTransactionPath(cwd, transactionDir);
+  const existing = readManualApplyTransaction(cwd, transactionDir);
+  if (existing?.rollbackFailures?.length) {
+    const error = new Error('Manual Apply recovery still has failed restores.');
+    error.code = 'MANUAL_EDIT_RECOVERY_FAILED';
+    throw error;
+  }
   const files = collectManualApplyFiles(batch, [], cwd);
   if (files.length > MAX_MANUAL_APPLY_TRANSACTION_FILES) {
     throw new Error(`Manual Apply recovery is limited to ${MAX_MANUAL_APPLY_TRANSACTION_FILES} files per transaction.`);
@@ -857,13 +864,12 @@ export function writeManualApplyTransaction({ cwd = process.cwd(), pageUrl = nul
   return transaction;
 }
 
-export function clearManualApplyTransaction(cwd = process.cwd(), transactionId = null, transactionDir) {
+export function clearManualApplyTransaction(cwd = process.cwd(), transactionId = null, transactionDir, force = false) {
   const file = manualApplyTransactionPath(cwd, transactionDir);
   if (!fs.existsSync(file)) return false;
-  if (transactionId) {
-    const existing = readManualApplyTransaction(cwd, transactionDir);
-    if (existing?.id && existing.id !== transactionId) return false;
-  }
+  const existing = readManualApplyTransaction(cwd, transactionDir);
+  if (transactionId && existing?.id && existing.id !== transactionId) return false;
+  if (!force && existing?.rollbackFailures?.length) return false;
   try {
     fs.unlinkSync(file);
     return true;
@@ -896,9 +902,9 @@ export function rollbackManualApplyTransaction({
   } catch {
     pendingIds = new Set(transaction.entryIds || []);
   }
-  const shouldRollback = (transaction.entryIds || []).some((id) => pendingIds.has(id));
+  const shouldRollback = transaction.rollbackFailures?.length > 0 || (transaction.entryIds || []).some((id) => pendingIds.has(id));
   if (!shouldRollback) {
-    clearManualApplyTransaction(cwd, transaction.id, transactionDir);
+    clearManualApplyTransaction(cwd, transaction.id, transactionDir, true);
     return { id: transaction.id, reason, rolledBackFiles: [], rollbackFailures: [], skipped: 'entries_not_pending' };
   }
 
@@ -923,7 +929,11 @@ export function rollbackManualApplyTransaction({
       rollbackFailures.push({ file: relativeFile, reason: 'restore_failed', message: err.message || String(err) });
     }
   }
-  clearManualApplyTransaction(cwd, transaction.id, transactionDir);
+  if (rollbackFailures.length > 0) {
+    persistRollbackFailures(cwd, transaction, rollbackFailures, transactionDir);
+  } else {
+    clearManualApplyTransaction(cwd, transaction.id, transactionDir, true);
+  }
   recordManualEditActivity?.('manual_edit_transaction_rolled_back', {
     id: transaction.id,
     pageUrl: transaction.pageUrl || null,
@@ -933,6 +943,17 @@ export function rollbackManualApplyTransaction({
     rollbackFailures: summarizeManualDiagnostics(rollbackFailures, cwd),
   });
   return { id: transaction.id, reason, rolledBackFiles, rollbackFailures };
+}
+
+function persistRollbackFailures(cwd, transaction, rollbackFailures, transactionDir) {
+  const file = manualApplyTransactionPath(cwd, transactionDir);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ ...transaction, rollbackFailures }, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+    fs.renameSync(temporary, file);
+  } catch {
+    try { fs.rmSync(temporary, { force: true }); } catch {}
+  }
 }
 
 export function collectManualApplyFiles(batch, extraFiles = [], cwd = process.cwd()) {

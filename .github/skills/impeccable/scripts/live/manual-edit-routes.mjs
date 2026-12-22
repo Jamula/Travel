@@ -136,6 +136,11 @@ export function createManualEditRoutes({
           releaseLock();
           return true;
         }
+        if (recoveredTransaction?.rollbackFailures?.length) {
+          sendJson(res, 409, { error: 'manual_edit_recovery_failed', rollbackFailures: summarizeManualDiagnostics(recoveredTransaction.rollbackFailures, projectCwd()) });
+          releaseLock();
+          return true;
+        }
         before = getManualEditStatus();
         pendingCount = pageUrl ? (before.perPage[pageUrl] || 0) : before.totalCount;
         recordManualEditActivity('manual_edit_commit_started', {
@@ -169,6 +174,7 @@ export function createManualEditRoutes({
         let routedProvider = 'subprocess';
         let transaction = null;
         let commitBatch = null;
+        let rollbackFailed = false;
         try {
           if (pendingCount > 0) {
             const transactionBatch = buildManualEditEvidence({ cwd: projectCwd(), pageUrl });
@@ -198,10 +204,15 @@ export function createManualEditRoutes({
           });
         } catch (err) {
           if (transaction) {
-            manualApply.rollbackTransaction({
-              pageUrl,
-              reason: 'manual_edit_commit_exception',
-            });
+            try {
+              const rollback = manualApply.rollbackTransaction({
+                pageUrl,
+                reason: 'manual_edit_commit_exception',
+              });
+              rollbackFailed = Boolean(rollback?.rollbackFailures?.length);
+            } catch {
+              rollbackFailed = true;
+            }
           }
           const message = err.stderr?.toString?.() || err.message;
           recordManualEditActivity('manual_edit_commit_failed', {
@@ -221,7 +232,7 @@ export function createManualEditRoutes({
         } finally {
           if (transaction) {
             const shouldKeepTransaction = result?.needsManualDecision === true;
-            if (!shouldKeepTransaction) manualApply.clearTransaction(transaction.id);
+            if (!shouldKeepTransaction && !rollbackFailed) manualApply.clearTransaction(transaction.id);
           }
         }
         const { totalCount, perPage } = countPendingByPage(projectCwd());
@@ -294,6 +305,10 @@ export function createManualEditRoutes({
           }
           throw err;
         }
+        if (rollback?.rollbackFailures?.length) {
+          sendJson(res, 409, { error: 'manual_edit_recovery_failed', rollbackFailures: summarizeManualDiagnostics(rollback.rollbackFailures, projectCwd()) });
+          return;
+        }
         const { totalCount, perPage } = countPendingByPage(projectCwd());
         const response = {
           action,
@@ -317,6 +332,7 @@ export function createManualEditRoutes({
       let discardedEntries = [];
       let canceledApplyEvents = [];
       let transactionRollback = null;
+      let rollbackFailed = false;
       try {
         withApplyLock('manual-edit-discard', () => {
           const buffer = readManualEditsBuffer(projectCwd());
@@ -324,6 +340,10 @@ export function createManualEditRoutes({
             pageUrl,
             reason: 'manual_edit_discarded',
           });
+          if (transactionRollback?.rollbackFailures?.length) {
+            rollbackFailed = true;
+            return;
+          }
           if (pageUrl) {
             discardedEntries = buffer.entries.filter((entry) => entry.pageUrl === pageUrl);
             discarded = removeManualEditEntries(projectCwd(), (entry) => entry.pageUrl === pageUrl);
@@ -339,6 +359,10 @@ export function createManualEditRoutes({
           return true;
         }
         sendJson(res, 500, { error: 'discard_failed', message: err.message });
+        return true;
+      }
+      if (rollbackFailed) {
+        sendJson(res, 409, { error: 'manual_edit_recovery_failed', rollbackFailures: summarizeManualDiagnostics(transactionRollback.rollbackFailures, projectCwd()) });
         return true;
       }
       const { totalCount, perPage } = countPendingByPage(projectCwd());

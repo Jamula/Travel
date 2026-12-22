@@ -15,6 +15,7 @@ export const SVELTE_ROOT_MARKER = '<!-- impeccable-live-svelte-root: managed by 
 export const SVELTE_LAYOUT_MARKER_OPEN = '<!-- impeccable-live-svelte-start -->';
 export const SVELTE_LAYOUT_MARKER_CLOSE = '<!-- impeccable-live-svelte-end -->';
 export const SVELTE_ROOT_IMPORT = "import ImpeccableLiveRoot from '$lib/impeccable/ImpeccableLiveRoot.svelte';";
+const SVELTE_ROOT_IMPORT_PATTERN = () => /^[ \t]*import\s+ImpeccableLiveRoot\s+from\s+(['"])\$lib\/impeccable\/ImpeccableLiveRoot\.svelte\1[ \t]*;?[ \t]*(?:\r?\n|$)/gm;
 
 export function detectSvelteKitProject(cwd = process.cwd(), config = null) {
   const appHtml = findSvelteKitAppHtml(cwd, config);
@@ -105,7 +106,7 @@ export function removeSvelteKitLiveAdapter({ cwd = process.cwd(), config = null 
 
 export function patchSvelteLayout(content) {
   let out = String(content || '');
-  if (!out.includes(SVELTE_ROOT_IMPORT)) {
+  if (!SVELTE_ROOT_IMPORT_PATTERN().test(out)) {
     const scriptMatch = out.match(/<script(?:\s[^>]*)?>/i);
     if (scriptMatch) {
       const insertAt = scriptMatch.index + scriptMatch[0].length;
@@ -141,7 +142,7 @@ export function unpatchSvelteLayout(content, rootManaged = true) {
   );
   out = out.replace(blockRe, '$1');
   if (rootManaged || out !== String(content || '')) {
-    out = out.replace(new RegExp('^\\s*' + escapeRegExp(SVELTE_ROOT_IMPORT) + '\\s*\\n?', 'gm'), '');
+    out = out.replace(SVELTE_ROOT_IMPORT_PATTERN(), '');
   }
   out = out.replace(/<script>\s*<\/script>\s*\n?/g, '');
   return out.replace(/\n{3,}/g, '\n\n');

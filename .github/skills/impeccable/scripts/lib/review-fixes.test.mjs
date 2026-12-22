@@ -24,6 +24,8 @@ import {
   buildSvelteLiveRootComponent,
   detectSvelteKitProject,
   removeSvelteKitLiveAdapter,
+  patchSvelteLayout,
+  unpatchSvelteLayout,
   SVELTE_LIVE_ROOT_COMPONENT,
   SVELTE_ROOT_MARKER,
 } from '../live/sveltekit-adapter.mjs';
@@ -376,6 +378,15 @@ test('TanStack multiline final import inserts after its declaration and cleanup 
   assert.equal(patchTanStackRoot(noSemicolon, './live'), "import {\n  a,\n}\nfrom 'a'\nimport ImpeccableLiveRoot from './live';\nexport const root = 1;\n");
   const dynamic = "import ('./side-effect');\nimport.meta.url;\n";
   assert.equal(patchTanStackRoot(dynamic, './live'), "import ImpeccableLiveRoot from './live';\n" + dynamic);
+});
+
+test('managed adapter imports survive formatter quote and semicolon changes', () => {
+  const tanstack = 'import ImpeccableLiveRoot from "../impeccable/ImpeccableLiveRoot"\nexport const root = 1;\n';
+  assert.equal(patchTanStackRoot(tanstack, '../impeccable/ImpeccableLiveRoot'), tanstack);
+  assert.equal(unpatchTanStackRoot(tanstack, '../impeccable/ImpeccableLiveRoot'), 'export const root = 1;\n');
+  const svelte = '<script>\n  import ImpeccableLiveRoot from "$lib/impeccable/ImpeccableLiveRoot.svelte"\n</script>\n';
+  assert.equal(patchSvelteLayout(svelte), patchSvelteLayout(patchSvelteLayout(svelte)));
+  assert.doesNotMatch(unpatchSvelteLayout(svelte), /ImpeccableLiveRoot/);
 });
 
 test('TanStack rejects Solid Start and preserves a component collision during cleanup', (t) => {
