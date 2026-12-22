@@ -245,6 +245,34 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Oidc_sign_in_creates_only_sessions_for_existing_linked_users()
+    {
+        var gateway = new CosmosGateway(new FakeCosmosStore());
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, expiry);
+        var subject = TokenService.Hash("oidc:synthetic-subject");
+        var signIn = SqlText("M04Sql", "IdentitySignIn");
+        object?[] Args(string id, string token) => [id, TokenService.Hash(token), TokenService.Hash("csrf"), expiry, now, "oidc", subject, id, TokenService.Hash(token)];
+        Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "first"), default)).Rows.Count);
+        var link = SqlText("M04Sql", "IdentityLink");
+        var linked = (await gateway.Query(link, [TokenService.NewId(), owner, "oidc", subject, now, "oidc", subject, owner, "oidc"], default)).First;
+        Assert.IsNotNull(linked);
+        var session = TokenService.NewId();
+        var signed = (await gateway.Query(signIn, Args(session, "second"), default)).First!.Value;
+        Assert.AreEqual(owner, signed.Text("user_id"));
+        Assert.AreEqual(session, signed.Text("id"));
+        Assert.AreEqual(owner, (await gateway.Query(Sql.Session, [TokenService.Hash("second"), now], default)).First!.Value.Text("user_id"));
+        Assert.AreEqual(0, (await gateway.Query(signIn, Args(session, "third"), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "second"), default)).Rows.Count);
+        var unlink = SqlText("M04Sql", "IdentityUnlink");
+        Assert.IsNotNull((await gateway.Query(unlink, [owner, "oidc"], default)).First);
+        Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "fourth"), default)).Rows.Count);
+    }
+
+    [TestMethod]
     public async Task Cosmos_template_adapter_copy_is_atomic_and_uses_the_existing_source()
     {
         var store = new FakeCosmosStore();

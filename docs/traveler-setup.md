@@ -1,6 +1,6 @@
 # Connect to Travel and set up a trip
 
-Travel is invite-based. Travelers do not need a ChatGPT account. The public address is `https://travel.jamula.net` when deployed; for this checkout's local preview, use `http://localhost:5173`. A local preview uses disposable data and is not a public deployment.
+Travel is invite-based. Travelers do not need a ChatGPT account. The public address is `https://travel.jamula.net` when deployed; for this checkout's local preview, use `http://localhost:5173`. A local preview uses disposable data and is not a public deployment. Optional external sign-in is described in [M04 OIDC and PWA access](m04-oidc-pwa.md); it never replaces invitations or trip roles.
 
 ## 1. First owner: bootstrap access
 

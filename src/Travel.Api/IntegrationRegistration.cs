@@ -54,6 +54,10 @@ public static class IntegrationRegistration
             IntegrationContracts.ParseKind(kind) is not { } value || body.Kind != value ? Task.FromResult(Http.Error(Http.Invalid)) :
             Response(service.SuggestAsync(tripId, Http.Principal(context).UserId, body, token)))
             .WithMetadata(new OperationName("integration.suggest"));
+        api.MapPost("/trips/{tripId}/integrations/loyalty/planning", (string tripId, IntegrationLoyaltyPlanRequest body,
+            HttpContext context, IntegrationService service, CancellationToken token) =>
+            Response(service.PlanLoyaltyAsync(tripId, Http.Principal(context).UserId, body, token)))
+            .WithMetadata(new OperationName("integration.loyalty.plan"));
         return api;
     }
 

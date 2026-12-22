@@ -114,9 +114,16 @@ else if (trip is not null)
         messages = null;
         history = null;
         conflicts = null;
-        offline = await Api.OfflineStateAsync(Id);
         var session = await Api.SessionAsync();
         user = session.Value?.UserId;
+        if (session.Status == 401)
+        {
+            status = 401;
+            offline = new(false, 0, false);
+            loading = false;
+            return;
+        }
+        offline = await Api.OfflineStateAsync(Id);
         var result = await Api.TripAsync(Id);
         status = result.Status;
         trip = result.Value;

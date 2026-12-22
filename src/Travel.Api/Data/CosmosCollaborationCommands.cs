@@ -33,7 +33,8 @@ internal static class CosmosCollaborationCommands
             case "identity":
                 var identity = (await c.List("identity")).Where(row => row.Text("provider") == S(a[0]) && row.Text("subject_hash") == S(a[1]) ||
                     row.Text("user_id") == S(a[2]) && row.Text("provider") == S(a[3])).ToArray();
-                return identity.Cast<object?>().ToArray();
+                return identity.OrderBy(row => row.Text("provider") == S(a[0]) && row.Text("subject_hash") == S(a[1]) ? 0 : 1)
+                    .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Cast<object?>().ToArray();
             case "mcp-authenticate":
                 var grant = (await c.List("grant")).FirstOrDefault(row => row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
                     CosmosCommands.Active(row.Text("expires_at"), S(a[1])));
@@ -53,6 +54,13 @@ internal static class CosmosCollaborationCommands
     {
         switch (n)
         {
+            case "identity-signin":
+                var linked = (await c.List("identity")).FirstOrDefault(row => row.Text("provider") == S(a[5]) && row.Text("subject_hash") == S(a[6]));
+                if (linked is null || await c.User(linked.Text("user_id")) is null || await c.Session(S(a[7])) is not null ||
+                    await c.SessionHash(S(a[8])!)) return [];
+                c.New("session", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", linked.Text("user_id")), ("token_hash", a[1]),
+                    ("csrf_hash", a[2]), ("expires_at", a[3]), ("created_at", a[4]), ("revoked_at", null), ("revoked_by", null)));
+                return [CosmosRow.Map(("id", a[0]), ("user_id", linked.Text("user_id")))];
             case "identity-link":
                 if (await c.User(S(a[1])) is null || (await c.List("identity")).Any(row => row.Text("provider") == S(a[2]) && row.Text("subject_hash") == S(a[3]) ||
                     row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2])) || await c.Read("identity", S(a[0])!) is not null) return [];

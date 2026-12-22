@@ -38,6 +38,7 @@ internal static class CosmosCommands
         (M04Sql.Conflicts, new("conflicts", true, 1)), (M04Sql.Conflict, new("conflict", true, 1)),
         (M04Sql.History, new("history", true, 1)), (M04Sql.Identities, new("identities", true, 1)),
         (M04Sql.Identity, new("identity", true, 4)), (M04Sql.IdentityLink, new("identity-link", false, 9)),
+        (M04Sql.IdentitySignIn, new("identity-signin", false, 9)),
         (M04Sql.IdentityUnlink, new("identity-unlink", false, 2)), (M04Sql.Create, new("message-create", false, 16)),
         (M04Sql.EditMessage, new("message-edit", false, 18)), (M04Sql.EditTrip, new("m04-edit", false, 15)),
         (McpSql.Grant, new("grant", false, 13)), (McpSql.Revoke, new("mcp-revoke", false, 3)),

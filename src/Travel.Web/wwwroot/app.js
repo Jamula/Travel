@@ -39,7 +39,7 @@ async function clearPrivate() {
 async function activeUser() { return await privateOperation("state", "readonly", store => store.get("active")); }
 async function clearQueue(user, trip) {
   if (!user) user = await activeUser();
-  if (!user) return;
+  if (!user || await activeUser() !== user) return;
   await privateOperation("queue", "readwrite", store => {
     const request = store.openCursor();
     request.onsuccess = () => {
@@ -64,6 +64,7 @@ globalThis.Travel = {
   async setUser(user) {
     const active = await activeUser();
     if (active && active !== user) await clearPrivate();
+    if (active !== user) await privateOperation("state", "readwrite", store => store.put(user, "active"));
   },
   async clearPrivate() { await clearPrivate(); },
   async forgetTrip(trip) { await forgetTrip(null, trip); },
@@ -77,17 +78,22 @@ globalThis.Travel = {
     return user ? await privateOperation("itineraries", "readonly", store => store.get(tripKey(user, trip))) : null;
   },
   async enqueue(user, trip, key, operation, payload) {
+    if (await activeUser() !== user) return true;
     const existing = await privateOperation("queue", "readonly", store => store.get(queueKey(user, trip, key)));
     if (existing) return existing.conflict === true;
     await privateOperation("queue", "readwrite", store => store.put({ user, trip, key, operation, payload, time: Date.now(), conflict: false }, queueKey(user, trip, key)));
     return false;
   },
   async queue(user, trip) {
+    if (await activeUser() !== user) return [];
     const all = await privateOperation("queue", "readonly", store => store.getAll());
     return (all || []).filter(item => item.user === user && item.trip === trip).sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
   },
-  async dequeue(user, trip, key) { await privateOperation("queue", "readwrite", store => store.delete(queueKey(user, trip, key))); },
+  async dequeue(user, trip, key) {
+    if (await activeUser() === user) await privateOperation("queue", "readwrite", store => store.delete(queueKey(user, trip, key)));
+  },
   async markConflict(user, trip, key) {
+    if (await activeUser() !== user) return;
     await privateOperation("queue", "readwrite", store => {
       const request = store.get(queueKey(user, trip, key));
       request.onsuccess = () => { const value = request.result; if (value) { value.conflict = true; store.put(value, queueKey(user, trip, key)); } };
