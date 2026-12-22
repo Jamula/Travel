@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, operation, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
+import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, mcpOAuthFetch, operation, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
 
 const trace = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
 const privateUrl = "http://travel-data.internal";
@@ -136,16 +136,34 @@ test("private gateway binds parameterized SQL and redacts failures", async () =>
   assert.equal((await gatewayFetch(new Request("https://external.test/health"), env)).status, 404);
 });
 
+test("private OAuth gateway fetches only explicitly approved issuer and JWKS destinations", async t => {
+  const env = { MCP_OAUTH_CONFIG: JSON.stringify([{ issuer: "https://issuer.test/tenant", jwksUri: "https://keys.test/jwks" }]) };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push([url.toString(), options]);
+    return Response.json({ keys: [] });
+  });
+  const request = (target, path = "/fetch") => new Request(`http://travel-mcp-oauth.internal${path}?url=${encodeURIComponent(target)}`);
+  for (const target of ["https://issuer.test/.well-known/oauth-authorization-server/tenant", "https://issuer.test/tenant/.well-known/openid-configuration", "https://issuer.test/tenant/keys", "https://keys.test/jwks"])
+    assert.equal((await mcpOAuthFetch(request(target), env)).status, 200, target);
+  for (const target of ["https://attacker.test/keys", "http://issuer.test/keys", "https://issuer.test@attacker.test/keys", "https://keys.test/other", "https://issuer.test/keys?secret=1"])
+    assert.equal((await mcpOAuthFetch(request(target), env)).status, target.startsWith("http://") || target.includes("@") || target.includes("?") ? 400 : 403, target);
+  assert.equal((await mcpOAuthFetch(new Request("https://external.test/fetch"), env)).status, 404);
+  assert.equal((await mcpOAuthFetch(request("https://issuer.test/keys", "/other"), env)).status, 404);
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(([, options]) => options.redirect === "manual" && options.headers.Accept === "application/json"));
+});
+
 test("container registers instantiated Worker entrypoints and optional telemetry", async () => {
   const calls = [];
-  const data = {}, telemetry = {}, feedback = {};
+  const data = {}, telemetry = {}, feedback = {}, oauth = {};
   const container = { async interceptOutboundHttp(host, entrypoint) { calls.push([host, entrypoint]); } };
-  const exports = { DataGateway: () => data, TelemetryGateway: () => telemetry, FeedbackGateway: () => feedback };
+  const exports = { DataGateway: () => data, TelemetryGateway: () => telemetry, FeedbackGateway: () => feedback, McpOAuthGateway: () => oauth };
   await registerBindings(container, exports, true);
-  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback], ["travel-otel.internal", telemetry]]);
+  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback], ["travel-mcp-oauth.internal", oauth], ["travel-otel.internal", telemetry]]);
   calls.length = 0;
   await registerBindings(container, exports, false);
-  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback]]);
+  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback], ["travel-mcp-oauth.internal", oauth]]);
 });
 
 test("container readiness is cached and invalidated when the container stops or restarts", async () => {

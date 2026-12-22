@@ -7,6 +7,7 @@ const safeContentType = /^(?:application\/(?:octet-stream|pdf|json)|image\/(?:pn
 export const internalHost = "travel-data.internal";
 export const telemetryHost = "travel-otel.internal";
 export const feedbackHost = "travel-feedback.internal";
+export const mcpOAuthHost = "travel-mcp-oauth.internal";
 
 export function canonicalOrigin(origin) {
   if (typeof origin !== "string" || /[\u0000-\u0020\u007f]/.test(origin))
@@ -59,7 +60,50 @@ export class ContainerReadiness {
 export async function registerBindings(container, exports, telemetry) {
   await container.interceptOutboundHttp(internalHost, exports.DataGateway());
   await container.interceptOutboundHttp(feedbackHost, exports.FeedbackGateway());
+  await container.interceptOutboundHttp(mcpOAuthHost, exports.McpOAuthGateway());
   if (telemetry) await container.interceptOutboundHttp(telemetryHost, exports.TelemetryGateway());
+}
+
+export function mcpOAuthConfig(value) {
+  if (!value) return [];
+  const parsed = JSON.parse(value);
+  if (!Array.isArray(parsed) || parsed.length > 16) throw new Error("MCP_OAUTH_CONFIG must be an explicit issuer array.");
+  return parsed.map(item => {
+    if (!item || typeof item.issuer !== "string" || (item.jwksUri !== undefined && typeof item.jwksUri !== "string") ||
+        (item.algorithms !== undefined && (!Array.isArray(item.algorithms) || item.algorithms.some(value => !["RS256", "ES256", "PS256"].includes(value)))))
+      throw new Error("MCP_OAUTH_CONFIG contains an invalid issuer.");
+    return item;
+  });
+}
+
+function issuerUrl(value) {
+  if (typeof value !== "string" || /[?#]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url : null;
+  } catch { return null; }
+}
+
+export async function mcpOAuthFetch(request, env) {
+  const url = new URL(request.url);
+  if (url.hostname !== mcpOAuthHost || url.protocol !== "http:" || url.port !== "" || request.method !== "GET" || url.pathname !== "/fetch") return error(404, "not_found");
+  const raw = url.searchParams.get("url");
+  const target = issuerUrl(raw);
+  if (!target || [...url.searchParams.keys()].length !== 1) return error(400, "invalid_request");
+  const configuration = mcpOAuthConfig(env.MCP_OAUTH_CONFIG);
+  const allowed = configuration.some(item => {
+    const issuer = issuerUrl(item.issuer);
+    if (!issuer) return false;
+    if (item.jwksUri && raw === item.jwksUri) return issuerUrl(item.jwksUri) !== null;
+    const base = issuer.origin + "/.well-known/oauth-authorization-server" + (issuer.pathname === "/" ? "" : issuer.pathname);
+    const oidc = item.issuer.replace(/\/$/, "") + "/.well-known/openid-configuration";
+    return raw === base || raw === oidc || target.origin === issuer.origin;
+  });
+  if (!allowed) return error(403, "forbidden");
+  const response = await fetch(target, { method: "GET", headers: { Accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(8000) });
+  const headers = new Headers({ "Cache-Control": "no-store" });
+  if (response.headers.has("content-type")) headers.set("Content-Type", response.headers.get("content-type"));
+  return new Response(response.body, { status: response.status, headers });
 }
 
 export function error(status, code) {

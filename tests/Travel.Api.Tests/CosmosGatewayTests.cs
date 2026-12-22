@@ -224,6 +224,37 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Mcp_external_binding_is_trip_scoped_and_requires_live_grant_and_session()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId(); var trip = TokenService.NewId(); var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z"; var expiry = "2027-01-01T00:00:00Z";
+        var issuer = "https://issuer.test/tenant"; var subject = TokenService.Hash("subject");
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var grant = TokenService.NewId();
+        await gateway.Query(SqlText("McpSql", "Grant"), [grant, owner, trip, session, TokenService.Hash("static"), "write", now, expiry, owner, trip, session, owner, now], default);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "ExternalAuthenticate"), [issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, grant, owner, TokenService.NewId(), now, now, issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, grant, owner, session, now, now, issuer, subject, now, now], default)).First!.Value.Text("id"));
+        Assert.AreEqual(owner, (await gateway.Query(SqlText("McpSql", "ExternalAuthenticate"), [issuer, subject, now, now], default)).First!.Value.Text("actor_id"));
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "ExternalAuthenticate"), ["https://other.test", subject, now, now], default)).Rows.Count);
+        var second = TokenService.NewId();
+        await gateway.Query(SqlText("McpSql", "Grant"), [second, owner, trip, session, TokenService.Hash("second"), "read", now, expiry, owner, trip, session, owner, now], default);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, second, owner, session, now, now, issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Unbind"), [grant, owner, session, now, now], default)).First!.Value.Text("id"));
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "ExternalAuthenticate"), [issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(second, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, second, owner, session, now, now, issuer, subject, now, now], default)).First!.Value.Text("id"));
+        await gateway.Query(SqlText("McpSql", "Revoke"), [now, second, owner], default);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "ExternalAuthenticate"), [issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, grant, owner, session, now, now, issuer, subject, now, now], default)).First!.Value.Text("id"));
+        await gateway.Query(Sql.RevokeSession, [now, owner, session, owner], default);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "ExternalAuthenticate"), [issuer, subject, now, now], default)).Rows.Count);
+        Assert.IsFalse(store.Snapshot().Where(item => item.Type == "grant").Any(item =>
+            item.Data.TryGetProperty("external_subject_hash", out var field) && field.ValueKind == JsonValueKind.String && field.GetString() == "subject"));
+    }
+
+    [TestMethod]
     public async Task Registry_covers_each_public_sql_constant_and_its_exact_arity()
     {
         var gateway = new CosmosGateway(new FakeCosmosStore());

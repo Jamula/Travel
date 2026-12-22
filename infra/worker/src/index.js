@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { canonicalOrigin, ContainerReadiness, feedbackFetch, feedbackHost, gatewayFetch, internalHost, publicFetch, registerBindings, telemetryFetch, telemetryHost } from "./core.mjs";
+import { canonicalOrigin, ContainerReadiness, feedbackFetch, feedbackHost, gatewayFetch, internalHost, mcpOAuthConfig, mcpOAuthFetch, mcpOAuthHost, publicFetch, registerBindings, telemetryFetch, telemetryHost } from "./core.mjs";
 
 export class DataGateway extends WorkerEntrypoint {
   fetch(request) { return gatewayFetch(request, this.env); }
@@ -11,6 +11,10 @@ export class TelemetryGateway extends WorkerEntrypoint {
 
 export class FeedbackGateway extends WorkerEntrypoint {
   fetch(request) { return feedbackFetch(request, this.env); }
+}
+
+export class McpOAuthGateway extends WorkerEntrypoint {
+  fetch(request) { return mcpOAuthFetch(request, this.env); }
 }
 
 export class TravelApiContainer extends DurableObject {
@@ -37,6 +41,25 @@ export class TravelApiContainer extends DurableObject {
     const container = this.ctx.container;
     const origin = canonicalOrigin(this.env.PUBLIC_ORIGIN ?? "https://travel.jamula.net");
     await registerBindings(container, this.ctx.exports, this.env.OTEL_ENDPOINT);
+    const issuers = mcpOAuthConfig(this.env.MCP_OAUTH_CONFIG);
+    const oauth = {};
+    if (issuers.length) {
+      oauth.Travel__McpPublicOrigin = origin;
+      oauth.Travel__McpOAuthGatewayUrl = `http://${mcpOAuthHost}`;
+      oauth.Travel__McpOAuthScopes__0 = "travel:read";
+      oauth.Travel__McpOAuthScopes__1 = "travel:write";
+      if (this.env.MCP_OAUTH_AUDIENCE) oauth.Travel__McpOAuthAudience = this.env.MCP_OAUTH_AUDIENCE;
+      for (const [index, item] of issuers.entries()) {
+        oauth[`Travel__McpAuthorizationServers__${index}`] = item.issuer;
+        if (this.env.MCP_OAUTH_AUDIENCE) {
+          oauth[`Travel__McpOAuthIssuers__${index}__Issuer`] = item.issuer;
+          if (item.jwksUri) oauth[`Travel__McpOAuthIssuers__${index}__JwksUri`] = item.jwksUri;
+          if (item.algorithms) for (const [position, algorithm] of item.algorithms.entries())
+            oauth[`Travel__McpOAuthIssuers__${index}__Algorithms__${position}`] = algorithm;
+        }
+      }
+      if (!this.env.MCP_OAUTH_AUDIENCE) delete oauth.Travel__McpOAuthGatewayUrl;
+    }
     container.start({ image: container.images.base, instance: "lite", enableInternet: false, env: {
       ASPNETCORE_URLS: "http://0.0.0.0:8080",
       Travel__DataProvider: "worker",
@@ -48,7 +71,8 @@ export class TravelApiContainer extends DurableObject {
       Travel__FeedbackGatewayUrl: `http://${feedbackHost}`,
       Travel__FeedbackConfigured: Boolean(this.env.FEEDBACK_TURNSTILE_SECRET && this.env.GITHUB_FEEDBACK_TOKEN) ? "true" : "false",
       Travel__FeedbackGitHubConfigured: Boolean(this.env.GITHUB_FEEDBACK_TOKEN) ? "true" : "false",
-      ...(this.env.OTEL_ENDPOINT ? { Travel__OtelEndpoint: `http://${telemetryHost}` } : {})
+      ...(this.env.OTEL_ENDPOINT ? { Travel__OtelEndpoint: `http://${telemetryHost}` } : {}),
+      ...oauth
     } });
   }
 }

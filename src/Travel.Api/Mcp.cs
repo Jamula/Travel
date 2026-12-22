@@ -15,6 +15,9 @@ public static class Mcp
     public static IServiceCollection AddMcp(this IServiceCollection services)
     {
         services.TryAddSingleton<IMcpExternalAction, FakeMcpExternalAction>();
+        services.TryAddSingleton<McpJwtValidator>();
+        services.AddHttpClient("mcp-jwks", client => client.Timeout = TimeSpan.FromSeconds(10))
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddScoped<McpService>();
         return services;
     }
@@ -60,6 +63,10 @@ public static class Mcp
             .WithMetadata(new OperationName("mcp.authorization"));
         routes.MapDelete("/authorizations/{id}", (string id, HttpContext context, McpService service, CancellationToken token) =>
             service.Revoke(id, context, token)).WithMetadata(new OperationName("mcp.authorization.revoke"));
+        routes.MapPut("/authorizations/{id}/binding", (string id, HttpContext context, McpService service, CancellationToken token) =>
+            service.Bind(id, context, token)).WithMetadata(new OperationName("mcp.authorization.binding"));
+        routes.MapDelete("/authorizations/{id}/binding", (string id, HttpContext context, McpService service, CancellationToken token) =>
+            service.Unbind(id, context, token)).WithMetadata(new OperationName("mcp.authorization.binding"));
         if (resource is not null)
             routes.MapGet("/.well-known/oauth-protected-resource", (HttpContext context, McpService service) => service.Metadata(context, resource))
                 .WithMetadata(new OperationName("mcp.discovery"));
@@ -78,7 +85,7 @@ public sealed class FakeMcpExternalAction : IMcpExternalAction
 }
 
 public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions<TravelOptions> options,
-    ILogger<McpService> logger, IMcpExternalAction externalAction, FeedbackService feedback)
+    ILogger<McpService> logger, IMcpExternalAction externalAction, FeedbackService feedback, McpJwtValidator jwt)
 {
     private const string Latest = "2025-11-25";
     private const string FeedbackTool = "travel.send_feedback";
@@ -105,7 +112,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         var origin = new Uri(configuration.McpPublicOrigin!).GetLeftPart(UriPartial.Authority);
         var metadata = new Dictionary<string, object>
         {
-            ["resource"] = origin + resource,
+            ["resource"] = configuration.McpOAuthAudience ?? origin + resource,
             ["authorization_servers"] = configuration.McpAuthorizationServers,
             ["bearer_methods_supported"] = new[] { "header" },
             ["resource_name"] = "Travel MCP"
@@ -134,7 +141,11 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             !Scope(scope, out var normalized) || body.Value.TryGetProperty("expiresInSeconds", out var expiry) && expiry.ValueKind != JsonValueKind.Null &&
             (expiry.ValueKind != JsonValueKind.Number || !expiry.TryGetInt32(out var seconds) || seconds is < 60 or > 3600))
             return Http.Error(Http.Invalid);
+        if (!Binding(body.Value, out var issuer, out var subject, out var proof)) return Http.Error(Http.Invalid);
+        if (issuer is not null && !McpOAuthConfiguration.Issuer(issuer, options.Value) || subject is not null && options.Value.McpOAuthAudience is null)
+            return Http.Error(Http.Invalid);
         if (await Role(trip, context, token) is null) return Http.Error(Http.NotFound);
+        if (issuer is not null && !await Proves(issuer, subject!, proof!, token)) return Http.Error(Http.Invalid);
         var principal = Http.Principal(context);
         var id = TokenService.NewId();
         var secret = TokenService.NewToken();
@@ -142,9 +153,72 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         var row = (await data.Query(McpSql.Grant, [id, principal.UserId, trip, principal.SessionId, TokenService.Hash(secret), normalized, Now,
             Http.Stamp(expires), principal.UserId, trip, principal.SessionId, principal.UserId, Now], token)).First;
         if (row is null) return Http.Error(Http.Forbidden);
+        if (issuer is not null)
+        {
+            var bound = (await data.Query(McpSql.Bind, [issuer, TokenService.Hash(subject!), Now, id, principal.UserId, principal.SessionId, Now, Now, issuer, TokenService.Hash(subject!), Now, Now], token)).First;
+            if (bound is null)
+            {
+                await data.Query(McpSql.Revoke, [Now, id, principal.UserId], token);
+                return Http.Error(Http.Conflict);
+            }
+        }
         var actual = row.Value.Text("expires_at");
         Measure("mcp.authorization", "ok");
         return Http.Json(new { id, token = secret, tripId = trip, scope = normalized, expiresAt = actual }, 201);
+    }
+
+    public async Task<IResult> Bind(string id, HttpContext context, CancellationToken token)
+    {
+        Headers(context);
+        if (!await CookiePrincipal(context, token)) return Http.Error(Http.Unauthorized);
+        if (!Origin(context, options.Value) || !Http.SafeMutation(context, options.Value)) return Http.Error(Http.Forbidden);
+        if (!Id(id)) return Http.Error(Http.NotFound);
+        var body = await Body(context, token);
+        if (body is null || !Binding(body.Value, out var issuer, out var subject, out var proof) || issuer is null || subject is null || proof is null ||
+            !McpOAuthConfiguration.Issuer(issuer, options.Value) || options.Value.McpOAuthAudience is null)
+            return Http.Error(Http.Invalid);
+        if (!await Proves(issuer, subject, proof, token)) return Http.Error(Http.Invalid);
+        var principal = Http.Principal(context);
+        var row = (await data.Query(McpSql.Bind, [issuer, TokenService.Hash(subject), Now, id, principal.UserId, principal.SessionId, Now, Now, issuer, TokenService.Hash(subject), Now, Now], token)).First;
+        return row is null ? Http.Error(Http.NotFound) : Http.Json(new { id, issuer, bound = true });
+    }
+
+    public async Task<IResult> Unbind(string id, HttpContext context, CancellationToken token)
+    {
+        Headers(context);
+        if (!await CookiePrincipal(context, token)) return Http.Error(Http.Unauthorized);
+        if (!Origin(context, options.Value) || !Http.SafeMutation(context, options.Value)) return Http.Error(Http.Forbidden);
+        if (!Id(id)) return Http.Error(Http.NotFound);
+        var principal = Http.Principal(context);
+        var row = (await data.Query(McpSql.Unbind, [id, principal.UserId, principal.SessionId, Now, Now], token)).First;
+        return row is null ? Http.Error(Http.NotFound) : Http.Json(new { id, bound = false });
+    }
+
+    private static bool Binding(JsonElement body, out string? issuer, out string? subject, out string? proof)
+    {
+        issuer = null; subject = null; proof = null;
+        var hasIssuer = body.TryGetProperty("issuer", out var issuerValue) || body.TryGetProperty("externalIssuer", out issuerValue);
+        var hasSubject = body.TryGetProperty("subject", out var subjectValue) || body.TryGetProperty("externalSubject", out subjectValue);
+        var hasProof = body.TryGetProperty("proof", out var proofValue) && proofValue.ValueKind != JsonValueKind.Null;
+        if (hasIssuer && issuerValue.ValueKind == JsonValueKind.Null) hasIssuer = false;
+        if (hasSubject && subjectValue.ValueKind == JsonValueKind.Null) hasSubject = false;
+        if (!hasIssuer && !hasSubject) return !hasProof;
+        if (!hasIssuer || !hasSubject || !hasProof || issuerValue.ValueKind != JsonValueKind.String || subjectValue.ValueKind != JsonValueKind.String ||
+            proofValue.ValueKind != JsonValueKind.String || proofValue.GetString() is not { Length: > 0 and <= 16_384 }) return false;
+        issuer = issuerValue.GetString(); subject = subjectValue.GetString();
+        proof = proofValue.GetString();
+        if (body.TryGetProperty("issuer", out var aliasIssuer) && body.TryGetProperty("externalIssuer", out var otherIssuer) &&
+            aliasIssuer.GetRawText() != otherIssuer.GetRawText() || body.TryGetProperty("subject", out var aliasSubject) &&
+            body.TryGetProperty("externalSubject", out var otherSubject) && aliasSubject.GetRawText() != otherSubject.GetRawText()) return false;
+        return McpOAuthConfiguration.Https(issuer!, true) && subject is { Length: > 0 and <= 256 } &&
+            !string.IsNullOrWhiteSpace(subject) && !subject.Any(char.IsControl);
+    }
+
+    private async Task<bool> Proves(string issuer, string subject, string proof, CancellationToken token)
+    {
+        if (options.Value.McpOAuthAudience is not { } audience) return false;
+        var verified = await jwt.Validate(proof, new Uri(audience).AbsolutePath, token);
+        return verified is not null && verified.Issuer == issuer && verified.Subject == subject;
     }
 
     public async Task<IResult> Revoke(string id, HttpContext context, CancellationToken token)
@@ -443,13 +517,25 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         var space = bearer.IndexOf(' ');
         if (space < 0 || !bearer[..space].Equals("Bearer", StringComparison.OrdinalIgnoreCase)) return false;
         var secret = bearer[space..].TrimStart(' ');
-        if (!TokenService.IsToken(secret)) return false;
-        var row = (await data.Query(McpSql.Authenticate, [TokenService.Hash(secret), Now, Now], token)).First;
+        JsonElement? row;
+        if (TokenService.IsToken(secret))
+            row = (await data.Query(McpSql.Authenticate, [TokenService.Hash(secret), Now, Now], token)).First;
+        else
+        {
+            if (!secret.Contains('.')) return false;
+            var external = await jwt.Validate(secret, context.Request.Path.Value, token);
+            if (external is null) return false;
+            row = (await data.Query(McpSql.ExternalAuthenticate, [external.Issuer, TokenService.Hash(external.Subject), Now, Now], token)).First;
+            if (row is null) return false;
+            var granted = row.Value.Text("scope");
+            if (external.Scope == "read" || granted == "read") granted = "read";
+            context.Items[typeof(McpGrant)] = new McpGrant(row.Value.Text("trip_id"), granted);
+        }
         if (row is null) return false;
         var principal = new Principal(row.Value.Text("actor_id"), row.Value.Text("session_id"), row.Value.Text("csrf_hash"), row.Value.Boolean("is_owner"));
         if (cookie && (Http.Principal(context).UserId != principal.UserId || Http.Principal(context).SessionId != principal.SessionId)) return false;
         context.Items[typeof(Principal)] = principal;
-        context.Items[typeof(McpGrant)] = new McpGrant(row.Value.Text("trip_id"), row.Value.Text("scope"));
+        if (TokenService.IsToken(secret)) context.Items[typeof(McpGrant)] = new McpGrant(row.Value.Text("trip_id"), row.Value.Text("scope"));
         return true;
     }
 
@@ -661,6 +747,34 @@ internal static class McpSql
         SELECT g.actor_id,g.trip_id,g.scope,g.session_id,s.csrf_hash,u.is_owner
         FROM mcp_grants g JOIN sessions s ON s.id=g.session_id AND s.user_id=g.actor_id JOIN users u ON u.id=g.actor_id
         WHERE g.token_hash=? AND g.revoked_at IS NULL AND g.expires_at>? AND s.revoked_at IS NULL AND s.expires_at>?
+        """;
+    internal const string Bind = """
+        INSERT INTO mcp_oauth_bindings(grant_id,issuer,subject_hash,bound_at)
+        SELECT g.id,?,?,? FROM mcp_grants g JOIN sessions s ON s.id=g.session_id AND s.user_id=g.actor_id
+        WHERE g.id=? AND g.actor_id=? AND g.session_id=? AND g.revoked_at IS NULL AND g.expires_at>?
+          AND s.revoked_at IS NULL AND s.expires_at>?
+          AND EXISTS(SELECT 1 FROM trip_members m WHERE m.trip_id=g.trip_id AND m.user_id=g.actor_id)
+          AND NOT EXISTS(SELECT 1 FROM mcp_oauth_bindings b JOIN mcp_grants other ON other.id=b.grant_id
+            JOIN sessions s ON s.id=other.session_id AND s.user_id=other.actor_id
+            WHERE b.grant_id<>g.id AND b.issuer=? AND b.subject_hash=? AND other.revoked_at IS NULL AND other.expires_at>?
+              AND s.revoked_at IS NULL AND s.expires_at>?)
+        ON CONFLICT(grant_id) DO UPDATE SET issuer=excluded.issuer,subject_hash=excluded.subject_hash,bound_at=excluded.bound_at
+        RETURNING grant_id AS id
+        """;
+    internal const string Unbind = """
+        DELETE FROM mcp_oauth_bindings WHERE grant_id IN (
+          SELECT g.id FROM mcp_grants g JOIN sessions s ON s.id=g.session_id AND s.user_id=g.actor_id
+          WHERE g.id=? AND g.actor_id=? AND g.session_id=? AND g.revoked_at IS NULL AND g.expires_at>?
+            AND s.revoked_at IS NULL AND s.expires_at>?)
+        RETURNING grant_id AS id
+        """;
+    internal const string ExternalAuthenticate = """
+        SELECT g.actor_id,g.trip_id,g.scope,g.session_id,s.csrf_hash,u.is_owner
+        FROM mcp_grants g JOIN sessions s ON s.id=g.session_id AND s.user_id=g.actor_id JOIN users u ON u.id=g.actor_id
+        JOIN mcp_oauth_bindings b ON b.grant_id=g.id
+        WHERE b.issuer=? AND b.subject_hash=? AND g.revoked_at IS NULL AND g.expires_at>?
+          AND s.revoked_at IS NULL AND s.expires_at>?
+          AND EXISTS(SELECT 1 FROM trip_members m WHERE m.trip_id=g.trip_id AND m.user_id=g.actor_id)
         """;
     internal const string Find = "SELECT id,tool,fingerprint,result FROM mcp_commands WHERE actor_id=? AND trip_id=? AND request_key=?";
     internal const string Command = """

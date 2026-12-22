@@ -34,6 +34,16 @@ public sealed class TravelOptions
     public string? McpPublicOrigin { get; set; }
     public string[] McpAuthorizationServers { get; set; } = [];
     public string[] McpOAuthScopes { get; set; } = [];
+    public string? McpOAuthAudience { get; set; }
+    public McpOAuthIssuerOptions[] McpOAuthIssuers { get; set; } = [];
+    public string? McpOAuthGatewayUrl { get; set; }
+}
+
+public sealed class McpOAuthIssuerOptions
+{
+    public string Issuer { get; set; } = "";
+    public string? JwksUri { get; set; }
+    public string[] Algorithms { get; set; } = [];
 }
 
 public sealed class OidcOptions
@@ -179,6 +189,24 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             options.McpOAuthScopes.Distinct(StringComparer.Ordinal).Count() != options.McpOAuthScopes.Length ||
             options.McpOAuthScopes.Length > 0 && options.McpAuthorizationServers.Length == 0)
             errors.Add("Travel:McpOAuthScopes must contain distinct OAuth scope tokens and requires MCP authorization servers.");
+        if (options.McpOAuthAudience is not null && (options.McpPublicOrigin is null ||
+            !McpOAuthConfiguration.Audience(options.McpPublicOrigin, options.McpOAuthAudience) ||
+            options.McpAuthorizationServers.Length == 0))
+            errors.Add("Travel:McpOAuthAudience must be the explicit canonical MCP resource (public origin or /mcp or /api/mcp) and requires authorization servers.");
+        if (options.McpOAuthIssuers.Any(issuer => string.IsNullOrWhiteSpace(issuer.Issuer) ||
+            !options.McpAuthorizationServers.Contains(issuer.Issuer, StringComparer.Ordinal) ||
+            issuer.JwksUri is not null && !McpOAuthConfiguration.Https(issuer.JwksUri, environment.IsDevelopment()) ||
+            issuer.Algorithms.Any(algorithm => !McpOAuthConfiguration.AllowedAlgorithms.Contains(algorithm, StringComparer.Ordinal)) ||
+            issuer.Algorithms.Distinct(StringComparer.Ordinal).Count() != issuer.Algorithms.Length) ||
+            options.McpOAuthIssuers.Select(issuer => issuer.Issuer).Distinct(StringComparer.Ordinal).Count() != options.McpOAuthIssuers.Length ||
+            options.McpOAuthIssuers.Length > 0 && options.McpOAuthAudience is null)
+            errors.Add("Travel:McpOAuthIssuers must be distinct advertised issuers with safe HTTPS JWKS URLs and approved algorithms, and requires an audience.");
+        if (options.McpOAuthGatewayUrl is not null && (options.DataProvider != "worker" ||
+            !string.Equals(options.McpOAuthGatewayUrl, "http://travel-mcp-oauth.internal", StringComparison.Ordinal) &&
+            !(environment.IsDevelopment() && Uri.TryCreate(options.McpOAuthGatewayUrl, UriKind.Absolute, out var oauth) &&
+                oauth.Scheme == "http" && oauth.IsLoopback && oauth.UserInfo.Length == 0 && oauth.AbsolutePath == "/" &&
+                oauth.Query.Length == 0 && oauth.Fragment.Length == 0)))
+            errors.Add("Travel:McpOAuthGatewayUrl must be the private OAuth gateway in production or an explicit development localhost.");
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
 
