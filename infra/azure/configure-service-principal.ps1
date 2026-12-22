@@ -46,9 +46,39 @@ try {
 $certificateEnd = $certificate.NotAfter.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
 az ad app credential reset --id $appId --append --cert $publicCertificate --end-date $certificateEnd --display-name 'Travel Cosmos runtime' --output none --only-show-errors
 if ($LASTEXITCODE -ne 0) { throw 'Travel runtime certificate could not be registered.' }
-$credentialSettings = @("AZURE_TENANT_ID=$tenant", "AZURE_CLIENT_ID=$appId", "Travel__CosmosClientCertificate=$protectedCertificate")
-az staticwebapp appsettings set --name $SiteName --resource-group $ResourceGroup --setting-names @credentialSettings --output none --only-show-errors
-if ($LASTEXITCODE -ne 0) { throw 'Protected Azure app settings could not be updated.' }
+$siteId = az staticwebapp show --name $SiteName --resource-group $ResourceGroup --query id -o tsv --only-show-errors
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($siteId)) { throw 'Azure static site could not be resolved.' }
+$resourceManager = az cloud show --query endpoints.resourceManager -o tsv --only-show-errors
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($resourceManager)) { throw 'Azure Resource Manager could not be resolved.' }
+$accessToken = az account get-access-token --resource-type arm --query accessToken -o tsv --only-show-errors
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accessToken)) { throw 'Azure Resource Manager access token could not be resolved.' }
+$siteUrl = "$($resourceManager.TrimEnd('/'))$siteId"
+$headers = @{ Authorization = "Bearer $accessToken" }
+try {
+    $currentSettings = Invoke-RestMethod -Method Post -Uri "$siteUrl/listAppSettings?api-version=2024-11-01" -Headers $headers -ErrorAction Stop -Verbose:$false -Debug:$false
+    if ($null -eq $currentSettings) { throw 'Missing app settings.' }
+    if ($null -ne $currentSettings.PSObject.Properties['properties']) { $currentSettings = $currentSettings.properties }
+    if ($null -eq $currentSettings -or $currentSettings -isnot [pscustomobject]) { throw 'Invalid app settings.' }
+} catch {
+    throw 'Azure app settings could not be read; no credential settings were changed.'
+}
+$settings = @{}
+foreach ($property in $currentSettings.PSObject.Properties) { $settings[$property.Name] = $property.Value }
+$currentSettings = $null
+$settings['AZURE_TENANT_ID'] = $tenant
+$settings['AZURE_CLIENT_ID'] = $appId
+$settings['Travel__CosmosClientCertificate'] = $protectedCertificate
+try {
+    # Keep the private key in memory; az rest and CLI setting arguments can expose request bodies in diagnostics.
+    $body = @{ properties = $settings } | ConvertTo-Json -Depth 4 -Compress
+    $null = Invoke-RestMethod -Method Put -Uri "$siteUrl/config/appsettings?api-version=2024-11-01" -Headers $headers -ContentType 'application/json' -Body $body -ErrorAction Stop -Verbose:$false -Debug:$false
+} catch {
+    throw 'Protected Azure app settings could not be updated.'
+} finally {
+    $protectedCertificate = $null
+    $body = $null
+    $null = $settings.Remove('Travel__CosmosClientCertificate')
+}
 $principalParameter = if ($Preview) { 'previewCosmosPrincipalId' } else { 'cosmosPrincipalId' }
 $siteParameter = if ($Preview) { 'previewSiteName' } else { 'siteName' }
 $containerParameter = if ($Preview) { 'previewCosmosContainerName' } else { 'cosmosContainerName' }

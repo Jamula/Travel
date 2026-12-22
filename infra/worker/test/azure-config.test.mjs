@@ -6,7 +6,10 @@ import test from "node:test";
 const harness = `
 $ErrorActionPreference = 'Stop'
 $global:azureCalls = [System.Collections.Generic.List[object]]::new()
+$global:azureHttpCalls = [System.Collections.Generic.List[object]]::new()
 $global:settings = ConvertFrom-Json -AsHashtable $env:AZURE_CONFIG_TEST_SETTINGS
+$global:protectedCertificate = $null
+$global:certificateHasPrivateKey = $false
 $parameters = ConvertFrom-Json -AsHashtable $env:AZURE_CONFIG_TEST_PARAMS
 function global:az {
   $global:LASTEXITCODE = 0
@@ -17,7 +20,10 @@ function global:az {
   $site = if ($nameIndex -ge 0) { $values[$nameIndex + 1] } else { '' }
   switch -CaseSensitive ("$($values[0])/$($values[1])/$($values[2])") {
     'cosmosdb/show/--name' { 'https://cosmos.test/' }
-    'staticwebapp/show/--name' { if ($site -eq 'travel-web' -or $site -eq 'custom-web') { 'production.azure.test' } else { 'preview.azure.test' } }
+    'staticwebapp/show/--name' {
+      if ($values -contains 'id') { "/subscriptions/subscription-id/resourceGroups/custom-rg/providers/Microsoft.Web/staticSites/$site" }
+      elseif ($site -eq 'travel-web' -or $site -eq 'custom-web') { 'production.azure.test' } else { 'preview.azure.test' }
+    }
     'staticwebapp/appsettings/list' {
       if ($env:AZURE_CONFIG_TEST_MALFORMED -eq $site) { return 'not-json' }
       $current = $global:settings[$site]
@@ -36,13 +42,57 @@ function global:az {
       }
     }
     'account/show/--query' { 'tenant-id' }
+    'account/get-access-token/--resource-type' { 'arm-token' }
+    'cloud/show/--query' { 'https://management.azure.com/' }
     'ad/app/list' { '["app-id"]' }
     'ad/sp/list' { '["principal-id"]' }
   }
 }
+function global:Invoke-RestMethod {
+  [CmdletBinding()]
+  param([string]$Method, [string]$Uri, [hashtable]$Headers, [string]$ContentType, [string]$Body)
+  $site = if ($Uri -match '/staticSites/([^/]+)/') { $Matches[1] } else { throw 'Unexpected ARM URL.' }
+  $call = @{ method = $Method; uri = $Uri; authorization = $Headers.Authorization; contentType = $ContentType }
+  $global:azureHttpCalls.Add($call)
+  if ($env:AZURE_CONFIG_TEST_HTTP_FAIL -eq $Method) {
+    if ($Method -eq 'Put') { $global:protectedCertificate = (ConvertFrom-Json -AsHashtable $Body).properties['Travel__CosmosClientCertificate'] }
+    throw "mock HTTP failure $global:protectedCertificate"
+  }
+  if ($Method -eq 'Post') {
+    if ($env:AZURE_CONFIG_TEST_MALFORMED -eq $site) { return 'not-json' }
+    $current = [pscustomobject]$global:settings[$site]
+    if ($env:AZURE_CONFIG_TEST_RAW -eq 'true') { return $current }
+    return [pscustomobject]@{ properties = $current }
+  }
+  if ($Method -eq 'Put') {
+    $payload = ConvertFrom-Json -AsHashtable $Body
+    $global:protectedCertificate = $payload.properties['Travel__CosmosClientCertificate']
+    $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($global:protectedCertificate), $null, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+    $privateKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($certificate)
+    $global:certificateHasPrivateKey = $certificate.HasPrivateKey -and $privateKey.KeySize -eq 2048
+    $privateKey.Dispose()
+    $certificate.Dispose()
+    $call.body = @{}
+    foreach ($key in $payload.properties.Keys) {
+      $value = $payload.properties[$key]
+      if ($key -eq 'Travel__CosmosClientCertificate') { $value = '<PFX>' }
+      $global:settings[$site][$key] = $value
+      $call.body[$key] = $value
+    }
+    return @{ properties = @{ 'Travel__CosmosClientCertificate' = $global:protectedCertificate } }
+  }
+  throw 'Unexpected HTTP method.'
+}
 $failure = $null
-try { $null = & $env:AZURE_CONFIG_TEST_SCRIPT @parameters } catch { $failure = $_; [Console]::Error.WriteLine($_) }
-@{ calls = $global:azureCalls.ToArray(); settings = $global:settings } | ConvertTo-Json -Depth 8 -Compress
+$scriptOutput = @()
+try { $scriptOutput = @(& $env:AZURE_CONFIG_TEST_SCRIPT @parameters) } catch { $failure = $_; [Console]::Error.WriteLine($_) }
+$secretInArgs = $false
+$secretInOutput = $false
+if ($global:protectedCertificate) {
+  foreach ($call in $global:azureCalls) { if (($call -join ' ').Contains($global:protectedCertificate)) { $secretInArgs = $true } }
+  if (($scriptOutput -join ' ').Contains($global:protectedCertificate) -or ($failure -and $failure.ToString().Contains($global:protectedCertificate))) { $secretInOutput = $true }
+}
+@{ calls = $global:azureCalls.ToArray(); http = $global:azureHttpCalls.ToArray(); settings = $global:settings; scriptOutput = $scriptOutput; secretInArgs = $secretInArgs; secretInOutput = $secretInOutput; certificateHasPrivateKey = $global:certificateHasPrivateKey } | ConvertTo-Json -Depth 8 -Compress
 if ($null -ne $failure) { exit 1 }
 `;
 
@@ -57,7 +107,9 @@ const run = (script, parameters = {}, settings = {}, options = {}) => {
   const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], { encoding: "utf8", env });
   assert.equal(result.error, undefined);
   const data = JSON.parse(result.stdout);
-  return { calls: data.calls, settings: data.settings, failure: result.status === 0 ? undefined : result.stderr };
+  return { calls: data.calls, http: data.http, settings: data.settings, output: data.scriptOutput,
+    secretInArgs: data.secretInArgs, secretInOutput: data.secretInOutput,
+    certificateHasPrivateKey: data.certificateHasPrivateKey, failure: result.status === 0 ? undefined : result.stderr };
 };
 
 const matching = (calls, command) => calls.filter(args => args.slice(0, 3).join("/") === command);
@@ -146,14 +198,33 @@ test("service principal deploys the selected container and site parameters for e
     [{ Preview: true, SiteName: "custom-preview", Container: "custom-preview-data" }, "custom-preview", "custom-preview-data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId"],
     [{ Preview: true, SiteName: "travel-web", Container: "data" }, "travel-web", "data", "previewSiteName", "previewCosmosContainerName", "previewCosmosPrincipalId"]
   ]) {
-    const { calls, failure } = run("configure-service-principal", { ResourceGroup: "custom-rg", CosmosAccountName: "cosmos", Database: "custom-db", ...options }, {
-      [site]: {}
+    const { calls, http, settings, failure, output, secretInArgs, secretInOutput, certificateHasPrivateKey } = run("configure-service-principal", { ResourceGroup: "custom-rg", CosmosAccountName: "cosmos", Database: "custom-db", ...options }, {
+      ...app(site, { "AZURE_TENANT_ID": "old-tenant", "AZURE_CLIENT_ID": "old-client", "Travel__CosmosClientCertificate": "old-pfx" })
     });
     assert.equal(failure, undefined);
-    const set = matching(calls, "staticwebapp/appsettings/set");
-    assert.equal(set.length, 1);
-    assert.equal(set[0][set[0].indexOf("--name") + 1], site);
-    assert.ok(names(set[0]).some(value => value.startsWith("Travel__CosmosClientCertificate=")));
+    assert.equal(matching(calls, "staticwebapp/appsettings/set").length, 0);
+    assert.equal(http.length, 2);
+    const siteUrl = `https://management.azure.com/subscriptions/subscription-id/resourceGroups/custom-rg/providers/Microsoft.Web/staticSites/${site}`;
+    assert.equal(http[0].uri, `${siteUrl}/listAppSettings?api-version=2024-11-01`);
+    assert.equal(http[0].method, "Post");
+    assert.equal(http[1].uri, `${siteUrl}/config/appsettings?api-version=2024-11-01`);
+    assert.equal(http[1].method, "Put");
+    assert.equal(http[1].contentType, "application/json");
+    assert.deepEqual(http.map(call => call.authorization), ["Bearer arm-token", "Bearer arm-token"]);
+    assert.deepEqual(http[1].body, {
+      "Travel__BootstrapSecret": "keep-secret", "Unrelated": "keep-setting", "AZURE_TENANT_ID": "tenant-id",
+      "AZURE_CLIENT_ID": "app-id", "Travel__CosmosClientCertificate": "<PFX>"
+    });
+    assert.deepEqual(settings[site], http[1].body);
+    assert.equal(secretInArgs, false);
+    assert.equal(secretInOutput, false);
+    assert.equal(certificateHasPrivateKey, true);
+    assert.equal(output.length, 1);
+    assert.match(output[0], /credential is stored only in Azure app settings/);
+    const token = matching(calls, "account/get-access-token/--resource-type");
+    assert.deepEqual(token[0].slice(3), ["arm", "--query", "accessToken", "-o", "tsv", "--only-show-errors"]);
+    const registration = matching(calls, "ad/app/credential")[0];
+    assert.ok(registration[registration.indexOf("--cert") + 1].length > 0);
     const deployments = matching(calls, "deployment/group/create");
     assert.equal(deployments.length, 1);
     assert.equal(deployments[0][deployments[0].indexOf("--resource-group") + 1], "custom-rg");
@@ -163,4 +234,44 @@ test("service principal deploys the selected container and site parameters for e
       [containerParameter]: container, [principalParameter]: "principal-id"
     });
   }
+});
+
+test("service principal accepts raw settings and never sends an existing credential on failure", () => {
+  for (const options of [{ AZURE_CONFIG_TEST_HTTP_FAIL: "Post" }, { AZURE_CONFIG_TEST_MALFORMED: "travel-web" }]) {
+    const { calls, http, settings, failure, secretInOutput } = run("configure-service-principal", {}, {
+      ...app("travel-web", { "Travel__CosmosClientCertificate": "old-pfx" })
+    }, options);
+    assert.match(failure, /Azure app settings could not be read; no credential settings were changed/);
+    assert.equal(http.length, 1);
+    assert.deepEqual(settings["travel-web"], { "Travel__BootstrapSecret": "keep-secret", "Unrelated": "keep-setting", "Travel__CosmosClientCertificate": "old-pfx" });
+    assert.equal(matching(calls, "deployment/group/create").length, 0);
+    assert.equal(secretInOutput, false);
+  }
+
+  const { calls, http, settings, failure } = run("configure-service-principal", {}, {
+    ...app("travel-web")
+  }, { AZURE_CONFIG_TEST_RAW: "true" });
+  assert.equal(failure, undefined);
+  assert.equal(http[1].body.Unrelated, "keep-setting");
+  assert.equal(settings["travel-web"]["Travel__CosmosClientCertificate"], "<PFX>");
+  assert.equal(matching(calls, "deployment/group/create").length, 1);
+
+  const empty = run("configure-service-principal", {}, { "travel-web": {} });
+  assert.equal(empty.failure, undefined);
+  assert.deepEqual(empty.http[1].body, {
+    "AZURE_TENANT_ID": "tenant-id", "AZURE_CLIENT_ID": "app-id", "Travel__CosmosClientCertificate": "<PFX>"
+  });
+});
+
+test("service principal suppresses credential-bearing HTTP errors and stops before role assignment", () => {
+  const { calls, http, settings, failure, secretInArgs, secretInOutput } = run("configure-service-principal", {}, {
+    ...app("travel-web", { "Travel__CosmosClientCertificate": "old-pfx" })
+  }, { AZURE_CONFIG_TEST_HTTP_FAIL: "Put" });
+  assert.match(failure, /Protected Azure app settings could not be updated/);
+  assert.doesNotMatch(failure, /mock HTTP failure/);
+  assert.equal(http.length, 2);
+  assert.equal(settings["travel-web"]["Travel__CosmosClientCertificate"], "old-pfx");
+  assert.equal(matching(calls, "deployment/group/create").length, 0);
+  assert.equal(secretInArgs, false);
+  assert.equal(secretInOutput, false);
 });
