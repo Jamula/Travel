@@ -19,7 +19,7 @@ public sealed class Health
     /// <returns>A non-cacheable JSON liveness response.</returns>
     [Function(nameof(Health))]
     public async Task<HttpResponseData> Run(
-        [HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "api/live")] HttpRequestData request,
+        [HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "live")] HttpRequestData request,
         CancellationToken cancellationToken)
     {
         var response = request.CreateResponse(HttpStatusCode.OK);

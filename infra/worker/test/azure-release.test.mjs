@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { verify } from "../../azure/verify-release.mjs";
 
 const workflow = () => readFile(new URL("../../../.github/workflows/azure-deploy.yml", import.meta.url), "utf8");
@@ -56,6 +57,72 @@ test("Azure packaging embeds the gated revision in both public packages and the 
   assert.equal([...publish.matchAll(/-p:IncludeSourceRevisionInInformationalVersion=false/g)].length, 2);
   assert.match(publish, /wwwroot\\build\.json/);
   assert.match(publish, /api 'build\.json'/);
+});
+
+test("published Azure Functions routes cannot trigger Static Web Apps route-prefix rejection", async t => {
+  const dir = fixture(t);
+  const api = join(dir, "api");
+  const generated = join(dir, "generated");
+  const project = fileURLToPath(new URL("../../../src/Travel.Azure/Travel.Azure.csproj", import.meta.url));
+  const published = spawnSync("dotnet", ["publish", project, "--configuration", "Release", "--output", api, "-t:Rebuild,Publish",
+    "-p:EmitCompilerGeneratedFiles=true", `-p:CompilerGeneratedFilesOutputPath=${generated.replaceAll("\\", "/")}`], { encoding: "utf8" });
+  assert.ifError(published.error);
+  assert.equal(published.status, 0, published.stdout + published.stderr);
+  const host = JSON.parse(await readFile(join(api, "host.json"), "utf8"));
+  const prefix = host.extensions.http.routePrefix;
+  assert.equal(prefix, "api");
+  const worker = JSON.parse(await readFile(join(api, "worker.config.json"), "utf8"));
+  assert.equal(String(worker.description.workerIndexing), "true");
+  assert.equal(worker.description.defaultWorkerPath, "Travel.Azure.dll");
+  await readFile(join(api, worker.description.defaultWorkerPath));
+  const sourcePath = join(generated, "Microsoft.Azure.Functions.Worker.Sdk.Generators",
+    "Microsoft.Azure.Functions.Worker.Sdk.Generators.FunctionMetadataProviderGenerator", "GeneratedFunctionMetadataProvider.g.cs");
+  const source = await readFile(sourcePath, "utf8").catch(error => {
+    throw new Error(`${error.message}\n${published.stdout}\n${published.stderr}`, { cause: error });
+  });
+  const routes = {};
+  const functions = [...source.matchAll(/var Function(\d+)RawBindings = new List<string>\(\);([\s\S]*?)var Function\1 = new DefaultFunctionMetadata\s*\{([\s\S]*?)\};/g)];
+  assert.ok(functions.length >= 4);
+  for (const [, , rawBindings, metadata] of functions) {
+    const name = metadata.match(/Name = "([^"]+)"/)[1];
+    assert.match(metadata, /ScriptFile = "Travel\.Azure\.dll"/);
+    const bindings = [...rawBindings.matchAll(/RawBindings\.Add\(@"((?:""|[^"])*)"\);/g)].map(match => JSON.parse(match[1].replaceAll('""', '"')));
+    const trigger = bindings.find(binding => binding.type === "httpTrigger");
+    assert.ok(trigger, `Missing HTTP trigger on ${name}`);
+    assert.equal(trigger.authLevel.toLowerCase(), "anonymous");
+    assert.equal(typeof trigger.route, "string");
+    assert.doesNotMatch(trigger.route, /(^\/|^api(?:\/|$))/);
+    assert.equal(routes[name], undefined, `Duplicate function ${name}`);
+    routes[name] = { path: `/${prefix}/${trigger.route}`, methods: trigger.methods };
+  }
+  for (const [name, route] of Object.entries({
+    Api: { path: "/api/v1/{*path}", methods: undefined },
+    Mcp: { path: "/api/mcp/{*path}", methods: undefined },
+    Readiness: { path: "/api/healthz", methods: ["get"] },
+    Health: { path: "/api/live", methods: ["get"] }
+  })) assert.deepEqual(routes[name], route);
+  const discovery = Object.values(routes).find(route => route.path === "/api/.well-known/oauth-protected-resource/{*path}");
+  if (discovery) assert.deepEqual(discovery.methods, ["get"]);
+  assert.equal(new Set(Object.values(routes).map(route => route.path)).size, Object.keys(routes).length);
+  const staticConfig = JSON.parse(await readFile(new URL("../../azure/staticwebapp.config.json", import.meta.url), "utf8"));
+  assert.ok(staticConfig.navigationFallback.exclude.includes("/api/*"));
+});
+
+test("Azure SWA forwards root OAuth discovery without swallowing the PWA navigation fallback", async () => {
+  const config = JSON.parse(await readFile(new URL("../../azure/staticwebapp.config.json", import.meta.url), "utf8"));
+  for (const [route, target] of [
+    ["/.well-known/oauth-protected-resource/api/mcp", "/api/.well-known/oauth-protected-resource/api/mcp"],
+    ["/.well-known/oauth-protected-resource", "/api/.well-known/oauth-protected-resource"]
+  ]) {
+    assert.deepEqual(config.routes.filter(rule => rule.route === route),
+      [{ route, redirect: target, statusCode: 302 }]);
+  }
+  assert.ok(config.navigationFallback.exclude.includes("/.well-known/oauth-protected-resource"));
+  assert.ok(config.navigationFallback.exclude.includes("/.well-known/oauth-protected-resource/*"));
+  assert.equal(config.navigationFallback.rewrite, "/index.html");
+  assert.ok(!config.navigationFallback.exclude.includes("/*"));
+  assert.ok(!config.navigationFallback.exclude.includes("/.well-known/*"));
+  assert.deepEqual(config.routes.find(rule => rule.route === "/build.json").headers, { "Cache-Control": "no-store" });
 });
 
 test("Azure releases pin the official deployment binary and never echo its token", async () => {
