@@ -23,6 +23,8 @@ public sealed class ReliabilityTests
     {
         await using var host = await Host.Start(seconds: 1);
         var owner = await host.Bootstrap();
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Delivery.Completion = completion;
         var scheduled = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders", owner,
             new { key = "scheduler", kind = "deadline", message = "Synthetic scheduler", dueAt = "2026-12-21T12:00:05Z" }));
         var id = scheduled.GetProperty("id").GetString();
@@ -30,6 +32,14 @@ public sealed class ReliabilityTests
         await host.Delivery.Submitted.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.AreEqual(id, host.Delivery.Calls.Single().ReminderId);
         var current = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reminders/{id}", owner));
+        Assert.AreEqual("submitting", current.GetProperty("state").GetString());
+        completion.SetResult();
+        var timeout = Stopwatch.StartNew();
+        while (current.GetProperty("state").GetString() != "accepted" && timeout.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            await Task.Delay(25);
+            current = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reminders/{id}", owner));
+        }
         Assert.AreEqual("accepted", current.GetProperty("state").GetString());
         Assert.HasCount(0, await host.Dispatch(owner));
     }
@@ -327,13 +337,15 @@ public sealed class ReliabilityTests
     {
         private readonly TaskCompletionSource submitted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TravelNotificationStatus Next { get; set; } = TravelNotificationStatus.Accepted;
+        public TaskCompletionSource? Completion { get; set; }
         public List<TravelNotificationRequest> Calls { get; } = [];
         public Task Submitted => submitted.Task;
-        public Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token)
+        public async Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token)
         {
             Calls.Add(request);
             submitted.TrySetResult();
-            return Task.FromResult(new TravelNotificationResult(Next));
+            if (Completion is { } completion) await completion.Task.WaitAsync(token);
+            return new TravelNotificationResult(Next);
         }
     }
 

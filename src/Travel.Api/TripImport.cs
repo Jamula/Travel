@@ -182,11 +182,15 @@ public static class TripImport
         if (!Key.IsMatch(key)) return Http.Error(Http.NotFound);
         if ((await data.Query(ImportSql.Source, [tripId, key], token)).First is null) return Http.Error(Http.NotFound);
         if (body.CheckedAt is null || !Timestamp(body.CheckedAt)) return Invalid("invalid_freshness", "Source freshness must be a timestamp with an explicit offset.");
-        var row = (await data.Query(ImportSql.UpdateSource, [UtcText(ToUtc(body.CheckedAt)), tripId, key, tripId, Http.Principal(context).UserId], token)).First;
+        var checkedAt = ToUtc(body.CheckedAt);
+        var clock = Clock(context);
+        if (checkedAt > clock.GetUtcNow()) return Invalid("invalid_freshness", "Source freshness cannot be in the future.");
+        var timestamp = checkedAt.Ticks % TimeSpan.TicksPerSecond == 0 ? UtcText(checkedAt) :
+            checkedAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+        var row = (await data.Query(ImportSql.UpdateSource, [timestamp, Http.Stamp(clock.GetUtcNow()), tripId, key, tripId, Http.Principal(context).UserId], token)).First;
         if (row is null) return Http.Error(Http.NotFound);
-        await data.Query(ImportSql.ClearStale, [tripId, tripId, key], token);
         var refreshed = (await data.Query(ImportSql.Source, [tripId, key], token)).First;
-        return refreshed is { } result ? Http.Json(SourceView(result, Clock(context))) : Http.Error(Http.NotFound);
+        return refreshed is { } result ? Http.Json(SourceView(result, clock)) : Http.Error(Http.NotFound);
     }
 
     private static async Task<IResult> DeleteSource(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)

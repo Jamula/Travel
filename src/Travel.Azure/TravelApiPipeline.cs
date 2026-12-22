@@ -4,11 +4,28 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Travel.Api;
 using Travel.Api.Data;
 
 namespace Travel.Azure;
+
+public static class TravelAzureHosting
+{
+    public static IServiceCollection AddTravelApiPipeline(this IServiceCollection services)
+    {
+        services.TryAddSingleton<TravelApiPipeline>();
+        services.AddHostedService<TravelReminderScheduler>();
+        return services;
+    }
+
+    private sealed class TravelReminderScheduler(TravelApiPipeline pipeline) : IHostedService
+    {
+        public Task StartAsync(CancellationToken token) => pipeline.StartSchedulerAsync(token);
+        public Task StopAsync(CancellationToken token) => pipeline.StopSchedulerAsync(token);
+    }
+}
 
 /// <summary>Runs the shared API pipeline without starting a second HTTP server.</summary>
 public sealed class TravelApiPipeline : IAsyncDisposable
@@ -43,6 +60,10 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         app.UseEndpoints(_ => { });
         pipeline = ((IApplicationBuilder)app).Build();
     }
+
+    internal Task StartSchedulerAsync(CancellationToken token) => Scheduler.StartAsync(token);
+    internal Task StopSchedulerAsync(CancellationToken token) => Scheduler.StopAsync(token);
+    private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
 
     public async Task Invoke(HttpContext outer)
     {

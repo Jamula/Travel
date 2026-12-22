@@ -21,6 +21,8 @@ public sealed class TripImportTests
 {
     private const string Origin = "https://travel.test";
     private const string Secret = "synthetic-import-bootstrap-test-only";
+    private static readonly string UpdateSourceSql = (string)typeof(TripImport).Assembly.GetType("Travel.Api.Data.ImportSql")!
+        .GetField("UpdateSource", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
     [TestMethod]
     public async Task Synthetic_fixture_reconciles_exact_counts_relationships_and_stable_retries()
@@ -193,9 +195,9 @@ public sealed class TripImportTests
         var raw = await metadata.Content.ReadAsStringAsync();
         Assert.IsFalse(raw.Contains("objectKey", StringComparison.Ordinal));
         Assert.IsFalse(raw.Contains("object_key", StringComparison.Ordinal));
-        var update = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", owner, new { checkedAt = "2026-12-22T01:00:00+01:00" });
+        var update = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", owner, new { checkedAt = "2026-12-21T01:00:00+01:00" });
         Assert.AreEqual(HttpStatusCode.OK, update.StatusCode);
-        Assert.AreEqual("2026-12-22T00:00:00Z", (await Body(update)).Get("checkedAt"));
+        Assert.AreEqual("2026-12-21T00:00:00Z", (await Body(update)).Get("checkedAt"));
         Assert.AreEqual(HttpStatusCode.Conflict, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/sources/hotel", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", viewer, new { checkedAt = "2026-12-21T00:00:00Z" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("POST", $"/api/v1/trips/{trip}/sessions/{viewer.SessionId}/revoke", owner, new { })).StatusCode);
@@ -204,6 +206,88 @@ public sealed class TripImportTests
         Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", editor)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/members/{editor.UserId}", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", editor)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Source_verification_clears_staleness_atomically_and_preserves_the_age_policy()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        var stale = await Body(await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/hotel", owner,
+            new { stale = true, checkedAt = "2026-12-21T11:00:00Z", maxAgeSeconds = 60 }));
+        Assert.AreEqual("stale", stale.Get("status"));
+        Assert.AreEqual(60, stale.GetProperty("maxAgeSeconds").GetInt32());
+        var before = (await factory.Gateway.Query("SELECT stale,max_age_seconds,updated_at FROM m07_source_freshness WHERE trip_id=?", [trip], default)).First!.Value;
+        var verified = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", owner,
+            new { checkedAt = "2026-12-21T12:59:01+01:00" });
+        Assert.AreEqual(HttpStatusCode.OK, verified.StatusCode, await verified.Content.ReadAsStringAsync());
+        var source = await Body(verified);
+        Assert.AreEqual("confirmed", source.Get("status"));
+        Assert.IsTrue(source.GetProperty("confirmed").GetBoolean());
+        Assert.IsFalse(source.GetProperty("stale").GetBoolean());
+        Assert.AreEqual("2026-12-21T11:59:01Z", source.Get("checkedAt"));
+        var after = (await factory.Gateway.Query("SELECT stale,max_age_seconds,updated_at FROM m07_source_freshness WHERE trip_id=?", [trip], default)).First!.Value;
+        Assert.AreEqual(0L, after.Number("stale"));
+        Assert.AreEqual(60L, after.Number("max_age_seconds"));
+        Assert.AreEqual(before.Text("updated_at"), after.Text("updated_at"));
+        Assert.AreEqual(1, factory.Gateway.Statements.Count(sql => sql == UpdateSourceSql));
+        Assert.IsFalse(factory.Gateway.Statements.Any(sql => sql.StartsWith("UPDATE m07_source_freshness", StringComparison.Ordinal)));
+        var freshness = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/freshness/hotel", owner));
+        Assert.AreEqual("confirmed", freshness.Get("status"));
+        var nested = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/reservations", owner));
+        Assert.AreEqual("confirmed", nested.GetProperty("reservations")[1].Get("sourceStatus"));
+        factory.Clock.Advance(TimeSpan.FromSeconds(1));
+        freshness = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/freshness/hotel", owner));
+        Assert.AreEqual("stale", freshness.Get("status"));
+        Assert.AreEqual("2026-12-21T11:59:01Z", freshness.Get("lastVerifiedAt"));
+        var raw = (await factory.Gateway.Query("SELECT stale,max_age_seconds FROM m07_source_freshness WHERE trip_id=?", [trip], default)).First!.Value;
+        Assert.AreEqual(0L, raw.Number("stale"));
+        Assert.AreEqual(60L, raw.Number("max_age_seconds"));
+        var explicitStale = await Body(await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/hotel", owner,
+            new { stale = true, checkedAt = "2026-12-21T11:59:01Z" }));
+        Assert.AreEqual("stale", explicitStale.Get("status"));
+        var editor = await factory.Member(owner, "editor");
+        var denied = await factory.Gateway.Query(UpdateSourceSql,
+            ["2026-12-21T12:00:01Z", "2026-12-21T12:00:01Z", trip, "hotel", trip, editor.UserId], default);
+        Assert.AreEqual(0, denied.Rows.Count);
+        var stillStale = (await factory.Gateway.Query("SELECT stale FROM m07_source_freshness WHERE trip_id=?", [trip], default)).First!.Value;
+        Assert.AreEqual(1L, stillStale.Number("stale"));
+    }
+
+    [TestMethod]
+    public async Task Future_source_verification_rejects_before_changing_either_record()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/hotel", owner,
+            new { stale = true, checkedAt = "2026-12-21T11:00:00Z", maxAgeSeconds = 90 });
+        var before = (await factory.Gateway.Query("SELECT s.checked_at,f.stale,f.max_age_seconds,f.updated_at FROM sources s JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE s.trip_id=? AND s.key='hotel'", [trip], default)).First!.Value;
+        factory.Clock.Advance(TimeSpan.FromTicks(1));
+        var future = await factory.Send("PATCH", $"/api/v1/trips/{trip}/sources/hotel", owner, new { checkedAt = "2026-12-21T20:00:00.0000002+08:00" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, future.StatusCode);
+        StringAssert.Contains(await future.Content.ReadAsStringAsync(), "invalid_freshness");
+        var after = (await factory.Gateway.Query("SELECT s.checked_at,f.stale,f.max_age_seconds,f.updated_at FROM sources s JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE s.trip_id=? AND s.key='hotel'", [trip], default)).First!.Value;
+        Assert.AreEqual(before.Text("checked_at"), after.Text("checked_at"));
+        Assert.AreEqual(before.Number("stale"), after.Number("stale"));
+        Assert.AreEqual(before.Number("max_age_seconds"), after.Number("max_age_seconds"));
+        Assert.AreEqual(before.Text("updated_at"), after.Text("updated_at"));
+        Assert.IsFalse(factory.Gateway.Statements.Contains(UpdateSourceSql));
+        var latest = await factory.Send("POST", $"/api/v1/trips/{trip}/sources", owner, new { key = "hotel", checkedAt = "2026-12-21T20:00:00.0000001+08:00" });
+        Assert.AreEqual(HttpStatusCode.OK, latest.StatusCode, await latest.Content.ReadAsStringAsync());
+        var source = await Body(latest);
+        Assert.AreEqual("2026-12-21T12:00:00.0000001Z", source.Get("checkedAt"));
+        Assert.IsFalse(source.GetProperty("stale").GetBoolean());
+        var malformed = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", owner, new { checkedAt = "2026-12-21T12:00:00" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, malformed.StatusCode);
+        var noFreshness = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/flight", owner, new { checkedAt = "2026-12-21T11:00:00Z" });
+        Assert.AreEqual(HttpStatusCode.OK, noFreshness.StatusCode);
+        var unverified = await Body(noFreshness);
+        Assert.AreEqual("unverified", unverified.Get("status"));
+        Assert.IsFalse(unverified.GetProperty("stale").GetBoolean());
     }
 
     [TestMethod]
@@ -238,13 +322,15 @@ public sealed class TripImportTests
 
     private sealed record Session(string Trip, string SessionId, string UserId, string Token, string Csrf);
 
-    private sealed class Factory(WebApplication app, TestGateway gateway, HttpClient client) : IAsyncDisposable
+    private sealed class Factory(WebApplication app, TestGateway gateway, HttpClient client, TestClock clock) : IAsyncDisposable
     {
         public TestGateway Gateway { get; } = gateway;
+        public TestClock Clock { get; } = clock;
 
         public static async Task<Factory> Start()
         {
             var gateway = new TestGateway();
+            var clock = new TestClock();
             await Migrate(gateway);
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
@@ -256,11 +342,11 @@ public sealed class TripImportTests
             builder.Services.RemoveAll<IWorkerGateway>();
             builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>();
-            builder.Services.AddSingleton<TimeProvider>(new TestClock());
+            builder.Services.AddSingleton<TimeProvider>(clock);
             var app = builder.Build();
             app.UseTravelApi();
             await app.StartAsync();
-            return new Factory(app, gateway, app.GetTestClient());
+            return new Factory(app, gateway, app.GetTestClient(), clock);
         }
 
         public Task Migrate() => Migrate(Gateway);

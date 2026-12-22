@@ -113,14 +113,23 @@ public sealed class WorkerGateway(HttpClient client) : IWorkerGateway
 
 public sealed class DataUnavailableException : Exception;
 
+public sealed class UnavailableGateway : IWorkerGateway
+{
+    public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken) => throw new DataUnavailableException();
+    public Task<bool> Health(CancellationToken cancellationToken) => Task.FromResult(false);
+    public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) => throw new DataUnavailableException();
+    public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken) => throw new DataUnavailableException();
+}
+
 public static class GatewayRegistration
 {
-    public static void AddWorkerGateway(this IServiceCollection services)
+    public static IServiceCollection AddWorkerGateway(this IServiceCollection services)
     {
         services.AddHttpClient<IWorkerGateway, WorkerGateway>((provider, client) =>
         {
             client.BaseAddress = new Uri(provider.GetRequiredService<IOptions<TravelOptions>>().Value.GatewayUrl);
             client.Timeout = TimeSpan.FromSeconds(10);
         });
+        return services;
     }
 }

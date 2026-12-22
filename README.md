@@ -42,7 +42,7 @@ Travel replaces one-off itinerary websites and scattered booking information wit
 | --- | --- |
 | Client | Responsive, accessible Progressive Web Application; Blazor WebAssembly is the proposed .NET client |
 | Backend | Azure Static Web Apps Free with managed .NET 10 isolated Functions is the deployment target. The Azure host check is implemented; the existing ASP.NET Core API remains the reference implementation until the port is complete. |
-| Data | Azure Cosmos DB for NoSQL Free Tier is the candidate for the Azure deployment, pending storage cost controls and authorization/transaction parity. Existing D1 and R2 adapters remain available for local and legacy use. |
+| Data | Azure Cosmos DB for NoSQL is the default for Azure and local Aspire. The legacy D1/R2 Worker gateway is opt-in only; Cloudflare is not required for hosting or data. |
 | Identity | Traveler access without requiring ChatGPT accounts, with secure, revocable sessions and individual permissions where appropriate |
 | Collaboration | Shared persisted trip plans and messages, with audit history and real-time updates when needed |
 | AI | Authenticated MCP tools with narrowly scoped read/write operations and explicit authorization for consequential actions |
@@ -160,7 +160,7 @@ These planning documents were approved by @cyrusjamula on 2026-12-21. .NET is th
 
 ## Development
 
-M01 now has a .NET 10 API/auth foundation, a Blazor PWA, a private Cloudflare Worker D1/R2 adapter, local tests, and a GitHub Actions check workflow. M02 synthetic Singapore import, M03 multi-trip/templates/lifecycle/membership, M04 collaboration/offline/identity linking, and M05 authenticated MCP are implemented locally. M06 provides fixture-tested provider-neutral adapters and owner-approved import-only fallback; M07 provides fixed-clock reminders, source freshness and owner-safe archive/export/restore. Live Azure API/data rollout, real Singapore data, real-device E2E, provider credentials, Travel notification delivery, and an OTLP destination are not verified. Use synthetic data only.
+M01 now has a .NET 10 API/auth foundation, a Blazor PWA, a Cosmos data gateway, local tests, and a GitHub Actions check workflow. M02 synthetic Singapore import, M03 multi-trip/templates/lifecycle/membership, M04 collaboration/offline/identity linking, and M05 authenticated MCP are implemented locally. M06 provides fixture-tested provider-neutral adapters and owner-approved import-only fallback; M07 provides fixed-clock reminders, source freshness and owner-safe archive/export/restore. Live Azure API/data rollout, real Singapore data, real-device E2E, provider credentials, Travel notification delivery, and an OTLP destination are not verified. Use synthetic data only.
 
 ```powershell
 dotnet restore Travel.sln
@@ -179,6 +179,6 @@ dotnet user-secrets set "Parameters:bootstrap-secret" "<generate-at-least-32-ran
 dotnet run --project src/Travel.AppHost
 ```
 
-Aspire starts the API at `http://localhost:5080`, the PWA at `http://localhost:5173`, and a local SQLite/R2 gateway at `http://localhost:8788`. The gateway is development-only and stores disposable data outside Git. The dashboard receives API OpenTelemetry when configured by Aspire; Cloudflare deployment remains separate.
+Aspire starts the API at `http://localhost:5080`, the PWA at `http://localhost:5173`, and the Cosmos DB emulator. The emulator uses a named local volume so data survives restarts; it does not copy existing legacy SQLite data. The dashboard receives API OpenTelemetry when configured by Aspire. The legacy Worker/D1/R2 gateway is opt-in only and is not required for local or Azure data.
 
 See the [API development guide](src/Travel.Api/README.md) for the invite/bootstrap flow and local configuration. The [public feedback guide](docs/feedback.md) covers the in-app public GitHub issue flow and owner configuration. The Worker dry-run does not deploy; Cloudflare account/D1 IDs, DNS, protected bootstrap secret and OTLP destination still need owner configuration. Use GitHub issues to track work, keep changes scoped, and require verification before merging.

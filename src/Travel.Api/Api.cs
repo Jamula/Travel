@@ -16,7 +16,7 @@ public static class Api
         var options = section.Get<TravelOptions>() ?? new TravelOptions();
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<AccessService>();
-        services.AddWorkerGateway();
+        services.AddTravelDataGateway(configuration, environment, options);
         services.AddHttpClient("feedback", client => client.Timeout = TimeSpan.FromSeconds(10));
         services.AddScoped<FeedbackService>();
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();

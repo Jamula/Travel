@@ -2,7 +2,7 @@
 
 ASP.NET Core on .NET 10 (LTS), MSTest, and OpenTelemetry. M01 provides invite-based family access (A), not external identity (B). M02 supports synthetic Singapore reconciliation only. No real data or secrets belong in this repository. The Worker and PWA live in separate project paths.
 
-For user-facing setup, see [family access and trip setup](../../docs/family-setup.md), [MCP connection instructions](../../docs/mcp-setup.md), and [deployment verification](../../docs/deployment.md).
+For user-facing setup, see [traveler access and trip setup](../../docs/traveler-setup.md), [MCP connection instructions](../../docs/mcp-setup.md), and [Azure hosting](../../docs/azure-hosting.md).
 
 ## Run and verify
 
@@ -14,12 +14,12 @@ dotnet build Travel.sln --no-restore
 dotnet test Travel.sln --no-build --no-restore
 ```
 
-Tests use SQLite in memory as an explicit test fake; there is no production fallback. The API always targets `http://travel-data.internal` in production. The Worker agent owns the private gateway and R2/D1 wiring. To run the API locally against an explicitly configured local gateway, set:
+Tests use SQLite in memory as an explicit test fake; there is no production fallback. Cosmos is the default data provider in production and local Aspire. The legacy Worker gateway is opt-in only (`Travel:DataProvider=worker`). To run the API against an explicit local Cosmos emulator connection, set:
 
 ```powershell
 $env:Travel__BootstrapSecret = '<generate-at-least-32-random-characters>'
 $env:Travel__AllowedOrigins__0 = 'https://localhost:5001'
-$env:Travel__GatewayUrl = 'http://localhost:8788' # Development only; optional
+$env:Travel__CosmosConnectionString = '<Aspire emulator connection string>'
 dotnet run --project src/Travel.Api --urls https://localhost:5001
 ```
 

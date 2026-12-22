@@ -179,7 +179,7 @@ internal static class CosmosFeatureCommands
                 var entry = c.New("archive", [S(a[1])!, S(a[0])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("kind", a[2]), ("title", a[3]),
                     ("body", a[4]), ("created_at", a[5]), ("updated_at", a[6])), S(a[1]));
                 return [Project(entry, "id", "kind", "title", "body", "created_at", "updated_at")];
-            case "import" or "update-source" or "clear-stale" or "freshness":
+            case "import" or "update-source" or "freshness":
                 return await CosmosImportCommands.Write(n, a, c);
             default: return await CosmosCollaborationCommands.Write(n, a, c);
         }
@@ -190,8 +190,10 @@ internal static class CosmosFeatureCommands
         if (n == "interrupted")
         {
             var rows = new List<object?>();
-            foreach (var item in await c.List("reminder", S(a[2])))
-                if (item.Text("state") == "submitting" && Compare(item.Text("claimed_at"), S(a[1])) <= 0)
+            foreach (var item in (await c.List("reminder", S(a[2])))
+                .Where(item => item.Text("state") == "submitting" && item.Text("claimed_at") is { } claimed && Compare(claimed, S(a[1])) <= 0)
+                .OrderBy(item => item.Text("claimed_at"), StringComparer.Ordinal).ThenBy(item => item.Text("id"), StringComparer.Ordinal)
+                .Take(M07Sql.InterruptedBatchSize))
                 {
                     item.Values["state"] = "failed"; item.Values["last_failure"] = "interrupted"; item.Values["claimed_at"] = null; item.Values["updated_at"] = a[0];
                     if (item.Values.GetValueOrDefault("attempt_history") is Dictionary<string, object?> history &&

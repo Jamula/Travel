@@ -1,8 +1,13 @@
 using System.Net;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Data.Common;
+using Azure.Core;
+using Azure.Identity;
 using Microsoft.Azure.Cosmos;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Travel.Api.Data;
@@ -96,6 +101,73 @@ public sealed class CosmosStore(Container container) : ICosmosStore
 
 public static class CosmosRegistration
 {
+    public static IServiceCollection AddTravelDataGateway(this IServiceCollection services, IConfiguration configuration,
+        IHostEnvironment environment, TravelOptions options)
+    {
+        if (options.DataProvider == "worker")
+            return services.AddWorkerGateway();
+        var connection = options.CosmosConnectionString ?? configuration.GetConnectionString("cosmos");
+        var endpoint = options.CosmosEndpoint;
+        if (string.IsNullOrWhiteSpace(endpoint) && string.IsNullOrWhiteSpace(connection))
+            return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
+        var emulator = environment.IsDevelopment() && (IsEmulatorConnection(connection) || IsEmulatorEndpoint(endpoint));
+        if (environment.IsProduction() && !string.IsNullOrWhiteSpace(connection))
+            return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
+        services.AddSingleton<CosmosClient>(_ =>
+        {
+            var clientOptions = new CosmosClientOptions { ApplicationName = "Travel" };
+            if (emulator)
+            {
+                clientOptions.ConnectionMode = ConnectionMode.Gateway;
+                clientOptions.LimitToEndpoint = true;
+                clientOptions.HttpClientFactory = () => new HttpClient(new HttpClientHandler
+                {
+                    ServerCertificateCustomValidationCallback = (request, _, _, _) => request.RequestUri?.IsLoopback == true
+                });
+            }
+            return string.IsNullOrWhiteSpace(connection)
+                ? new CosmosClient(endpoint!, CreateCredential(configuration, options), clientOptions)
+                : new CosmosClient(connection, clientOptions);
+        });
+        return services.AddCosmosGateway(options.CosmosDatabase, options.CosmosContainer);
+    }
+
+    private static TokenCredential CreateCredential(IConfiguration configuration, TravelOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.CosmosClientCertificate)) return new DefaultAzureCredential();
+        var tenant = configuration["AZURE_TENANT_ID"];
+        var client = configuration["AZURE_CLIENT_ID"];
+        if (string.IsNullOrWhiteSpace(tenant) || string.IsNullOrWhiteSpace(client))
+            throw new InvalidOperationException("Travel Cosmos certificate authentication requires AZURE_TENANT_ID and AZURE_CLIENT_ID.");
+        try
+        {
+            var certificate = X509CertificateLoader.LoadPkcs12(Convert.FromBase64String(options.CosmosClientCertificate),
+                password: null, keyStorageFlags: X509KeyStorageFlags.EphemeralKeySet);
+            if (!certificate.HasPrivateKey) throw new InvalidOperationException("Travel Cosmos certificate authentication requires a private key.");
+            return new ClientCertificateCredential(tenant, client, certificate);
+        }
+        catch (Exception exception) when (exception is FormatException or CryptographicException)
+        {
+            throw new InvalidOperationException("Travel Cosmos certificate authentication requires a valid protected PFX certificate.", exception);
+        }
+    }
+
+    private static bool IsEmulatorEndpoint(string? endpoint) =>
+        Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback && (uri.Scheme == "https" || uri.Scheme == "http");
+
+    public static bool IsEmulatorConnection(string? connection)
+    {
+        if (string.IsNullOrWhiteSpace(connection)) return false;
+        try
+        {
+            var values = new DbConnectionStringBuilder { ConnectionString = connection };
+            return values.TryGetValue("AccountEndpoint", out var endpoint) &&
+                Uri.TryCreate(endpoint?.ToString(), UriKind.Absolute, out var uri) && uri.IsLoopback &&
+                (uri.Scheme == "https" || uri.Scheme == "http");
+        }
+        catch (ArgumentException) { return false; }
+    }
+
     public static IServiceCollection AddCosmosGateway(this IServiceCollection services, string database, string container)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(database);

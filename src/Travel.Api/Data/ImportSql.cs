@@ -38,14 +38,14 @@ internal static class ImportSql
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE s.trip_id=? AND s.key=?
         """;
 
+    // The M07 command trigger applies verification and explicit staleness in one statement.
     internal const string UpdateSource = """
-        UPDATE sources SET checked_at=? WHERE trip_id=? AND key=?
+        INSERT INTO m07_source_commands(id,trip_id,source_id,stale,max_age_seconds,checked_at,updated_at)
+        SELECT lower(hex(randomblob(16))),s.trip_id,s.id,0,f.max_age_seconds,?,COALESCE(f.updated_at,?) FROM sources s
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        WHERE s.trip_id=? AND s.key=?
           AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
-        RETURNING id,key,reference,type,status,checked_at,url
-        """;
-
-    internal const string ClearStale = """
-        UPDATE m07_source_freshness SET stale=0 WHERE trip_id=? AND source_id=(SELECT id FROM sources WHERE trip_id=? AND key=?)
+        RETURNING source_id AS id,checked_at
         """;
 
     internal const string Documents = """

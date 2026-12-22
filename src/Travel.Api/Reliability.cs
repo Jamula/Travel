@@ -155,7 +155,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         return Http.Json(new { reminders = result.Select(ReminderView).ToArray() });
     }
 
-    /// <summary>For a later scheduler; call without an HTTP principal. It never polls or retries failed delivery automatically.</summary>
+    /// <summary>For scheduling; call without an HTTP principal. It never polls or retries failed delivery automatically.</summary>
     public async Task<IReadOnlyList<JsonElement>> DispatchDueAsync(string? tripId, int limit, CancellationToken token)
     {
         if (limit is < 1 or > DispatchLimit || tripId is not null && !Id(tripId)) throw new ArgumentOutOfRangeException(nameof(limit), "Use 1-100 and a valid optional trip ID.");
@@ -332,8 +332,18 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
 
     private async Task RecoverInterrupted(string? tripId, CancellationToken token)
     {
-        var rows = await data.Query(M07Sql.Interrupted, [Now, Stamp(clock.GetUtcNow().Subtract(ClaimLease)), tripId, tripId], token);
-        if (rows.Rows.Count > 0) Record(RemindersCount, "recovery", "interrupted");
+        var now = clock.GetUtcNow();
+        var threshold = Stamp(now.Subtract(ClaimLease));
+        var timestamp = Stamp(now);
+        var recovered = false;
+        while (true)
+        {
+            var rows = await data.Query(M07Sql.Interrupted, [timestamp, threshold, tripId, tripId], token);
+            if (rows.Rows.Count == 0) break;
+            recovered = true;
+            if (rows.Rows.Count < M07Sql.InterruptedBatchSize) break;
+        }
+        if (recovered) Record(RemindersCount, "recovery", "interrupted");
     }
 
     private async Task<ArchiveSnapshot?> Snapshot(string tripId, HttpContext context, CancellationToken token)

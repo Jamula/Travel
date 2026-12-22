@@ -11,12 +11,13 @@ public sealed class ObservabilityTests
     [TestMethod]
     public void Runtime_measurements_are_aggregate_and_never_include_private_tags()
     {
+        var meter = Observability.Meter;
         var measurements = new ConcurrentDictionary<string, double>();
         var tags = new ConcurrentBag<string>();
         using var listener = new MeterListener();
         listener.InstrumentPublished = (instrument, observer) =>
         {
-            if (instrument.Meter.Name == Observability.Source && instrument.Name.StartsWith("travel.process.", StringComparison.Ordinal))
+            if (instrument.Meter == meter && instrument.Name.StartsWith("travel.process.", StringComparison.Ordinal))
                 observer.EnableMeasurementEvents(instrument);
         };
         listener.SetMeasurementEventCallback<long>((instrument, value, attributes, _) =>

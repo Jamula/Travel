@@ -6,5 +6,5 @@ using Travel.Azure;
 
 var builder = FunctionsApplication.CreateBuilder(args);
 builder.ConfigureFunctionsWebApplication();
-builder.Services.AddSingleton<TravelApiPipeline>();
+builder.Services.AddTravelApiPipeline();
 builder.Build().Run();

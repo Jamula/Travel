@@ -1,6 +1,6 @@
 # Architecture: Jamula Travel
 
-**Status:** Travel is a standalone project. Azure Free is the active hosting target. The Azure foundation is deployed; the full API and persistence port are in progress. The original Cloudflare implementation remains available as a local/legacy reference.
+**Status:** Travel is a standalone project. Azure Static Web Apps Free hosts the deployed foundation. The full API adapter and Cosmos provisioning are implemented; production API credentials, redeployment and live acceptance remain separate gates. The original Cloudflare implementation remains available as an opt-in legacy reference.
 
 **Decision owner:** @cyrusjamula
 
@@ -50,9 +50,9 @@ flowchart LR
     SWA --> Web[Blazor static assets]
     SWA --> Functions[Managed Azure Functions]
     Functions --> Live[GET /api/live: deployed]
-    Functions -.-> API[Travel API and auth adapter: local port]
-    API -.-> Cosmos[Cosmos DB: adapter in progress, not provisioned]
-    API -.-> Documents[Private document storage: not provisioned]
+    Functions -.-> API[Travel API and auth adapter: implemented, not deployed]
+    API -.-> Cosmos[Cosmos DB: provisioned; API identity/RBAC pending]
+    API -.-> Documents[Private document content: stored in Cosmos documents]
 ```
 
 | Component | Current state |
@@ -60,13 +60,13 @@ flowchart LR
 | Resource group / region | `rg-travel` / `centralus` |
 | Static Web App | `travel-web`, Free SKU; default and preview environments exist |
 | Managed Functions | The deployed package exposes `GET /api/live` only; it is liveness, not application readiness |
-| API and auth | Existing ASP.NET Core implementation is local; an in-process Azure Functions adapter is being integrated |
-| Persistence | Cosmos adapter is in progress; no Cosmos account or Travel data is provisioned |
-| Private documents | Local/legacy storage exists; Azure storage is not provisioned |
+| API and auth | ASP.NET Core and the in-process Azure Functions adapter are implemented; the deployed foundation still exposes only liveness |
+| Persistence | Cosmos Free Tier account `travel-bvww5at5dkdf4`, database `travel`, containers `data` and `preview-data`; distinct certificate-based Entra identities have container-scoped RBAC |
+| Private documents | The Cosmos adapter stores private document payloads in data documents; it does not use public object storage |
 | DNS | No custom domains are configured on the Azure app |
 | Observability | API instrumentation exists locally; Azure production export and external uptime remain unverified |
 
-Azure resources belong to Travel. No other project is required to deploy, authenticate, store data, or deliver reminders. The Bicep template currently declares only the Static Web App; persistence is not provisioned until its cost and atomicity gates are satisfied.
+Azure resources belong to Travel. No other project is required to deploy, authenticate, store data, or deliver reminders. Cosmos uses Free Tier with a 1,000 RU/s hard throughput cap; storage above the Free Tier allowance can still incur cost. The current Static Web App is on Free and does not support managed identity. Separate Microsoft Entra service principals use certificate credentials (the tenant policy rejects passwords); their protected private keys stay in Azure app settings and their Cosmos roles are scoped to their respective containers. The latest API package still needs redeployment before live data access can be verified.
 
 ## 4. Local Aspire topology
 
@@ -74,11 +74,11 @@ Azure resources belong to Travel. No other project is required to deploy, authen
 | --- | --- |
 | `web` | Blazor PWA at `http://localhost:5173` |
 | `api` | ASP.NET Core API at `http://localhost:5080` |
-| `gateway` | Disposable SQLite and local document gateway at `http://localhost:8788` |
+| `cosmos` | Cosmos emulator with named volume `travel-cosmos`; `travel` database and `data` container |
 | `bootstrap-secret` | Aspire secret parameter for local owner setup |
 | Aspire dashboard | Local logs, traces and metrics |
 
-The local gateway applies the same migration files as the legacy D1 implementation. It is not Cosmos and is not a production data store. Azure Functions and Cosmos are not currently AppHost resources.
+The API uses the Cosmos emulator by default and waits for it before starting. The legacy SQLite gateway is opt-in only; its existing data is not copied to Cosmos automatically.
 
 ## 5. Data and authorization
 
@@ -115,5 +115,5 @@ Roadmap labels are not GitHub milestone objects. No other project, repository, o
 - Keep private documents and protected trip pages out of public caches and anonymous access.
 - Use explicit origin/CSRF checks for cookie-authenticated mutations; revoke access on the next protected request.
 - Keep telemetry privacy-safe: allowlist operation names, outcomes and coarse timings; never collect names, booking references, document URLs or tokens.
-- Verify Azure cost controls before provisioning Cosmos or metered telemetry. A budget alert is not a hard spending cap.
+- Verify Azure cost controls before enabling paid features or metered telemetry. Cosmos Free Tier has a throughput cap but no hard cap on storage cost; a budget alert is not a hard spending cap.
 - Keep external provider credentials server-side and opt-in; a missing provider must surface explicitly rather than claim automatic sync.

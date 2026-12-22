@@ -148,23 +148,20 @@ internal static class CosmosImportCommands
             c.Audit(S(a[3])!, trip, "import.synthetic", S(a[4])!);
             return [CosmosRow.Map(("id", a[0]), ("trip_id", trip), ("fixture", a[2]), ("runs", 1))];
         }
-        var importRow = await c.Read("import", S(a[n == "freshness" ? 5 : n == "clear-stale" ? 0 : 1])!);
+        var importRow = await c.Read("import", S(a[n == "freshness" ? 5 : 2])!);
         if (importRow is null) return [];
         var list = Items(importRow, "sources");
-        var selected = list.FirstOrDefault(item => Text(item, "key") == S(a[n == "freshness" ? 6 : 2]));
+        var selected = list.FirstOrDefault(item => Text(item, "key") == S(a[n == "freshness" ? 6 : 3]));
         if (selected is null) return [];
-        if (n == "clear-stale")
-        {
-            if (importRow.Values.GetValueOrDefault("freshness") is not Dictionary<string, object?> freshness ||
-                freshness.GetValueOrDefault(Text(selected, "id")!) is not Dictionary<string, object?> current) return [];
-            current["stale"] = 0;
-            c.Put(importRow);
-            return [];
-        }
         if (n == "update-source")
         {
-            if (!await c.Owner(S(a[3]), S(a[4]))) return [];
+            if (!await c.Owner(S(a[4]), S(a[5]))) return [];
             selected["checked_at"] = a[0];
+            var freshness = importRow.Values.GetValueOrDefault("freshness") as Dictionary<string, object?> ?? new();
+            var id = Text(selected, "id")!;
+            if (freshness.GetValueOrDefault(id) is Dictionary<string, object?> current) current["stale"] = 0;
+            else freshness[id] = CosmosRow.Map(("stale", 0), ("max_age_seconds", null), ("updated_at", a[1]));
+            importRow.Values["freshness"] = freshness;
         }
         else
         {
