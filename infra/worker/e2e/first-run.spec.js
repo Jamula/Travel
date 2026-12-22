@@ -151,16 +151,27 @@ test("MCP release contract, role boundaries and consequential approval are stabl
   expect(list.status()).toBe(200);
   const tools = (await list.json()).result.tools;
   expect(tools.map(tool => tool.name).sort()).toEqual([
-    "travel.approve_action", "travel.external_action", "travel.get_trip", "travel.suggest_itinerary", "travel.update_trip",
+    "travel.approve_action", "travel.external_action", "travel.get_trip", "travel.send_feedback", "travel.suggest_itinerary", "travel.update_trip",
   ]);
   for (const tool of tools) {
     expect(tool.inputSchema.type).toBe("object");
     expect(tool.inputSchema.additionalProperties).toBe(false);
-    expect(tool.inputSchema.required).toContain("tripId");
+    if (tool.name !== "travel.send_feedback") expect(tool.inputSchema.required).toContain("tripId");
   }
   expect(tools.find(tool => tool.name === "travel.external_action").inputSchema.required).toEqual(
     expect.arrayContaining(["tripId", "action", "target", "approvalId", "idempotencyKey"]));
   expect(tools.find(tool => tool.name === "travel.external_action").annotations.destructiveHint).toBe(true);
+  const feedback = tools.find(tool => tool.name === "travel.send_feedback");
+  expect(feedback.inputSchema.required).toEqual(["kind", "title", "details", "publish"]);
+  expect(feedback.inputSchema.properties).not.toHaveProperty("tripId");
+  expect(feedback.inputSchema.properties.publish.const).toBe(true);
+  expect(feedback.annotations).toMatchObject({ destructiveHint: true, openWorldHint: true, idempotentHint: false });
+  const feedbackArgs = { kind: "General", title: "Synthetic feedback", details: "Synthetic public feedback details.", publish: false };
+  const noConsent = await tool(current.context, read, "travel.send_feedback", feedbackArgs);
+  expect(noConsent.status()).toBe(400);
+  expect((await noConsent.json()).error.message).toContain("publish=true");
+  const privateData = await tool(current.context, read, "travel.send_feedback", { ...feedbackArgs, publish: true, tripId });
+  expect(privateData.status()).toBe(400);
 
   const trip = await tool(current.context, read, "travel.get_trip", { tripId });
   expect(trip.status()).toBe(200);
