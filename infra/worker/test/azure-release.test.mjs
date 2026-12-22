@@ -64,10 +64,14 @@ test("published Azure Functions routes cannot trigger Static Web Apps route-pref
   const api = join(dir, "api");
   const generated = join(dir, "generated");
   const project = fileURLToPath(new URL("../../../src/Travel.Azure/Travel.Azure.csproj", import.meta.url));
-  const published = spawnSync("dotnet", ["publish", project, "--configuration", "Release", "--output", api, "-t:Rebuild,Publish",
+  const built = spawnSync("dotnet", ["build", project, "--configuration", "Release", "--no-incremental",
     "-p:EmitCompilerGeneratedFiles=true", `-p:CompilerGeneratedFilesOutputPath=${generated.replaceAll("\\", "/")}`], { encoding: "utf8" });
+  assert.ifError(built.error);
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  const published = spawnSync("dotnet", ["publish", project, "--configuration", "Release", "--no-build", "--no-restore",
+    "--output", api], { encoding: "utf8" });
   assert.ifError(published.error);
-  assert.equal(published.status, 0, published.stdout + published.stderr);
+  assert.equal(published.status, 0, built.stdout + published.stdout + published.stderr);
   const host = JSON.parse(await readFile(join(api, "host.json"), "utf8"));
   const prefix = host.extensions.http.routePrefix;
   assert.equal(prefix, "api");
@@ -78,7 +82,7 @@ test("published Azure Functions routes cannot trigger Static Web Apps route-pref
   const sourcePath = join(generated, "Microsoft.Azure.Functions.Worker.Sdk.Generators",
     "Microsoft.Azure.Functions.Worker.Sdk.Generators.FunctionMetadataProviderGenerator", "GeneratedFunctionMetadataProvider.g.cs");
   const source = await readFile(sourcePath, "utf8").catch(error => {
-    throw new Error(`${error.message}\n${published.stdout}\n${published.stderr}`, { cause: error });
+    throw new Error(`${error.message}\n${built.stdout}\n${built.stderr}\n${published.stdout}\n${published.stderr}`, { cause: error });
   });
   const routes = {};
   const functions = [...source.matchAll(/var Function(\d+)RawBindings = new List<string>\(\);([\s\S]*?)var Function\1 = new DefaultFunctionMetadata\s*\{([\s\S]*?)\};/g)];
