@@ -1,5 +1,7 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
+using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Web;
 
@@ -117,6 +119,97 @@ public sealed class TravelApiTests
         var result = await client.CreateTripAsync(new { title = "New", slug = "new" });
         Assert.IsTrue(result.IsSuccess);
         CollectionAssert.AreEqual(new[] { ("/api/v1/auth/session", "GET", (string?)null), ("/api/v1/trips", "POST", "synthetic-csrf") }, requests);
+    }
+
+    [TestMethod]
+    public async Task Revoked_sessions_clear_all_private_data_but_missing_trips_clear_only_their_data()
+    {
+        var status = HttpStatusCode.Unauthorized;
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((_, _) => new HttpResponseMessage(status));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual(401, (await api.HistoryAsync("first")).Status);
+        Assert.AreEqual(401, (await api.ConflictsAsync("first")).Status);
+        Assert.AreEqual(401, (await api.MessagesAsync("first")).Status);
+        Assert.AreEqual(401, (await api.ItineraryAsync("first")).Status);
+        CollectionAssert.AreEqual(Enumerable.Repeat("Travel.clearPrivate", 4).ToArray(), js.Calls.Select(call => call.Identifier).Where(identifier => identifier == "Travel.clearPrivate").ToArray());
+        js.Calls.Clear();
+        status = HttpStatusCode.NotFound;
+        Assert.AreEqual(404, (await api.TripAsync("first")).Status);
+        Assert.AreEqual(404, (await api.HistoryAsync("second")).Status);
+        Assert.AreEqual(404, (await api.ConflictsAsync("third")).Status);
+        Assert.AreEqual(404, (await api.ItineraryAsync("fourth")).Status);
+        CollectionAssert.AreEqual(new[] { "first", "second", "third", "fourth" }, js.Calls.Where(call => call.Identifier == "Travel.forgetTrip")
+            .Select(call => (string)call.Arguments[0]!).ToArray());
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Offline_replay_distinguishes_revocation_removal_downgrade_conflict_and_network_failure()
+    {
+        foreach (var status in new[] { 401, 404, 403, 409, 503, 0 })
+        {
+            var js = new PrivateRuntime();
+            js.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false)];
+            var handler = new StubHandler((request, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+                if (status == 0) throw new HttpRequestException("offline");
+                return new HttpResponseMessage((HttpStatusCode)status);
+            });
+            var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+            Assert.AreEqual(status, await api.ReplayAsync("user", "trip"), status.ToString());
+            var cleanup = js.Calls.Where(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip" or "Travel.clearQueue" or "Travel.markConflict").ToArray();
+            if (status == 401) CollectionAssert.AreEqual(new[] { "Travel.clearPrivate" }, cleanup.Select(call => call.Identifier).ToArray());
+            if (status == 404) CollectionAssert.AreEqual(new[] { "Travel.forgetTrip" }, cleanup.Select(call => call.Identifier).ToArray());
+            if (status == 403) CollectionAssert.AreEqual(new[] { "Travel.clearQueue" }, cleanup.Select(call => call.Identifier).ToArray());
+            if (status == 409) CollectionAssert.AreEqual(new[] { "Travel.markConflict" }, cleanup.Select(call => call.Identifier).ToArray());
+            if (status is 503 or 0) Assert.AreEqual(0, cleanup.Length);
+            Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        }
+    }
+
+    [TestMethod]
+    public async Task Successful_offline_replay_dequeues_each_key_once_and_stops_on_recorded_conflict()
+    {
+        var js = new PrivateRuntime();
+        var first = new QueuedMutation("first", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false);
+        var second = new QueuedMutation("second", "trip.edit", JsonSerializer.SerializeToElement(new { title = "Synthetic", revision = 2 }), false);
+        var third = new QueuedMutation("third", "message.edit", JsonSerializer.SerializeToElement(new { message = "message-id", body = "edit", revision = 3 }), false);
+        js.Queue = [first, second, third];
+        var calls = new List<(string Path, string Method)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            calls.Add((path, request.Method.Method));
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(path == "/api/v1/auth/session" ?
+                """{"userId":"user","csrfToken":"synthetic-csrf"}""" : "{}", Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual(200, await api.ReplayAsync("user", "trip"));
+        CollectionAssert.AreEqual(new[] { "first", "second", "third" }, js.Calls.Where(call => call.Identifier == "Travel.dequeue")
+            .Select(call => (string)call.Arguments[2]!).ToArray());
+        CollectionAssert.AreEqual(new[] { ("/api/v1/auth/session", "GET"), ("/api/v1/trips/trip/messages", "POST"),
+            ("/api/v1/trips/trip/collaboration", "PATCH"), ("/api/v1/trips/trip/messages/message-id", "PATCH") }, calls);
+        js.Calls.Clear();
+        js.Queue = [first with { Conflict = true }, second];
+        Assert.AreEqual(409, await api.ReplayAsync("user", "trip"));
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        Assert.AreEqual(4, calls.Count);
+    }
+
+    private sealed class PrivateRuntime : IJSRuntime
+    {
+        public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
+        public QueuedMutation[] Queue { get; set; } = [];
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            Calls.Add((identifier, args ?? []));
+            if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return ValueTask.FromResult((TValue)(object)Queue);
+            return ValueTask.FromResult(default(TValue)!);
+        }
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> respond) : HttpMessageHandler

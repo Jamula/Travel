@@ -157,17 +157,25 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
         var identity = await provider.VerifyAsync(body.Provider, body.Proof, token);
         if (identity is null || identity.Provider != body.Provider || identity.Subject is not { Length: > 0 and <= 256 } || string.IsNullOrWhiteSpace(identity.Subject))
             return Http.Error(Http.Forbidden);
-        var subject = TokenService.Hash(body.Provider + ":" + identity.Subject);
-        var actor = Actor(context);
-        var existing = (await data.Query(M04Sql.Identity, [body.Provider, subject, actor, body.Provider], token)).First;
-        if (existing is { } value)
+        return await LinkIdentity(identity, Actor(context), token);
+    }
+
+    internal async Task<IResult> LinkIdentity(ExternalIdentity identity, string actor, CancellationToken token)
+    {
+        if (identity.Subject is not { Length: > 0 and <= 256 } || string.IsNullOrWhiteSpace(identity.Subject))
+            return Http.Error(Http.Forbidden);
+        var subject = TokenService.Hash(identity.Provider + ":" + identity.Subject);
+        var matches = (await data.Query(M04Sql.Identity, [identity.Provider, subject, actor, identity.Provider], token)).Rows;
+        var matched = matches.FirstOrDefault(value => value.Text("provider") == identity.Provider && value.Text("subject_hash") == subject);
+        if (matched.ValueKind == JsonValueKind.Object)
         {
-            if (value.Text("user_id") != actor || value.Text("provider") != body.Provider || value.Text("subject_hash") != subject) return Http.Error(Http.Conflict);
-            return Http.Json(new { id = value.Text("id"), userId = actor, provider = body.Provider, linked = true });
+            if (matched.Text("user_id") != actor || matched.Text("provider") != identity.Provider || matched.Text("subject_hash") != subject) return Http.Error(Http.Conflict);
+            return Http.Json(new { id = matched.Text("id"), userId = actor, provider = identity.Provider, linked = true });
         }
-        var row = (await data.Query(M04Sql.IdentityLink, [TokenService.NewId(), actor, body.Provider, subject, Now, body.Provider, subject, actor, body.Provider], token)).First;
+        if (matches.Any(value => value.Text("user_id") == actor && value.Text("provider") == identity.Provider)) return Http.Error(Http.Conflict);
+        var row = (await data.Query(M04Sql.IdentityLink, [TokenService.NewId(), actor, identity.Provider, subject, Now, identity.Provider, subject, actor, identity.Provider], token)).First;
         if (row is not { } linked) return Http.Error(Http.Conflict);
-        return Http.Json(new { id = linked.Text("id"), userId = actor, provider = body.Provider, linked = true }, 201);
+        return Http.Json(new { id = linked.Text("id"), userId = actor, provider = identity.Provider, linked = true }, 201);
     }
 
     public async Task<IResult> Unlink(string provider, HttpContext context, CancellationToken token)
@@ -275,6 +283,13 @@ internal static class M04Sql
     public const string History = "SELECT id,actor_id,action,revision,created_at FROM audit_events WHERE trip_id=? ORDER BY created_at,id";
     public const string Identities = "SELECT id,provider,linked_at FROM external_identity_links WHERE user_id=? ORDER BY provider";
     public const string Identity = "SELECT id,user_id,provider,subject_hash FROM external_identity_links WHERE (provider=? AND subject_hash=?) OR (user_id=? AND provider=?)";
+    public const string IdentitySignIn = """
+        INSERT INTO sessions(id,user_id,token_hash,csrf_hash,expires_at,created_at)
+        SELECT ?,i.user_id,?,?,?,? FROM external_identity_links i JOIN users u ON u.id=i.user_id
+        WHERE i.provider=? AND i.subject_hash=?
+          AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=? OR token_hash=?)
+        RETURNING id,user_id
+        """;
     public const string IdentityLink = """
         INSERT INTO external_identity_commands(id,user_id,provider,subject_hash,created_at)
         SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM external_identity_links WHERE provider=? AND subject_hash=?)

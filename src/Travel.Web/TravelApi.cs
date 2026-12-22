@@ -21,6 +21,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
     }
     public string FeedbackEndpoint => new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), "api/v1/feedback").AbsoluteUri;
+    public string OidcSignInEndpoint => new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), "api/v1/auth/oidc/signin").AbsoluteUri;
+    public string OidcSignInEndpointFor(string provider) => OidcSignInEndpoint + "/" + Uri.EscapeDataString(provider);
 
     public async Task<ApiResult<SessionInfo>> SessionAsync()
     {
@@ -47,13 +49,13 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public async Task<ApiResult<TripSummary>> TripAsync(string id)
     {
         var result = await GetAsync<TripSummary>($"api/v1/trips/{Uri.EscapeDataString(id)}");
-        if (result.Status is 401 or 404) await ForgetTripAsync(id);
+        await ClearDeniedAsync(id, result.Status);
         return result;
     }
     public async Task<ApiResult<CollaborationMessages>> MessagesAsync(string trip)
     {
         var result = await GetAsync<CollaborationMessages>($"api/v1/trips/{Uri.EscapeDataString(trip)}/messages");
-        if (result.Status is 401 or 404) await ForgetTripAsync(trip);
+        await ClearDeniedAsync(trip, result.Status);
         return result;
     }
     public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) =>
@@ -62,13 +64,26 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         SendAsync<CollaborationMessageView>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages/{Uri.EscapeDataString(message)}", new { body, revision, idempotencyKey = key });
     public Task<ApiResult<TripSummary>> EditTripAsync(string trip, string title, long revision, string key) =>
         SendAsync<TripSummary>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/collaboration", new { title, revision, idempotencyKey = key });
-    public Task<ApiResult<CollaborationHistory>> HistoryAsync(string trip) => GetAsync<CollaborationHistory>($"api/v1/trips/{Uri.EscapeDataString(trip)}/history");
-    public Task<ApiResult<CollaborationConflicts>> ConflictsAsync(string trip) => GetAsync<CollaborationConflicts>($"api/v1/trips/{Uri.EscapeDataString(trip)}/conflicts");
+    public async Task<ApiResult<CollaborationHistory>> HistoryAsync(string trip)
+    {
+        var result = await GetAsync<CollaborationHistory>($"api/v1/trips/{Uri.EscapeDataString(trip)}/history");
+        await ClearDeniedAsync(trip, result.Status);
+        return result;
+    }
+    public async Task<ApiResult<CollaborationConflicts>> ConflictsAsync(string trip)
+    {
+        var result = await GetAsync<CollaborationConflicts>($"api/v1/trips/{Uri.EscapeDataString(trip)}/conflicts");
+        await ClearDeniedAsync(trip, result.Status);
+        return result;
+    }
     public Task<ApiResult<ExternalIdentities>> IdentitiesAsync() => GetAsync<ExternalIdentities>("api/v1/auth/external-identities");
     public Task<ApiResult<ExternalIdentityLinkResult>> LinkIdentityAsync(string provider, string proof) =>
         SendAsync<ExternalIdentityLinkResult>(HttpMethod.Post, "api/v1/auth/external-identities/link", new { provider, proof });
     public Task<ApiResult<ExternalIdentityLinkResult>> UnlinkIdentityAsync(string provider) =>
         SendAsync<ExternalIdentityLinkResult>(HttpMethod.Delete, $"api/v1/auth/external-identities/{Uri.EscapeDataString(provider)}");
+    public Task<ApiResult<OidcAvailability>> OidcAsync() => GetAsync<OidcAvailability>("api/v1/auth/oidc");
+    public Task<ApiResult<OidcStart>> LinkOidcAsync() => SendAsync<OidcStart>(HttpMethod.Post, "api/v1/auth/oidc/link");
+    public Task<ApiResult<OidcStart>> LinkOidcAsync(string provider) => SendAsync<OidcStart>(HttpMethod.Post, "api/v1/auth/oidc/link/" + Uri.EscapeDataString(provider));
     public Task<ApiResult<McpGrant>> GrantMcpAsync(string trip, string scope) =>
         SendAsync<McpGrant>(HttpMethod.Post, "api/v1/mcp/authorizations", new { tripId = trip, scope, expiresInSeconds = 3600 });
     public Task<ApiResult<McpRevocation>> RevokeMcpAsync(string id) =>
@@ -82,7 +97,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             var cached = await PrivateAsync<OfflineItinerary?>("itinerary", trip);
             return cached is null ? new(result.Status, null, result.Error) : new(200, cached, null);
         }
-        if (result.Status is 401 or 404) await ForgetTripAsync(trip);
+        await ClearDeniedAsync(trip, result.Status);
         return new(result.Status, result.Value is null ? null : new OfflineItinerary(trip, result.Value.Itinerary.Select(item =>
             new OfflineEntry(item.Title, item.Kind, item.Status, item.Day, item.Position)).ToArray()), result.Error);
     }
@@ -94,6 +109,11 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         return await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
     }
     public async Task ForgetTripAsync(string trip) => await PrivateAsync<object?>("forgetTrip", trip);
+    private async Task ClearDeniedAsync(string trip, int status)
+    {
+        if (status == 401) await ClearPrivateAsync();
+        else if (status == 404) await ForgetTripAsync(trip);
+    }
     public async Task<OfflineState> OfflineStateAsync(string trip) => await PrivateAsync<OfflineState>("offlineState", trip) ?? new OfflineState(false, 0, false);
     public async Task ClearPrivateAsync()
     {
@@ -128,8 +148,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (result.Status == 409) { await PrivateAsync<object?>("markConflict", user, trip, mutation.Key); return ReplayResult(409, start); }
             if (result.Status is 401 or 403 or 404)
             {
-                if (result.Status is 401 or 404) await ForgetTripAsync(trip);
-                else await PrivateAsync<object?>("clearQueue", user, trip);
+                if (result.Status == 403) await PrivateAsync<object?>("clearQueue", user, trip);
+                else await ClearDeniedAsync(trip, result.Status);
                 return ReplayResult(result.Status, start);
             }
             return ReplayResult(result.Status, start);
@@ -252,6 +272,9 @@ public sealed record CollaborationConflict(string Id, string ResourceId, string 
 public sealed record ExternalIdentities(ExternalIdentityView[] Identities);
 public sealed record ExternalIdentityView(string Id, string Provider, string LinkedAt);
 public sealed record ExternalIdentityLinkResult(string Id, string UserId, string Provider, bool Linked);
+public sealed record OidcAvailability(bool Enabled, string? Provider, OidcProvider[]? Providers);
+public sealed record OidcProvider(string Id, string Name);
+public sealed record OidcStart(string Url);
 public sealed record McpGrant(string? Id, string? Token, string? TripId, string? Scope, string? ExpiresAt);
 public sealed record McpRevocation(string? Id, bool Revoked);
 public sealed record ItineraryResult(OfflineEntry[] Itinerary);

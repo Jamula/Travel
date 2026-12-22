@@ -14,6 +14,23 @@ else if (session?.Authenticated == true)
     <p role="status">You are signed in.</p>
     <p><a href="/trips">View your trips</a></p>
     <button type="button" @onclick="LogoutAsync" disabled="@busy">Sign out</button>
+    @if (oidc?.Enabled == true)
+    {
+        <h2>External sign-in</h2>
+        <p>Link external accounts to this existing Travel account. Linking or unlinking does not change trip access.</p>
+        @foreach (var provider in Providers)
+        {
+            @if (identities?.Identities.Any(identity => identity.Provider == provider.Id) == true)
+            {
+                <p>@provider.Name is linked.</p>
+                <button type="button" @onclick="() => UnlinkOidcAsync(provider.Id)" disabled="@busy">Unlink @provider.Name</button>
+            }
+            else
+            {
+                <button type="button" @onclick="() => LinkOidcAsync(provider.Id)" disabled="@busy">@(Providers.Length == 1 ? "Link external sign-in" : $"Link {provider.Name}")</button>
+            }
+        }
+    }
     @if (session.IsOwner && trips is { Length: > 0 })
     {
         <h2>Invite a traveler</h2>
@@ -37,6 +54,14 @@ else if (session?.Authenticated == true)
 }
 else
 {
+    @if (oidc?.Enabled == true)
+    {
+        @foreach (var provider in Providers)
+        {
+            <p><a class="button" href="@Api.OidcSignInEndpointFor(provider.Id)">@(Providers.Length == 1 ? "Sign in with an external account" : $"Sign in with {provider.Name}")</a></p>
+        }
+        <p>Only previously linked Travel accounts can sign in this way. Use an invitation for first access.</p>
+    }
     <form class="form-panel" @onsubmit="AcceptAsync" @onsubmit:preventDefault>
         <label for="invite">Invitation token</label>
         <input id="invite" @bind="token" required autocomplete="off" />
@@ -95,6 +120,10 @@ else
     private string inviteRole = "viewer";
     private TripSummary[]? trips;
     private string? message;
+    private OidcAvailability? oidc;
+    private ExternalIdentities? identities;
+    private OidcProvider[] Providers => oidc?.Providers is { Length: > 0 } providers ? providers :
+        oidc?.Provider is { } provider ? [new(provider, "external account")] : [];
     private string? InviteUrl => inviteToken is null ? null : $"{Navigation.BaseUri}login#token={Uri.EscapeDataString(inviteToken)}";
 
     protected override async Task OnInitializedAsync()
@@ -102,8 +131,20 @@ else
         var result = await Api.SessionAsync();
         if (result.IsSuccess) session = result.Value;
         else if (result.Status != 401) message = result.Error;
+        oidc = (await Api.OidcAsync()).Value;
+        if (session?.Authenticated == true && oidc?.Enabled == true) identities = (await Api.IdentitiesAsync()).Value;
         if (session?.IsOwner == true) await LoadTripsAsync();
         var uri = new Uri(Navigation.Uri);
+        var outcome = uri.Query.TrimStart('?').Split('&').Select(part => part.Split('=', 2)).FirstOrDefault(pair => pair.Length == 2 && pair[0] == "oidc");
+        if (outcome is not null)
+            message = Uri.UnescapeDataString(outcome[1]) switch
+            {
+                "linked" => "External sign-in linked. Your trip access is unchanged.",
+                "signed-in" => "External sign-in completed.",
+                "unlinked" => "This external account is not linked to Travel. Use your invitation or sign in to link it.",
+                "conflict" => "This external account is already linked to another Travel account, or this provider is already linked to a different external account.",
+                _ => "External sign-in could not be completed. Try again or use your invitation."
+            };
         if (uri.Fragment.Length > 1)
         {
             foreach (var part in uri.Fragment[1..].Split('&'))
@@ -183,6 +224,24 @@ else
         busy = true;
         var result = await Api.LogoutAsync();
         if (result.IsSuccess) Navigation.NavigateTo("/login", forceLoad: true);
+        else message = result.Error;
+        busy = false;
+    }
+
+    private async Task LinkOidcAsync(string provider)
+    {
+        busy = true;
+        var result = await Api.LinkOidcAsync(provider);
+        if (result.IsSuccess && result.Value?.Url is { } url) Navigation.NavigateTo(url, forceLoad: true);
+        else message = result.Error;
+        busy = false;
+    }
+
+    private async Task UnlinkOidcAsync(string provider)
+    {
+        busy = true;
+        var result = await Api.UnlinkIdentityAsync(provider);
+        if (result.IsSuccess) identities = (await Api.IdentitiesAsync()).Value;
         else message = result.Error;
         busy = false;
     }

@@ -22,6 +22,7 @@ public static class Api
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
         services.AddIntegrations();
         services.AddReliability();
+        services.AddTravelOidc(options.Oidc, environment);
         services.AddHostedService<ReminderScheduler>();
         if (environment.IsDevelopment())
             services.AddCors(cors => cors.AddPolicy("local-pwa", policy => policy.WithOrigins(options.AllowedOrigins)
@@ -48,6 +49,7 @@ public static class Api
             context.RequestServices.GetRequiredService<IWorkerGateway>(), context.RequestServices.GetRequiredService<TimeProvider>(),
             context.RequestServices.GetRequiredService<IOptions<TravelOptions>>(), context.RequestServices.GetRequiredService<ILoggerFactory>()));
         app.UseRateLimiter();
+        app.UseAuthentication();
         app.MapGet("/healthz", async (HttpContext context, IWorkerGateway gateway, CancellationToken token) =>
         {
             context.Response.Headers.CacheControl = "no-store";
@@ -60,6 +62,7 @@ public static class Api
         api.MapTripImport();
         api.MapMultiTrip();
         api.MapCollaboration();
+        api.MapOidc();
         api.MapIntegrations();
         api.MapReliability();
         api.MapFallback(() => Http.Error(Http.NotFound)).WithMetadata(new OperationName("unmatched"));
