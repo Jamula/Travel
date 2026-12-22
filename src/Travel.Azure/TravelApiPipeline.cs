@@ -1,0 +1,84 @@
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Travel.Api;
+using Travel.Api.Data;
+
+namespace Travel.Azure;
+
+/// <summary>Runs the shared API pipeline without starting a second HTTP server.</summary>
+public sealed class TravelApiPipeline : IAsyncDisposable
+{
+    private readonly WebApplication app;
+    private readonly RequestDelegate pipeline;
+
+    public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
+
+    public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment, Action<IServiceCollection>? configureServices)
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            ApplicationName = typeof(Travel.Api.Api).Assembly.GetName().Name,
+            EnvironmentName = environment.EnvironmentName
+        });
+        builder.Configuration.AddConfiguration(configuration);
+        if (string.IsNullOrWhiteSpace(configuration["Travel:BootstrapSecret"]))
+        {
+            // A process-local secret keeps public endpoints usable without enabling bootstrap for an unconfigured host.
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Travel:BootstrapSecret"] = TokenService.NewToken()
+            });
+        }
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        builder.Services.AddMcp();
+        configureServices?.Invoke(builder.Services);
+        app = builder.Build();
+        app.UseTravelApi();
+        app.MapMcp();
+        app.UseEndpoints(_ => { });
+        pipeline = ((IApplicationBuilder)app).Build();
+    }
+
+    public async Task Invoke(HttpContext outer)
+    {
+        await using var scope = app.Services.CreateAsyncScope();
+        var features = new FeatureCollection(outer.Features);
+        features.Set<IServiceProvidersFeature>(new ServiceProvidersFeature { RequestServices = scope.ServiceProvider });
+        features.Set<IEndpointFeature>(new EndpointFeature());
+        features.Set<IRouteValuesFeature>(new RouteValuesFeature());
+        features.Set<IItemsFeature>(new ItemsFeature());
+        features.Set<IResponseCookiesFeature>(new ResponseCookiesFeature(features));
+        if (features.Get<IHttpRequestBodyDetectionFeature>() is null)
+            features.Set<IHttpRequestBodyDetectionFeature>(new RequestBodyDetectionFeature(
+                outer.Request.ContentLength is > 0 || outer.Request.Headers.ContainsKey("Transfer-Encoding") ||
+                !string.IsNullOrEmpty(outer.Request.ContentType)));
+        var context = new DefaultHttpContext(features);
+        context.RequestAborted = outer.RequestAborted;
+        try
+        {
+            await pipeline(context);
+        }
+        catch (DataUnavailableException) when (!context.Response.HasStarted)
+        {
+            context.Response.Headers.Remove("Set-Cookie");
+            await Http.Error(Http.Unavailable).ExecuteAsync(context);
+        }
+    }
+
+    public ValueTask DisposeAsync() => app.DisposeAsync();
+
+    private sealed class EndpointFeature : IEndpointFeature
+    {
+        public Endpoint? Endpoint { get; set; }
+    }
+
+    private sealed class RequestBodyDetectionFeature(bool canHaveBody) : IHttpRequestBodyDetectionFeature
+    {
+        public bool CanHaveBody { get; } = canHaveBody;
+    }
+}
