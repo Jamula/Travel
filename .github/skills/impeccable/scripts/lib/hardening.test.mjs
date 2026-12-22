@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { readTextFile } from './read-file.mjs';
+import { readOptionalTextFile, readTextFile, updateTextFile } from './read-file.mjs';
 import { checkHtmlPatterns } from '../detector/rules/checks.mjs';
 import { isFullPage } from '../detector/shared/page.mjs';
 
@@ -31,4 +31,17 @@ test('file reads use the open descriptor and enforce size limits', () => {
     if (fs.existsSync(file)) fs.unlinkSync(file);
     fs.rmdirSync(dir);
   }
+});
+
+test('text updates truncate shorter edits and do not overwrite a file created independently', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-text-edit-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'sample.txt');
+  assert.throws(() => updateTextFile(file, () => {
+    fs.writeFileSync(file, 'independent');
+    return 'new';
+  }, { create: true }), { code: 'EEXIST' });
+  assert.equal(readOptionalTextFile(file).text, 'independent');
+  updateTextFile(file, text => text.slice(0, 3));
+  assert.equal(readOptionalTextFile(file).text, 'ind');
 });

@@ -14,9 +14,10 @@
  */
 
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +42,7 @@ import {
   getLiveDir,
   getLiveAnnotationsDir,
   IMPECCABLE_COMMAND_PREFIX,
+  liveServerOrigin,
   readLiveServerInfo,
   removeLiveServerInfo,
   resolveDesignSidecarPath,
@@ -66,6 +68,8 @@ const DESIGN_MD_PATH = PROJECT_CONTEXT.designPath
   ? path.resolve(process.cwd(), PROJECT_CONTEXT.designPath)
   : null;
 const SSE_HEARTBEAT_INTERVAL = 30_000;  // keepalive ping every 30s
+const MAX_PENDING_POLLS = 16;
+const POLL_EXPIRY_INTERVAL_MS = 50;
 // The browser checkpoints for several unrelated reasons (see checkpointPayload
 // in live-browser.js). Only these two report that variant availability changed,
 // and only they may drive variant_progress / the *_reviewable phases.
@@ -102,6 +106,7 @@ const state = {
   sessionDir: null,         // per-session tmp dir for annotation screenshots
   sessionStore: null,
   leaseTimer: null,
+  pollExpiryTimer: null,
   manualEditActivity: null,
   nextManualEditSeq: 1,
   // Deferreds for leased Apply events awaiting a result. Keyed by event id;
@@ -538,6 +543,21 @@ function broadcastAgentPollingIfChanged() {
   broadcast({ type: 'agent_polling', connected });
 }
 
+function schedulePollExpiry() {
+  if (state.pollExpiryTimer || state.pendingPolls.length === 0) return;
+  state.pollExpiryTimer = setTimeout(() => {
+    state.pollExpiryTimer = null;
+    const now = Date.now();
+    for (let i = state.pendingPolls.length - 1; i >= 0; i--) {
+      if (state.pendingPolls[i].expiresAt > now) continue;
+      const [poll] = state.pendingPolls.splice(i, 1);
+      poll.resolve({ type: 'timeout' });
+    }
+    broadcastAgentPollingIfChanged();
+    schedulePollExpiry();
+  }, POLL_EXPIRY_INTERVAL_MS).unref();
+}
+
 /** Push a message to all connected SSE clients. */
 function broadcast(msg) {
   const data = 'data: ' + JSON.stringify(msg) + '\n\n';
@@ -611,7 +631,17 @@ function loadBrowserScripts() {
     process.exit(1);
   }
 
-  return { detectScript, liveScriptParts };
+  const assets = new Map();
+  if (detectScript) assets.set('/detect.js', Buffer.from(detectScript));
+  try {
+    assets.set('/modern-screenshot.js', fs.readFileSync(path.join(__dirname, 'modern-screenshot.umd.js')));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    console.warn('Impeccable screenshot script is unavailable.');
+  }
+  const assetIntegrity = Object.fromEntries([...assets].map(([route, bytes]) =>
+    [route, `sha384-${createHash('sha384').update(bytes).digest('base64')}`]));
+  return { assets, assetIntegrity, liveScriptParts };
 }
 
 function hasProjectContext() {
@@ -640,7 +670,7 @@ function isLoopbackOrigin(origin) {
 // HTTP request handler
 // ---------------------------------------------------------------------------
 
-function createRequestHandler({ detectScript, liveScriptParts }) {
+function createRequestHandler({ assets, assetIntegrity, liveScriptParts }) {
   return (req, res) => {
     const url = new URL(req.url, `http://localhost:${state.port}`);
     // Loopback-restricted CORS. Reflect the caller's Origin only when it is a
@@ -690,37 +720,24 @@ function createRequestHandler({ detectScript, liveScriptParts }) {
         port: state.port,
         vocabulary: LIVE_COMMANDS,
         commandPrefix: IMPECCABLE_COMMAND_PREFIX,
+        assetIntegrity,
         parts,
       });
       res.writeHead(200, {
-        'Content-Type': 'application/javascript',
+        'Content-Type': 'application/javascript; charset=utf-8',
         'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
         'Pragma': 'no-cache',
       });
       res.end(body);
       return;
     }
-    if (p === '/detect.js' || p === '/') {
-      if (!detectScript) { res.writeHead(404); res.end('Not available'); return; }
-      res.writeHead(200, { 'Content-Type': 'application/javascript' });
-      res.end(detectScript);
-      return;
-    }
-
-    // --- Vendored modern-screenshot (UMD build) ---
-    // Lazy-loaded by live.js when the user clicks Go; exposes
-    // window.modernScreenshot.domToBlob(...) for capture.
-    if (p === '/modern-screenshot.js') {
-      const vendorPath = path.join(__dirname, 'modern-screenshot.umd.js');
-      try {
-        res.writeHead(200, {
-          'Content-Type': 'application/javascript',
-          'Cache-Control': 'public, max-age=31536000, immutable',
-        });
-        res.end(fs.readFileSync(vendorPath));
-      } catch {
-        res.writeHead(404); res.end('Vendor script not found');
-      }
+    if (p === '/detect.js' || p === '/' || p === '/modern-screenshot.js') {
+      const asset = assets.get(p === '/' ? '/detect.js' : p);
+      if (!asset) { res.writeHead(404); res.end('Script unavailable'); return; }
+      // Only public, token-free helpers need anonymous CORS for SRI on local previews.
+      if (p !== '/') res.setHeader('Access-Control-Allow-Origin', '*');
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(asset);
       return;
     }
 
@@ -1062,24 +1079,26 @@ function handlePollGet(req, res, url) {
     });
     return;
   }
-  const poll = { resolve, leaseMs, types };
-  const timer = setTimeout(() => {
-    const idx = state.pendingPolls.indexOf(poll);
-    if (idx !== -1) state.pendingPolls.splice(idx, 1);
-    broadcastAgentPollingIfChanged();
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ type: 'timeout' }));
-  }, timeout);
+  if (timeout === 0) {
+    resolve({ type: 'timeout' });
+    return;
+  }
+  if (state.pendingPolls.length >= MAX_PENDING_POLLS) {
+    res.writeHead(429, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Too many pending agent polls' }));
+    return;
+  }
+  const poll = { resolve, leaseMs, types, expiresAt: Date.now() + timeout };
   function resolve(event) {
-    clearTimeout(timer);
+    if (res.writableEnded || res.destroyed) return;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(event));
   }
   state.pendingPolls.push(poll);
   broadcastAgentPollingIfChanged();
+  schedulePollExpiry();
   scheduleLeaseFlush();
   req.on('close', () => {
-    clearTimeout(timer);
     const idx = state.pendingPolls.indexOf(poll);
     if (idx !== -1) state.pendingPolls.splice(idx, 1);
     broadcastAgentPollingIfChanged();
@@ -1309,6 +1328,7 @@ function shutdown() {
   removeLiveServerInfo(process.cwd());
   if (state.leaseTimer) clearTimeout(state.leaseTimer);
   state.leaseTimer = null;
+  if (state.pollExpiryTimer) clearTimeout(state.pollExpiryTimer);
   if (state.sessionDir) {
     try { fs.rmSync(state.sessionDir, { recursive: true, force: true }); } catch {}
   }
@@ -1328,14 +1348,26 @@ function cleanupSvelteComponentSessionsBeforeExit() {
   }
 }
 
-function applyLegacyDeferredAcceptsOnStartup() {
+function recoverDeferredAcceptsOnStartup() {
+  const cwd = process.cwd();
   try {
-    const result = applyDeferredSvelteComponentAccepts(process.cwd());
+    const result = applyDeferredSvelteComponentAccepts(cwd);
     if (result.applied > 0 || result.failed > 0) {
-      console.log('[impeccable] applied legacy deferred Svelte component accepts:', JSON.stringify(result));
+      console.log('[impeccable] applied deferred Svelte component accepts:', JSON.stringify(result));
     }
   } catch (err) {
-    console.warn('[impeccable] legacy deferred Svelte component accept apply failed:', err.message);
+    console.warn('[impeccable] deferred Svelte component accept apply failed:', err.message);
+  }
+  // Identify the old queue without opening or trusting anything in the shared temp directory.
+  const legacyKey = createHash('sha1').update(path.resolve(cwd)).digest('hex').slice(0, 16);
+  const legacyFile = path.join(os.tmpdir(), 'impeccable-live', legacyKey, 'deferred-svelte-component-accepts.json');
+  try {
+    if (fs.lstatSync(legacyFile, { throwIfNoEntry: false })) {
+      console.warn('[impeccable] Legacy deferred Svelte accepts were not imported:', legacyFile);
+      console.warn('[impeccable] Confirm and accept the intended variants again. See .github/skills/impeccable/reference/live.md for recovery.');
+    }
+  } catch (err) {
+    console.warn('[impeccable] Could not check for a legacy deferred Svelte accept file:', err.message);
   }
 }
 
@@ -1380,11 +1412,18 @@ Endpoints:
 if (args.includes('stop')) {
   const keepInject = args.includes('--keep-inject');
   try {
-    const { info } = readLiveServerInfo(process.cwd()) || {};
-    const res = await fetch(`http://localhost:${info.port}/stop?token=${info.token}`);
-    if (res.ok) console.log(`Stopped live server on port ${info.port}.`);
-  } catch {
-    console.log('No running live server found.');
+    const info = readLiveServerInfo(process.cwd())?.info;
+    if (!info) console.log('No running live server found.');
+    else {
+      const res = await fetch(`${liveServerOrigin(info.port)}/stop?${new URLSearchParams({ token: info.token })}`, {
+        redirect: 'error', signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      console.log(`Stopped live server on port ${info.port}.`);
+    }
+  } catch (error) {
+    console.warn(`Could not stop the live server: ${error.message}`);
+    process.exitCode = 1;
   }
   if (!keepInject) {
     const injectPath = path.join(__dirname, 'live-inject.mjs');
@@ -1412,7 +1451,7 @@ if (args.includes('stop')) {
       console.warn(`Note: could not remove live script tag (${detail.split('\n')[0]})`);
     }
   }
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 
 // --background: spawn a detached child server, wait for it to be ready,
@@ -1471,7 +1510,7 @@ try {
 } catch (err) {
   if (err?.code !== 'SOURCE_LOCKED') throw err;
 }
-applyLegacyDeferredAcceptsOnStartup();
+recoverDeferredAcceptsOnStartup();
 restorePendingEventsFromStore();
 manualApply.pruneStaleEvidence();
 const portArg = args.find(a => a.startsWith('--port='));
@@ -1483,8 +1522,7 @@ const annotRoot = getLiveAnnotationsDir(process.cwd());
 fs.mkdirSync(annotRoot, { recursive: true });
 state.sessionDir = fs.mkdtempSync(path.join(annotRoot, 'session-'));
 
-const { detectScript, liveScriptParts } = loadBrowserScripts();
-httpServer = http.createServer(createRequestHandler({ detectScript, liveScriptParts }));
+httpServer = http.createServer(createRequestHandler(loadBrowserScripts()));
 
 httpServer.listen(state.port, '127.0.0.1', () => {
   writeLiveServerInfo(process.cwd(), { pid: process.pid, port: state.port, token: state.token });

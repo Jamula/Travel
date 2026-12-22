@@ -46,6 +46,7 @@ import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { extractPlatform, loadContext } from './context.mjs';
 import { IMPECCABLE_COMMAND } from './lib/provider.mjs';
+import { readGitDir, updateTextFile } from './lib/read-file.mjs';
 // `detector.extensions` (issue #316) is shared with Live's source search, which
 // needs the same answer for `.heex` / `.blade.php` when it hunts for session
 // markers. lib/template-extensions.mjs owns the shape; re-exported here because
@@ -629,27 +630,20 @@ export function ensureHookGitExcludes(cwd = process.cwd()) {
     const markerSuffix = target.patternPrefix || '.';
     const markerOpen = `${HOOK_IGNORE_MARKER_OPEN} ${markerSuffix}`;
     const markerClose = `${HOOK_IGNORE_MARKER_CLOSE} ${markerSuffix}`;
-    const existing = fs.existsSync(target.path) ? fs.readFileSync(target.path, 'utf-8') : '';
     const block = [markerOpen, ...patterns, markerClose].join('\n');
     const markerRe = new RegExp(`${escapeRegExp(markerOpen)}[\\s\\S]*?${escapeRegExp(markerClose)}`);
 
-    let updated;
-    if (markerRe.test(existing)) {
-      updated = existing.replace(markerRe, block);
-    } else {
+    const { changed } = updateTextFile(target.path, (existing) => {
+      existing ??= '';
+      if (markerRe.test(existing)) return existing.replace(markerRe, block);
       const prefix = existing.length === 0 ? '' : existing.endsWith('\n') ? existing : `${existing}\n`;
-      updated = `${prefix}${prefix.endsWith('\n\n') || prefix === '' ? '' : '\n'}${block}\n`;
-    }
-
-    if (updated !== existing) {
-      fs.mkdirSync(path.dirname(target.path), { recursive: true });
-      fs.writeFileSync(target.path, updated, 'utf-8');
-    }
+      return `${prefix}${prefix.endsWith('\n\n') || prefix === '' ? '' : '\n'}${block}\n`;
+    }, { create: true });
 
     return {
       mode: 'git-info-exclude',
       file: path.relative(path.resolve(cwd), target.path).split(path.sep).join('/'),
-      changed: updated !== existing,
+      changed,
       patterns,
     };
   } catch {
@@ -663,7 +657,7 @@ function resolveHookGitExcludeTarget(cwd) {
   while (true) {
     const dotGit = path.join(dir, '.git');
     if (fs.existsSync(dotGit)) {
-      const gitDir = resolveGitDir(dotGit, dir);
+      const gitDir = readGitDir(dir);
       if (!gitDir) return null;
       const relPrefix = path.relative(dir, start).split(path.sep).join('/');
       return {
@@ -675,17 +669,6 @@ function resolveHookGitExcludeTarget(cwd) {
     if (parent === dir) return null;
     dir = parent;
   }
-}
-
-function resolveGitDir(dotGit, worktreeDir) {
-  const stat = fs.statSync(dotGit);
-  if (stat.isDirectory()) return dotGit;
-  if (!stat.isFile()) return null;
-
-  const body = fs.readFileSync(dotGit, 'utf-8').trim();
-  const match = body.match(/^gitdir:\s*(.+)$/i);
-  if (!match) return null;
-  return path.isAbsolute(match[1]) ? match[1] : path.resolve(worktreeDir, match[1]);
 }
 
 function escapeRegExp(value) {

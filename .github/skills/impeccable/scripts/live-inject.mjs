@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveLiveConfigPath } from './lib/impeccable-paths.mjs';
+import { readGitDir, readOptionalTextFile, updateTextFile } from './lib/read-file.mjs';
 import {
   applySvelteKitLiveAdapter,
   detectSvelteKitProject,
@@ -157,17 +158,18 @@ Output (JSON):
     }
     const results = resolvedFiles.map((relFile) => {
       const absFile = path.resolve(process.cwd(), relFile);
-      if (!fs.existsSync(absFile)) return { file: relFile, error: 'file_not_found' };
-      const content = fs.readFileSync(absFile, 'utf-8');
-      const detagged = removeTag(content, config.commentSyntax);
-      const updated = revertCspMeta(detagged);
-      if (updated === content) return { file: relFile, removed: false, note: 'no tag present' };
-      fs.writeFileSync(absFile, updated, 'utf-8');
-      return {
-        file: relFile,
-        removed: detagged !== content,
-        cspReverted: updated !== detagged,
-      };
+      let removed = false;
+      let cspReverted = false;
+      const { existed, changed } = updateTextFile(absFile, (content) => {
+        const detagged = removeTag(content, config.commentSyntax);
+        const updated = revertCspMeta(detagged);
+        removed = detagged !== content;
+        cspReverted = updated !== detagged;
+        return updated;
+      });
+      if (!existed) return { file: relFile, error: 'file_not_found' };
+      if (!changed) return { file: relFile, removed: false, note: 'no tag present' };
+      return { file: relFile, removed, cspReverted };
     });
     console.log(JSON.stringify({ ok: true, results }));
     return;
@@ -222,20 +224,22 @@ Output (JSON):
 
   const results = resolvedFiles.map((relFile) => {
     const absFile = path.resolve(process.cwd(), relFile);
-    if (!fs.existsSync(absFile)) return { file: relFile, error: 'file_not_found' };
-    const content = fs.readFileSync(absFile, 'utf-8');
-    const withoutOld = revertCspMeta(removeTag(content, config.commentSyntax));
-    const withTag = insertTag(withoutOld, config, port, relFile, token);
-    if (withTag === withoutOld) {
+    let inserted = false;
+    let cspPatched = false;
+    const { existed } = updateTextFile(absFile, (content) => {
+      const withoutOld = revertCspMeta(removeTag(content, config.commentSyntax));
+      const withTag = insertTag(withoutOld, config, port, relFile, token);
+      if (withTag === withoutOld) return null;
+      inserted = true;
+      const updated = patchCspMeta(withTag, port);
+      cspPatched = updated !== withTag;
+      return updated;
+    });
+    if (!existed) return { file: relFile, error: 'file_not_found' };
+    if (!inserted) {
       return { file: relFile, error: 'insertion_point_not_found', anchor: config.insertBefore || config.insertAfter };
     }
-    const updated = patchCspMeta(withTag, port);
-    fs.writeFileSync(absFile, updated, 'utf-8');
-    return {
-      file: relFile,
-      inserted: true,
-      cspPatched: updated !== withTag,
-    };
+    return { file: relFile, inserted, cspPatched };
   });
   const anyInserted = results.some((r) => r.inserted);
   console.log(JSON.stringify({ ok: anyInserted, port, gitIgnore, results }));
@@ -244,32 +248,26 @@ Output (JSON):
 
 export function ensureLiveGitIgnores(cwd = process.cwd(), extraPatterns = []) {
   const target = resolveIgnoreTarget(cwd);
-  const existing = fs.existsSync(target.path) ? fs.readFileSync(target.path, 'utf-8') : '';
+  const patterns = [...new Set([...LIVE_IGNORE_PATTERNS, ...extraPatterns])];
   const block = [
     IGNORE_MARKER_OPEN,
-    ...new Set([...LIVE_IGNORE_PATTERNS, ...extraPatterns]),
+    ...patterns,
     IGNORE_MARKER_CLOSE,
   ].join('\n');
   const markerRe = new RegExp(`${escapeRegExp(IGNORE_MARKER_OPEN)}[\\s\\S]*?${escapeRegExp(IGNORE_MARKER_CLOSE)}`);
 
-  let updated;
-  if (markerRe.test(existing)) {
-    updated = existing.replace(markerRe, block);
-  } else {
+  const { changed } = updateTextFile(target.path, (existing) => {
+    existing ??= '';
+    if (markerRe.test(existing)) return existing.replace(markerRe, block);
     const prefix = existing.length === 0 ? '' : existing.endsWith('\n') ? existing : existing + '\n';
-    updated = `${prefix}${prefix.endsWith('\n\n') || prefix === '' ? '' : '\n'}${block}\n`;
-  }
-
-  if (updated !== existing) {
-    fs.mkdirSync(path.dirname(target.path), { recursive: true });
-    fs.writeFileSync(target.path, updated, 'utf-8');
-  }
+    return `${prefix}${prefix.endsWith('\n\n') || prefix === '' ? '' : '\n'}${block}\n`;
+  }, { create: true });
 
   return {
     file: path.relative(cwd, target.path).split(path.sep).join('/'),
     mode: target.mode,
-    changed: updated !== existing,
-    patterns: [...new Set([...LIVE_IGNORE_PATTERNS, ...extraPatterns])],
+    changed,
+    patterns,
   };
 }
 
@@ -341,8 +339,12 @@ export default defineNuxtPlugin(() => {
 export function applyNuxtLiveAdapter({ cwd = process.cwd(), port, token, project = detectNuxtProject(cwd) }) {
   if (!project) return { error: 'nuxt_not_detected' };
   const absFile = path.join(cwd, project.pluginFile);
-  const existing = fs.existsSync(absFile) ? fs.readFileSync(absFile, 'utf-8') : null;
-  if (existing !== null && !existing.includes(NUXT_PLUGIN_MARKER)) {
+  let conflict = false;
+  const { changed } = updateTextFile(absFile, (existing) => {
+    conflict = existing !== null && !existing.includes(NUXT_PLUGIN_MARKER);
+    return conflict ? null : buildNuxtPlugin(port, token);
+  }, { create: true });
+  if (conflict) {
     return {
       file: project.pluginFile,
       error: 'nuxt_plugin_conflict',
@@ -350,13 +352,10 @@ export function applyNuxtLiveAdapter({ cwd = process.cwd(), port, token, project
     };
   }
 
-  const content = buildNuxtPlugin(port, token);
-  fs.mkdirSync(path.dirname(absFile), { recursive: true });
-  if (content !== existing) fs.writeFileSync(absFile, content, 'utf-8');
   return {
     file: project.pluginFile,
     inserted: true,
-    changed: content !== existing,
+    changed,
     devOnly: true,
   };
 }
@@ -364,10 +363,10 @@ export function applyNuxtLiveAdapter({ cwd = process.cwd(), port, token, project
 export function removeNuxtLiveAdapter({ cwd = process.cwd(), project = detectNuxtProject(cwd) }) {
   if (!project) return { error: 'nuxt_not_detected' };
   const absFile = path.join(cwd, project.pluginFile);
-  if (!fs.existsSync(absFile)) {
+  const content = readOptionalTextFile(absFile)?.text;
+  if (content === undefined) {
     return { file: project.pluginFile, removed: false, note: 'no adapter present' };
   }
-  const content = fs.readFileSync(absFile, 'utf-8');
   if (!content.includes(NUXT_PLUGIN_MARKER)) {
     return {
       file: project.pluginFile,
@@ -391,18 +390,8 @@ function resolveIgnoreTarget(cwd) {
 }
 
 function resolveGitInfoExcludePath(cwd) {
-  const dotGit = path.join(cwd, '.git');
-  if (!fs.existsSync(dotGit)) return null;
-
-  const stat = fs.statSync(dotGit);
-  if (stat.isDirectory()) return path.join(dotGit, 'info', 'exclude');
-  if (!stat.isFile()) return null;
-
-  const body = fs.readFileSync(dotGit, 'utf-8').trim();
-  const match = body.match(/^gitdir:\s*(.+)$/i);
-  if (!match) return null;
-  const gitDir = path.isAbsolute(match[1]) ? match[1] : path.resolve(cwd, match[1]);
-  return path.join(gitDir, 'info', 'exclude');
+  const gitDir = readGitDir(cwd);
+  return gitDir ? path.join(gitDir, 'info', 'exclude') : null;
 }
 
 function escapeRegExp(value) {

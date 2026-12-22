@@ -12,7 +12,11 @@
  *   node generate-image.mjs --prompt-file prompt.txt --out mock.png
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import zlib from 'node:zlib';
+import { readOptionalTextFile } from './lib/read-file.mjs';
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function arg(name, fallback = null) {
   const i = process.argv.indexOf(`--${name}`);
@@ -167,7 +171,7 @@ function pngFake(prompt, [w, h]) {
     Buffer.from(`SYNTHETIC COMP: ${String(prompt).replace(/\s+/g, ' ').trim()}`, 'latin1'),
   ]);
   return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    PNG_SIGNATURE,
     pngChunk('IHDR', ihdr),
     pngChunk('tEXt', textData),
     pngChunk('IDAT', idat),
@@ -177,13 +181,110 @@ function pngFake(prompt, [w, h]) {
 
 function parseSize(sizeStr) {
   const m = String(sizeStr).match(/^(\d+)x(\d+)$/);
-  if (!m) return [1536, 1024];
-  return [Number(m[1]), Number(m[2])];
+  const dimensions = m?.slice(1).map(Number);
+  if (!dimensions?.every(n => Number.isInteger(n) && n > 0 && n <= 4096)) {
+    throw new Error('generate-image: synthetic dimensions must be between 1 and 4096 pixels per side.');
+  }
+  return dimensions;
+}
+
+function readPrompt() {
+  const promptFile = arg('prompt-file');
+  if (!promptFile) return arg('prompt');
+  const file = readOptionalTextFile(promptFile, 64 * 1024, { noFollow: true });
+  if (!file) throw new Error('generate-image: --prompt-file requires a regular text file of at most 64 KiB.');
+  return file.text;
+}
+
+function decodePng(value) {
+  if (typeof value !== 'string' || value.length > 32 * 1024 * 1024 ||
+      value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.length < 45 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE) ||
+      bytes.readUInt32BE(8) !== 13 || bytes.toString('latin1', 12, 16) !== 'IHDR') return null;
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  const [depth, color, compression, filter, interlace] = bytes.subarray(24, 29);
+  const channels = [1, 0, 3, 1, 2, 0, 4][color];
+  if (!width || width > 4096 || !height || height > 4096 ||
+      !channels || ![1, 2, 4, 8, 16].includes(depth) || (channels > 1 && depth < 8) ||
+      (color === 3 && depth === 16) || compression !== 0 || filter !== 0 || interlace > 1) return null;
+
+  const data = Buffer.allocUnsafe(bytes.length);
+  let size = 0;
+  let seenData = false;
+  let endedData = false;
+  let seenPalette = false;
+  for (let start = 8; start + 12 <= bytes.length;) {
+    const length = bytes.readUInt32BE(start);
+    const end = start + 8 + length;
+    if (end + 4 > bytes.length || crc32(bytes.subarray(start + 4, end)) !== bytes.readUInt32BE(end)) return null;
+    const type = bytes.toString('latin1', start + 4, start + 8);
+    if (type === 'IDAT') {
+      if (endedData || (color === 3 && !seenPalette)) return null;
+      seenData = true;
+      size += bytes.copy(data, size, start + 8, end);
+    } else {
+      endedData = seenData;
+      if (type === 'IEND') {
+        return length === 0 && end + 4 === bytes.length && size > 0 &&
+          validPngScanlines(data.subarray(0, size), width, height, depth * channels, interlace) ? bytes : null;
+      }
+      if (type === 'PLTE') {
+        const colors = length / 3;
+        if (seenPalette || seenData || color === 0 || color === 4 ||
+            !Number.isInteger(colors) || colors < 1 || colors > (color === 3 ? 2 ** depth : 256)) return null;
+        seenPalette = true;
+      } else if (start !== 8 && !/^[a-z][A-Za-z]{3}$/.test(type)) {
+        return null;
+      }
+    }
+    start = end + 4;
+  }
+  return null;
+}
+
+function validPngScanlines(data, width, height, bitsPerPixel, interlace) {
+  // Adam7 uses seven independently filtered passes; noninterlaced PNGs use one.
+  const passes = interlace
+    ? [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+    : [[0, 0, 1, 1]];
+  const layout = passes.filter(([x, y]) => x < width && y < height)
+    .map(([x, y, dx, dy]) => [1 + Math.ceil(Math.ceil((width - x) / dx) * bitsPerPixel / 8), Math.ceil((height - y) / dy)]);
+  const expectedSize = layout.reduce((size, [stride, rows]) => size + stride * rows, 0);
+  let stream;
+  try {
+    stream = zlib.inflateSync(data, { maxOutputLength: expectedSize, info: true });
+  } catch {
+    return false;
+  }
+  if (stream.buffer.length !== expectedSize || stream.engine.bytesWritten !== data.length) return false;
+  let offset = 0;
+  for (const [stride, rows] of layout) {
+    for (let row = 0; row < rows; row++, offset += stride) {
+      if (stream.buffer[offset] > 4) return false;
+    }
+  }
+  return true;
+}
+
+function saveImage(out, bytes) {
+  // Stage next to the destination so replacing it never writes through a symlink.
+  const existing = fs.lstatSync(out, { throwIfNoEntry: false });
+  const dir = fs.mkdtempSync(path.join(path.dirname(path.resolve(out)), '.impeccable-image-'));
+  const temporary = path.join(dir, 'image');
+  try {
+    fs.writeFileSync(temporary, bytes, { flag: 'wx' });
+    if (existing?.isFile()) fs.chmodSync(temporary, existing.mode & 0o777);
+    fs.renameSync(temporary, out);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+    fs.rmdirSync(dir);
+  }
 }
 
 if (process.env.IMPECCABLE_IMAGE_GEN_FAKE) {
-  const fakePromptFile = arg('prompt-file');
-  const fakePrompt = fakePromptFile ? fs.readFileSync(fakePromptFile, 'utf8') : arg('prompt');
+  const fakePrompt = readPrompt();
   const fakeOut = arg('out');
   if (!fakePrompt || !fakeOut) {
     console.error('generate-image: --prompt (or --prompt-file) and --out are required.');
@@ -193,7 +294,7 @@ if (process.env.IMPECCABLE_IMAGE_GEN_FAKE) {
   const bytes = fakeOut.endsWith('.svg')
     ? Buffer.from(svgFake(fakePrompt, dims), 'utf8')
     : pngFake(fakePrompt, dims);
-  fs.writeFileSync(fakeOut, bytes);
+  saveImage(fakeOut, bytes);
   console.log(`IMAGE: ${fakeOut} (${dims[0]}x${dims[1]}, fake synthetic comp, $0.00, no API call)`);
   process.exit(0);
 }
@@ -203,8 +304,7 @@ if (!key) {
   console.error('generate-image: OPENAI_API_KEY is not set; use the harness-native image tool instead.');
   process.exit(1);
 }
-const promptFile = arg('prompt-file');
-const prompt = promptFile ? fs.readFileSync(promptFile, 'utf8') : arg('prompt');
+const prompt = readPrompt();
 const out = arg('out');
 if (!prompt || !out) {
   console.error('generate-image: --prompt (or --prompt-file) and --out are required.');
@@ -215,20 +315,19 @@ const quality = arg('quality', 'medium');
 
 const response = await fetch('https://api.openai.com/v1/images/generations', {
   method: 'POST',
+  redirect: 'error',
   headers: { Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-  // codeql[js/file-access-to-http] -- --prompt-file explicitly sends only the user-selected prompt to OpenAI.
-  body: JSON.stringify({ model: 'gpt-image-2', prompt, size, quality, n: 1 }),
+  body: JSON.stringify({ model: 'gpt-image-2', prompt, size, quality, output_format: 'png', n: 1 }),
 });
 if (!response.ok) {
-  console.error(`generate-image: API error ${response.status}: ${(await response.text()).slice(0, 300)}`);
+  console.error(`generate-image: API error ${response.status}.`);
   process.exit(1);
 }
 const json = await response.json();
-const b64 = json?.data?.[0]?.b64_json;
-if (!b64) {
-  console.error('generate-image: no image in response');
+const image = decodePng(json?.data?.[0]?.b64_json);
+if (!image) {
+  console.error('generate-image: expected a valid PNG in the API response.');
   process.exit(1);
 }
-// codeql[js/http-to-file-access] -- --out explicitly saves the requested OpenAI-generated image.
-fs.writeFileSync(out, Buffer.from(b64, 'base64'));
+saveImage(out, image);
 console.log(`IMAGE: ${out} (${size}, ${quality}, gpt-image-2, billed to your OpenAI key)`);

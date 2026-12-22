@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { completionAckForAcceptResult, completionTypeForAcceptResult } from './live/completion.mjs';
-import { readLiveServerInfo } from './lib/impeccable-paths.mjs';
+import { liveServerOrigin, readLiveServerInfo } from './lib/impeccable-paths.mjs';
 
 // Absolute path to a sibling script in this skill's scripts dir, so runtime
 // error hints print a directly-runnable command instead of a placeholder.
@@ -114,6 +114,7 @@ export function requiresAgentReply(event) {
 export async function postReply(base, token, reply) {
   const res = await fetch(`${base}/poll`, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(buildPollReplyPayload(token, reply)),
   });
@@ -125,7 +126,7 @@ export async function postReply(base, token, reply) {
 }
 
 export async function fetchServerStatus(base, token) {
-  const res = await fetch(`${base}/status?token=${token}`);
+  const res = await fetch(`${base}/status?${new URLSearchParams({ token })}`, { redirect: 'error' });
   if (res.status === 401) {
     const err = new Error('Authentication failed. The server token may have changed.');
     err.code = 'AUTH_FAILED';
@@ -178,7 +179,7 @@ export async function fetchNextEvent(base, token, {
     });
     const normalizedTypes = normalizePollTypes(resolveTypes ? await resolveTypes() : types);
     if (normalizedTypes.length > 0) query.set('types', normalizedTypes.join(','));
-    const res = await fetch(`${base}/poll?${query}`, { signal });
+    const res = await fetch(`${base}/poll?${query}`, { signal, redirect: 'error' });
 
     if (res.status === 401) {
       const err = new Error('Authentication failed. The server token may have changed.');
@@ -361,7 +362,7 @@ Harness note:
   }
 
   const info = readServerInfo();
-  const base = `http://localhost:${info.port}`;
+  const base = liveServerOrigin(info.port);
 
   // Reply mode: node <scripts_path>/live-poll.mjs --reply <id> <status> [--file path] [--data '<json>'] [message]
   if (args.includes('--reply')) {

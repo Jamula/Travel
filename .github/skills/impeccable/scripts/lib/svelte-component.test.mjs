@@ -168,6 +168,20 @@ test('accept rejects stale insert anchors, including duplicate relocations, and 
   assert.equal(read(cwd, sourceFile), '<main>\n  <div class="anchor">\n    <span>Anchor</span>\n  </div>\n<p>Inserted</p>\n<hr>\n  <div class="anchor">\n    <span>Anchor</span>\n  </div>\n</main>');
 });
 
+test('insert ignores media inside comments and preserves previously scaffolded variants', (t) => {
+  const cwd = fixture(t);
+  const lines = ['  <p>Anchor</p>'];
+  const initial = ['<main>', ...lines, '</main>'].join('\n');
+  write(cwd, sourceFile, initial);
+  const manifest = insert(cwd, 'commented', lines, 2);
+  variant(cwd, manifest, '<!-- <img src="local.png"> -->');
+  insert(cwd, 'commented', lines, 2);
+  const result = inlineSvelteComponentAccept(manifest, 1, null, cwd);
+  assert.equal(result.handled, false);
+  assert.match(result.error, /insert variant is empty/);
+  assert.equal(read(cwd, sourceFile), initial);
+});
+
 test('insert relocates only a unique anchor and respects before and after positions', (t) => {
   for (const position of ['before', 'after']) {
     const cwd = fixture(t);

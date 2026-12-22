@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getLiveDir, isLiveServerPidReachable } from '../lib/impeccable-paths.mjs';
+import { readOptionalTextFile, readTextFile } from '../lib/read-file.mjs';
 import { readBufferStrict as readManualEditsBuffer } from './manual-edits-buffer.mjs';
 
 const APPLY_EVENT_HARD_TIMEOUT_MS = Number(process.env.IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS || 150_000);
@@ -743,15 +744,25 @@ export function snapshotApplyEventFiles(batch, cwd = process.cwd()) {
   for (const relativeFile of collectManualApplyFiles(batch, [], cwd)) {
     const absolute = path.resolve(cwd, relativeFile);
     try {
-      snapshot.set(relativeFile, {
-        exists: fs.existsSync(absolute),
-        content: fs.existsSync(absolute) ? fs.readFileSync(absolute, 'utf-8') : '',
-      });
+      snapshot.set(relativeFile, snapshotManualApplyFile(absolute));
     } catch {
       // If a file cannot be read before dispatch, do not attempt late rollback.
     }
   }
   return snapshot;
+}
+
+function assertRegularManualApplyPath(file) {
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (entry && !entry.isFile()) throw new Error(`Manual Apply requires a regular file: ${file}`);
+  return entry !== undefined;
+}
+
+function snapshotManualApplyFile(file) {
+  if (!assertRegularManualApplyPath(file)) return { exists: false, content: '' };
+  const stored = readTextFile(file, Infinity, { noFollow: true });
+  if (!stored) throw new Error(`Manual Apply requires a regular file: ${file}`);
+  return { exists: true, content: stored.text };
 }
 
 export function manualApplyTransactionPath(
@@ -787,14 +798,10 @@ export function manualApplyTransactionPath(
 
 export function readManualApplyTransaction(cwd = process.cwd(), transactionDir) {
   const file = manualApplyTransactionPath(cwd, transactionDir);
+  const stored = readOptionalTextFile(file, Infinity, { noFollow: true });
+  if (!stored) return null;
   try {
-    if (!fs.lstatSync(file).isFile()) return null;
-  } catch (err) {
-    if (err?.code === 'ENOENT') return null;
-    throw err;
-  }
-  try {
-    const transaction = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const transaction = JSON.parse(stored.text);
     const projectRoot = fs.realpathSync(cwd);
     if (
       transaction?.version !== 1
@@ -847,15 +854,7 @@ export function writeManualApplyTransaction({ cwd = process.cwd(), pageUrl = nul
     ownerPid: process.pid,
     pageUrl,
     entryIds: (batch?.entries || []).map((entry) => entry.id).filter(Boolean),
-    files: files.map((relativeFile) => {
-      const absolute = path.resolve(cwd, relativeFile);
-      const exists = fs.existsSync(absolute);
-      return {
-        file: relativeFile,
-        exists,
-        content: exists ? fs.readFileSync(absolute, 'utf-8') : '',
-      };
-    }),
+    files: files.map(file => ({ file, ...snapshotManualApplyFile(path.resolve(cwd, file)) })),
   };
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporaryFile = `${file}.${randomUUID()}.tmp`;
@@ -918,10 +917,11 @@ export function rollbackManualApplyTransaction({
     }
     const absolute = path.resolve(cwd, relativeFile);
     try {
+      const exists = assertRegularManualApplyPath(absolute);
       if (item.exists) {
         fs.mkdirSync(path.dirname(absolute), { recursive: true });
         fs.writeFileSync(absolute, item.content || '', 'utf-8');
-      } else if (fs.existsSync(absolute)) {
+      } else if (exists) {
         fs.rmSync(absolute);
       }
       rolledBackFiles.push(relativeFile);
@@ -1025,10 +1025,11 @@ export function rollbackApplySnapshot(
     if (!before) continue;
     const absolute = path.resolve(cwd, relativeFile);
     try {
+      const exists = assertRegularManualApplyPath(absolute);
       if (before.exists) {
         fs.mkdirSync(path.dirname(absolute), { recursive: true });
         fs.writeFileSync(absolute, before.content, 'utf-8');
-      } else if (fs.existsSync(absolute)) {
+      } else if (exists) {
         fs.rmSync(absolute);
       }
       rolledBackFiles.push(relativeFile);

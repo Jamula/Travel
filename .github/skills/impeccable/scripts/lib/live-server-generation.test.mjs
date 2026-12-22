@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -45,16 +46,24 @@ async function waitFor(check, description) {
   assert.fail('Timed out waiting for ' + description);
 }
 
-async function startServer(t) {
+async function startServer(t, { legacyDeferred = false } = {}) {
   const root = fs.mkdtempSync(path.join(here, '.live-server-generation-'));
   const project = path.join(root, 'project');
   fs.mkdirSync(project);
   fs.mkdirSync(path.join(project, '.git'));
   const hook = path.join(root, 'preflight.mjs');
   fs.writeFileSync(hook, preload);
+  let legacyFile;
+  if (legacyDeferred) {
+    const key = createHash('sha1').update(fs.realpathSync(project)).digest('hex').slice(0, 16);
+    legacyFile = path.join(root, 'impeccable-live', key, 'deferred-svelte-component-accepts.json');
+    fs.mkdirSync(path.dirname(legacyFile), { recursive: true });
+    fs.writeFileSync(legacyFile, 'not a readable queue');
+  }
   const child = spawn(process.execPath, ['--import', pathToFileURL(hook).href, server], {
     cwd: project,
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, TMP: root, TEMP: root, TMPDIR: root },
   });
   let output = '';
   let errors = '';
@@ -93,8 +102,53 @@ async function startServer(t) {
     result.catch(() => {});
     return result;
   }
-  return { project, request, poll };
+  return { project, request, poll, base, token, legacyFile, readWarnings: () => errors };
 }
+
+test('live script declares integrity matching the lazy-loaded loopback assets', async (t) => {
+  const { base, token } = await startServer(t);
+  const live = await fetch(`${base}/live.js?${new URLSearchParams({ token })}`);
+  assert.equal(live.status, 200);
+  assert.match(live.headers.get('content-type'), /charset=utf-8/i);
+  const source = await live.text();
+  const integrity = JSON.parse(source.match(/__IMPECCABLE_ASSET_INTEGRITY__ = ([^\n]+);/)?.[1]);
+  for (const origin of ['null', 'http://preview.local:5000']) {
+    for (const route of ['/detect.js', '/modern-screenshot.js']) {
+      const asset = await fetch(`${base}${route}`, { headers: { Origin: origin } });
+      assert.equal(asset.status, 200);
+      assert.match(asset.headers.get('content-type'), /charset=utf-8/i);
+      assert.equal(asset.headers.get('access-control-allow-origin'), '*');
+      assert.equal(integrity[route], `sha384-${createHash('sha384').update(Buffer.from(await asset.arrayBuffer())).digest('base64')}`);
+    }
+    const liveFromPreview = await fetch(`${base}/live.js?${new URLSearchParams({ token })}`, { headers: { Origin: origin } });
+    assert.equal(liveFromPreview.headers.get('access-control-allow-origin'), null);
+    await liveFromPreview.body.cancel();
+  }
+});
+
+test('startup reports a legacy deferred accept queue without importing it', async (t) => {
+  const { project, legacyFile, readWarnings } = await startServer(t, { legacyDeferred: true });
+  await waitFor(() => readWarnings().includes('Legacy deferred Svelte accepts were not imported:'), 'legacy queue warning');
+  assert.ok(readWarnings().includes(legacyFile));
+  assert.equal(fs.readFileSync(legacyFile, 'utf8'), 'not a readable queue');
+  assert.equal(fs.existsSync(path.join(project, '.impeccable', 'live', path.basename(legacyFile))), false);
+});
+
+test('live server rejects excess idle polls and releases capacity when they disconnect', async (t) => {
+  const { base, token, request } = await startServer(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const url = `${base}/poll?${new URLSearchParams({ token, timeout: '10000' })}`;
+  const parked = Array.from({ length: 17 }, () => fetch(url, { signal: controller.signal }));
+  assert.equal((await Promise.race(parked)).status, 429);
+  controller.abort();
+  await Promise.allSettled(parked);
+  await waitFor(async () => !(await request('/status')).agentPolling, 'polls to disconnect');
+  for (const timeout of [0, 100]) {
+    assert.deepEqual(await request('/poll', null, { timeout }), { type: 'timeout' });
+    assert.equal((await request('/status')).agentPolling, false);
+  }
+});
 
 function journal(project, id) {
   return fs.readFileSync(path.join(project, '.impeccable', 'live', 'sessions', id + '.jsonl'), 'utf8')

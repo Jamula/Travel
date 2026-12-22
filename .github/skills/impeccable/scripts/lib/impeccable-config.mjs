@@ -15,8 +15,9 @@
  *   }
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { readGitDir, updateTextFile } from './read-file.mjs';
 
 export function getConfigPath(root) {
   return join(root, '.impeccable', 'config.json');
@@ -610,44 +611,21 @@ const EXCLUDE_PATTERNS = ['.impeccable/config.local.json'];
  */
 export function ensureConfigGitExclude(root) {
   try {
-    const gitDir = resolveGitDir(root);
+    const gitDir = readGitDir(root);
     if (!gitDir) return false;
     const target = join(gitDir, 'info', 'exclude');
-    const existing = existsSync(target) ? readFileSync(target, 'utf-8') : '';
     const block = [EXCLUDE_OPEN, ...EXCLUDE_PATTERNS, EXCLUDE_CLOSE].join('\n');
     const markerRe = new RegExp(`${escapeRegExp(EXCLUDE_OPEN)}[\\s\\S]*?${escapeRegExp(EXCLUDE_CLOSE)}`);
-    let updated;
-    if (markerRe.test(existing)) {
-      updated = existing.replace(markerRe, block);
-    } else {
+    updateTextFile(target, (existing) => {
+      existing ??= '';
+      if (markerRe.test(existing)) return existing.replace(markerRe, block);
       const prefix = existing.length === 0 ? '' : existing.endsWith('\n') ? existing : `${existing}\n`;
-      updated = `${prefix}${block}\n`;
-    }
-    if (updated !== existing) {
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, updated);
-    }
+      return `${prefix}${block}\n`;
+    }, { create: true });
     return true;
   } catch {
     return false;
   }
-}
-
-function resolveGitDir(root) {
-  const dotGit = join(root, '.git');
-  if (!existsSync(dotGit)) return null;
-  try {
-    if (statSync(dotGit).isDirectory()) return dotGit;
-    // A `.git` file (worktree/submodule) points elsewhere: "gitdir: <path>".
-    const match = readFileSync(dotGit, 'utf-8').match(/gitdir:\s*(.+)/);
-    if (match) {
-      const resolved = match[1].trim();
-      return isAbsolute(resolved) ? resolved : join(root, resolved);
-    }
-  } catch {
-    /* fall through */
-  }
-  return null;
 }
 
 function escapeRegExp(value) {

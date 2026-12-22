@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -39,7 +39,8 @@ function mock(failure) {
       assert.equal(options.headers["X-Travel-CSRF"], "csrf-secret");
       assert.deepEqual(body, { tripId, scope: "read" });
       if (failure === "grant") return response(403);
-      return response(201, { token: mcpToken, tripId: failure === "wrong-grant-trip" ? "wrong-trip" : tripId, scope: failure === "wrong-grant-scope" ? "write" : "read" });
+      return response(201, { token: failure === "malformed-grant-token" ? `${mcpToken}\n` : mcpToken,
+        tripId: failure === "wrong-grant-trip" ? "wrong-trip" : tripId, scope: failure === "wrong-grant-scope" ? "write" : "read" });
     }
     if (path === "/api/v1/health") return response(200, { status: "ok" });
     if (path === "/api/mcp") {
@@ -116,13 +117,26 @@ test("Azure preflight acquires and probes a fresh private MCP token before uploa
     "/api/v1/auth/session", "/api/v1/mcp/authorizations", "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
   assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
   if (process.platform !== "win32") assert.equal((await import("node:fs")).statSync(tokenFile).mode & 0o777, 0o600);
-  for (const failure of ["grant", "wrong-grant-trip", "wrong-grant-scope"]) {
+  for (const failure of ["grant", "wrong-grant-trip", "wrong-grant-scope", "malformed-grant-token"]) {
     const failed = mock(failure);
     await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
       fetchImpl: failed.fetchImpl, sleep: noDelay, log: quiet }), /Fresh release MCP token/);
   }
   await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, fetchImpl, sleep: noDelay, log: quiet }), /private token file/);
   await assert.rejects(verify({ ...credentials, environment: "production", preflight: true, fetchImpl, sleep: noDelay, log: quiet }), /distinct preview/);
+});
+
+test("Azure preflight does not overwrite an existing token file or retry a local write failure", async t => {
+  const dir = join(process.cwd(), ".azure-token-conflict-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "token");
+  writeFileSync(tokenFile, "existing");
+  const { requests, fetchImpl } = mock();
+  const options = { ...credentials, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
+  await assert.rejects(verify(options), { code: "EEXIST" });
+  assert.equal(readFileSync(tokenFile, "utf8"), "existing");
+  assert.equal(requests.filter(({ path }) => path === "/api/v1/mcp/authorizations").length, 1);
 });
 
 test("Azure explicit initial owner bootstrap never creates credentials and verifies the public bootstrap surface", async () => {

@@ -21,10 +21,13 @@
 
   const TOKEN = window.__IMPECCABLE_TOKEN__;
   const PORT = window.__IMPECCABLE_PORT__;
+  const assetIntegrity = window.__IMPECCABLE_ASSET_INTEGRITY__;
   if (!TOKEN || !PORT) {
     window.__IMPECCABLE_LIVE_INIT__ = false; // reset so the real load can init
     return;
   }
+  const messageOrigin = window.origin;
+  const messageTarget = messageOrigin === 'null' ? '*' : messageOrigin;
 
   //
   // Design tokens
@@ -5241,7 +5244,7 @@
   }
 
   function scopeCssToSveltePreview(css, sessionId) {
-    const prefix = '[data-impeccable-variants="' + String(sessionId).replace(/"/g, '\\"') + '"] ';
+    const prefix = '[data-impeccable-variants="' + cssId(String(sessionId)) + '"] ';
     return scopeCssBlock(String(css || ''), prefix).trim();
   }
 
@@ -5824,7 +5827,7 @@
     let out = String(prop || '').trim().replace(/^["']|["']$/g, '');
     if (!out) return '';
     if (out.startsWith('--')) return out;
-    return out.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase()).replace(/^-ms-/, '-ms-');
+    return out.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
   }
 
   function buildSvelteExpressionTextMap(sourceOriginal, liveOriginal) {
@@ -7128,16 +7131,25 @@
   //
 
   let msLoadPromise = null;
+  function createLiveAssetScript(route) {
+    const integrity = assetIntegrity?.[route];
+    if (!integrity) throw new Error('Missing integrity metadata for ' + route);
+    const script = document.createElement('script');
+    script.integrity = integrity;
+    script.crossOrigin = 'anonymous';
+    script.src = new URL(route, 'http://localhost:' + PORT).href;
+    return script;
+  }
+
   function loadModernScreenshot() {
     if (window.modernScreenshot) return Promise.resolve(window.modernScreenshot);
     if (msLoadPromise) return msLoadPromise;
-    msLoadPromise = new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = 'http://localhost:' + PORT + '/modern-screenshot.js';
+    msLoadPromise = Promise.resolve().then(() => new Promise((resolve, reject) => {
+      const s = createLiveAssetScript('/modern-screenshot.js');
       s.onload = () => resolve(window.modernScreenshot);
-      s.onerror = () => { msLoadPromise = null; reject(new Error('modern-screenshot failed to load')); };
+      s.onerror = () => { s.remove(); reject(new Error('modern-screenshot failed to load')); };
       uiAppendStyle(s);
-    });
+    })).catch((error) => { msLoadPromise = null; throw error; });
     return msLoadPromise;
   }
 
@@ -10336,7 +10348,7 @@ void main() {
       source: 'impeccable-command',
       action: 'scan',
       config: { scanId },
-    }, '*');
+    }, messageTarget);
   }
 
   function toggleDetect() {
@@ -10354,7 +10366,7 @@ void main() {
         detectPendingScan = true;
       }
     } else {
-      window.postMessage({ source: 'impeccable-command', action: 'remove' }, '*');
+      window.postMessage({ source: 'impeccable-command', action: 'remove' }, messageTarget);
       activeDetectScanId = null;
       pendingDetectScanId = null;
       detectCount = 0;
@@ -10413,14 +10425,27 @@ void main() {
 
   function loadDetectScript() {
     if (detectScriptLoaded) return;
-    detectScriptLoaded = true;
-    const s = document.createElement('script');
-    s.src = 'http://localhost:' + PORT + '/detect.js';
-    s.dataset.impeccableExtension = 'true';
-    document.head.appendChild(s);
+    function onFailure() {
+      detectScriptLoaded = false;
+      detectPendingScan = false;
+      detectActive = false;
+      updateGlobalBarState();
+      showToast('Could not load the Impeccable detector.', 3200);
+    }
+    try {
+      const s = createLiveAssetScript('/detect.js');
+      s.dataset.impeccableExtension = 'true';
+      s.onerror = () => { s.remove(); onFailure(); };
+      detectScriptLoaded = true;
+      document.head.appendChild(s);
+    } catch (error) {
+      console.warn('Impeccable detector unavailable:', error.message);
+      onFailure();
+    }
   }
 
   function onDetectMessage(e) {
+    if (e.source !== window || e.origin !== messageOrigin) return;
     if (!e.data || typeof e.data.source !== 'string') return;
     // Detection script is loaded and ready
     if (e.data.source === 'impeccable-ready') {
@@ -10498,7 +10523,7 @@ void main() {
     document.removeEventListener('keydown', handleKeyDown, true);
     window.removeEventListener('message', onDetectMessage);
     // Remove detection overlays
-    window.postMessage({ source: 'impeccable-command', action: 'remove' }, '*');
+    window.postMessage({ source: 'impeccable-command', action: 'remove' }, messageTarget);
     setLiveState('IDLE');
     document.getElementById(PICK_CURSOR_STYLE_ID)?.remove();
     removeVariantStateStylesheet();
