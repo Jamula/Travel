@@ -1168,18 +1168,26 @@ function inferSourceEventType(msg = {}, pendingEvents = state.pendingEvents) {
 }
 
 function handlePollPost(req, res) {
+  if (req.headers.authorization !== `Bearer ${state.token}`) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return;
+  }
   let body = '';
   req.on('data', (c) => { body += c; });
   req.on('end', () => {
     let msg;
-    try { msg = JSON.parse(body); } catch {
+    try {
+      msg = JSON.parse(body);
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) throw new TypeError('Expected a reply object');
+    } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Invalid JSON' }));
       return;
     }
-    if (msg.token !== state.token) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Unauthorized' }));
+    if (Object.hasOwn(msg, 'token')) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Send the session token only in the Authorization header' }));
       return;
     }
     const pendingApplyDeferred = manualApply.getDeferred(msg.id);

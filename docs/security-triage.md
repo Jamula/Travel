@@ -12,4 +12,6 @@ On 2026-12-22, GitHub reported 47 open CodeQL alerts on `main` and no open Depen
 
 A local scan of the fixes with CodeQL 2.27.7 and the JavaScript security-extended suite returned 10 findings, all for three deliberate handoffs: the image CLI sends only its explicitly selected prompt to OpenAI over HTTPS; the Live agent sends its validated session token to `127.0.0.1` with redirects disabled; and Azure preflight saves the verified token for later steps in the same runner job. No alerts were dismissed. The GitHub alert counts reflect scans of `main`, not unmerged changes.
 
+For [CodeQL #32](https://github.com/Jamula/Travel/security/code-scanning/32) and [#34](https://github.com/Jamula/Travel/security/code-scanning/34), Live completion and poll replies keep the session token out of the JSON body. They share a loopback-only client with redirects disabled, and the server checks the bearer header before reading the reply body. A follow-up scan with the same suite found neither reply-body flow, but still flagged the intentional bearer header sent to the loopback helper.
+
 Live Azure deployment, DNS, real Singapore source approval, physical-device E2E and provider/Travel notification contracts remain separate release gates. They are not resolved by local tests or a GitHub code scan.
