@@ -1,6 +1,6 @@
 # Architecture: Jamula Travel
 
-**Status:** Travel is a standalone project. Azure Static Web Apps Free hosts the deployed foundation. The full API adapter and Cosmos provisioning are implemented; production API credentials, redeployment and live acceptance remain separate gates. The original Cloudflare implementation remains available as an opt-in legacy reference.
+**Status:** Travel is standalone. Azure Static Web Apps Free hosts the deployed foundation. Cosmos resources and separate certificate-based production/preview identities are provisioned; the latest API, MCP feedback and live acceptance still need deployment. The original Cloudflare implementation remains an opt-in legacy reference.
 
 **Decision owner:** @cyrusjamula
 
@@ -33,42 +33,62 @@ flowchart LR
     API --> Domain[Trips, itinerary, reservations, sources and documents]
     API --> Collaboration[Messages, suggestions and revision history]
     API --> MCP[MCP scopes and exact-action approvals]
+    API --> Feedback[Public feedback with explicit consent]
     API --> Notifications[Travel reminders and notification delivery]
     API --> Data[Travel data gateway]
     Data --> Storage[Travel-owned persistence and private documents]
     API --> OTel[OpenTelemetry logs, metrics and traces]
     API -.-> Providers[Optional external provider adapters]
+    Feedback -.-> GitHub[GitHub Issues: public feedback only]
 ```
 
-The PWA and MCP use the same API and authorization rules. A tool scope cannot elevate a viewer or restore access to a removed trip member. Consequential external actions require explicit approval for the exact action and target.
+The PWA and MCP use the same API and authorization rules. A tool scope cannot elevate a viewer or restore access to a removed trip member. Consequential external actions require explicit approval for the exact action and target. The PWA feedback button is public and uses Turnstile; authenticated MCP feedback uses explicit `publish:true` consent and does not attach trip data.
 
 ## 3. Azure target and current state
 
 ```mermaid
 flowchart LR
-    Browser[Browser] --> SWA[Azure Static Web Apps Free: travel-web]
-    SWA --> Web[Blazor static assets]
-    SWA --> Functions[Managed Azure Functions]
-    Functions --> Live[GET /api/live: deployed]
-    Functions -.-> API[Travel API and auth adapter: implemented, not deployed]
-    API -.-> Cosmos[Cosmos DB: provisioned; API identity/RBAC pending]
-    API -.-> Documents[Private document content: stored in Cosmos documents]
+    Browser[Browser] --> Prod[Static Web Apps Free: travel-web]
+    Preview[Release preview] --> PreviewApp[Static Web Apps Free: travel-web-preview]
+    Prod --> Web[Blazor static assets]
+    Prod --> ProdFn[Managed Azure Functions]
+    PreviewApp --> PreviewFn[Separate managed Azure Functions]
+    ProdFn --> Live[GET /api/live: deployed foundation]
+    ProdFn -.-> API[Travel API, auth and MCP: implemented, not deployed]
+    PreviewFn -.-> API
+    API -.-> ProdData[Cosmos: travel / data]
+    API -.-> PreviewData[Cosmos: travel / preview-data]
+    ProdIdentity[Production Entra certificate identity] --> ProdData
+    PreviewIdentity[Separate preview Entra certificate identity] --> PreviewData
+    API -.-> GitHub[GitHub Issues: feedback token not configured]
 ```
 
 | Component | Current state |
 | --- | --- |
 | Resource group / region | `rg-travel` / `centralus` |
-| Static Web App | `travel-web`, Free SKU; default and preview environments exist |
+| Static Web Apps | `travel-web` production and `travel-web-preview`, both Free; the legacy preview slot is not used by the new release workflow |
 | Managed Functions | The deployed package exposes `GET /api/live` only; it is liveness, not application readiness |
 | API and auth | ASP.NET Core and the in-process Azure Functions adapter are implemented; the deployed foundation still exposes only liveness |
 | Persistence | Cosmos Free Tier account `travel-bvww5at5dkdf4`, database `travel`, containers `data` and `preview-data`; distinct certificate-based Entra identities have container-scoped RBAC |
+| Feedback | PWA button and authenticated MCP capture are implemented; live Azure feedback returns `404` and the protected GitHub token is not configured |
 | Private documents | The Cosmos adapter stores private document payloads in data documents; it does not use public object storage |
 | DNS | No custom domains are configured on the Azure app |
 | Observability | API instrumentation exists locally; Azure production export and external uptime remain unverified |
 
-Azure resources belong to Travel. No other project is required to deploy, authenticate, store data, or deliver reminders. Cosmos uses Free Tier with a 1,000 RU/s hard throughput cap; storage above the Free Tier allowance can still incur cost. The current Static Web App is on Free and does not support managed identity. Separate Microsoft Entra service principals use certificate credentials (the tenant policy rejects passwords); their protected private keys stay in Azure app settings and their Cosmos roles are scoped to their respective containers. The latest API package still needs redeployment before live data access can be verified.
+Azure resources belong to Travel. No other project is required to deploy, authenticate, store data, or deliver reminders. Cosmos uses Free Tier with a 1,000 RU/s hard throughput cap; storage above the Free Tier allowance can still incur cost. The current Static Web Apps are on Free and do not support managed identity. Separate Microsoft Entra service principals use certificate credentials (the tenant policy rejects passwords); their protected private keys stay in Azure app settings and their Cosmos roles are scoped to their respective containers. The latest API package still needs redeployment before live data access or feedback capture can be verified.
 
 ## 4. Local Aspire topology
+
+```mermaid
+flowchart LR
+    Web[Blazor PWA: localhost:5173] --> API[ASP.NET API: localhost:5080]
+    API --> Cosmos[Cosmos emulator: travel / data]
+    Cosmos --> Volume[Named volume: travel-cosmos]
+    AppHost[Aspire AppHost] --> Web
+    AppHost --> API
+    AppHost --> Cosmos
+    AppHost --> Dashboard[Local logs, traces and metrics]
+```
 
 | Resource | Purpose |
 | --- | --- |
@@ -89,7 +109,7 @@ The API uses the Cosmos emulator by default and waits for it before starting. Th
 | Trip content | Itineraries, reservations, transportation, document metadata, sources and conflicts; timed events use UTC plus an IANA zone |
 | Collaboration | Trip-scoped messages and suggestions, revision/conflict handling and audited changes |
 | Templates | Independent trip IDs and copied safe fields only; no private documents or booking references |
-| MCP | Same trip authorization and scopes; exact approval for consequential actions; replay-safe mutations |
+| MCP | Same trip authorization and scopes; exact approval for consequential actions; replay-safe mutations; authenticated public feedback requires explicit consent |
 | Notifications | Travel schedules, deduplicates and tracks reminders; delivery is behind a Travel-owned interface with stable idempotency keys |
 | Archive | Owner-safe export/restore and authorized memories/lessons; secrets and unrelated trip data are excluded |
 
