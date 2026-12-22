@@ -7,10 +7,12 @@ async function setup(page, enabled = true) {
     return route.fulfill({ status: 201, json: { issueUrl: "https://github.com/Jamula/Travel/issues/42" } });
   });
   await page.addInitScript(() => {
+    window.feedbackWidgetCount = 0;
+    window.feedbackResets = [];
     window.turnstile = {
-      render(element, options) { options.callback("synthetic.challenge-token"); return "widget"; },
+      render(element, options) { options.callback("synthetic.challenge-token"); return `widget-${++window.feedbackWidgetCount}`; },
       remove() {},
-      reset() {}
+      reset(id) { window.feedbackResets.push(id); }
     };
   });
 }
@@ -100,4 +102,40 @@ test("reopening feedback ignores an older pending availability request", async (
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await expect(dialog.getByRole("button", { name: "Submit feedback" })).toBeEnabled();
   await expect(dialog.getByText(/In-app feedback is unavailable/)).toHaveCount(0);
+});
+
+test("an older submission cannot reset verification in a reopened dialog", async ({ page }) => {
+  await setup(page);
+  let release;
+  let submissions = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/v1/feedback", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { enabled: true, siteKey: "synthetic-site-key" } });
+    submissions++;
+    if (submissions === 1) {
+      await pending;
+      return route.fulfill({ status: 502, json: { error: "Older submission failed." } });
+    }
+    return route.fulfill({ status: 201, json: { issueUrl: "https://github.com/Jamula/Travel/issues/43" } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Send feedback" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Feedback title", { exact: true }).fill("Current opening");
+  await dialog.getByLabel("Description and reproduction steps").fill("Current opening must keep its verification.");
+  await dialog.getByRole("checkbox").check();
+  await dialog.getByRole("button", { name: "Submit feedback" }).click();
+  await expect.poll(() => submissions).toBe(1);
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: "Send feedback" }).click();
+  await expect.poll(() => page.evaluate(() => window.feedbackWidgetCount)).toBe(2);
+  await expect(dialog.getByRole("button", { name: "Submit feedback" })).toBeEnabled();
+  const stale = page.waitForResponse(response => response.url().endsWith("/api/v1/feedback") && response.request().method() === "POST");
+  release();
+  await stale;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(await page.evaluate(() => window.feedbackResets)).not.toContain("widget-2");
+  await expect(dialog.getByText("Older submission failed.")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Submit feedback" }).click();
+  await expect(dialog.getByRole("link", { name: "View created GitHub issue" })).toHaveAttribute("href", "https://github.com/Jamula/Travel/issues/43");
 });

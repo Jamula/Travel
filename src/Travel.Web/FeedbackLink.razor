@@ -45,6 +45,7 @@
         var generation = ++opening;
         checking = true;
         available = false;
+        sending = false;
         failed = false;
         status = null;
         issueUrl = null;
@@ -71,6 +72,7 @@
     private async Task Send()
     {
         if (!CanSubmit) return;
+        var generation = opening;
         sending = true;
         failed = false;
         issueUrl = null;
@@ -78,6 +80,7 @@
         try
         {
             var url = await JS.InvokeAsync<string>("TravelFeedback.submit", Api.FeedbackEndpoint, kind, title.Trim(), details.Trim());
+            if (generation != opening) return;
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != "github.com" ||
                 !System.Text.RegularExpressions.Regex.IsMatch(uri.AbsolutePath, @"^/Jamula/Travel/issues/[0-9]+$"))
                 throw new JSException("Invalid issue result");
@@ -86,10 +89,11 @@
         }
         catch (JSException exception)
         {
+            if (generation != opening) return;
             failed = true;
             status = exception.Message;
         }
-        finally { sending = false; }
+        finally { if (generation == opening) sending = false; }
     }
 
     private sealed record FeedbackConfig(bool Enabled, bool Stale = false);

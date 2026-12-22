@@ -166,6 +166,7 @@ export function buildSvelteLiveRootComponent(port, token) {
   const HOST_ID = 'impeccable-live-root';
 
   onMount(() => {
+    if (!import.meta.env.DEV) return;
     let host = document.querySelector('impeccable-live-root#' + HOST_ID) || document.getElementById(HOST_ID);
     if (!host) {
       host = document.createElement('impeccable-live-root');

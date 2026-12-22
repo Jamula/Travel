@@ -197,7 +197,7 @@ const LIVE_SELECTOR = 'script[data-impeccable-live-tanstack]';
 // server, so there is no hydration mismatch.
 export default function ImpeccableLiveRoot() {
   useEffect(() => {
-    if (typeof document === 'undefined') return;
+    if (!import.meta.env.DEV || typeof document === 'undefined') return;
     const expected = new URL(LIVE_SRC, window.location.href).href;
     let script = document.querySelector(LIVE_SELECTOR);
     if (script && script.src === expected) return;

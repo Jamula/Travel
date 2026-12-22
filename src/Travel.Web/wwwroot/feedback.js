@@ -65,6 +65,7 @@ globalThis.TravelFeedback = (() => {
 
   async function submit(endpoint, kind, title, details) {
     if (!token) throw new Error("Complete the spam prevention challenge before submitting.");
+    const generation = opening;
     try {
       const response = await fetch(endpoint, {
         method: "POST",
@@ -77,8 +78,10 @@ globalThis.TravelFeedback = (() => {
       if (typeof result?.issueUrl !== "string") throw new Error("The issue could not be confirmed. Your text is still here; check GitHub before retrying.");
       return result.issueUrl;
     } finally {
-      token = null;
-      if (widget !== undefined && globalThis.turnstile) globalThis.turnstile.reset(widget);
+      if (generation === opening) {
+        token = null;
+        if (widget !== undefined && globalThis.turnstile) globalThis.turnstile.reset(widget);
+      }
     }
   }
 

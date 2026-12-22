@@ -24,22 +24,27 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Initialize SHA-256 checkout
-        run: |
-          git init --object-format=sha256
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.ref }}
-          clean: false
       - name: Verify release tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          RESOLVED_SHA: ${{ needs.release-gates.outputs.resolved_sha }}
         run: |
+          set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then echo "A v-prefixed release tag is required" >&2; exit 1; fi
-          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .ref
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character gate SHA is required" >&2; exit 1; fi
+          object=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object | [.type, .sha] | @tsv')
+          for attempt in {1..11}; do
+            type="${object%%$'\t'*}"
+            sha="${object#*$'\t'}"
+            if [[ "$type" == "commit" ]]; then break; fi
+            if [[ "$type" != "tag" || ! "$sha" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "Release tag does not resolve to a commit" >&2; exit 1; fi
+            object=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object | [.type, .sha] | @tsv')
+          done
+          if [[ "$type" != "commit" || ! "$sha" =~ ^[0-9a-fA-F]{64}$ || "${sha,,}" != "${RESOLVED_SHA,,}" ]]; then
+            echo "Release tag no longer matches the commit verified by gates" >&2; exit 1
+          fi
+          echo "Verified release tag $TAG at $sha"
       - name: Publish existing tag
         env:
           GH_TOKEN: ${{ github.token }}

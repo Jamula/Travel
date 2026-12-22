@@ -151,3 +151,19 @@ test("deploy secret script clears stale optional secrets and rejects whitespace 
     assert.doesNotMatch(invalid.stderr, /put BOOTSTRAP_SECRET/);
   }
 });
+
+test("release publication peels annotated tags and rejects a commit that did not pass gates", async () => {
+  const script = step(await workflow("release"), "Verify release tag");
+  const sha = "a".repeat(64);
+  const tag = "b".repeat(64);
+  const mock = `gh() { case "$2" in */git/ref/tags/*) printf 'tag\\t%s\\n' "$MOCK_TAG";; */git/tags/*) printf 'commit\\t%s\\n' "$MOCK_COMMIT";; esac; }\n`;
+  const env = { TAG: "v0.1.0", RESOLVED_SHA: sha, GITHUB_REPOSITORY: "Jamula/Travel", MOCK_TAG: tag, MOCK_COMMIT: sha };
+  const success = bash(`${mock}${script}`, env);
+  assert.equal(success.status, 0, success.stderr);
+  assert.match(success.stdout, /Verified release tag v0.1.0/);
+  const mismatch = bash(`${mock}${script}`, { ...env, MOCK_COMMIT: "c".repeat(64) });
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /no longer matches/);
+  const direct = bash(`gh() { printf 'commit\\t%s\\n' "$MOCK_COMMIT"; }\n${script}`, env);
+  assert.equal(direct.status, 0, direct.stderr);
+});

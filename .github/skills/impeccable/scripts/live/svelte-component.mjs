@@ -16,6 +16,13 @@ export const SVELTE_RUNTIME_FILE = `${SVELTE_COMPONENT_ROOT}/__runtime.js`;
 export const DEFERRED_ACCEPTS_FILE = '.impeccable/live/deferred-svelte-component-accepts.json';
 
 const MUSTACHE_RE = /\{([^{}]+)\}/g;
+const RESERVED_PROP_NAMES = new Set([
+  'arguments', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+  'default', 'delete', 'do', 'else', 'enum', 'eval', 'export', 'extends', 'false', 'finally',
+  'for', 'function', 'if', 'implements', 'import', 'in', 'instanceof', 'interface', 'let',
+  'new', 'null', 'package', 'private', 'protected', 'public', 'return', 'static', 'super',
+  'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield',
+]);
 
 export function shouldUseSvelteComponentInjection(filePath) {
   if (/^(0|false|no)$/i.test(process.env.IMPECCABLE_LIVE_SVELTE_COMPONENT || '')) return false;
@@ -61,38 +68,47 @@ export function extractMustacheExpressions(text) {
 }
 
 export function buildPropContract(expressions) {
-  return expressions.map((expr, index) => {
-    const derived = derivePropName(expr, index);
+  const unique = [...new Set(expressions)];
+  const preferred = new Set(unique.map((expr) => derivePropName(expr)).filter(Boolean));
+  const used = new Set();
+  return unique.map((expr, index) => {
+    const natural = derivePropName(expr);
+    const derived = natural || `prop${index}`;
+    let prop = derived;
+    let suffix = 2;
+    while (used.has(prop) || (preferred.has(prop) && prop !== natural)) {
+      prop = `${derived}${suffix++}`;
+    }
+    used.add(prop);
     return {
-      prop: derived,
+      prop,
       expr,
       placeholder: `{${expr}}`,
     };
   });
 }
 
-function derivePropName(expr, index) {
+function derivePropName(expr) {
   const tail = expr.match(/(?:\.|\[)(\w+)\s*\]?$/);
-  if (tail && tail[1] && /^[A-Za-z_$][\w$]*$/.test(tail[1])) {
+  if (tail && tail[1] && /^[A-Za-z_$][\w$]*$/.test(tail[1]) && !RESERVED_PROP_NAMES.has(tail[1])) {
     return tail[1];
   }
-  return `prop${index}`;
+  return null;
 }
 
 export function substituteExprsWithProps(markup, contract) {
-  let out = String(markup || '');
-  for (const entry of contract) {
-    out = out.split(entry.placeholder).join(`{${entry.prop}}`);
-  }
-  return out;
+  return substituteMustaches(markup, new Map(contract.map((entry) => [entry.expr, entry.prop])));
 }
 
 export function substitutePropsWithExprs(markup, contract) {
-  let out = String(markup || '');
-  for (const entry of contract) {
-    out = out.split(`{${entry.prop}}`).join(`{${entry.expr}}`);
-  }
-  return out;
+  return substituteMustaches(markup, new Map(contract.map((entry) => [entry.prop, entry.expr])));
+}
+
+function substituteMustaches(markup, replacements) {
+  return String(markup || '').replace(MUSTACHE_RE, (match, value) => {
+    const expr = value.trim();
+    return replacements.has(expr) ? `{${replacements.get(expr)}}` : match;
+  });
 }
 
 function matchOutsideHtmlComments(text, pattern) {
@@ -163,12 +179,14 @@ export function scaffoldSvelteComponentSession({
   const contract = buildPropContract(extractMustacheExpressions(originalMarkup));
   const originalWithProps = substituteExprsWithProps(originalMarkup, contract);
 
+  // The preview may contain buffered edits; only the untouched source range can validate Accept.
   const manifest = {
     id,
     previewMode: 'svelte-component',
     sourceFile: sourceFile.split(path.sep).join('/'),
     sourceStartLine,
     sourceEndLine,
+    sourceMarkup: readSourceRangeMarkup(sourceFile, sourceStartLine, sourceEndLine, cwd),
     count,
     propContract: contract,
     originalMarkup,
@@ -218,6 +236,7 @@ export function scaffoldSvelteComponentInsertSession({
     position,
     anchorStartLine,
     anchorEndLine,
+    sourceMarkup: readSourceRangeMarkup(sourceFile, anchorStartLine, anchorEndLine, cwd),
     originalMarkup: anchorMarkup,
     anchorMarkup,
     count,
@@ -283,6 +302,43 @@ export function resolveSourceFile(sourceFile, cwd = process.cwd()) {
     throw new Error('Svelte-component source file not found: ' + sourceFile);
   }
   return full;
+}
+
+function sourceRange(startLine, endLine) {
+  const start = Number(startLine) - 1;
+  const end = Number(endLine) - 1;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) return null;
+  return { start, end };
+}
+
+function readSourceRangeMarkup(sourceFile, startLine, endLine, cwd) {
+  const range = sourceRange(startLine, endLine);
+  if (!range || !sourceFile) return null;
+  let file;
+  try { file = resolveSourceFile(sourceFile, cwd); } catch { return null; }
+  const lines = fs.readFileSync(file, 'utf-8').split('\n');
+  return range.end < lines.length ? lines.slice(range.start, range.end + 1).join('\n') : null;
+}
+
+function storedSourceMarkup(manifest, fallback) {
+  if (Object.prototype.hasOwnProperty.call(manifest, 'sourceMarkup')) return manifest.sourceMarkup;
+  return fallback;
+}
+
+function locateSourceRange(sourceLines, baseline, range) {
+  if (typeof baseline !== 'string' || !baseline.trim()) return null;
+  const expected = baseline.split('\n');
+  const matches = (start) => start >= 0 && start + expected.length <= sourceLines.length
+    && expected.every((line, index) => sourceLines[start + index] === line);
+  if (range && range.end - range.start + 1 === expected.length && matches(range.start)) return range;
+
+  let found = null;
+  for (let start = 0; start <= sourceLines.length - expected.length; start++) {
+    if (!matches(start)) continue;
+    if (found) return null;
+    found = { start, end: start + expected.length - 1 };
+  }
+  return found;
 }
 
 function appendCssToSvelteStyle(lines, cssLines) {
@@ -547,11 +603,15 @@ export function inlineSvelteComponentAccept(manifest, variantNum, paramValues = 
 
   const sourceContent = fs.readFileSync(sourceFile, 'utf-8');
   const sourceLines = sourceContent.split('\n');
-  const start = Number(manifest.sourceStartLine) - 1;
-  const end = Number(manifest.sourceEndLine) - 1;
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= sourceLines.length) {
+  const savedRange = sourceRange(manifest.sourceStartLine, manifest.sourceEndLine);
+  if (!savedRange) {
     return { handled: false, error: 'Invalid source line range for ' + manifest.sourceFile, ...resultBase };
   }
+  const range = locateSourceRange(sourceLines, storedSourceMarkup(manifest, manifest.originalMarkup), savedRange);
+  if (!range) {
+    return { handled: false, error: 'Svelte source range is stale or ambiguous for ' + manifest.sourceFile, ...resultBase };
+  }
+  const { start, end } = range;
 
   const indent = sourceLines[start].match(/^(\s*)/)?.[1] || '';
   const indentedMarkup = restoredMarkup.map((line) => {
@@ -607,10 +667,20 @@ function inlineSvelteComponentInsertAccept({
     .map((line) => line.trimEnd());
   const sourceContent = fs.readFileSync(sourceFile, 'utf-8');
   const sourceLines = sourceContent.split('\n');
-  const insertIndex = Number(manifest.insertLine) - 1;
-  if (!Number.isInteger(insertIndex) || insertIndex < 0 || insertIndex > sourceLines.length) {
+  const savedInsertIndex = Number(manifest.insertLine) - 1;
+  if (!Number.isInteger(savedInsertIndex) || savedInsertIndex < 0) {
     return { handled: false, error: 'Invalid insert line for ' + manifest.sourceFile, ...resultBase };
   }
+  const savedAnchor = sourceRange(manifest.anchorStartLine, manifest.anchorEndLine);
+  if (!savedAnchor || !['before', 'after'].includes(manifest.position)
+    || savedInsertIndex !== (manifest.position === 'before' ? savedAnchor.start : savedAnchor.end + 1)) {
+    return { handled: false, error: 'Invalid Svelte insert anchor for ' + manifest.sourceFile, ...resultBase };
+  }
+  const anchor = locateSourceRange(sourceLines, storedSourceMarkup(manifest, manifest.anchorMarkup ?? manifest.originalMarkup), savedAnchor);
+  if (!anchor) {
+    return { handled: false, error: 'Svelte insert anchor is stale or ambiguous for ' + manifest.sourceFile, ...resultBase };
+  }
+  const insertIndex = manifest.position === 'before' ? anchor.start : anchor.end + 1;
 
   const nearbyLine = sourceLines[insertIndex] ?? sourceLines[insertIndex - 1] ?? '';
   const indent = nearbyLine.match(/^(\s*)/)?.[1] || '';
