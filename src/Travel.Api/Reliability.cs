@@ -1,0 +1,429 @@
+using System.Diagnostics.Metrics;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Travel.Api.Data;
+
+namespace Travel.Api;
+
+public static class Reliability
+{
+    public static IServiceCollection AddReliability(this IServiceCollection services)
+    {
+        services.TryAddSingleton<IFamilyHubDelivery, UnavailableFamilyHubDelivery>();
+        services.AddScoped<ReliabilityService>();
+        return services;
+    }
+
+    public static IEndpointRouteBuilder MapReliability(this IEndpointRouteBuilder routes)
+    {
+        var api = routes is RouteGroupBuilder ? routes : routes.MapGroup("/api/v1");
+        api.MapGet("/trips/{tripId}/reminders", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Reminders(tripId, context, token)).WithMetadata(new OperationName("reminder.list"));
+        api.MapPost("/trips/{tripId}/reminders", (string tripId, ReminderRequest body, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Schedule(tripId, body, context, token)).WithMetadata(new OperationName("reminder.schedule"));
+        api.MapGet("/trips/{tripId}/reminders/{reminderId}", (string tripId, string reminderId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Reminder(tripId, reminderId, context, token)).WithMetadata(new OperationName("reminder.read"));
+        api.MapPost("/trips/{tripId}/reminders/dispatch", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Dispatch(tripId, context, token)).WithMetadata(new OperationName("reminder.dispatch"));
+        api.MapPost("/trips/{tripId}/reminders/{reminderId}/retry", async (string tripId, string reminderId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            await service.Retry(tripId, reminderId, await ReadOptional<ReminderRetry>(context, token), context, token)).WithMetadata(new OperationName("reminder.retry"));
+        api.MapGet("/trips/{tripId}/freshness", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Sources(tripId, context, token)).WithMetadata(new OperationName("freshness.list"));
+        api.MapGet("/trips/{tripId}/freshness/{key}", (string tripId, string key, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Source(tripId, key, context, token)).WithMetadata(new OperationName("freshness.read"));
+        api.MapPatch("/trips/{tripId}/freshness/{key}", (string tripId, string key, FreshnessRequest body, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Freshness(tripId, key, body, context, token)).WithMetadata(new OperationName("freshness.update"));
+        api.MapPost("/trips/{tripId}/memories", (string tripId, ArchiveEntryRequest body, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.AddEntry(tripId, body, "memory", context, token)).WithMetadata(new OperationName("archive.memory.create"));
+        api.MapPost("/trips/{tripId}/lessons", (string tripId, ArchiveEntryRequest body, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.AddEntry(tripId, body, "lesson", context, token)).WithMetadata(new OperationName("archive.lesson.create"));
+        api.MapGet("/trips/{tripId}/memories", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Entries(tripId, "memory", false, context, token)).WithMetadata(new OperationName("archive.memories"));
+        api.MapGet("/trips/{tripId}/lessons", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Entries(tripId, "lesson", false, context, token)).WithMetadata(new OperationName("archive.lessons"));
+        api.MapGet("/trips/{tripId}/archive", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Archive(tripId, context, token)).WithMetadata(new OperationName("archive.read"));
+        api.MapGet("/trips/{tripId}/archive/export", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Export(tripId, context, token)).WithMetadata(new OperationName("archive.export"));
+        api.MapPost("/trips/{tripId}/archive/restore", async (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            await service.Restore(tripId, await ReadOptional<LifecycleRequest>(context, token), context, token)).WithMetadata(new OperationName("archive.restore"));
+        api.MapGet("/trips/{tripId}/archive/memories", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Entries(tripId, "memory", true, context, token)).WithMetadata(new OperationName("archive.memories"));
+        api.MapGet("/trips/{tripId}/archive/lessons", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Entries(tripId, "lesson", true, context, token)).WithMetadata(new OperationName("archive.lessons"));
+        return routes;
+    }
+
+    private static async Task<T?> ReadOptional<T>(HttpContext context, CancellationToken token) =>
+        context.Request.ContentLength is null or 0 && !context.Request.Headers.ContainsKey("Transfer-Encoding") ? default :
+        await context.Request.ReadFromJsonAsync<T>(token);
+}
+
+/// <summary>FamilyHub owns delivery and provider-side retry. Re-submission must use the same key and may return Accepted for a replay.</summary>
+public interface IFamilyHubDelivery
+{
+    Task<FamilyHubDeliveryResult> SubmitAsync(FamilyHubDeliveryRequest request, CancellationToken token);
+}
+
+public sealed record FamilyHubDeliveryRequest(string TripId, string ReminderId, string IdempotencyKey, string Kind, string Message, DateTimeOffset DueAt);
+public sealed record FamilyHubDeliveryResult(FamilyHubDeliveryStatus Status);
+public enum FamilyHubDeliveryStatus { Accepted, Unavailable, Rejected, Timeout, Failed }
+public sealed class FamilyHubDeliveryException : Exception;
+
+public sealed class UnavailableFamilyHubDelivery : IFamilyHubDelivery
+{
+    public Task<FamilyHubDeliveryResult> SubmitAsync(FamilyHubDeliveryRequest request, CancellationToken token) =>
+        Task.FromResult(new FamilyHubDeliveryResult(FamilyHubDeliveryStatus.Unavailable));
+}
+
+public sealed record ReminderRequest(string? Key, string? Kind, string? Message, string? DueAt)
+{
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+public sealed record ReminderRetry(long? Attempt = null)
+{
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+public sealed record FreshnessRequest(bool? Stale = null, int? MaxAgeSeconds = null, string? CheckedAt = null)
+{
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+public sealed record ArchiveEntryRequest(string? Title, string? Body)
+{
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+
+public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, IFamilyHubDelivery familyHub)
+{
+    private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant);
+    private static readonly Regex Kind = new("^[a-z][a-z0-9_.-]{0,63}$", RegexOptions.CultureInvariant);
+    private static readonly Regex Secret = new(@"\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|session[_ -]?token|private[_ -]?token|bearer|authorization|booking[_ -]?(?:reference|number|code)|private[_ -]?document)\s*[:=]\s*\S+|\bBearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Counter<long> RemindersCount = Observability.Meter.CreateCounter<long>("travel.reminder.count");
+    private static readonly Counter<long> FreshnessCount = Observability.Meter.CreateCounter<long>("travel.freshness.count");
+    private static readonly Counter<long> ArchiveCount = Observability.Meter.CreateCounter<long>("travel.archive.count");
+    private const int DispatchLimit = 100;
+    private static readonly TimeSpan ClaimLease = TimeSpan.FromMinutes(5);
+    private string Now => Http.Stamp(clock.GetUtcNow());
+
+    public async Task<IResult> Reminders(string tripId, HttpContext context, CancellationToken token)
+    {
+        if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
+        var rows = await data.Query(M07Sql.Reminders, [tripId], token);
+        return Http.Json(new { reminders = rows.Rows.Select(ReminderView).ToArray() });
+    }
+
+    public async Task<IResult> Reminder(string tripId, string reminderId, HttpContext context, CancellationToken token)
+    {
+        if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
+        if (!Id(reminderId)) return Http.Error(Http.NotFound);
+        var row = (await data.Query(M07Sql.Reminder, [tripId, reminderId], token)).First;
+        return row is { } value ? Http.Json(ReminderView(value)) : Http.Error(Http.NotFound);
+    }
+
+    public async Task<IResult> Schedule(string tripId, ReminderRequest body, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("reminder.schedule");
+        if (body.Extra is { Count: > 0 } || body.Key is null || !Key.IsMatch(body.Key) || body.Kind is null || !Kind.IsMatch(body.Kind) ||
+            !Text(body.Message, 500) || !Timestamp(body.DueAt, out var due)) return Http.Error(Http.Invalid);
+        var existing = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
+        if (existing is { } prior) return Match(prior, body, due) ? Http.Json(ReminderView(prior)) : Http.Error(Http.Conflict);
+        var id = TokenService.NewId();
+        var now = Now;
+        var row = (await data.Query(M07Sql.Schedule, [id, tripId, body.Key, body.Kind, body.Message!.Trim(), Stamp(due), DeliveryKey(id), now, now,
+            tripId, Actor(context), tripId, body.Key], token)).First;
+        if (row is { } created)
+        {
+            Record(RemindersCount, "schedule", "ok");
+            return Http.Json(ReminderView(created), 201);
+        }
+        var winner = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
+        if (winner is { } raced) return Match(raced, body, due) ? Http.Json(ReminderView(raced)) : Http.Error(Http.Conflict);
+        return Http.Error(await Access(tripId, context, token) is null ? Http.NotFound : Http.Conflict);
+    }
+
+    public async Task<IResult> Dispatch(string tripId, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("reminder.dispatch");
+        var result = await DispatchDueAsync(tripId, DispatchLimit, token);
+        return Http.Json(new { reminders = result.Select(ReminderView).ToArray() });
+    }
+
+    /// <summary>For a later scheduler; call without an HTTP principal. It never polls or retries failed delivery automatically.</summary>
+    public async Task<IReadOnlyList<JsonElement>> DispatchDueAsync(string? tripId, int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > DispatchLimit || tripId is not null && !Id(tripId)) throw new ArgumentOutOfRangeException(nameof(limit), "Use 1-100 and a valid optional trip ID.");
+        await RecoverInterrupted(tripId, token);
+        var rows = await data.Query(M07Sql.Due, [Now, tripId, tripId, limit], token);
+        var result = new List<JsonElement>();
+        foreach (var row in rows.Rows)
+        {
+            var id = row.Text("id");
+            var ownerTrip = row.Text("trip_id");
+            var now = Now;
+            var claimed = (await data.Query(M07Sql.ClaimDue, [now, now, now, id, ownerTrip, now], token)).First;
+            if (claimed is { } attempt) result.Add(await Deliver(attempt, token));
+        }
+        return result;
+    }
+
+    public async Task<IResult> Retry(string tripId, string reminderId, ReminderRetry? body, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("reminder.retry");
+        if (!Id(reminderId) || body?.Extra is { Count: > 0 } || body?.Attempt is < 1) return Http.Error(Http.Invalid);
+        await RecoverInterrupted(tripId, token);
+        var current = (await data.Query(M07Sql.Reminder, [tripId, reminderId], token)).First;
+        if (current is null) return Http.Error(Http.NotFound);
+        if (current.Value.Text("state") is "accepted" or "submitting" || current.Value.Text("state") == "failed" &&
+            body?.Attempt is { } previous && previous != current.Value.Number("attempts"))
+        {
+            Record(RemindersCount, "retry", "duplicate");
+            return Http.Json(ReminderView(current.Value));
+        }
+        if (current.Value.Text("state") != "failed" || TripImport.ToUtc(current.Value.Text("due_at")) > clock.GetUtcNow()) return Http.Error(Http.Conflict);
+        var now = Now;
+        var claimed = (await data.Query(M07Sql.Retry, [now, now, now, reminderId, tripId, now, body?.Attempt, body?.Attempt, tripId, Actor(context)], token)).First;
+        if (claimed is null)
+        {
+            var latest = (await data.Query(M07Sql.Reminder, [tripId, reminderId], token)).First;
+            if (latest is { } raced && raced.Text("state") is "accepted" or "submitting" || latest is { } other && body?.Attempt is { } attempt && attempt != other.Number("attempts"))
+            {
+                Record(RemindersCount, "retry", "duplicate");
+                return Http.Json(ReminderView(latest.Value));
+            }
+            return Http.Error(Http.Conflict);
+        }
+        Record(RemindersCount, "retry", "attempted");
+        return Http.Json(ReminderView(await Deliver(claimed.Value, token)));
+    }
+
+    public async Task<IResult> Sources(string tripId, HttpContext context, CancellationToken token)
+    {
+        if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
+        var rows = await data.Query(M07Sql.Sources, [tripId], token);
+        Record(FreshnessCount, "read", "ok");
+        return Http.Json(new { sources = rows.Rows.Select(SourceView).ToArray() });
+    }
+
+    public async Task<IResult> Source(string tripId, string key, HttpContext context, CancellationToken token)
+    {
+        if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
+        if (key is null || !Key.IsMatch(key)) return Http.Error(Http.NotFound);
+        var row = (await data.Query(M07Sql.Source, [tripId, key], token)).First;
+        Record(FreshnessCount, "read", row is null ? "not_found" : "ok");
+        return row is { } value ? Http.Json(SourceView(value)) : Http.Error(Http.NotFound);
+    }
+
+    public async Task<IResult> Freshness(string tripId, string key, FreshnessRequest body, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("freshness.update");
+        if (key is null || !Key.IsMatch(key)) return Http.Error(Http.NotFound);
+        var current = (await data.Query(M07Sql.Source, [tripId, key], token)).First;
+        if (current is null) return Http.Error(Http.NotFound);
+        if (body.Extra is { Count: > 0 } || body.Stale is null && body.MaxAgeSeconds is null && body.CheckedAt is null ||
+            body.MaxAgeSeconds is < 1 or > 31536000 || body.CheckedAt is not null && (!Timestamp(body.CheckedAt, out _) ||
+                TripImport.ToUtc(body.CheckedAt) > clock.GetUtcNow())) return Http.Error(Http.Invalid);
+        var stale = body.Stale ?? (body.CheckedAt is not null ? false : current.Value.TryGetProperty("stale", out var old) &&
+            old.ValueKind != JsonValueKind.Null && old.GetInt64() == 1);
+        var age = body.MaxAgeSeconds ?? (current.Value.TryGetProperty("max_age_seconds", out var prior) && prior.ValueKind != JsonValueKind.Null ? prior.GetInt32() : (int?)null);
+        var now = Now;
+        var updated = (await data.Query(M07Sql.Freshness, [TokenService.NewId(), stale ? 1 : 0, age,
+            body.CheckedAt is null ? null : Stamp(TripImport.ToUtc(body.CheckedAt)), now, tripId, key, Actor(context)], token)).First;
+        if (updated is null) return Http.Error(Http.Conflict);
+        var row = (await data.Query(M07Sql.Source, [tripId, key], token)).First;
+        Record(FreshnessCount, "update", "ok");
+        return row is { } value ? Http.Json(SourceView(value)) : Http.Error(Http.NotFound);
+    }
+
+    public async Task<IResult> AddEntry(string tripId, ArchiveEntryRequest body, string kind, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role == "viewer") return Denied("archive.entry.create");
+        if (body.Extra is { Count: > 0 } || !Text(body.Title, 120) || !Text(body.Body, 2000) || kind is not ("memory" or "lesson")) return Http.Error(Http.Invalid);
+        var now = Now;
+        var row = (await data.Query(M07Sql.AddEntry, [TokenService.NewId(), tripId, kind, body.Title!.Trim(), body.Body!.Trim(), now, now, tripId, Actor(context)], token)).First;
+        if (row is null) return Http.Error(Http.Conflict);
+        Record(ArchiveCount, "entry.create", "ok");
+        return Http.Json(EntryView(row.Value), 201);
+    }
+
+    public async Task<IResult> Entries(string tripId, string kind, bool archived, HttpContext context, CancellationToken token)
+    {
+        var access = await Access(tripId, context, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (archived && !await Archived(tripId, context, token)) return Http.Error(Http.Conflict);
+        var entries = await EntryRows(tripId, kind, token);
+        Record(ArchiveCount, kind == "memory" ? "memories" : "lessons", "ok");
+        return Http.Json(kind == "memory" ? new { memories = entries } : (object)new { lessons = entries });
+    }
+
+    public async Task<IResult> Archive(string tripId, HttpContext context, CancellationToken token)
+    {
+        if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
+        var snapshot = await Snapshot(tripId, context, token);
+        if (snapshot is null) return Http.Error(Http.Conflict);
+        Record(ArchiveCount, "read", "ok");
+        return Http.Json(snapshot);
+    }
+
+    public async Task<IResult> Export(string tripId, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("archive.export");
+        var snapshot = await Snapshot(tripId, context, token);
+        if (snapshot is null) return Http.Error(Http.Conflict);
+        Record(ArchiveCount, "export", "ok");
+        return Http.Json(new { format = "travel-trip-archive", version = 1, tripId = snapshot.Id, slug = snapshot.Slug, title = snapshot.Title,
+            startDate = snapshot.StartDate, endDate = snapshot.EndDate, archivedAt = snapshot.ArchivedAt, memories = snapshot.Memories,
+            lessons = snapshot.Lessons, itinerary = snapshot.Itinerary, reservations = snapshot.Reservations, sources = snapshot.Sources });
+    }
+
+    public async Task<IResult> Restore(string tripId, LifecycleRequest? body, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("archive.restore");
+        if (!await Archived(tripId, context, token)) return Http.Error(Http.Conflict);
+        var result = await new MultiTripService(data, clock).Lifecycle(tripId, body, false, context, token);
+        Record(ArchiveCount, "restore", result is IStatusCodeHttpResult status && status.StatusCode == 200 ? "ok" : "conflict");
+        return result;
+    }
+
+    private async Task<JsonElement> Deliver(JsonElement row, CancellationToken token)
+    {
+        var trip = row.Text("trip_id");
+        var id = row.Text("id");
+        var attempt = row.Number("attempts");
+        var request = new FamilyHubDeliveryRequest(trip, id, row.Text("idempotency_key"), row.Text("kind"), row.Text("message"), TripImport.ToUtc(row.Text("due_at")));
+        var status = FamilyHubDeliveryStatus.Failed;
+        try
+        {
+            status = (await familyHub.SubmitAsync(request, token)).Status;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) { status = FamilyHubDeliveryStatus.Timeout; }
+        catch (HttpRequestException) { status = FamilyHubDeliveryStatus.Unavailable; }
+        catch (TimeoutException) { status = FamilyHubDeliveryStatus.Timeout; }
+        catch (FamilyHubDeliveryException) { status = FamilyHubDeliveryStatus.Failed; }
+        catch (DataUnavailableException) { status = FamilyHubDeliveryStatus.Unavailable; }
+        var failure = status switch
+        {
+            FamilyHubDeliveryStatus.Accepted => (string?)null, FamilyHubDeliveryStatus.Unavailable => "unavailable",
+            FamilyHubDeliveryStatus.Rejected => "rejected", FamilyHubDeliveryStatus.Timeout => "timeout", _ => "provider_failure"
+        };
+        var finished = (await data.Query(M07Sql.Finish, [failure is null ? "accepted" : "failed", failure, Now, trip, id, attempt], token)).First;
+        if (finished is null) throw new DataUnavailableException();
+        Record(RemindersCount, "delivery", failure ?? "accepted");
+        if (failure is not null) Record(RemindersCount, "failure", failure);
+        return finished.Value;
+    }
+
+    private async Task RecoverInterrupted(string? tripId, CancellationToken token)
+    {
+        var rows = await data.Query(M07Sql.Interrupted, [Now, Stamp(clock.GetUtcNow().Subtract(ClaimLease)), tripId, tripId], token);
+        if (rows.Rows.Count > 0) Record(RemindersCount, "recovery", "interrupted");
+    }
+
+    private async Task<ArchiveSnapshot?> Snapshot(string tripId, HttpContext context, CancellationToken token)
+    {
+        var trip = (await data.Query(M07Sql.Trip, [tripId, Actor(context)], token)).First;
+        if (trip is not { } value || value.OptionalText("archived_at") is null) return null;
+        var memories = await EntryRows(tripId, "memory", token);
+        var lessons = await EntryRows(tripId, "lesson", token);
+        var itinerary = (await data.Query(M07Sql.Itinerary, [tripId], token)).Rows.Select(row => new
+        {
+            id = row.Text("id"), key = row.Text("key"), title = SafeField(row.Text("title")) ?? "[redacted]", kind = row.Text("kind"), status = row.Text("status"),
+            sourceReference = SafeField(row.Text("source_reference")), localDate = row.OptionalText("local_date"), startsAtUtc = row.OptionalText("starts_at_utc"),
+            endsAtUtc = row.OptionalText("ends_at_utc"), timeZone = row.OptionalText("time_zone"), dateOnly = row.Boolean("date_only"), position = row.Number("position")
+        }).ToArray();
+        var reservations = (await data.Query(M07Sql.Reservations, [tripId], token)).Rows.Select(row => new
+        {
+            id = row.Text("id"), key = row.Text("key"), title = SafeField(row.Text("title")) ?? "[redacted]", category = row.Text("category"), status = row.Text("status"),
+            sourceReference = SafeField(row.Text("source_reference")), startsAtUtc = row.OptionalText("starts_at_utc"), endsAtUtc = row.OptionalText("ends_at_utc"),
+            timeZone = row.OptionalText("time_zone")
+        }).ToArray();
+        var sources = (await data.Query(M07Sql.Sources, [tripId], token)).Rows.Select(SourceView).ToArray();
+        return new(value.Text("id"), value.Text("slug"), SafeField(value.Text("title")) ?? "[redacted]", value.OptionalText("start_date"), value.OptionalText("end_date"),
+            value.Text("archived_at"), memories, lessons, itinerary, reservations, sources);
+    }
+
+    private async Task<bool> Archived(string tripId, HttpContext context, CancellationToken token) =>
+        (await data.Query(M07Sql.Trip, [tripId, Actor(context)], token)).First?.OptionalText("archived_at") is not null;
+
+    private async Task<object[]> EntryRows(string tripId, string kind, CancellationToken token) =>
+        (await data.Query(M07Sql.Entries, [tripId, kind, kind], token)).Rows.Select(EntryView).ToArray();
+
+    private object SourceView(JsonElement row)
+    {
+        var verifiedAt = row.OptionalText("checked_at");
+        var status = row.Text("status");
+        var stale = row.TryGetProperty("stale", out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
+        var age = row.TryGetProperty("max_age_seconds", out var max) && max.ValueKind != JsonValueKind.Null ? max.GetInt32() : (int?)null;
+        if (verifiedAt is not null && age is { } seconds && clock.GetUtcNow() - TripImport.ToUtc(verifiedAt) >= TimeSpan.FromSeconds(seconds)) stale = true;
+        var label = stale ? "stale" : status == "confirmed" && verifiedAt is not null ? "confirmed" : (status is "conflicted" or "suggested") ? status : "unverified";
+        return new { id = row.Text("id"), key = row.Text("key"), reference = SafeField(row.Text("reference")), type = row.Text("type"), status = label,
+            freshness = label, confirmed = label == "confirmed", stale, lastVerifiedAt = verifiedAt, checkedAt = verifiedAt, maxAgeSeconds = age };
+    }
+
+    private static object ReminderView(JsonElement row) => new
+    {
+        id = row.Text("id"), tripId = row.Text("trip_id"), key = row.Text("key"), kind = row.Text("kind"), message = row.Text("message"),
+        dueAt = row.Text("due_at"), idempotencyKey = row.Text("idempotency_key"), state = row.Text("state"), attempts = row.Number("attempts"),
+        lastAttemptAt = row.OptionalText("last_attempt_at"), failure = row.OptionalText("last_failure"), retryable = row.Text("state") == "failed",
+        createdAt = row.Text("created_at"), updatedAt = row.Text("updated_at")
+    };
+
+    private static object EntryView(JsonElement row) => new
+    {
+        id = row.Text("id"), kind = row.Text("kind"), title = SafeField(row.Text("title")) ?? "[redacted]", body = SafeField(row.Text("body")) ?? "[redacted]",
+        createdAt = row.Text("created_at"), updatedAt = row.Text("updated_at")
+    };
+    private static string DeliveryKey(string id) => "travel-reminder:" + id;
+    private static bool Match(JsonElement row, ReminderRequest request, DateTimeOffset due) =>
+        row.Text("kind") == request.Kind && row.Text("message") == request.Message!.Trim() && TripImport.ToUtc(row.Text("due_at")) == due;
+    private static bool Timestamp(string? value, out DateTimeOffset due)
+    {
+        due = default;
+        if (value is null || value.Length > 64 || !DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed) ||
+            !value.Contains('T') || !(value.EndsWith('Z') || value.Length >= 6 && (value[^6] == '+' || value[^6] == '-') && value[^3] == ':')) return false;
+        due = parsed.ToUniversalTime();
+        return true;
+    }
+    private static string Stamp(DateTimeOffset time) => time.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+    private static bool Id(string? value) => Guid.TryParseExact(value, "D", out _);
+    private static bool Text(string? value, int max) => value is not null && value.Trim().Length is >= 1 && value.Trim().Length <= max && !Secret.IsMatch(value);
+    private static string? SafeField(string? value) => value is not null && Secret.IsMatch(value) ? null : value;
+    private static string Actor(HttpContext context) => Http.Principal(context).UserId;
+    private async Task<string?> Access(string tripId, HttpContext context, CancellationToken token) =>
+        Id(tripId) ? (await data.Query(M07Sql.Access, [tripId, Actor(context)], token)).First?.Text("role") : null;
+    private static IResult Denied(string operation)
+    {
+        Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", operation));
+        return Http.Error(Http.Forbidden);
+    }
+    private static void Record(Counter<long> counter, string operation, string outcome)
+    {
+        counter.Add(1, new("operation", operation), new("outcome", outcome));
+        using var activity = Observability.Activities.StartActivity("reliability.operation");
+        activity?.SetTag("operation", operation);
+        activity?.SetTag("outcome", outcome);
+    }
+
+    private sealed record ArchiveSnapshot(string Id, string Slug, string Title, string? StartDate, string? EndDate, string ArchivedAt,
+        object[] Memories, object[] Lessons, object[] Itinerary, object[] Reservations, object[] Sources)
+    {
+        public string TripId => Id;
+    }
+}
