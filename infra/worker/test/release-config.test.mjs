@@ -83,17 +83,38 @@ test("release gates carry exact event or overridden commit to callers and CI nev
   assert.match(gates, /resolved_sha: \$\{\{ steps\.checkout\.outputs\.resolved_sha \}\}/);
   assert.match(gates, /EVENT_SHA: \$\{\{ github\.sha \}\}/);
   assert.match(gates, /REQUESTED_REF: \$\{\{ inputs\.ref \}\}/);
+  assert.match(gates, /EVENT_NAME: \$\{\{ github\.event_name \}\}/);
+  assert.match(gates, /if \[\[ "\$EVENT_NAME" == "pull_request" && -n "\$REQUESTED_REF" \]\]; then/);
   assert.match(gates, /resolved="\$EVENT_SHA"[\s\S]*if \[\[ -n "\$REQUESTED_REF" \]\]/);
   assert.match(gates, /git ls-remote origin "\$ref" "\$ref\^\{\}"/);
-  assert.match(gates, /git fetch --no-tags origin "\$resolved"; then[\s\S]*git fetch --no-tags origin "refs\/pull\/\$\{PR_NUMBER\}\/merge"[\s\S]*git checkout --detach "\$resolved"\s+test "\$\(git rev-parse HEAD\)" = "\$resolved"/);
+  assert.match(gates, /git fetch --no-tags origin "\$resolved"\s+git checkout --detach "\$resolved"\s+test "\$\(git rev-parse HEAD\)" = "\$resolved"/);
   assert.match(gates, /printf 'resolved_sha=%s\\n' "\$resolved" >> "\$GITHUB_OUTPUT"/);
   assert.match(ci, /EVENT_SHA: \$\{\{ github\.sha \}\}/);
-  assert.match(ci, /git fetch --no-tags origin "\$EVENT_SHA"; then[\s\S]*git fetch --no-tags origin "refs\/pull\/\$\{PR_NUMBER\}\/merge"[\s\S]*git checkout --detach "\$EVENT_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$EVENT_SHA"/);
+  assert.match(ci, /git fetch --no-tags origin "\$EVENT_SHA"\s+git checkout --detach "\$EVENT_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$EVENT_SHA"/);
   for (const text of [gates, ci, await workflow("deploy")]) {
     assert.match(text, /git init --object-format=sha256/);
     assert.match(text, /\{64\}/);
     assert.doesNotMatch(text, /ref: \$\{\{ github\.ref \}\}/);
+    assert.doesNotMatch(text, /PR_NUMBER|refs\/pull/);
   }
+});
+
+test("checkout rejects invalid event SHAs and pull requests cannot override them", async () => {
+  const gates = step(await workflow("release-gates"), "Initialize SHA-256 checkout");
+  const ci = step(await workflow("ci"), "Initialize SHA-256 checkout");
+  const sha = "a".repeat(64);
+  const mock = `git() { if [[ "$1" == rev-parse ]]; then printf '%s\\n' "$MOCK_SHA"; fi; }\n`;
+  const env = { GH_TOKEN: "synthetic", GITHUB_REPOSITORY: "Jamula/Travel", EVENT_SHA: sha, REQUESTED_REF: "", EVENT_NAME: "pull_request", MOCK_SHA: sha, GITHUB_OUTPUT: "/dev/null" };
+  for (const script of [gates, ci]) {
+    const valid = bash(`${mock}${script}`, env);
+    assert.equal(valid.status, 0, valid.stderr);
+    const invalid = bash(`${mock}${script}`, { ...env, EVENT_SHA: "main" });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /64-character/);
+  }
+  const override = bash(`${mock}${gates}`, { ...env, REQUESTED_REF: "refs/heads/untrusted" });
+  assert.equal(override.status, 1);
+  assert.match(override.stderr, /only accept the immutable event SHA/);
 });
 
 test("deploy waits for an explicit first-run browser gate before migrations", async () => {

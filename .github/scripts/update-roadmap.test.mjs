@@ -28,6 +28,8 @@ test("maps milestone and issue identifiers without exposing issue titles", () =>
   assert.equal(summary.rows[1].linkedIssues.length, 2);
   assert.equal(summary.rows[2].status, "Closed");
   assert.equal(summary.rows[3].status, "Implemented locally; device E2E pending");
+  assert.equal(summary.rows[5].status, "Local foundations; live provider gates pending");
+  assert.equal(summary.rows[6].status, "Local foundations; notification gate pending");
   assert.equal(summary.unmapped, 1);
   const status = statusBlock(summary);
   assert.match(status, /\[#10\]\(https:\/\/github.com\/Jamula\/Travel\/milestone\/10\)/);
@@ -38,10 +40,13 @@ test("maps milestone and issue identifiers without exposing issue titles", () =>
 test("Gantt distinguishes completed and active work and preserves external gates", () => {
   const chart = ganttBlock(summarize(fixture));
   assert.match(chart, /:crit, done, m01/);
+  assert.match(chart, /M01 \.NET, invite auth A, OTel and Azure hosting/);
   assert.match(chart, /:active, m02/);
   assert.match(chart, /:done, m03/);
   assert.match(chart, /:active, m04, after m03/);
-  assert.match(chart, /after m06 fh/);
+  assert.match(chart, /:active, m06, after m03/);
+  assert.match(chart, /:active, m07, after m03/);
+  assert.match(chart, /after m06 notify/);
 });
 
 test("replacement is bounded and duplicate markers fail", () => {

@@ -25,6 +25,7 @@ public sealed class McpTests
         await using var host = await Host.Start();
         var anonymous = await host.Rpc(null, "tools/list", new { });
         Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.Status);
+        Assert.AreEqual(1, anonymous.Body.GetProperty("id").GetInt32());
         Assert.AreEqual(-32001, anonymous.Body.GetProperty("error").GetProperty("code").GetInt32());
         var owner = await host.Bootstrap();
         var init = await host.Rpc(owner, "initialize", new { protocolVersion = "2025-11-25", capabilities = new { }, clientInfo = new { name = "test", version = "1" } });
@@ -43,6 +44,24 @@ public sealed class McpTests
         Assert.AreEqual(HttpStatusCode.MethodNotAllowed, (await host.Send("GET", "/mcp", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(owner, "tools/list", new { }, "/api/v1/mcp")).Status);
         await host.Gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0005_m05.sql")), [], default);
+    }
+
+    [TestMethod]
+    public async Task Authentication_runs_before_client_controlled_transport_checks()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        host.Gateway.Statements.Clear();
+        using var invalid = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", id = 1, method = "ping" }, contentType: "text/plain");
+        Assert.AreEqual(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.IsTrue(host.Gateway.Statements.Contains(Sql.Session));
+        host.Gateway.Statements.Clear();
+        using var unsupported = await host.Send("POST", "/mcp", owner, new { jsonrpc = "2.0", id = 1, method = "ping" }, accept: "text/plain");
+        Assert.AreEqual(HttpStatusCode.NotAcceptable, unsupported.StatusCode);
+        Assert.IsTrue(host.Gateway.Statements.Contains(Sql.Session));
+        using var revoked = await host.Send("POST", "/api/v1/auth/logout", owner);
+        Assert.AreEqual(HttpStatusCode.OK, revoked.StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(owner, "ping", new { })).Status);
     }
 
     [TestMethod]
@@ -342,10 +361,12 @@ public sealed class McpTests
             return new(response.StatusCode, await response.Content.ReadFromJsonAsync<JsonElement>());
         }
 
-        public async Task<HttpResponseMessage> Send(string method, string path, object? auth, object? body = null, bool bootstrap = false)
+        public async Task<HttpResponseMessage> Send(string method, string path, object? auth, object? body = null, bool bootstrap = false,
+            string? contentType = null, string? accept = null)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
-            if (body is not null) request.Content = JsonContent.Create(body);
+            if (body is not null) request.Content = contentType is null ? JsonContent.Create(body) : new StringContent("{}", System.Text.Encoding.UTF8, contentType);
+            if (accept is not null) request.Headers.Add("Accept", accept);
             if (auth is Session session)
             {
                 request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");

@@ -13,13 +13,13 @@ Travel exposes a stateless MCP Streamable HTTP endpoint. It is **not** an stdio 
 
 ## 2. Obtain a trip-scoped token
 
-1. Open the PWA and sign in through **Family access**. If you do not have access, ask the trip owner for an invitation; see [family setup](family-setup.md).
+1. Open the PWA and sign in through **Traveler access**. If you do not have access, ask the trip owner for an invitation; see [traveler setup](traveler-setup.md).
 2. Open **Help** > **MCP access** (or go to `/help#mcp`), select the trip and scope, and choose **Create MCP token**.
 3. Use `read` for assistants that only inspect trips/suggestions. Choose `write` only if the assistant needs trip-title updates or explicit approval actions; a viewer cannot write even with a write token.
 4. Copy the token immediately and store it in your MCP client's protected secret store. It is displayed once, and it never belongs in Git, screenshots, public issues or chat. The grant ID is shown separately for revocation.
-5. The default expiration is 60 minutes; the API accepts 60-3600 seconds. The token also stops working when its originating family session expires, is logged out or is revoked; removing trip membership also removes access. Use a fresh token as needed.
+5. The default expiration is 60 minutes; the API accepts 60-3600 seconds. The token also stops working when its originating Travel session expires, is logged out or is revoked; removing trip membership also removes access. Use a fresh token as needed.
 
-If you cannot use the PWA, an authenticated owner/editor/viewer can call `POST /api/v1/mcp/authorizations` (or `/mcp/authorizations`) with their family session cookie, allowlisted `Origin` and `X-Travel-CSRF` header. The request body is `{"tripId":"<UUID>","scope":"read","expiresInSeconds":3600}`. The response contains `id`, `token`, `tripId`, `scope` and `expiresAt`. This is not a public minting endpoint.
+If you cannot use the PWA, an authenticated owner/editor/viewer can call `POST /api/v1/mcp/authorizations` (or `/mcp/authorizations`) with their Travel session cookie, allowlisted `Origin` and `X-Travel-CSRF` header. The request body is `{"tripId":"<UUID>","scope":"read","expiresInSeconds":3600}`. The response contains `id`, `token`, `tripId`, `scope` and `expiresAt`. This is not a public minting endpoint.
 
 ## 3. Configure the client
 
@@ -92,8 +92,8 @@ Remove-Variable token
 
 ## 5. Revoke and troubleshoot
 
-- Revoke a grant from **Help** > **MCP access** while its ID is still visible, or send authenticated `DELETE /api/v1/mcp/authorizations/{id}` (or `/mcp/authorizations/{id}`) using the family session cookie, allowed origin and CSRF header. Logging out, session expiry and membership removal also invalidate access.
-- `401`: token missing, expired, revoked, or its family session ended. Mint a new token.
+- Revoke a grant from **Help** > **MCP access** while its ID is still visible, or send authenticated `DELETE /api/v1/mcp/authorizations/{id}` (or `/mcp/authorizations/{id}`) using the Travel session cookie, allowed origin and CSRF header. Logging out, session expiry and membership removal also invalidate access.
+- `401`: token missing, expired, revoked, or its Travel session ended. Mint a new token.
 - `403`: wrong trip, insufficient scope, viewer attempting a write, invalid origin/CSRF for cookie auth, or an unapproved consequential action.
 - `404`: unknown or inaccessible trip; the response deliberately does not distinguish the two.
 - `405`: use `POST` for MCP requests; this server does not implement GET streaming or DELETE sessions.

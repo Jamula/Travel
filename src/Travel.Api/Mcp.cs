@@ -124,10 +124,16 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         JsonElement? id = null;
         try
         {
+            var body = await Body(context, token);
+            if (body is { ValueKind: JsonValueKind.Object } preliminaryRoot && preliminaryRoot.TryGetProperty("id", out var preliminaryId) &&
+                (preliminaryId.ValueKind == JsonValueKind.String || preliminaryId.ValueKind == JsonValueKind.Number &&
+                preliminaryId.TryGetInt64(out _) && !preliminaryId.GetRawText().Contains('.') &&
+                !preliminaryId.GetRawText().Contains('E') && !preliminaryId.GetRawText().Contains('e')))
+                id = preliminaryId;
+            var authenticated = await Authenticate(context, token);
             if (!Accept(context)) return Rpc(id, -32600, "Accept must include application/json or */*.", 406);
             if (context.Request.ContentType is null || !context.Request.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
                 return Rpc(id, -32700, "A JSON request is required.", 400);
-            var body = await Body(context, token);
             if (body is null) return Rpc(id, -32700, "Invalid JSON.", 400);
             var root = body.Value;
             if (root.ValueKind != JsonValueKind.Object || !Property(root, "jsonrpc", out var version) || version != "2.0" ||
@@ -142,7 +148,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                     "tools/call" => "mcp.tools.call", "notifications/initialized" => "mcp.initialized",
                     "notifications/cancelled" => "mcp.cancelled", _ => preliminary.StartsWith("notifications/", StringComparison.Ordinal) ? "mcp.notification" : "mcp.unknown"
                 };
-            if (!await Authenticate(context, token))
+            if (!authenticated)
             {
                 outcome = "unauthorized";
                 return Rpc(id, -32001, "A valid session or MCP authorization is required.", 401);
@@ -274,7 +280,9 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 if (matching.Length > 0) items = matching;
             }
             var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
-                sourceReference = item.Text("source_reference"), sourceStatus = item.Text("source_status"), status = "suggested", confirmed = false }).ToArray();
+                sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
+                    item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
+                status = "suggested", confirmed = false }).ToArray();
             return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
         }
         if (!Property(args, "idempotencyKey", out var key) || !Key.IsMatch(key)) return Invalid();
@@ -514,8 +522,10 @@ internal static class McpSql
         ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
         """;
     internal const string Suggestions = """
-        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status FROM itinerary_entries i
+        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
+          f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds FROM itinerary_entries i
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE i.trip_id=? AND (? IS NULL OR s.key=?) ORDER BY i.position,i.key LIMIT 20
         """;
 }

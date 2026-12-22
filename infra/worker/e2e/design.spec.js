@@ -11,11 +11,11 @@ test("home and anonymous trips stay usable across desktop and mobile", async ({ 
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(page.getByRole("heading", { name: /Plan together\.\s*Travel smarter\./ })).toBeVisible();
   await expect(page.locator(".route-art")).toBeHidden();
-  await expect(page.getByRole("link", { name: "Family access" }).first()).toBeVisible();
+  await expect(page.getByRole("link", { name: "Traveler access" }).first()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
   await page.goto("/trips");
-  await expect(page.getByRole("heading", { name: "A place for your family’s plans" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "A place for your travel plans" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });

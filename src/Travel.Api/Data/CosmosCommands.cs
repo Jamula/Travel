@@ -26,6 +26,7 @@ internal static class CosmosCommands
         (ImportSql.Import, new("import", false, 6)), (ImportSql.Itinerary, new("itinerary", true, 1)),
         (ImportSql.Reservations, new("reservations", true, 1)), (ImportSql.Sources, new("sources", true, 1)),
         (ImportSql.Source, new("source", true, 2)), (ImportSql.UpdateSource, new("update-source", false, 5)),
+        (ImportSql.ClearStale, new("clear-stale", false, 3)),
         (ImportSql.Documents, new("import-documents", true, 1)), (ImportSql.Document, new("import-document", true, 2)),
         (ImportSql.Conflicts, new("import-conflicts", true, 1)), (ImportSql.Transportation, new("transportation", true, 1)),
         (ImportSql.Readiness, new("readiness", true, 1)),

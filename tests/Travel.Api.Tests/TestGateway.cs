@@ -27,12 +27,11 @@ public sealed class TestGateway : IWorkerGateway, IDisposable
     public void Migrate()
     {
         using var command = connection.CreateCommand();
-        command.CommandText = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0001_m01.sql"));
-        command.ExecuteNonQuery();
-        command.CommandText = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0002_m02.sql"));
-        command.ExecuteNonQuery();
-        command.CommandText = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0003_m03.sql"));
-        command.ExecuteNonQuery();
+        foreach (var migration in Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "migrations"), "*.sql").Order())
+        {
+            command.CommandText = File.ReadAllText(migration);
+            command.ExecuteNonQuery();
+        }
     }
 
     public void BackupTo(TestGateway target) => connection.BackupDatabase(target.connection);

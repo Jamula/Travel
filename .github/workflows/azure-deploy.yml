@@ -1,0 +1,102 @@
+name: Deploy Travel to Azure
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Azure Static Web Apps environment
+        type: choice
+        required: true
+        default: preview
+        options: [preview, production]
+
+permissions:
+  contents: read
+
+jobs:
+  release-gates:
+    uses: ./.github/workflows/release-gates.yml
+  deploy:
+    needs: release-gates
+    if: ${{ needs.release-gates.result == 'success' && (inputs.environment == 'preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: azure-deploy-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Initialize SHA-256 checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESOLVED_SHA: ${{ needs.release-gates.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character gate SHA is required" >&2; exit 1; fi
+          RESOLVED_SHA="${RESOLVED_SHA,,}"
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git fetch --no-tags origin "$RESOLVED_SHA"
+          git checkout --detach "$RESOLVED_SHA"
+          test "$(git rev-parse HEAD)" = "$RESOLVED_SHA"
+          echo "Deploying commit $RESOLVED_SHA"
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish Azure packages
+        run: pwsh -NoProfile -File infra/azure/publish.ps1
+      - name: Verify official StaticSitesClient
+        env:
+          STATIC_SITES_CLIENT_URL: https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/9c31012ec256eea5bd193b0ce58ab25c1d469209/linux/StaticSitesClient
+          STATIC_SITES_CLIENT_SHA: 38108a93c2f2386114379516cfd798a5498e7390a523e52e5affb566dfe16446
+        run: |
+          set -euo pipefail
+          curl -fsSL "$STATIC_SITES_CLIENT_URL" -o "$RUNNER_TEMP/StaticSitesClient"
+          printf '%s  %s\n' "$STATIC_SITES_CLIENT_SHA" "$RUNNER_TEMP/StaticSitesClient" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/StaticSitesClient"
+      - name: Deploy Azure Static Web App
+        env:
+          DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          RELEASE_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEPLOYMENT_TOKEN" ]]; then echo "AZURE_STATIC_WEB_APPS_API_TOKEN is required" >&2; exit 1; fi
+          export DEPLOYMENT_ACTION=upload DEPLOYMENT_PROVIDER=SwaCli
+          export REPOSITORY_BASE="$GITHUB_WORKSPACE" SKIP_APP_BUILD=true SKIP_API_BUILD=true VERBOSE=false
+          export APP_LOCATION="$GITHUB_WORKSPACE/artifacts/azure/web/wwwroot"
+          export API_LOCATION="$GITHUB_WORKSPACE/artifacts/azure/api"
+          export CONFIG_FILE_LOCATION="$APP_LOCATION"
+          export FUNCTION_LANGUAGE=dotnetisolated FUNCTION_LANGUAGE_VERSION=10.0
+          if [[ "$RELEASE_ENVIRONMENT" == "preview" ]]; then
+            export DEPLOYMENT_ENVIRONMENT=preview
+          elif [[ "$RELEASE_ENVIRONMENT" == "production" ]]; then
+            unset DEPLOYMENT_ENVIRONMENT
+          else
+            echo "Unsupported Azure environment" >&2; exit 1
+          fi
+          "$RUNNER_TEMP/StaticSitesClient" upload
+      - name: Verify deployed Azure surface
+        timeout-minutes: 5
+        env:
+          RELEASE_ENVIRONMENT: ${{ inputs.environment }}
+          REQUIRE_TRAVEL_API: ${{ vars.AZURE_TRAVEL_REQUIRE_API }}
+          PUBLIC_ORIGIN: ${{ inputs.environment == 'production' && (vars.AZURE_TRAVEL_PRODUCTION_URL || 'https://blue-flower-061bd8910.5.azurestaticapps.net') || (vars.AZURE_TRAVEL_PREVIEW_URL || 'https://blue-flower-061bd8910-preview.centralus.5.azurestaticapps.net') }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..18}; do
+            if curl --fail --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 "$PUBLIC_ORIGIN/" &&
+              curl --fail --silent --show-error --connect-timeout 5 --max-time 10 "$PUBLIC_ORIGIN/api/live" | grep -q '"status"[[:space:]]*:[[:space:]]*"alive"'; then
+              echo "Azure liveness returned 200 on attempt $attempt"
+              break
+            fi
+            if (( attempt == 18 )); then echo "Azure liveness did not return 200" >&2; exit 1; fi
+            sleep 5
+          done
+          if [[ "$RELEASE_ENVIRONMENT" == "production" || "$REQUIRE_TRAVEL_API" == "true" ]]; then
+            status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 5 --max-time 10 "$PUBLIC_ORIGIN/api/v1/auth/session")
+            if [[ "$status" != "401" ]]; then echo "Travel auth is not deployed (HTTP $status)" >&2; exit 1; fi
+            status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 5 --max-time 10 -H 'Content-Type: application/json' -H 'Accept: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$PUBLIC_ORIGIN/api/v1/mcp")
+            if [[ "$status" != "401" ]]; then echo "Travel MCP is not deployed (HTTP $status)" >&2; exit 1; fi
+          fi

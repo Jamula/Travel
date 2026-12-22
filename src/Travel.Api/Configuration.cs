@@ -14,6 +14,7 @@ public sealed class TravelOptions
     [Range(1, 1440)] public int InviteMinutes { get; set; } = 60;
     [Range(1, 365)] public int SessionDays { get; set; } = 14;
     [Range(1, 3650)] public int RecoveryDays { get; set; } = 365;
+    [Range(0, 3600)] public int ReminderSchedulingSeconds { get; set; } = 30;
     public string? OtelEndpoint { get; set; }
     public string? FeedbackTurnstileSiteKey { get; set; }
     public string? FeedbackTurnstileSecret { get; set; }

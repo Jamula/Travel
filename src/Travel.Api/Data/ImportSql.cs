@@ -10,24 +10,32 @@ internal static class ImportSql
 
     internal const string Itinerary = """
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
-          i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status
+          i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
+          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE i.trip_id=? ORDER BY i.position,i.key
         """;
 
     internal const string Reservations = """
         SELECT r.id,r.key,r.title,r.category,r.reference,r.status,r.source_id,r.source_reference,r.starts_at_utc,
-          r.ends_at_utc,r.time_zone,s.status AS source_status
+          r.ends_at_utc,r.time_zone,s.status AS source_status,s.checked_at AS source_checked_at,
+          f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM reservations r JOIN sources s ON s.trip_id=r.trip_id AND s.id=r.source_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE r.trip_id=? ORDER BY r.key
         """;
 
     internal const string Sources = """
-        SELECT id,key,reference,type,status,checked_at,url FROM sources WHERE trip_id=? ORDER BY key
+        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,s.url,f.stale AS freshness_stale,
+          f.max_age_seconds AS freshness_max_age_seconds FROM sources s
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE s.trip_id=? ORDER BY s.key
         """;
 
     internal const string Source = """
-        SELECT id,key,reference,type,status,checked_at,url FROM sources WHERE trip_id=? AND key=?
+        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,s.url,f.stale AS freshness_stale,
+          f.max_age_seconds AS freshness_max_age_seconds FROM sources s
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE s.trip_id=? AND s.key=?
         """;
 
     internal const string UpdateSource = """
@@ -36,16 +44,24 @@ internal static class ImportSql
         RETURNING id,key,reference,type,status,checked_at,url
         """;
 
+    internal const string ClearStale = """
+        UPDATE m07_source_freshness SET stale=0 WHERE trip_id=? AND source_id=(SELECT id FROM sources WHERE trip_id=? AND key=?)
+        """;
+
     internal const string Documents = """
-        SELECT m.id,d.key,d.object_key,m.title,m.media_type,m.status,m.source_id,m.source_reference,s.status AS source_status
+        SELECT m.id,d.key,d.object_key,m.title,m.media_type,m.status,m.source_id,m.source_reference,s.status AS source_status,
+          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM travel_documents m JOIN documents d ON d.trip_id=m.trip_id AND d.key=m.key
-        JOIN sources s ON s.trip_id=m.trip_id AND s.id=m.source_id WHERE m.trip_id=? ORDER BY m.key
+        JOIN sources s ON s.trip_id=m.trip_id AND s.id=m.source_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE m.trip_id=? ORDER BY m.key
         """;
 
     internal const string Document = """
-        SELECT m.id,d.key,d.object_key,m.title,m.media_type,m.status,m.source_id,m.source_reference,s.status AS source_status
+        SELECT m.id,d.key,d.object_key,m.title,m.media_type,m.status,m.source_id,m.source_reference,s.status AS source_status,
+          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM travel_documents m JOIN documents d ON d.trip_id=m.trip_id AND d.key=m.key
-        JOIN sources s ON s.trip_id=m.trip_id AND s.id=m.source_id WHERE m.trip_id=? AND m.key=?
+        JOIN sources s ON s.trip_id=m.trip_id AND s.id=m.source_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE m.trip_id=? AND m.key=?
         """;
 
     internal const string Conflicts = """

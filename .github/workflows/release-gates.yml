@@ -30,9 +30,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_SHA: ${{ github.sha }}
           REQUESTED_REF: ${{ inputs.ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$REQUESTED_REF" ]]; then echo "Pull request gates only accept the immutable event SHA" >&2; exit 1; fi
           git init --object-format=sha256
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
@@ -55,10 +56,7 @@ jobs:
           fi
           if [[ ! "$resolved" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character commit SHA is required" >&2; exit 1; fi
           resolved="${resolved,,}"
-          if ! git fetch --no-tags origin "$resolved"; then
-            if [[ -n "$REQUESTED_REF" || -z "$PR_NUMBER" ]]; then exit 1; fi
-            git fetch --no-tags origin "refs/pull/${PR_NUMBER}/merge"
-          fi
+          git fetch --no-tags origin "$resolved"
           git checkout --detach "$resolved"
           test "$(git rev-parse HEAD)" = "$resolved"
           echo "Verified commit $resolved"

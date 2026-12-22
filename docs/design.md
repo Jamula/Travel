@@ -1,4 +1,4 @@
-# Specification: Travel planning and family collaboration
+# Specification: Travel planning and trip collaboration
 
 > **Spec type:** Product/feature, split by roadmap milestone; supporting API contract and workflow concerns.
 >
@@ -6,13 +6,13 @@
 >
 > **Date:** 2026-12-21 | **Author:** GitHub Copilot | **Decision owner:** @cyrusjamula
 >
-> **Zero-Question Score:** 0 unowned/unbounded questions; six explicitly owned decision groups remain for their respective phases. **Status:** approved planning document (2026-12-21); implementation now authorized.
+> **Zero-Question Score:** 0 unowned/unbounded questions; six explicitly owned decision groups remain for their respective phases. **Status:** approved planning document (2026-12-21); implementation now authorized. Travel is standalone and owns its data, access, notifications and Azure resources.
 
 ## How to Read This Spec
 
 | Role | Must read | Reference as needed |
 | --- | --- | --- |
-| Decision owner / stakeholder | Outcome, scope, Open Tensions, Assumption Registry | Milestone acceptance criteria and [architecture decisions](architecture.md#6-open-decisions-and-risks) |
+| Decision owner / stakeholder | Outcome, scope, Open Tensions, Assumption Registry | Milestone acceptance criteria and [architecture gates](architecture.md#6-milestone-gates) |
 | Engineer / executor | Outcome, scope, acceptance criteria, context | Failure conditions, implementation guidance, architecture |
 | QA / tester | Acceptance criteria, failure conditions | [Test case catalog](test-cases.md), scope and dependencies |
 | Designer | Outcome, scope, user flows, accessibility and edge cases | Milestone acceptance criteria and open decisions |
@@ -26,11 +26,11 @@
 
 ## 1. Outcome Statement
 
-**After this spec is executed:** An authorized family member can access the correct trip plan and its source-backed reservations/itinerary, collaborate only within their trip permissions, and move from initial Singapore migration to a reusable multi-trip and archive workflow as the corresponding milestones are delivered.
+**After this spec is executed:** An authorized trip member can access the correct trip plan and its source-backed reservations/itinerary, collaborate only within their trip permissions, and move from initial Singapore migration to a reusable multi-trip and archive workflow as the corresponding milestones are delivered.
 
 **Verification method:** For each milestone, run its mapped cases in [test-cases.md](test-cases.md); M02 must reconcile a synthetic Singapore fixture and separately obtain owner sign-off for real data, and M03 must prove cross-trip isolation and template independence. Later milestone completion is not implied by M01-M03 completion.
 
-**Outcome rubric score:** 3; the first deliverable is observable, its boundary is explicit, and each milestone has pass/fail criteria. M01-M05 now have local implementations; live gates remain separate.
+**Outcome rubric score:** 3; the first deliverable is observable, its boundary is explicit, and each milestone has pass/fail criteria. M01-M05 have local implementations; M06/M07 have local foundations. Live provider, Travel notification and rollout gates remain separate.
 
 ## 2. Scope
 
@@ -38,7 +38,7 @@
 
 | # | Capability | Description | Acceptance reference |
 | --- | --- | --- | --- |
-| S01 | M01 bootstrap and auth | Establish the deployable .NET PWA/API shell, data, OTel, quality gates and a first-class auth MVP: owner bootstrap, family onboarding, sessions, recovery, revocation and role/permission enforcement. | M01-01 to M01-09 |
+| S01 | M01 bootstrap and auth | Establish the deployable .NET PWA/API shell, data, OTel, quality gates and a first-class auth MVP: owner bootstrap, traveler onboarding, sessions, recovery, revocation and role/permission enforcement. | M01-01 to M01-09 |
 | S02 | M02 Singapore migration | Reconcile itinerary, reservations, transportation, dietary needs and travel readiness; preserve provenance/conflicts and protected document metadata; authorize import and document access. | M02-01 to M02-06 |
 | S03 | M03 multi-trip and lifecycle | Dashboard, independent templates, traveler preferences, budgets/time zones and lifecycle; per-trip member/role management and immediate revocation. | M03-01 to M03-06 |
 | S04 | M04 PWA and collaboration | Installable client, explicitly governed offline behavior, shared suggestions/messages and audit history; reuse M01/M03 auth and add external identity (B) after invite-based access (A), proposed here. | M04-01 to M04-06 |
@@ -51,7 +51,7 @@
 | # | Named exclusion | Rationale / where addressed |
 | --- | --- | --- |
 | X01 | Production bookings, seat changes, payments or provider mutations without explicit approval | README explicitly prohibits silent consequential actions; an approved future operation is a separate authorization decision. |
-| X02 | Website shortlink implementation, FamilyHub notification/calendar ownership, SoftwareFactory automation implementation | Owned by separate repositories named in the [README boundaries](../README.md#project-boundaries); Travel integrates through explicit interfaces only. |
+| X02 | Shared ownership with another project, cross-project data/resources, or a separate notification service owned elsewhere | Travel is standalone; it owns its data, access, notifications and deployment resources. Optional provider adapters do not transfer project ownership. |
 | X03 | A separate deployed site/repository per trip; private trip information in Git | README requires reusable configuration and no real trip records in Git. |
 | X04 | Public sharing, accountless access to protected trips, and unrestricted offline sensitive caching | The README requires secure access; public/anonymous sharing and private caching are not approved. |
 | X05 | Microservices, a realtime platform and provider-specific automation as M01 prerequisites | No existing implementation or demonstrated requirement; reconsider only when an in-scope milestone needs it. |
@@ -65,7 +65,7 @@ M01 is a prerequisite for M02-M07. M02 real-data import depends on an owner-prov
 
 | Boundary | Observation / implication | Proposed response and confidence | Watch |
 | --- | --- | --- | --- |
-| M01 access vs. family usability | The README calls for family-friendly access; owner selected invite-based access (A) first and external identity (B) afterward. | A01: implement invite/recovery in M01; B provider and timing remain open, with M04 proposed. **H** `[Validated - owner sequence]` | Missing invite/recovery behavior or dependency on ChatGPT accounts. |
+| M01 access vs. traveler usability | The README calls for traveler-friendly access; owner selected invite-based access (A) first and external identity (B) afterward. | A01: implement invite/recovery in M01; B provider and timing remain open, with M04 proposed. **H** `[Validated - owner sequence]` | Missing invite/recovery behavior or dependency on ChatGPT accounts. |
 | M02 source vs. privacy | The intended trip is Singapore; source inventory is absent. Guessing could overwrite real data or put PII in Git. | A03: use synthetic data first; owner supplies source and approves a protected import. **H** `[Assumed: verify]` | Any attempt to commit a real itinerary, document or booking reference. |
 | M04 offline vs. privacy | Useful offline access conflicts with retaining sensitive content on shared devices. | A04: keep private data out of default caches; require opt-in if sensitive offline data is approved. **M** `[Assumed: verify]` | Private data retained after logout or stored without opt-in. |
 
@@ -80,10 +80,10 @@ The following are proposed testable requirements for owner approval; sources for
 | M01-01 | Dependency | A clean checkout can run the documented install/check workflow; an isolated D1 migration applies and rolls forward on a disposable environment without touching production. | 3 | `[Assumed: verify - @cyrusjamula, before M01 coding]` |
 | M01-02 | Behavioral | A missing, expired or revoked session receives `401` for a protected trip; an authorized member can access their trip; an inaccessible trip returns `404`. | 3 | `[Assumed: verify - @cyrusjamula, before M01 coding; statuses proposed]` |
 | M01-03 | Non-behavioral / negative | Health reports availability without trip data, PII or tokens; no protected trip or document is public; protected requests are authorized server-side. | 3 | `[Validated - README privacy/security; health status shape proposed]` |
-| M01-04 | Negative | Family access does not require a ChatGPT account; the selected initial flow is invite-based (A), with external identity (B) later. | 3 | `[Validated - README identity requirement; owner selected A then B]` |
+| M01-04 | Negative | Traveler access does not require a ChatGPT account; the selected initial flow is invite-based (A), with external identity (B) later. | 3 | `[Validated - README identity requirement; owner selected A then B]` |
 | M01-05 | Non-behavioral / negative | OTel emits a structured log, metric and trace for an instrumented request; cross-boundary trace IDs correlate, and synthetic PII/token sentinels are absent from all signals. | 3 | `[Validated - @cyrusjamula requires OTel and broad measurement; safety from README]` |
 | M01-06 | Dependency | The API and PWA use .NET (proposed C# / ASP.NET Core and Blazor WebAssembly); the only TypeScript/JavaScript permitted in M01 is a thin Cloudflare edge/bindings adapter. | 3 | `[Validated - @cyrusjamula prefers .NET; implementation split proposed]` |
-| M01-07 | Behavioral / edge case | An initial owner can bootstrap access and onboard a family member through the selected invite flow; expired/consumed invites are denied; owner recovery requires verified ownership. | 3 | `[Validated - @cyrusjamula selected invite first; exact invite/recovery UX proposed]` |
+| M01-07 | Behavioral / edge case | An initial owner can bootstrap access and onboard a trip member through the selected invite flow; expired/consumed invites are denied; owner recovery requires verified ownership. | 3 | `[Validated - @cyrusjamula selected invite first; exact invite/recovery UX proposed]` |
 | M01-08 | Behavioral / negative | Logout and explicit revocation invalidate the affected session on its next protected request; a valid session is reusable until expiry/revocation; single-use recovery/invite tokens cannot be replayed. | 3 | `[Assumed: verify - @cyrusjamula, before M01 coding]` |
 | M01-09 | Dependency / negative | The API/PWA enforce a common trip-role matrix: owner manages membership, editor writes content, viewer reads, and nonmembers are denied; MCP must reuse it later rather than define a separate authorization bypass. | 3 | `[Assumed: verify - @cyrusjamula, before M01 coding; exact roles proposed]` |
 
@@ -106,19 +106,19 @@ The following are proposed testable requirements for owner approval; sources for
 | M03-02 | Edge case | At fixed trip boundaries, a trip is active at start and end dates, upcoming before start, and not active after end; end earlier than start is rejected. | 3 | `[Assumed: verify - @cyrusjamula, before M03; inclusive dates proposed]` |
 | M03-03 | Behavioral | Creating from a template produces new trip and itinerary IDs; later edits do not change the template or another trip. | 3 | `[Assumed: verify - @cyrusjamula, before M03]` |
 | M03-04 | Negative | Templates exclude traveler PII, booking references and private documents; archive retains data and an owner can restore an archived trip. | 3 | `[Assumed: verify - @cyrusjamula, before M03; owner restore proposed]` |
-| M03-05 | Behavioral | An authorized editor can maintain a trip's budget, time zone and non-sensitive traveler preferences; another family's dashboard/API cannot disclose them. | 3 | `[Assumed: verify - @cyrusjamula, before M03; editable fields and roles proposed]` |
+| M03-05 | Behavioral | An authorized editor can maintain a trip's budget, time zone and non-sensitive traveler preferences; another traveler group's dashboard/API cannot disclose them. | 3 | `[Assumed: verify - @cyrusjamula, before M03; editable fields and roles proposed]` |
 | M03-06 | Behavioral / edge case | An owner can add/remove members and change their trip role; role/removal takes effect on the next protected request, other trips are unaffected, and removing the last owner is denied. | 3 | `[Assumed: verify - @cyrusjamula, before M03]` |
 
-### M04: PWA and family collaboration
+### M04: PWA and trip collaboration
 
 | # | Type | Criterion | Score | Annotation |
 | --- | --- | --- | --- | --- |
 | M04-01 | Behavioral | The PWA installs and reopens on iPhone, Android and desktop; a test checks an approved offline itinerary is readable without a connection. | 3 | `[Assumed: verify - @cyrusjamula, before M04; offline content policy open]` |
 | M04-02 | Non-behavioral / negative | Private trip data is absent from default caches; protected documents are never cached by default; logout clears private cached data. | 3 | `[Assumed: verify - @cyrusjamula, before M04; conservative cache policy proposed]` |
-| M04-03 | Behavioral | A family member can send a trip suggestion or message; it appears only to authorized trip members and is recorded in change history. | 3 | `[Assumed: verify - @cyrusjamula, before M04; roles proposed]` |
+| M04-03 | Behavioral | A trip member can send a trip suggestion or message; it appears only to authorized trip members and is recorded in change history. | 3 | `[Assumed: verify - @cyrusjamula, before M04; roles proposed]` |
 | M04-04 | Edge case | Two edits to the same revision cannot silently overwrite each other; disconnected replay produces no duplicate and surfaces conflicts under the approved conflict policy. | 3 | `[Assumed: verify - @cyrusjamula, before M04; conflict winner open]` |
 | M04-05 | Negative | A member removed while offline cannot replay queued mutations or read shared messages after reconnect; the M01/M03 authorization layer is reapplied. | 3 | `[Assumed: verify - @cyrusjamula, before M04]` |
-| M04-06 | Behavioral / negative | External identity (B) can link an existing invite-based family account without losing trip membership; it cannot grant new trip access or bypass M01/M03 roles. | 3 | `[Assumed: verify - @cyrusjamula; B provider and phase open, M04 proposed]` |
+| M04-06 | Behavioral / negative | External identity (B) can link an existing invite-based Travel account without losing trip membership; it cannot grant new trip access or bypass M01/M03 roles. | 3 | `[Assumed: verify - @cyrusjamula; B provider and phase open, M04 proposed]` |
 
 ### M05: Authenticated MCP
 
@@ -144,10 +144,10 @@ The following are proposed testable requirements for owner approval; sources for
 
 | # | Type | Criterion | Score | Annotation |
 | --- | --- | --- | --- | --- |
-| M07-01 | Behavioral | Travel schedules and deduplicates reminders; a fixed-clock reminder is due at its deadline, not before; FamilyHub owns delivery/retry through a documented interface and a stable idempotency key. | 3 | `[Assumed: verify - @cyrusjamula, before M07; FamilyHub boundary from README]` |
+| M07-01 | Behavioral | Travel schedules and deduplicates reminders; a fixed-clock reminder is due at its deadline, not before; Travel owns delivery/retry through a documented interface and a stable idempotency key. | 3 | `[Validated - standalone ownership clarified by @cyrusjamula]` |
 | M07-02 | Edge case | A stale source shows its last-verified time and is not described as confirmed; failed notifications surface for retry and do not silently disappear. | 3 | `[Assumed: verify - @cyrusjamula, before M07; freshness display policy proposed]` |
-| M07-03 | Behavioral / negative | Archive/export/restore preserves expected authorized records and excludes secrets; another trip's or another family's data is absent. | 3 | `[Validated - README audit/export/recovery and authorization; export format proposed]` |
-| M07-04 | Behavioral | An authorized family member can view archived trip memories and lessons; a user outside the trip cannot view or export them. | 3 | `[Assumed: verify - @cyrusjamula, before M07; exact archive UX proposed]` |
+| M07-03 | Behavioral / negative | Archive/export/restore preserves expected authorized records and excludes secrets; another trip's or another traveler group's data is absent. | 3 | `[Validated - README audit/export/recovery and authorization; export format proposed]` |
+| M07-04 | Behavioral | An authorized trip member can view archived trip memories and lessons; a user outside the trip cannot view or export them. | 3 | `[Assumed: verify - @cyrusjamula, before M07; exact archive UX proposed]` |
 
 **Definition of done:** All criteria for the selected milestone pass, required dependency gates are met, and all applicable P00 test cases pass. An approval of these planning documents alone does not mark any milestone complete.
 
@@ -165,38 +165,38 @@ The following are proposed testable requirements for owner approval; sources for
 
 | Term | Definition |
 | --- | --- |
-| Trip | A family-owned set of travelers, dates/destination, itinerary, reservations and sources. |
+| Trip | A traveler-owned set of travelers, dates/destination, itinerary, reservations and sources. |
 | Confirmed / optional / unverified / conflicted | A sourced booking confirmation, an optional activity, unsupported research, or a discrepancy between sources; states are not interchangeable. |
 | Owner / editor / viewer | Proposed trip roles: owner manages membership/settings; editor changes trip content; viewer reads only. These are distinct from a GitHub role. |
 | Template | Reusable preferences/structure without PII, booking references or private documents. |
-| MCP | Model Context Protocol; an authenticated assistant-facing interface, not a substitute for family access controls. |
-| FamilyHub / SoftwareFactory | Adjacent repositories with their own responsibilities; Travel integrates, not duplicates them. |
+| MCP | Model Context Protocol; an authenticated assistant-facing interface, not a substitute for traveler access controls. |
+| Notification delivery | Travel-owned scheduling, recipient policy, retry and delivery status; optional provider adapters do not change ownership. |
 
 ### Decisions Already Made
 
 | # | Decision | Rationale | Date | Decided by |
 | --- | --- | --- | --- | --- |
 | D01 | No coding before approval of architecture, design and test cases. | User explicitly requested the gate. | 2026-12-21 | @cyrusjamula `[Validated]` |
-| D02 | Use the README roadmap M01-M07 and Cloudflare direction as baseline proposals. | The initial audit found no application; M01-M05 are now locally implemented. | 2026-12-21 | Repository README and working tree `[Validated]` |
+| D02 | Use the README roadmap M01-M07 as baseline proposals. | The initial audit found no application; M01-M05 are now locally implemented. Azure Free is the active deployment target; Cloudflare is historical. | 2026-12-21 | Repository README and working tree `[Validated]` |
 | D03 | No real records/secrets in Git, least privilege, and explicit approval for consequential actions. | README security and ownership boundaries. | 2026-12-21 | Repository README `[Validated]` |
-| D04 | Keep shortlinks, FamilyHub and SoftwareFactory in their own repositories. | README project boundaries. | 2026-12-21 | Repository README `[Validated]` |
+| D04 | Travel is standalone; no other Jamula project owns its data, notifications or deployment resources. | Owner explicitly corrected the architecture boundary. | 2026-12-21 | @cyrusjamula `[Validated]` |
 | D05 | Prefer .NET for the application; implement ASP.NET Core API and Blazor WebAssembly PWA. | Owner explicitly stated preference; local implementation exists. | 2026-12-21 | @cyrusjamula and working tree `[Validated - preference; hosting split selected]` |
 | D06 | Require OpenTelemetry for measurements across major operations from M01 onward. | Owner explicitly requested OTel and broad measurement. | 2026-12-21 | @cyrusjamula `[Validated]` |
 | D07 | Use two-digit suffixes in planning identifiers. | Owner explicitly requested examples `X01` and `DEP01`. | 2026-12-21 | @cyrusjamula `[Validated]` |
-| D08 | Select Cloudflare Containers / Workers Paid for .NET API hosting. | Owner explicitly selected it during planning review; account access and cost still require verification. | 2026-12-21 | @cyrusjamula `[Validated - hosting choice]` |
+| D08 | The original Cloudflare Containers / Workers Paid selection is historical; Azure Free is the active target. | Azure foundation is merged and deployed; the full API/data port remains in progress. | 2026-12-21 | @cyrusjamula and Azure rollout evidence `[Validated - current target]` |
 | D09 | Approve architecture, design and test-case planning documents. | Owner explicitly selected approval of all three. | 2026-12-21 | @cyrusjamula `[Validated]` |
-| D10 | Select invite-based family access (A) first, then external identity (B). | Owner explicitly said A first then B; external provider and timing are not selected. | 2026-12-21 | @cyrusjamula `[Validated - sequence; M04 proposed for B]` |
+| D10 | Select invite-based traveler access (A) first, then external identity (B). | Owner explicitly said A first then B; external provider and timing are not selected. | 2026-12-21 | @cyrusjamula `[Validated - sequence; M04 proposed for B]` |
 
 ### Dependencies
 
 | # | Dependency | Type | Status | Owner | Blocker? |
 | --- | --- | --- | --- | --- | --- |
 | DEP01 | Architecture, design and test document approval | Approval | Approved 2026-12-21 | @cyrusjamula | No; gate satisfied |
-| DEP02 | Cloudflare account, domains/DNS, preview/production resources and budget/limits | Infrastructure | Unknown | @cyrusjamula | Yes, for M01 production |
+| DEP02 | Azure subscription, resource group, Static Web App, preview/production resources, DNS and cost limits | Infrastructure | Static Web App exists; API/data and DNS remain open | @cyrusjamula | Yes, for M01 production |
 | DEP03 | Singapore source inventory/access and owner real-data reconciliation | Data | Unknown; no source in repository | @cyrusjamula | Yes, for M02 real import only |
 | DEP04 | Provider availability, sandbox credentials and scopes (M06) | External | Unknown | @cyrusjamula | Yes, for each live integration; synthetic tests do not require live credentials |
 | DEP05 | Owner-approved OTLP collector/destination and safe retention/cost policy | Observability | Unknown; local/test collector can support development | @cyrusjamula | Yes, for M01 production export |
-| DEP06 | FamilyHub notification interface and retry/idempotency contract | External | Unknown; Travel schedules and tracks, FamilyHub delivers | @cyrusjamula | Yes, for M07 delivery |
+| DEP06 | Travel notification transport and retry/idempotency contract | Internal | In progress; Travel schedules, tracks and owns delivery | @cyrusjamula | Yes, for M07 live delivery |
 
 ### Constraints
 
@@ -204,9 +204,9 @@ The following are proposed testable requirements for owner approval; sources for
 | --- | --- | --- | --- |
 | C01 | At the initial audit no application, test framework, CI or migrations existed. M01 foundation, tests and CI checks now exist in the working tree; no live deployment is verified. | Technical | Initial `HEAD` and current working tree, 2026-12-21 |
 | C02 | The README provides M01-M07. GitHub issue #2 is open and unmapped; no milestones were observed. | Planning | GitHub API inventory, 2026-12-21 |
-| C03 | PWA, API-first, server-side authorization, Cloudflare, MCP and low overhead are README direction, not validated implementation. | Technical | [README proposed architecture](../README.md#proposed-architecture) |
+| C03 | PWA, API-first, server-side authorization, Azure Free, MCP and low overhead are current direction; Cloudflare is the legacy/local reference. | Technical | [README proposed architecture](../README.md#proposed-architecture) |
 | C04 | No production data, booking references, PII or credentials in Git; use synthetic/redacted fixtures. | Privacy | [README privacy rules](../README.md#privacy-security-and-data-ownership) |
-| C05 | .NET is preferred; a thin Cloudflare Worker adapter is proposed because Cloudflare lists .NET neither as a first-class Worker language nor as a native runtime; Containers is paid. | Technical / cost | @cyrusjamula preference; [Cloudflare languages](https://developers.cloudflare.com/workers/languages/), [Containers](https://developers.cloudflare.com/containers/) |
+| C05 | .NET is preferred; Azure managed Functions is the active host. The legacy Cloudflare Worker adapter is confined to local/legacy bindings. | Technical / cost | @cyrusjamula preference; [Azure hosting](azure-hosting.md) |
 | C06 | OTel is required; no sensitive data in telemetry, and an OTLP collector/retention is not assumed. | Observability / privacy | @cyrusjamula; [Microsoft .NET OTel](https://learn.microsoft.com/en-us/dotnet/core/diagnostics/observability-with-otel) |
 
 ### Stakeholders
@@ -215,7 +215,7 @@ The following are proposed testable requirements for owner approval; sources for
 | --- | --- | --- |
 | Decision owner / approver | @cyrusjamula | Approves three docs, phase priorities and open decisions; provides Singapore access if appropriate. |
 | Planning / coordination | GitHub Copilot | Drafts docs, coordinates bounded work after authorization; does not approve on the owner's behalf. |
-| Adjacent repository owners | Jamula/Travel, Jamula/Jamula-www-Website, Jamula/FamilyHub, Jamula/SoftwareFactory | Integration boundaries are from the README; external access/ownership is not verified here. |
+| Travel owner | @cyrusjamula | Owns scope, data, access, notifications and Azure resources for this project. |
 
 ## 5. Failure Conditions
 
@@ -237,7 +237,7 @@ The following are proposed testable requirements for owner approval; sources for
 | --- | --- | --- | --- | --- |
 | AMB01 | Ownership | Who approves and when can coding start? | @cyrusjamula approved all three docs on 2026-12-21; implementation may start, with phase-specific decisions still explicit. | H |
 | AMB02 | Definitional | Are M01-M07 GitHub milestones or implemented features? | M01-M07 are README roadmap labels; M01-M05 have local implementations. GitHub issue #2 is open and unmapped; no milestones were observed. | H |
-| AMB03 | Behavioral | Can a family member read all trips or share protected documents? | No by default; explicit per-trip roles and protected document access; identity/role proposals require A01. | M |
+| AMB03 | Behavioral | Can a trip member read all trips or share protected documents? | No by default; explicit per-trip roles and protected document access; identity/role proposals require A01. | M |
 | AMB04 | Temporal | When should real Singapore migration happen? | After M01 secure foundation and synthetic M02 reconciliation, plus owner source approval; no real data in Git. | H |
 | AMB05 | Precedence | Which proposal wins if privacy conflicts with offline convenience or provider action? | Privacy/explicit approval wins; A04 remains for owner decisions before each affected phase. | H |
 | AMB06 | Technical | How can .NET coexist with Cloudflare Workers, and does broad measurement imply collecting PII? | .NET API/PWA plus a thin Worker/bindings adapter; hosting and invite-first identity are selected, B remains A01 and export policy A05. OTel measures operations but never private data. | H |
@@ -248,7 +248,7 @@ The following are proposed testable requirements for owner approval; sources for
 
 ### Suggested Approach
 
-1. After document approval, start M01 only; establish .NET API/PWA, a deployed Worker/D1/R2 vertical slice, disposable migrations, core auth (bootstrap/onboarding, sessions, recovery, revocation and shared role enforcement), health, OTel and checks before family data.
+1. After document approval, start M01 only; establish .NET API/PWA, a deployed Worker/D1/R2 vertical slice, disposable migrations, core auth (bootstrap/onboarding, sessions, recovery, revocation and shared role enforcement), health, OTel and checks before trip data.
 2. Complete M02 synthetic import/reconciliation and separately approve real Singapore sources. Reconcile counts, relationships, sources and conflicts with the owner; never treat the README as a source dataset.
 3. Generalize to M03 after M01/M02 foundations; then M04 offline/collaboration, M05 MCP, M06 integrations, M07 reminders/archive as separate gates.
 4. After approval, split work into bounded agent assignments (foundation/security, data/import, UI/PWA, and tests) only where paths and interfaces are independent; re-integrate and verify before marking a milestone complete.
@@ -260,28 +260,28 @@ The following are proposed testable requirements for owner approval; sources for
 | Source inventory is missing | H | High | Synthetic import first; owner checklist before real data. |
 | Cloudflare account/limits differ from proposal | M | High | Verify before production; document explicit cost ceiling. |
 | Offline or MCP handling leaks data | M | High | Default-deny, least privilege, revocation and test sentinels. |
-| FamilyHub notification interface or provider APIs are unavailable | M | High | Keep Travel scheduling/deduplication separate from delivery; use explicitly labeled import-only fallback where an API is unavailable. |
+| Notification transport or provider APIs are unavailable | M | High | Keep Travel scheduling/deduplication separate from delivery; surface unavailable transport explicitly and use import-only fallback where a provider API is unavailable. |
 
 ### Milestones / Checkpoints
 
 | # | Milestone | Checkpoint criteria | Engineer-weeks |
 | --- | --- | --- | --- |
-| M01 | Bootstrap and auth | Core auth, role matrix, deployed D1/R2 path, OTel and restore evidence pass before real family data. | 3-5 |
+| M01 | Bootstrap and auth | Core auth, role matrix, deployed D1/R2 path, OTel and restore evidence pass before real trip data. | 3-5 |
 | M02 | Singapore | Synthetic import, owner-only import/document authorization and owner real-data checklist pass. | 2-4; real data depends on source access |
 | M03 | Multi-trip | Isolation, lifecycle, templates and membership/role revocation verified. | 2-3 |
 | M04 | PWA/collaboration | Offline/privacy, role-aware replay and concurrency gates pass. | 4-6 |
 | M05 | MCP | Authenticated scopes, consequential approval and reuse of M01/M03 authorization pass. | 2-4 |
 | M06 | Integrations | Provider availability, sandbox/fixture and fallback gates per adapter. | 7-18; up to five broad provider categories |
-| M07 | Reminders/archive | FamilyHub delivery contract, reminder failures, source freshness and restoration pass. | 3-5 |
+| M07 | Reminders/archive | Travel delivery contract, reminder failures, source freshness and restoration pass. | 3-5 |
 
-**Planning estimate:** 23-45 engineer-weeks total (one experienced full-time engineer, including tests, reviews and deployment); about **6-12 calendar months** with one engineer and prompt decisions. With **two experienced engineers plus part-time QA/security** and owner/provider responsiveness, plan **14-24 calendar weeks** (roughly **3.5-6 months**) for overlapping independent work and integration/review buffers. The ranges are estimates, not commitments; agent parallelism helps bounded work but not provider access, owner decisions or auth integration. Source access, paid account/DNS, external providers and FamilyHub interface remain unverified; allow **2-6+ additional weeks** if they are delayed, with no fixed upper bound for unavailable providers. M01-M02 is the early secure-family/first-trip milestone; do not promise a real Singapore migration before source access.
+**Planning estimate:** 23-45 engineer-weeks total (one experienced full-time engineer, including tests, reviews and deployment); about **6-12 calendar months** with one engineer and prompt decisions. With **two experienced engineers plus part-time QA/security** and owner/provider responsiveness, plan **14-24 calendar weeks** (roughly **3.5-6 months**) for overlapping independent work and integration/review buffers. The ranges are estimates, not commitments; agent parallelism helps bounded work but not provider access, owner decisions or auth integration. Source access, Azure account/DNS and external providers remain unverified; allow **2-6+ additional weeks** if they are delayed, with no fixed upper bound for unavailable providers. M01-M02 is the early secure traveler/first-trip milestone; do not promise a real Singapore migration before source access.
 
 ### Autonomous-agent schedule and Gantt
 
-**AI-agent scenario:** 4-6 concurrent agents plus owner review, integration/QA gates and prompt responses. **8-14 calendar weeks** is the planning range; **6-10 weeks** is an optimistic scenario, not a delivery commitment. The repository has no application baseline or measured agent velocity. M01 is the 1-2 week critical-path pilot; reforecast after accepted M01 work and observed QA/rework. External Singapore data, live provider credentials/scopes and the FamilyHub delivery contract are unverified; they can add **2-6+ weeks**, with no fixed upper bound if unavailable. The chart shows an illustrative **8-9 week** path, not a promised kickoff or completion date.
+**AI-agent scenario:** 4-6 concurrent agents plus owner review, integration/QA gates and prompt responses. **8-14 calendar weeks** is the planning range; **6-10 weeks** is an optimistic scenario, not a delivery commitment. The repository has no application baseline or measured agent velocity. M01 is the 1-2 week critical-path pilot; reforecast after accepted M01 work and observed QA/rework. External Singapore data, live provider credentials/scopes and Travel notification delivery are unverified; they can add **2-6+ weeks**, with no fixed upper bound if unavailable. The chart shows an illustrative **8-9 week** path, not a promised kickoff or completion date.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-21 20:07 UTC**. 1 issue(s) are not mapped to M01-M07.
+Last GitHub refresh: **2026-12-22 06:39 UTC**. 1 issue(s) are not mapped to M01-M07.
 
 | Milestone | GitHub milestone | Issues closed | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- |
@@ -290,8 +290,8 @@ Last GitHub refresh: **2026-12-21 20:07 UTC**. 1 issue(s) are not mapped to M01-
 | M03 | Not linked | — | Implemented locally | — |
 | M04 | Not linked | — | Implemented locally; device E2E pending | — |
 | M05 | Not linked | — | Implemented locally | — |
-| M06 | Not linked | — | Planned | — |
-| M07 | Not linked | — | Planned | — |
+| M06 | Not linked | — | Local foundations; live provider gates pending | — |
+| M07 | Not linked | — | Local foundations; notification gate pending | — |
 <!-- roadmap:status:end -->
 
 <!-- roadmap:gantt:start -->
@@ -301,20 +301,20 @@ gantt
     dateFormat YYYY-MM-DD
     axisFormat %d %b
     section Foundation
-    M01 .NET, invite auth A, OTel and Cloudflare bindings :crit, active, m01, 2026-12-21, 14d
+    M01 .NET, invite auth A, OTel and Azure hosting :crit, active, m01, 2026-12-21, 14d
     section Domain
     M02 Singapore synthetic import and auth :active, m02, after m01, 10d
     M03 Multi-trip and membership :active, m03, after m01, 10d
     section Parallel features
     M04 PWA, collaboration and external identity B :active, m04, after m03, 14d
     M05 MCP and approval scopes :active, m05, after m03, 10d
-    M06 Five fixture-tested adapters in parallel :m06, after m03, 21d
-    M07 Reminders and archive :m07, after m03, 14d
+    M06 Five fixture-tested adapters in parallel :active, m06, after m03, 21d
+    M07 Reminders and archive :active, m07, after m03, 14d
     section External gates
     Singapore real-data approval and import :sg, after m02, 7d
-    FamilyHub delivery contract and live gate :fh, after m07, 7d
+    Travel notification delivery and live gate :notify, after m07, 7d
     section Release
-    End-to-end integration, QA and release :crit, qa, after m06 fh, 10d
+    End-to-end integration, QA and release :crit, qa, after m06 notify, 10d
 ```
 <!-- roadmap:gantt:end -->
 
@@ -324,7 +324,7 @@ gantt
 | M02/M03 | Data/import and multi-trip work can overlap after M01; real Singapore data is separate from synthetic completion. | Owner source access and reconciliation; per-trip membership/roles. |
 | M04/M05 | PWA/collaboration and MCP can overlap after M02/M03; external identity (B) follows A and its provider remains open. | B must preserve existing trip membership; MCP reuses auth and approval scopes. |
 | M06 | Five adapter lanes: email, calendar, travel, loyalty and credit cards; common contract and fakes first. | Fixture completion is distinct from live provider credentials/scopes; import-only fallback if no API exists. |
-| M07 | Scheduling, freshness and archive can overlap M06; actual delivery is owned by FamilyHub. | Interface, idempotency/retry and live delivery gate. |
+| M07 | Scheduling, freshness and archive can overlap M06; Travel owns actual delivery. | Interface, idempotency/retry and live delivery gate. |
 
 The chart uses an illustrative kickoff date; shift it when work starts. No agent throughput has yet been measured, and 4-6 concurrent agents are a proposed capacity, not a guarantee of actual completion speed.
 
@@ -332,23 +332,23 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 
 | ID | Tension | Proposed resolution | Decision owner | Deadline |
 | --- | --- | --- | --- | --- |
-| A01 | Family-friendly access and later external identity. | Invite-based access (A) selected for M01; external identity (B) follows, proposed M04; choose B provider and timing. | @cyrusjamula | A selected; B before its implementation |
-| A02 | Free-tier direction versus unverified hosting, DNS and operating limits. | Confirm Cloudflare account/domains, environment split and cost/restore policy before production. | @cyrusjamula | Before M01 production access |
+| A01 | Traveler-friendly access and later external identity. | Invite-based access (A) selected for M01; external identity (B) follows, proposed M04; choose B provider and timing. | @cyrusjamula | A selected; B before its implementation |
+| A02 | Free-tier direction versus unverified hosting, DNS and operating limits. | Confirm Azure account/domains, environment split and cost/restore policy before production. | @cyrusjamula | Before M01 production access |
 | A03 | First-trip value versus absent source inventory and sensitive data. | Synthetic fixture first; owner provides source and approves real import checklist. | @cyrusjamula | Before M02 real-data import |
 | A04 | Offline convenience, concurrent edits and integrations versus privacy/explicit approval. | Approve sensitive offline and conflict policies, MCP consequential scope, and provider priorities before each phase. | @cyrusjamula | Before M04/M05/M06 respectively |
 | A05 | Broad measurement versus sensitive data and telemetry costs. | OTel is required; approve an OTLP collector/destination, safe client telemetry, volume/sampling and retention. | @cyrusjamula | Before M01 production export |
-| A06 | Travel reminder scheduling versus FamilyHub delivery ownership; provider APIs may not exist. | Travel schedules/deduplicates and tracks status; FamilyHub delivers/retries through a documented interface. For M06, owner approves import-only fallback for unavailable APIs. | @cyrusjamula | Before M07 delivery / each M06 live adapter |
+| A06 | Travel reminder scheduling versus notification transport; provider APIs may not exist. | Travel schedules, deduplicates, tracks and owns delivery/retry through a documented interface. For M06, owner approves import-only fallback for unavailable APIs. | @cyrusjamula | Before M07 delivery / each M06 live adapter |
 
 ## Assumption Registry
 
 | # | Assumption | Section | Confidence | Evidence | What would invalidate |
 | --- | --- | --- | --- | --- | --- |
 | A-S01 | The selected .NET/Cloudflare Containers stack can meet account, D1/R2 and cost constraints. | Context / architecture | M | README proposes Workers; owner selected .NET and Cloudflare Containers / Workers Paid; no account limits verified. | A deployed binding/transaction/OTel slice fails or account limits/costs are unacceptable; revise before production. |
-| A-S02 | The family can approve an explicit per-trip role model without ChatGPT accounts. | M01 / M04 | M | README calls for family-friendly, permission-based access; owner selected invite-first, external later; provider open. | Owner requires a different permission model or B provider cannot preserve membership. |
+| A-S02 | The traveler group can approve an explicit per-trip role model without ChatGPT accounts. | M01 / M04 | M | README calls for traveler-friendly, permission-based access; owner selected invite-first, external later; provider open. | Owner requires a different permission model or B provider cannot preserve membership. |
 | A-S03 | Singapore sources are obtainable outside Git and can be reconciled with the owner. | M02 | M | README names Singapore; no source inventory/access is verified. | Source cannot be provided or expected counts differ; revise import scope. |
 | A-S04 | Offline sensitive data is opt-in and default private caches are empty. | M04 | M | README requests thoughtful offline behavior; this policy is proposed. | Owner approves a different cache policy; revise privacy tests. |
 | A-S05 | A safe OTLP collector and volume/retention policy can be approved without private data. | M01 / all milestones | M | Owner requires OTel; no collector, limits or approved policy is known. | Owner selects a different collector/policy; update measurement and security tests. |
-| A-S06 | FamilyHub delivery can be integrated through a documented contract; unavailable provider APIs can use an owner-approved import fallback. | M06 / M07 | M | README assigns FamilyHub notifications; provider APIs and interface availability are unverified. | FamilyHub interface or provider alternatives are unavailable; revise the milestone schedule and fallback. |
+| A-S06 | Travel notification delivery can use a documented adapter contract; unavailable provider APIs can use an owner-approved import fallback. | M06 / M07 | M | Travel owns notifications; provider APIs and transport availability are unverified. | Notification transport or provider alternatives are unavailable; revise the milestone schedule and fallback. |
 
 `[ASSUMPTION-HEAVY: 6 unvalidated M-confidence assumptions; owner sign-off is required before affected implementation, not before documentation review.]`
 
@@ -380,7 +380,7 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 
 ### Weakness 5: The estimate depends on external access
 
-- **Assumption:** Provider APIs, FamilyHub's notification contract and Singapore sources become available during their phases.
+- **Assumption:** Provider APIs, Travel's notification transport and Singapore sources become available during their phases.
 - **If wrong:** The two-engineer estimate could expand or a milestone could need an owner-approved fallback.
 - **Watch:** Missing sandbox credentials, undefined notification interface or absent source inventory at each phase gate.
 
@@ -388,7 +388,7 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 
 1. GitHub issues or milestones are created, closed or reclassified: update the inventory and traceability in all three docs; do not silently replace roadmap labels with issue IDs.
 2. The owner provides Singapore source inventory or changes document inclusion: revise M02 requirements, fixture expectations and migration checklist.
-3. The owner changes stack, family identity, roles, offline policy or MCP/provider scope: revise affected milestone criteria, architecture decisions and tests before coding those phases.
+3. The owner changes stack, traveler identity, roles, offline policy or MCP/provider scope: revise affected milestone criteria, architecture decisions and tests before coding those phases.
 4. Cloudflare account limits, DNS, costs or provider availability differ: revise infrastructure constraints and affected milestone gates before production.
 
 ## Appendix

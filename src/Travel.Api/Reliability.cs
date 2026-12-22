@@ -12,7 +12,7 @@ public static class Reliability
 {
     public static IServiceCollection AddReliability(this IServiceCollection services)
     {
-        services.TryAddSingleton<IFamilyHubDelivery, UnavailableFamilyHubDelivery>();
+        services.TryAddSingleton<ITravelNotificationDelivery, UnavailableTravelNotificationDelivery>();
         services.AddScoped<ReliabilityService>();
         return services;
     }
@@ -62,21 +62,21 @@ public static class Reliability
         await context.Request.ReadFromJsonAsync<T>(token);
 }
 
-/// <summary>FamilyHub owns delivery and provider-side retry. Re-submission must use the same key and may return Accepted for a replay.</summary>
-public interface IFamilyHubDelivery
+/// <summary>Travel owns notification delivery and retry policy. Re-submission must use the same key and may return Accepted for a replay.</summary>
+public interface ITravelNotificationDelivery
 {
-    Task<FamilyHubDeliveryResult> SubmitAsync(FamilyHubDeliveryRequest request, CancellationToken token);
+    Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token);
 }
 
-public sealed record FamilyHubDeliveryRequest(string TripId, string ReminderId, string IdempotencyKey, string Kind, string Message, DateTimeOffset DueAt);
-public sealed record FamilyHubDeliveryResult(FamilyHubDeliveryStatus Status);
-public enum FamilyHubDeliveryStatus { Accepted, Unavailable, Rejected, Timeout, Failed }
-public sealed class FamilyHubDeliveryException : Exception;
+public sealed record TravelNotificationRequest(string TripId, string ReminderId, string IdempotencyKey, string Kind, string Message, DateTimeOffset DueAt);
+public sealed record TravelNotificationResult(TravelNotificationStatus Status);
+public enum TravelNotificationStatus { Accepted, Unavailable, Rejected, Timeout, Failed }
+public sealed class TravelNotificationException : Exception;
 
-public sealed class UnavailableFamilyHubDelivery : IFamilyHubDelivery
+public sealed class UnavailableTravelNotificationDelivery : ITravelNotificationDelivery
 {
-    public Task<FamilyHubDeliveryResult> SubmitAsync(FamilyHubDeliveryRequest request, CancellationToken token) =>
-        Task.FromResult(new FamilyHubDeliveryResult(FamilyHubDeliveryStatus.Unavailable));
+    public Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token) =>
+        Task.FromResult(new TravelNotificationResult(TravelNotificationStatus.Unavailable));
 }
 
 public sealed record ReminderRequest(string? Key, string? Kind, string? Message, string? DueAt)
@@ -96,7 +96,7 @@ public sealed record ArchiveEntryRequest(string? Title, string? Body)
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }
 
-public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, IFamilyHubDelivery familyHub)
+public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, ITravelNotificationDelivery notifications)
 {
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant);
     private static readonly Regex Kind = new("^[a-z][a-z0-9_.-]{0,63}$", RegexOptions.CultureInvariant);
@@ -306,22 +306,22 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         var trip = row.Text("trip_id");
         var id = row.Text("id");
         var attempt = row.Number("attempts");
-        var request = new FamilyHubDeliveryRequest(trip, id, row.Text("idempotency_key"), row.Text("kind"), row.Text("message"), TripImport.ToUtc(row.Text("due_at")));
-        var status = FamilyHubDeliveryStatus.Failed;
+        var request = new TravelNotificationRequest(trip, id, row.Text("idempotency_key"), row.Text("kind"), row.Text("message"), TripImport.ToUtc(row.Text("due_at")));
+        var status = TravelNotificationStatus.Failed;
         try
         {
-            status = (await familyHub.SubmitAsync(request, token)).Status;
+            status = (await notifications.SubmitAsync(request, token)).Status;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-        catch (OperationCanceledException) { status = FamilyHubDeliveryStatus.Timeout; }
-        catch (HttpRequestException) { status = FamilyHubDeliveryStatus.Unavailable; }
-        catch (TimeoutException) { status = FamilyHubDeliveryStatus.Timeout; }
-        catch (FamilyHubDeliveryException) { status = FamilyHubDeliveryStatus.Failed; }
-        catch (DataUnavailableException) { status = FamilyHubDeliveryStatus.Unavailable; }
+        catch (OperationCanceledException) { status = TravelNotificationStatus.Timeout; }
+        catch (HttpRequestException) { status = TravelNotificationStatus.Unavailable; }
+        catch (TimeoutException) { status = TravelNotificationStatus.Timeout; }
+        catch (TravelNotificationException) { status = TravelNotificationStatus.Failed; }
+        catch (DataUnavailableException) { status = TravelNotificationStatus.Unavailable; }
         var failure = status switch
         {
-            FamilyHubDeliveryStatus.Accepted => (string?)null, FamilyHubDeliveryStatus.Unavailable => "unavailable",
-            FamilyHubDeliveryStatus.Rejected => "rejected", FamilyHubDeliveryStatus.Timeout => "timeout", _ => "provider_failure"
+            TravelNotificationStatus.Accepted => (string?)null, TravelNotificationStatus.Unavailable => "unavailable",
+            TravelNotificationStatus.Rejected => "rejected", TravelNotificationStatus.Timeout => "timeout", _ => "provider_failure"
         };
         var finished = (await data.Query(M07Sql.Finish, [failure is null ? "accepted" : "failed", failure, Now, trip, id, attempt], token)).First;
         if (finished is null) throw new DataUnavailableException();
@@ -368,14 +368,22 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
     private object SourceView(JsonElement row)
     {
         var verifiedAt = row.OptionalText("checked_at");
-        var status = row.Text("status");
-        var stale = row.TryGetProperty("stale", out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
-        var age = row.TryGetProperty("max_age_seconds", out var max) && max.ValueKind != JsonValueKind.Null ? max.GetInt32() : (int?)null;
-        if (verifiedAt is not null && age is { } seconds && clock.GetUtcNow() - TripImport.ToUtc(verifiedAt) >= TimeSpan.FromSeconds(seconds)) stale = true;
-        var label = stale ? "stale" : status == "confirmed" && verifiedAt is not null ? "confirmed" : (status is "conflicted" or "suggested") ? status : "unverified";
+        var age = OptionalNumber(row, "max_age_seconds");
+        var (label, stale) = SourceState(row.Text("status"), verifiedAt, row, "stale", "max_age_seconds", clock);
         return new { id = row.Text("id"), key = row.Text("key"), reference = SafeField(row.Text("reference")), type = row.Text("type"), status = label,
             freshness = label, confirmed = label == "confirmed", stale, lastVerifiedAt = verifiedAt, checkedAt = verifiedAt, maxAgeSeconds = age };
     }
+
+    internal static (string Status, bool Stale) SourceState(string status, string? verifiedAt, JsonElement row, string staleField, string ageField, TimeProvider clock)
+    {
+        var stale = row.TryGetProperty(staleField, out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
+        var age = OptionalNumber(row, ageField);
+        if (verifiedAt is not null && age is { } seconds && clock.GetUtcNow() - TripImport.ToUtc(verifiedAt) >= TimeSpan.FromSeconds(seconds)) stale = true;
+        return (stale ? "stale" : status == "confirmed" && verifiedAt is not null ? "confirmed" : status is "conflicted" or "suggested" ? status : "unverified", stale);
+    }
+
+    private static int? OptionalNumber(JsonElement row, string field) =>
+        row.TryGetProperty(field, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetInt32() : null;
 
     private static object ReminderView(JsonElement row) => new
     {

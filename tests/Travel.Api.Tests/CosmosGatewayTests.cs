@@ -170,6 +170,18 @@ public sealed class CosmosGatewayTests
         var entry = (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).First!.Value;
         Assert.AreEqual("confirmed", entry.Text("source_status"));
         Assert.IsTrue(entry.Boolean("date_only"));
+        await gateway.Query(SqlText("M07Sql", "Freshness"), [TokenService.NewId(), 1, 60, null, now, trip, "source", owner], default);
+        var stale = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [trip, "source"], default)).First!.Value;
+        Assert.AreEqual(1L, stale.Number("freshness_stale"));
+        Assert.AreEqual(60L, stale.Number("freshness_max_age_seconds"));
+        entry = (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).First!.Value;
+        Assert.AreEqual(1L, entry.Number("source_stale"));
+        var suggestion = (await gateway.Query(SqlText("McpSql", "Suggestions"), [trip, null, null], default)).First!.Value;
+        Assert.AreEqual(1L, suggestion.Number("source_stale"));
+        await gateway.Query(SqlText("ImportSql", "ClearStale", "Travel.Api.Data"), [trip, trip, "source"], default);
+        stale = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [trip, "source"], default)).First!.Value;
+        Assert.AreEqual(0L, stale.Number("freshness_stale"));
+        Assert.AreEqual(60L, stale.Number("freshness_max_age_seconds"));
         var readiness = (await gateway.Query(SqlText("ImportSql", "Readiness", "Travel.Api.Data"), [trip], default)).First!.Value;
         Assert.AreEqual("[\"synthetic option\"]", readiness.Text("suitable_options"));
         Assert.IsFalse(store.Snapshot().Any(item => item.Data.GetRawText().Contains("synthetic-reference", StringComparison.Ordinal) && item.Type == "command"));

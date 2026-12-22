@@ -16,7 +16,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_SHA: ${{ github.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character event SHA is required" >&2; exit 1; fi
@@ -26,10 +25,7 @@ jobs:
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          if ! git fetch --no-tags origin "$EVENT_SHA"; then
-            if [[ -z "$PR_NUMBER" ]]; then exit 1; fi
-            git fetch --no-tags origin "refs/pull/${PR_NUMBER}/merge"
-          fi
+          git fetch --no-tags origin "$EVENT_SHA"
           git checkout --detach "$EVENT_SHA"
           test "$(git rev-parse HEAD)" = "$EVENT_SHA"
           echo "Verified commit $EVENT_SHA"

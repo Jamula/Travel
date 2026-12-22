@@ -179,7 +179,7 @@ internal static class CosmosFeatureCommands
                 var entry = c.New("archive", [S(a[1])!, S(a[0])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("kind", a[2]), ("title", a[3]),
                     ("body", a[4]), ("created_at", a[5]), ("updated_at", a[6])), S(a[1]));
                 return [Project(entry, "id", "kind", "title", "body", "created_at", "updated_at")];
-            case "import" or "update-source" or "freshness":
+            case "import" or "update-source" or "clear-stale" or "freshness":
                 return await CosmosImportCommands.Write(n, a, c);
             default: return await CosmosCollaborationCommands.Write(n, a, c);
         }

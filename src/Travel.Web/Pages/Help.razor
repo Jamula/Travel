@@ -2,17 +2,17 @@
 @inject TravelApi Api
 
 <PageTitle>Help | Jamula Travel</PageTitle>
-<div class="page-heading"><h1>Get connected</h1><p>Set up your family, create a trip, or connect an assistant. No ChatGPT account is required.</p></div>
+<div class="page-heading"><h1>Get connected</h1><p>Set up traveler access, create a trip, or connect an assistant. No ChatGPT account is required.</p></div>
 
-<section aria-labelledby="family-heading">
-    <h2 id="family-heading">Family access and trips</h2>
+<section aria-labelledby="access-heading">
+    <h2 id="access-heading">Traveler access and trips</h2>
     <ol>
-        <li><a href="/login">Open Family access</a>. The first owner expands <strong>First owner setup</strong> and enters the administrator-provided bootstrap key and a display name.</li>
+        <li><a href="/login">Open Traveler access</a>. The first owner expands <strong>First owner setup</strong> and enters the administrator-provided bootstrap key and a display name.</li>
         <li>Save the recovery token shown once in a password manager. The first setup also creates a starter trip.</li>
         <li>Open <a href="/trips">Trips</a> and expand <strong>Create a trip</strong>. Enter a title and unique lowercase slug, and either set both dates or leave both empty.</li>
         <li>Use <strong>Manage</strong> on the trip to edit dates, budget, currency, IANA time zone and non-sensitive preferences.</li>
-        <li>To invite a family member, open <strong>Family access</strong> while signed in, select a trip and role, and share the invitation privately. Invitations are single-use and expire.</li>
-        <li>To recover owner access, open <strong>Family access</strong> &gt; <strong>Recover owner access</strong> and enter the saved recovery token.</li>
+        <li>To invite a traveler, open <strong>Traveler access</strong> while signed in, select a trip and role, and share the invitation privately. Invitations are single-use and expire.</li>
+        <li>To recover owner access, open <strong>Traveler access</strong> &gt; <strong>Recover owner access</strong> and enter the saved recovery token.</li>
     </ol>
     <p>Viewer can read, editor can edit, and owner can manage membership. Never enter passport details, booking references or private documents in preference fields.</p>
 </section>
@@ -22,7 +22,7 @@
     <p>Use a remote HTTP MCP client. The endpoint is <code>@McpUrl</code>. For local Aspire, it is <code>http://localhost:5080/mcp</code>; for a deployed instance it is <code>https://travel.jamula.net/mcp</code>.</p>
     <ol>
         <li>Sign in and create a token below for one trip. Choose <strong>read</strong> for inspection, or <strong>write</strong> for updates and explicit approvals.</li>
-        <li>Copy the token into your client's secret store. It is shown once and expires after one hour or when its family session ends.</li>
+        <li>Copy the token into your client's secret store. It is shown once and expires after one hour or when its Travel session ends.</li>
         <li>Configure your client with the endpoint and <code>Authorization: Bearer &lt;token&gt;</code>. The server supports stateless HTTP POST; it does not provide an stdio command or OAuth discovery.</li>
         <li>Use <code>travel.get_trip</code> or <code>travel.suggest_itinerary</code> with your trip ID. Write tools require a write grant and editor/owner access. External actions are simulated, not real bookings or payments.</li>
     </ol>

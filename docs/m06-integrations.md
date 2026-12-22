@@ -6,9 +6,9 @@ No provider tokens are stored in Git, D1, client responses or integration logs.
 
 ## Wiring
 
-- Apply `infra/d1/migrations/0006_m06.sql` after `0001_m01.sql`. Parent-owned
-  migration wiring should also apply it to the existing `TestGateway` fixture
-  for shared integration tests; M06 tests explicitly apply it themselves.
+- Apply `infra/d1/migrations/0006_m06.sql` after `0001_m01.sql`. The shared
+  `TestGateway` fixture applies all migrations in order; M06 tests also apply
+  the explicit fixture migrations for standalone coverage.
 - In `Api.AddTravelApi`, call `services.AddIntegrations()` (no live providers)
   or `services.AddIntegrations("approved-provider-id", ...)` for explicitly
   owner-approved provider IDs. Register server-only implementations of
@@ -26,7 +26,7 @@ No provider tokens are stored in Git, D1, client responses or integration logs.
 - The fetch route accepts only a `credentialId` reference and optional
   `subjectId`; it never starts a booking. For provider webhooks, parent must wire a separate
   provider-authenticated boundary (not a public unauthenticated route or a
-  family session cookie) to `IntegrationService.IngestAsync`. The parent must
+  Travel session cookie) to `IntegrationService.IngestAsync`. The parent must
   bind the trip/provider/credential and the provider event, and must apply
   request size limits, replay controls and provider-specific parsing. A
   webhook endpoint is not enabled by this foundation.

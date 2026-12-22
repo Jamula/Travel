@@ -29,12 +29,12 @@ internal static class CosmosImportCommands
             "import-conflicts" => "conflicts", "transportation" => "transportation", _ => ""
         };
         var list = Items(import, section);
+        var freshness = import?.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>;
         if (n is "sources" or "source" or "freshness-sources" or "freshness-source")
         {
             list = list.Where(item => source is null || Text(item, "key") == source).OrderBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
             if (n is "freshness-sources" or "freshness-source")
             {
-                var freshness = import?.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>;
                 return list.Select(item =>
                 {
                     var values = new Dictionary<string, object?>(item);
@@ -44,7 +44,14 @@ internal static class CosmosImportCommands
                     return (object?)values;
                 }).ToArray();
             }
-            return list.Select(item => (object?)Project(item, "id", "key", "reference", "type", "status", "checked_at", "url")).ToArray();
+            return list.Select(item =>
+            {
+                var values = new Dictionary<string, object?>(item);
+                var current = freshness?.GetValueOrDefault(Text(item, "id")!) as Dictionary<string, object?>;
+                values["freshness_stale"] = current?.GetValueOrDefault("stale");
+                values["freshness_max_age_seconds"] = current?.GetValueOrDefault("max_age_seconds");
+                return (object?)Project(values, "id", "key", "reference", "type", "status", "checked_at", "url", "freshness_stale", "freshness_max_age_seconds");
+            }).ToArray();
         }
         if (n == "import-document") list = list.Where(item => Text(item, "key") == key).ToArray();
         if (n is "itinerary" or "reservations" or "suggestions" or "import-documents" or "import-document")
@@ -53,7 +60,12 @@ internal static class CosmosImportCommands
             list = list.Where(item => n != "suggestions" || a[1] is null || sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "key") == S(a[1]))).Select(item =>
             {
                 var values = new Dictionary<string, object?>(item);
-                values["source_status"] = sources.FirstOrDefault(value => Text(value, "id") == Text(item, "source_id")) is { } matched ? Text(matched, "status") : null;
+                var matched = sources.FirstOrDefault(value => Text(value, "id") == Text(item, "source_id"));
+                var current = matched is null ? null : freshness?.GetValueOrDefault(Text(matched, "id")!) as Dictionary<string, object?>;
+                values["source_status"] = matched is null ? null : Text(matched, "status");
+                values["source_checked_at"] = matched is null ? null : Text(matched, "checked_at");
+                values["source_stale"] = current?.GetValueOrDefault("stale");
+                values["source_max_age_seconds"] = current?.GetValueOrDefault("max_age_seconds");
                 if (section == "documents") values["object_key"] = trip + "." + Text(item, "key");
                 return values;
             }).ToArray();
@@ -67,13 +79,15 @@ internal static class CosmosImportCommands
         var names = n switch
         {
             "itinerary" => new[] { "id", "key", "title", "kind", "status", "source_id", "source_reference", "reservation_id", "local_date",
-                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status" },
-            "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone", "source_status"],
-            "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference", "source_status"],
+                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds" },
+            "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone",
+                "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
+            "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference",
+                "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "import-conflicts" => ["id", "target_type", "target_id", "source_id", "other_source_id", "detail"],
             "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
                 "time_zone", "buffer_minutes", "required_buffer_minutes", "status"],
-            "suggestions" => ["title", "source_id", "source_reference", "source_status"],
+            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "archive-itinerary" => ["id", "key", "title", "kind", "status", "source_reference", "local_date", "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position"],
             "archive-reservations" => ["id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone"],
             _ => []
@@ -134,11 +148,19 @@ internal static class CosmosImportCommands
             c.Audit(S(a[3])!, trip, "import.synthetic", S(a[4])!);
             return [CosmosRow.Map(("id", a[0]), ("trip_id", trip), ("fixture", a[2]), ("runs", 1))];
         }
-        var importRow = await c.Read("import", S(a[n == "freshness" ? 5 : 1])!);
+        var importRow = await c.Read("import", S(a[n == "freshness" ? 5 : n == "clear-stale" ? 0 : 1])!);
         if (importRow is null) return [];
         var list = Items(importRow, "sources");
         var selected = list.FirstOrDefault(item => Text(item, "key") == S(a[n == "freshness" ? 6 : 2]));
         if (selected is null) return [];
+        if (n == "clear-stale")
+        {
+            if (importRow.Values.GetValueOrDefault("freshness") is not Dictionary<string, object?> freshness ||
+                freshness.GetValueOrDefault(Text(selected, "id")!) is not Dictionary<string, object?> current) return [];
+            current["stale"] = 0;
+            c.Put(importRow);
+            return [];
+        }
         if (n == "update-source")
         {
             if (!await c.Owner(S(a[3]), S(a[4]))) return [];

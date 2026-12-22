@@ -25,6 +25,18 @@ public sealed class ApiTests
     private const string Origin = "https://travel.test";
 
     [TestMethod]
+    public async Task Bootstrap_default_trip_uses_neutral_starter_labels()
+    {
+        using var factory = new Factory();
+        var response = await Send(factory, "POST", "/api/v1/auth/bootstrap", body: new { displayName = "Synthetic owner" }, secret: Secret);
+        Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+        var owner = await Body(response);
+        var trip = await Body(await Send(factory, "GET", $"/api/v1/trips/{owner.Get("tripId")}", Session(factory, owner)));
+        Assert.AreEqual("Starter trip", trip.Get("title"));
+        Assert.AreEqual("starter", trip.Get("slug"));
+    }
+
+    [TestMethod]
     public async Task Bootstrap_invite_roles_session_reuse_and_revocation()
     {
         using var factory = new Factory();
@@ -144,10 +156,10 @@ public sealed class ApiTests
         var trip = owner.Get("tripId");
         var session = Session(factory, owner);
         var count = (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM schema_migrations", [], default)).First!.Value.Number("count");
-        Assert.AreEqual(3L, count);
+        Assert.AreEqual(7L, count);
         var versions = (await factory.Gateway.Query("SELECT version FROM schema_migrations ORDER BY version", [], default)).Rows
             .Select(row => row.Number("version")).ToArray();
-        CollectionAssert.AreEqual(new long[] { 1, 2, 3 }, versions);
+        CollectionAssert.AreEqual(new long[] { 1, 2, 3, 4, 5, 6, 7 }, versions);
         var tokenHash = (await factory.Gateway.Query("SELECT token_hash FROM sessions", [], default)).First!.Value.Text("token_hash");
         Assert.AreNotEqual(session.Token, tokenHash);
         var command = (await factory.Gateway.Query("SELECT display_name, session_hash, recovery_hash FROM auth_commands", [], default)).First!.Value;
