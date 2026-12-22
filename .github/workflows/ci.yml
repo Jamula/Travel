@@ -51,6 +51,8 @@ jobs:
         run: dotnet test Travel.sln --no-build --no-restore
       - name: Publish PWA assets
         run: dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
+      - name: Publish managed Azure Functions
+        run: dotnet publish src/Travel.Azure/Travel.Azure.csproj -c Release
       - name: Install Worker dependencies
         run: npm --prefix infra/worker ci
       - name: Test Worker

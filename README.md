@@ -41,8 +41,8 @@ Travel replaces one-off itinerary websites and scattered booking information wit
 | Layer | Approach |
 | --- | --- |
 | Client | Responsive, accessible Progressive Web Application; Blazor WebAssembly is the proposed .NET client |
-| Backend | Cloudflare Workers edge/bindings and an ASP.NET Core .NET API in Cloudflare Containers (Workers Paid plan selected; account access and cost verification pending); API-first design and server-side authorization |
-| Data | Cloudflare D1 for relational trip records; private R2 object storage when documents are needed |
+| Backend | Azure Static Web Apps Free with managed .NET 10 isolated Functions is the deployment target. The Azure host check is implemented; the existing ASP.NET Core API remains the reference implementation until the port is complete. |
+| Data | Azure Cosmos DB for NoSQL Free Tier is the candidate for the Azure deployment, pending storage cost controls and authorization/transaction parity. Existing D1 and R2 adapters remain available for local and legacy use. |
 | Identity | Family-friendly access without requiring ChatGPT accounts, with secure, revocable sessions and individual permissions where appropriate |
 | Collaboration | Shared persisted trip plans and messages, with audit history and real-time updates when needed |
 | AI | Authenticated MCP tools with narrowly scoped read/write operations and explicit authorization for consequential actions |
@@ -50,6 +50,8 @@ Travel replaces one-off itinerary websites and scattered booking information wit
 | Observability | OpenTelemetry (OTel) logs, metrics and distributed traces; health checks and privacy-conscious monitoring; OTLP destination pending approval |
 
 Keep the architecture portable, economical, and maintainable. Start with free-tier infrastructure where practical; validate service limits and deployment requirements before expanding.
+
+See [Azure hosting](docs/azure-hosting.md) for what is buildable now and what must be in place before publishing Travel.
 
 ### Proposed URLs
 

@@ -1,6 +1,6 @@
 # Architecture: Jamula Travel
 
-**Status:** Approved planning document (2026-12-21); M01-M05 are implemented and locally verified. Live Cloudflare deployment and production data remain unverified.
+**Status:** M01-M05 are implemented for the original Cloudflare architecture. That deployment design below is historical; the active deployment target is [Azure Free](azure-hosting.md). The Azure host foundation does not yet serve the Travel API or persist trip data.
 
 **Date:** 2026-12-21
 
