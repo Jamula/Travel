@@ -14,6 +14,9 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
+const TERMINATE_GRACE_MS = 300;
+const TERMINATE_FORCE_MS = 1_000;
+const closedChildren = new WeakSet();
 const MANUAL_APPLY_DIAGNOSTIC_CODES = new Set([
   'edited_text_source_key_dependency_not_updated',
   'failed_entry_source_changed',
@@ -525,25 +528,32 @@ function runCodex(prompt, { cwd, env, resultPath, logPath, timeoutMs = DEFAULT_T
   return runAgentProcess('codex', args, prompt, { cwd, env, logPath, timeoutMs });
 }
 
-function runAgentProcess(command, args, stdin, { cwd, env, logPath, timeoutMs }) {
+export function runAgentProcess(command, args, stdin, { cwd, env, logPath, timeoutMs }) {
   return new Promise((resolve, reject) => {
     const log = fs.createWriteStream(logPath, { flags: 'a' });
     const child = spawn(command, args, {
       cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
+    child.once('close', () => closedChildren.add(child));
     let output = '';
     let settled = false;
+    let timedOut = false;
     const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      rejectOnce(new Error(`AI copy-edit worker timed out after ${timeoutMs}ms`));
+      timedOut = true;
+      terminateProcessTree(child).then(
+        () => rejectOnce(new Error(`AI copy-edit worker timed out after ${timeoutMs}ms`)),
+        (error) => rejectOnce(error),
+      );
     }, timeoutMs);
 
     const rejectOnce = (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      process.removeListener('SIGTERM', onParentSignal);
       log.end();
       reject(err);
     };
@@ -551,13 +561,13 @@ function runAgentProcess(command, args, stdin, { cwd, env, logPath, timeoutMs })
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      process.removeListener('SIGTERM', onParentSignal);
       log.end();
       resolve();
     };
 
-    process.once('SIGTERM', () => {
-      try { child.kill('SIGTERM'); } catch {}
-    });
+    const onParentSignal = () => { void terminateProcessTree(child).catch(() => {}); };
+    process.once('SIGTERM', onParentSignal);
     child.stdout.on('data', (chunk) => {
       output += chunk.toString();
       log.write(chunk);
@@ -567,6 +577,7 @@ function runAgentProcess(command, args, stdin, { cwd, env, logPath, timeoutMs })
     });
     child.on('error', rejectOnce);
     child.on('exit', (code, signal) => {
+      if (timedOut) return;
       if (code === 0) {
         resolveOnce();
       } else {
@@ -577,6 +588,60 @@ function runAgentProcess(command, args, stdin, { cwd, env, logPath, timeoutMs })
     if (stdin) child.stdin.end(stdin);
     else child.stdin.end();
   });
+}
+
+function waitForClose(child, timeoutMs) {
+  if (closedChildren.has(child)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => { child.removeListener('close', done); resolve(false); }, timeoutMs);
+    const done = () => { clearTimeout(timer); resolve(true); };
+    child.once('close', done);
+  });
+}
+
+function signalProcess(child, signal) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    if (signal === 'SIGTERM') {
+      const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T'], { stdio: 'ignore', timeout: TERMINATE_GRACE_MS });
+      if (result.status !== 0) { try { child.kill('SIGTERM'); } catch {} }
+    } else {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: TERMINATE_FORCE_MS });
+    }
+    return;
+  }
+  try { process.kill(-child.pid, signal); }
+  catch (error) { if (error?.code === 'ESRCH') { try { child.kill(signal); } catch {} } else throw error; }
+}
+
+function windowsDescendants(pid) {
+  if (!pid || process.platform !== 'win32') return [];
+  const script = `$items=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId; $queue=@(${pid}); $seen=@{}; $out=@(); while($queue.Count){ $current=$queue[0]; $queue=@($queue | Select-Object -Skip 1); foreach($item in $items){ if($item.ParentProcessId -eq $current -and !$seen.ContainsKey([string]$item.ProcessId)){ $seen[[string]$item.ProcessId]=$true; $out+=$item.ProcessId; $queue+=$item.ProcessId } } }; $out | ConvertTo-Json -Compress`;
+  try {
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: TERMINATE_FORCE_MS });
+    if (result.status !== 0) return [];
+    const parsed = JSON.parse(result.stdout.trim() || '[]');
+    return (Array.isArray(parsed) ? parsed : [parsed]).filter((value) => Number.isInteger(value) && value > 0);
+  } catch { return []; }
+}
+
+async function terminateProcessTree(child) {
+  const descendants = windowsDescendants(child.pid);
+  signalProcess(child, 'SIGTERM');
+  const stopped = await waitForClose(child, TERMINATE_GRACE_MS);
+  if (process.platform === 'win32') {
+    for (const pid of descendants.reverse()) {
+      spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore', timeout: TERMINATE_FORCE_MS });
+    }
+  }
+  if (stopped && process.platform !== 'win32') {
+    await new Promise((resolve) => setTimeout(resolve, TERMINATE_GRACE_MS));
+  }
+  if (!stopped || process.platform !== 'win32') signalProcess(child, 'SIGKILL');
+  if (await waitForClose(child, TERMINATE_FORCE_MS)) return;
+  const error = new Error('AI copy-edit worker could not be terminated');
+  error.code = 'COPY_EDIT_TERMINATION_FAILED';
+  throw error;
 }
 
 function isPathInsideOrEqual(cwd, file) {

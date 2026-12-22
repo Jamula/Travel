@@ -17,6 +17,8 @@ import {
   writeManualApplyTransaction,
 } from '../live/manual-apply.mjs';
 import { acquireSourceLockSync, sourceLockPath, withSourceLockSync } from '../live/source-lock.mjs';
+import { resolveProjectSourcePath } from '../live/source-path.mjs';
+import { runAgentProcess } from '../live-copy-edit-agent.mjs';
 import {
   applySvelteKitLiveAdapter,
   buildSvelteLiveRootComponent,
@@ -251,6 +253,18 @@ function request(route, search = 'token=token&pageUrl=/&async=1') {
   return { status, body };
 }
 
+function routeRequest(route, pathname, payload = {}, search = 'token=token&pageUrl=/') {
+  let status;
+  let body;
+  const events = {};
+  const req = { method: 'POST', on(event, callback) { events[event] = callback; } };
+  const res = { writeHead(code) { status = code; }, end(value) { body = value ? JSON.parse(value) : null; } };
+  assert.equal(route(req, res, new URL('http://localhost/' + pathname + '?' + search)), true);
+  if (events.data) events.data(JSON.stringify(payload));
+  if (events.end) events.end();
+  return { status, body };
+}
+
 function stage(project) {
   write(project, 'src/Page.html', '<p>old</p>');
   stageEntry(project, {
@@ -295,6 +309,62 @@ test('manual Apply preserves active transactions and recovers only an inactive o
   assert.deepEqual(rollback.rolledBackFiles, [path.join('src', 'Page.html')]);
   assert.equal(read(project, 'src/Page.html'), '<p>old</p>');
   assert.equal(readManualApplyTransaction(project, transactionDir), null);
+});
+
+test('stash, repair rollback and discard cannot mutate while Apply holds the project lock', (t) => {
+  const { root, project } = fixture(t);
+  const transactionDir = path.join(root, 'transactions');
+  stage(project);
+  const calls = [];
+  const route = manualRoute(project, transactionDir, calls);
+  const release = acquireSourceLockSync('manual-edit-commit', 'apply', { cwd: project });
+  try {
+    assert.deepEqual(routeRequest(route, 'manual-edit-stash', {
+      token: 'token', id: 'abcdef12', pageUrl: '/', element: {},
+      ops: [{ ref: 'ref', tag: 'p', originalText: 'old', newText: 'new' }],
+    }), { status: 409, body: { error: 'manual_edit_commit_in_progress' } });
+    assert.deepEqual(routeRequest(route, 'manual-edit-repair-decision', { token: 'token', action: 'rollback', pageUrl: '/' }),
+      { status: 409, body: { error: 'manual_edit_commit_in_progress' } });
+    assert.deepEqual(routeRequest(route, 'manual-edit-discard'), { status: 409, body: { error: 'manual_edit_commit_in_progress' } });
+    assert.equal(calls.length, 0);
+    assert.equal(countByPage(project).totalCount, 1);
+  } finally { release(); }
+});
+
+test('source endpoint rejects symlinks escaping the canonical project root', (t) => {
+  const { root, project } = fixture(t);
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'outside');
+  write(project, 'src/Page.html', 'inside');
+  assert.equal(resolveProjectSourcePath(project, 'src/Page.html').path, fs.realpathSync(path.join(project, 'src/Page.html')));
+  assert.equal(resolveProjectSourcePath(project, '../outside/secret.txt').status, 400);
+  fs.symlinkSync(outside, path.join(project, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(resolveProjectSourcePath(project, 'linked/secret.txt').status, 403);
+});
+
+test('copy-edit timeout terminates the process tree before rejecting', async (t) => {
+  const { project } = fixture(t);
+  const marker = path.join(project, 'late-write');
+  const pidFile = path.join(project, 'child-pid');
+  const script = path.join(project, 'worker.cjs');
+  write(project, 'worker.cjs', `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "late"), 1800)', process.argv[2]], { stdio: 'ignore' });
+fs.writeFileSync(process.argv[3], String(child.pid));
+setInterval(() => {}, 1000);
+`);
+  t.after(() => {
+    if (fs.existsSync(pidFile)) {
+      try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch {}
+    }
+  });
+  await assert.rejects(runAgentProcess(process.execPath, [script, marker, pidFile], '', {
+    cwd: project, env: process.env, logPath: path.join(project, 'worker.log'), timeoutMs: 200,
+  }), /timed out/);
+  await new Promise((resolve) => setTimeout(resolve, 1900));
+  assert.equal(fs.existsSync(marker), false);
 });
 
 test('TanStack multiline final import inserts after its declaration and cleanup round-trips', () => {

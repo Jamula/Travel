@@ -33,6 +33,7 @@ import { runGenerationPreflight } from './live/generation-preflight.mjs';
 import { validateEvent } from './live/event-validation.mjs';
 import { DEFAULT_POLL_TIMEOUT, parsePollDuration, selectAvailablePendingEvent } from './live/poll-lanes.mjs';
 import { createManualEditRoutes } from './live/manual-edit-routes.mjs';
+import { resolveProjectSourcePath } from './live/source-path.mjs';
 import { withSourceLockSync } from './live/source-lock.mjs';
 import { LIVE_COMMANDS } from './live/vocabulary.mjs';
 import {
@@ -865,17 +866,12 @@ function createRequestHandler({ detectScript, liveScriptParts }) {
       const token = url.searchParams.get('token');
       if (token !== state.token) { res.writeHead(401); res.end('Unauthorized'); return; }
       const filePath = url.searchParams.get('path');
-      if (!filePath || filePath.includes('..')) { res.writeHead(400); res.end('Bad path'); return; }
-      const absPath = path.resolve(process.cwd(), filePath);
-      // Confine to the project root. A bare `startsWith(cwd)` string check lets a
-      // sibling dir whose name extends the root name (projeto -> projeto-backup)
-      // slip through; compare on the relative path instead (same pattern as
-      // sessionFileMetadataFromPollReply below). An empty rel means the request
-      // resolved to the root directory itself, which this file route never serves.
-      const rel = path.relative(process.cwd(), absPath);
-      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) { res.writeHead(403); res.end('Forbidden'); return; }
+      const resolved = resolveProjectSourcePath(process.cwd(), filePath);
+      if (resolved.status === 400) { res.writeHead(400); res.end('Bad path'); return; }
+      if (resolved.status === 403) { res.writeHead(403); res.end('Forbidden'); return; }
+      if (resolved.status === 404) { res.writeHead(404); res.end('File not found'); return; }
       let content;
-      try { content = fs.readFileSync(absPath, 'utf-8'); }
+      try { content = fs.readFileSync(resolved.path, 'utf-8'); }
       catch { res.writeHead(404); res.end('File not found'); return; }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(content);

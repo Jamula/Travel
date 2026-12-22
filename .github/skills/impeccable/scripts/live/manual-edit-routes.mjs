@@ -13,7 +13,7 @@ import {
 } from './manual-apply.mjs';
 import { buildManualEditEvidence } from '../live-manual-edit-evidence.mjs';
 import { commitManualEdits } from '../live-commit-manual-edits.mjs';
-import { acquireSourceLockSync } from './source-lock.mjs';
+import { acquireSourceLockSync, withSourceLockSync } from './source-lock.mjs';
 import { isManualApplyTransactionOwnerActive } from './manual-apply.mjs';
 
 export function createManualEditRoutes({
@@ -26,6 +26,7 @@ export function createManualEditRoutes({
 } = {}) {
   const projectCwd = () => typeof cwd === 'function' ? cwd() : cwd || process.cwd();
   const currentEnv = () => typeof env === 'function' ? env() : env || process.env;
+  const withApplyLock = (owner, fn) => withSourceLockSync('manual-edit-commit', owner, fn, { cwd: projectCwd() });
 
   return function handleManualEditRoute(req, res, url) {
     const p = url.pathname;
@@ -51,13 +52,17 @@ export function createManualEditRoutes({
           return;
         }
         try {
-          stageManualEditEntry(projectCwd(), {
+          withApplyLock('manual-edit-stash', () => stageManualEditEntry(projectCwd(), {
             id: msg.id,
             pageUrl: msg.pageUrl,
             element: msg.element,
             ops: msg.ops,
-          });
+          }));
         } catch (err) {
+          if (err?.code === 'SOURCE_LOCKED') {
+            sendJson(res, 409, { error: 'manual_edit_commit_in_progress' });
+            return;
+          }
           sendJson(res, 500, { error: 'stash_write_failed', message: err.message });
           return;
         }
@@ -276,10 +281,19 @@ export function createManualEditRoutes({
           sendJson(res, 400, { error: 'unsupported_manual_edit_repair_decision', action });
           return;
         }
-        const rollback = manualApply.rollbackTransaction({
-          pageUrl,
-          reason: 'manual_edit_user_requested_rollback',
-        });
+        let rollback;
+        try {
+          rollback = withApplyLock('manual-edit-repair', () => manualApply.rollbackTransaction({
+            pageUrl,
+            reason: 'manual_edit_user_requested_rollback',
+          }));
+        } catch (err) {
+          if (err?.code === 'SOURCE_LOCKED') {
+            sendJson(res, 409, { error: 'manual_edit_commit_in_progress' });
+            return;
+          }
+          throw err;
+        }
         const { totalCount, perPage } = countPendingByPage(projectCwd());
         const response = {
           action,
@@ -304,20 +318,26 @@ export function createManualEditRoutes({
       let canceledApplyEvents = [];
       let transactionRollback = null;
       try {
-        const buffer = readManualEditsBuffer(projectCwd());
-        transactionRollback = manualApply.rollbackTransaction({
-          pageUrl,
-          reason: 'manual_edit_discarded',
+        withApplyLock('manual-edit-discard', () => {
+          const buffer = readManualEditsBuffer(projectCwd());
+          transactionRollback = manualApply.rollbackTransaction({
+            pageUrl,
+            reason: 'manual_edit_discarded',
+          });
+          if (pageUrl) {
+            discardedEntries = buffer.entries.filter((entry) => entry.pageUrl === pageUrl);
+            discarded = removeManualEditEntries(projectCwd(), (entry) => entry.pageUrl === pageUrl);
+          } else {
+            discardedEntries = buffer.entries;
+            discarded = truncateManualEditsBuffer(projectCwd());
+          }
+          canceledApplyEvents = manualApply.cancelPendingEvents(pageUrl);
         });
-        if (pageUrl) {
-          discardedEntries = buffer.entries.filter((entry) => entry.pageUrl === pageUrl);
-          discarded = removeManualEditEntries(projectCwd(), (entry) => entry.pageUrl === pageUrl);
-        } else {
-          discardedEntries = buffer.entries;
-          discarded = truncateManualEditsBuffer(projectCwd());
-        }
-        canceledApplyEvents = manualApply.cancelPendingEvents(pageUrl);
       } catch (err) {
+        if (err?.code === 'SOURCE_LOCKED') {
+          sendJson(res, 409, { error: 'manual_edit_commit_in_progress' });
+          return true;
+        }
         sendJson(res, 500, { error: 'discard_failed', message: err.message });
         return true;
       }
