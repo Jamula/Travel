@@ -1,6 +1,6 @@
 # Architecture: Jamula Travel
 
-**Status:** Travel is standalone. Azure Static Web Apps Free hosts the deployed foundation. Cosmos resources and separate certificate-based production/preview identities are provisioned; the full API adapter is implemented but not deployed after Azure rejected its Functions routing in preview. The original Cloudflare implementation remains an opt-in legacy reference.
+**Status:** Travel is standalone. Azure Static Web Apps Free hosts the deployed API and PWA. Cosmos resources and separate certificate-based production/preview identities are provisioned; public routing and DNS are live, while authenticated Cosmos, OTel, recovery and real owner/provider acceptance remain separate gates. The original Cloudflare implementation remains an opt-in legacy reference.
 
 **Decision owner:** @cyrusjamula
 
@@ -67,15 +67,15 @@ flowchart LR
 | --- | --- |
 | Resource group / region | `rg-travel` / `centralus` |
 | Static Web Apps | `travel-web` production and `travel-web-preview`, both Free; the legacy preview slot is not used by the new release workflow |
-| Managed Functions | The deployed package exposes `GET /api/live` only; it is liveness, not application readiness |
-| API and auth | ASP.NET Core and the in-process Azure Functions adapter are implemented; the deployed foundation still exposes only liveness |
+| Managed Functions | The deployed package exposes `GET /api/live` plus the public API and MCP routing; liveness is not application readiness |
+| API and auth | ASP.NET Core and the in-process Azure Functions adapter are deployed; anonymous auth/MCP return `401`, while authenticated Cosmos and release-account verification remain open |
 | Persistence | Cosmos Free Tier account `travel-bvww5at5dkdf4`, database `travel`, containers `data` and `preview-data`; distinct certificate-based Entra identities have container-scoped RBAC |
 | Feedback | PWA button and authenticated MCP capture are implemented; live Azure feedback returns `404` and the protected GitHub token is not configured |
 | Private documents | The Cosmos adapter stores private document payloads in data documents; it does not use public object storage |
-| DNS | No custom domains are configured on the Azure app |
+| DNS | `travel.jamula.net` is configured and Azure reports `Ready`; HTTPS `/`, `/build.json` and `/api/live` return `200` |
 | Observability | API instrumentation exists locally; Azure production export and external uptime remain unverified |
 
-Azure resources belong to Travel. No other project is required to deploy, authenticate, store data, or deliver reminders. Cosmos uses Free Tier with a 1,000 RU/s hard throughput cap; storage above the Free Tier allowance can still incur cost. The current Static Web Apps are on Free and do not support managed identity. Separate Microsoft Entra service principals use certificate credentials (the tenant policy rejects passwords); their protected private keys stay in Azure app settings and their Cosmos roles are scoped to their respective containers. The latest API package still needs redeployment before live data access or feedback capture can be verified.
+Azure resources belong to Travel. No other project is required to deploy, authenticate, store data, or deliver reminders. Cosmos uses Free Tier with a 1,000 RU/s hard throughput cap; storage above the Free Tier allowance can still incur cost. The current Static Web Apps are on Free and do not support managed identity. Separate Microsoft Entra service principals use certificate credentials (the tenant policy rejects passwords); their protected private keys stay in Azure app settings and their Cosmos roles are scoped to their respective containers. Public routing is deployed; authenticated data access, feedback capture and recovery still require separate evidence.
 
 ## 4. Local Aspire topology
 

@@ -2,7 +2,7 @@
 
 Travel exposes a stateless MCP Streamable HTTP endpoint. It is **not** an stdio server or a public, unauthenticated tool registry. The same trip membership and roles as the PWA apply.
 
-The current status is local bearer-token MCP only: OAuth discovery is not implemented, and no real ChatGPT connection is verified. The deployed Azure `/api/mcp` returned `404` on 2026-12-22. See [the ChatGPT integration issue](https://github.com/Jamula/Travel/issues/24) for the connection and verification gate.
+The deployed Azure `/api/mcp` now returns `401` anonymously; that proves routing, not a connected ChatGPT account. Local bearer-token MCP exists, and provider-neutral OAuth discovery is implemented in [PR #28](https://github.com/Jamula/Travel/pull/28), not yet claimed live here. See [the ChatGPT integration issue](https://github.com/Jamula/Travel/issues/24) for the live connection and verification gate.
 
 ## 1. Choose the endpoint
 

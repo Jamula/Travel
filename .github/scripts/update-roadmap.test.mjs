@@ -91,6 +91,11 @@ test("roadmap publishing uses a protected pull request and explicitly dispatches
   assert.match(workflow, /pull-requests: write/);
   assert.match(workflow, /actions: write/);
   assert.match(workflow, /git push "--force-with-lease=refs\/heads\/\$branch:\$remote"/);
+  assert.match(workflow, /roadmap_pr_number\(\)/);
+  assert.match(workflow, /--json number,headRepository/);
+  assert.match(workflow, /headRepository\.nameWithOwner \/\/ "" \| ascii_downcase/);
+  assert.match(workflow, /env\.GITHUB_REPOSITORY \| ascii_downcase/);
+  assert.equal((workflow.match(/number=\$\(roadmap_pr_number\)/g) ?? []).length, 2);
   assert.match(workflow, /gh pr create --repo/);
   assert.match(workflow, /gh workflow run ci\.yml/);
   assert.match(workflow, /gh workflow run release-gates\.yml/);
