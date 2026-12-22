@@ -1,4 +1,4 @@
-const safePath = /^\/(?:$|index\.html$|(?:trips|login)(?:\/[^/]+)?$|_framework\/[^?#]+$|css\/[^?#]+$|(?:app\.js|manifest\.webmanifest|service-worker(?:-assets)?\.js|icon(?:-192\.png|-512\.png|\.svg))$)/;
+const safePath = /^\/(?:$|index\.html$|help$|(?:trips|login)(?:\/[^/]+)?$|_framework\/[^?#]+$|css\/[^?#]+$|(?:app\.js|feedback\.js|manifest\.webmanifest|service-worker(?:-assets)?\.js|icon(?:-192\.png|-512\.png|\.svg))$)/;
 const tracePattern = /^(?!ff)[0-9a-f]{2}-(?!00000000000000000000000000000000)[0-9a-f]{32}-(?!0000000000000000)[0-9a-f]{16}-[0-9a-f]{2}$/;
 const statePattern = /^[\x20-\x7e]{1,512}$/;
 const keyPattern = /^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,511}$/;
@@ -6,12 +6,68 @@ const safeContentType = /^(?:application\/(?:octet-stream|pdf|json)|image\/(?:pn
 
 export const internalHost = "travel-data.internal";
 export const telemetryHost = "travel-otel.internal";
+export const feedbackHost = "travel-feedback.internal";
+
+export function canonicalOrigin(origin) {
+  if (typeof origin !== "string" || /[\u0000-\u0020\u007f]/.test(origin))
+    throw new Error("PUBLIC_ORIGIN must be an HTTPS origin with no credentials, path, query or fragment.");
+  let url;
+  try { url = new URL(origin); } catch { throw new Error("PUBLIC_ORIGIN must be an HTTPS origin with no credentials, path, query or fragment."); }
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || origin.includes("?") || origin.includes("#"))
+    throw new Error("PUBLIC_ORIGIN must be an HTTPS origin with no credentials, path, query or fragment.");
+  return url.origin;
+}
+
+export class ContainerReadiness {
+  ready = false;
+  starting;
+  watching = false;
+
+  async ensure(container, start, probe) {
+    if (!container.running && (this.ready || this.watching)) this.invalidate();
+    if (this.ready) return;
+    this.starting ??= this.run(container, start, probe).finally(() => { this.starting = undefined; });
+    await this.starting;
+  }
+
+  invalidate() {
+    this.ready = false;
+    this.watching = false;
+  }
+
+  async run(container, start, probe) {
+    if (!container.running) await start();
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await probe()) {
+        this.ready = true;
+        if (!this.watching && typeof container.monitor === "function") {
+          const watch = {};
+          this.watching = watch;
+          try {
+            const stopped = () => { if (this.watching === watch) this.invalidate(); };
+            container.monitor().then(stopped, stopped);
+          } catch { if (this.watching === watch) this.invalidate(); }
+        }
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    throw new Error("API readiness timed out");
+  }
+}
+
+export async function registerBindings(container, exports, telemetry) {
+  await container.interceptOutboundHttp(internalHost, exports.DataGateway());
+  await container.interceptOutboundHttp(feedbackHost, exports.FeedbackGateway());
+  if (telemetry) await container.interceptOutboundHttp(telemetryHost, exports.TelemetryGateway());
+}
 
 export function error(status, code) {
   return Response.json({ error: { code, message: code } }, { status, headers: { "Cache-Control": "no-store" } });
 }
 
 export function operation(path) {
+  if (path === "/healthz") return "health";
   if (path === "/mcp" || path.startsWith("/mcp/") || path === "/api/v1/mcp" || path.startsWith("/api/v1/mcp/")) return "mcp";
   if (path === "/api/v1/auth/session") return "session";
   if (path === "/api/v1/auth/bootstrap") return "bootstrap";
@@ -57,8 +113,9 @@ export async function publicFetch(request, env, ctx) {
   const url = new URL(request.url);
   if (url.hostname === internalHost) return error(404, "not_found");
   const mcp = url.pathname === "/mcp" || url.pathname.startsWith("/mcp/");
-  if (mcp || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
-    if (!mcp && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");
+  const health = url.pathname === "/healthz";
+  if (mcp || health || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+    if (!mcp && !health && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");
     const start = Date.now();
     const headers = new Headers(request.headers);
     const trace = traceHeaders(request);
@@ -81,7 +138,7 @@ export async function publicFetch(request, env, ctx) {
   }
   if (!["GET", "HEAD"].includes(request.method)) return error(405, "method_not_allowed");
   if (!safePath.test(url.pathname)) return error(404, "not_found");
-  if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/login" || url.pathname === "/trips" || url.pathname.startsWith("/trips/")) {
+  if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/help" || url.pathname === "/login" || url.pathname === "/trips" || url.pathname.startsWith("/trips/")) {
     const target = new URL("/index.html", url);
     const response = await env.ASSETS.fetch(new Request(target, request));
     const headers = new Headers(response.headers);
@@ -161,4 +218,34 @@ export async function telemetryFetch(request, env) {
   const destination = new URL(target);
   destination.pathname = `${target.pathname.replace(/\/$/, "")}${url.pathname}`;
   return fetch(destination, { method: "POST", headers, body: request.body, redirect: "manual" });
+}
+
+export async function feedbackFetch(request, env) {
+  const url = new URL(request.url);
+  if (url.hostname !== feedbackHost || url.protocol !== "http:" || url.port !== "" || request.method !== "POST") return error(404, "not_found");
+  if (url.pathname === "/turnstile") {
+    if (!env.FEEDBACK_TURNSTILE_SECRET) return error(503, "unavailable");
+    const form = new FormData();
+    try {
+      const body = await request.formData();
+      const token = body.get("response");
+      if (typeof token !== "string" || token.length < 10 || token.length > 4096) return error(400, "invalid_request");
+      form.set("secret", env.FEEDBACK_TURNSTILE_SECRET);
+      form.set("response", token);
+    } catch { return error(400, "invalid_request"); }
+    return fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: form, redirect: "manual" });
+  }
+  if (url.pathname === "/issues") {
+    if (!env.GITHUB_FEEDBACK_TOKEN) return error(503, "unavailable");
+    const headers = new Headers({
+      "Authorization": `Bearer ${env.GITHUB_FEEDBACK_TOKEN}`,
+      "Accept": "application/vnd.github+json",
+      "User-Agent": "Jamula-Travel-Feedback",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json"
+    });
+    if (!request.headers.get("content-type")?.startsWith("application/json")) return error(415, "unsupported_media_type");
+    return fetch("https://api.github.com/repos/Jamula/Travel/issues", { method: "POST", headers, body: request.body, redirect: "manual" });
+  }
+  return error(404, "not_found");
 }

@@ -2,6 +2,8 @@
 
 ASP.NET Core on .NET 10 (LTS), MSTest, and OpenTelemetry. M01 provides invite-based family access (A), not external identity (B). M02 supports synthetic Singapore reconciliation only. No real data or secrets belong in this repository. The Worker and PWA live in separate project paths.
 
+For user-facing setup, see [family access and trip setup](../../docs/family-setup.md), [MCP connection instructions](../../docs/mcp-setup.md), and [deployment verification](../../docs/deployment.md).
+
 ## Run and verify
 
 From the repository root:
@@ -26,6 +28,8 @@ The configured bootstrap key is mandatory at startup, including tests (tests use
 ## HTTP API
 
 All paths are `/api/v1`. JSON uses camelCase. Responses use `{...}` for success and `{error:{code,message}}` for errors; no token/PII is reflected in errors. Anonymous routes are bootstrap, invite acceptance and recovery. All other routes require a valid session, including health. Unauthenticated/expired/revoked sessions return `401`; insufficient permission returns `403`; unknown/inaccessible trips return the same `404`. `400` invalid, `409` state/revision/last-owner conflict, `429` rate limit, `503` data unavailable, `500` generic internal error.
+
+The separate public `GET /healthz` readiness route checks D1 and returns `200` or `503` without requiring a session or exposing private data.
 
 | Method/path | Input | Result |
 | --- | --- | --- |

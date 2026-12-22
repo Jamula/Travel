@@ -13,6 +13,7 @@
   },
   "containers": [
     {
+      "name": "travel-api-preview",
       "class_name": "TravelApiContainer",
       "scheduling_policy": "durable_object",
       "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } }
@@ -27,10 +28,16 @@
   "r2_buckets": [
     { "binding": "DOCUMENTS", "bucket_name": "travel-documents-preview" }
   ],
-  "exports": { "TravelApiContainer": { "type": "durable-object", "storage": "sqlite" } },
+  "exports": {
+    "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api-preview" },
+    "DataGateway": { "type": "worker" },
+    "TelemetryGateway": { "type": "worker" },
+    "FeedbackGateway": { "type": "worker" }
+  },
   "env": {
     "preview": {
       "name": "travel-preview",
+      "workers_dev": true,
       "vars": { "PUBLIC_ORIGIN": "https://travel-preview.example.workers.dev" },
       "assets": {
         "directory": "../../src/Travel.Web/bin/Release/net10.0/publish/wwwroot",
@@ -38,14 +45,21 @@
         "run_worker_first": true,
         "not_found_handling": "none"
       },
-      "containers": [{ "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
+      "containers": [{ "name": "travel-api-preview", "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
       "durable_objects": { "bindings": [{ "name": "API_CONTAINER", "class_name": "TravelApiContainer" }] },
-      "exports": { "TravelApiContainer": { "type": "durable-object", "storage": "sqlite" } },
+      "exports": {
+        "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api-preview" },
+        "DataGateway": { "type": "worker" },
+        "TelemetryGateway": { "type": "worker" },
+        "FeedbackGateway": { "type": "worker" }
+      },
       "d1_databases": [{ "binding": "DB", "database_name": "travel-preview", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "../d1/migrations" }],
       "r2_buckets": [{ "binding": "DOCUMENTS", "bucket_name": "travel-documents-preview" }]
     },
     "production": {
       "name": "travel-production",
+      "workers_dev": false,
+      "routes": [{ "pattern": "travel.jamula.net", "custom_domain": true }],
       "vars": { "PUBLIC_ORIGIN": "https://travel.jamula.net" },
       "assets": {
         "directory": "../../src/Travel.Web/bin/Release/net10.0/publish/wwwroot",
@@ -53,9 +67,14 @@
         "run_worker_first": true,
         "not_found_handling": "none"
       },
-      "containers": [{ "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
+      "containers": [{ "name": "travel-api-production", "class_name": "TravelApiContainer", "scheduling_policy": "durable_object", "images": { "base": { "dockerfile": "./Dockerfile", "build_context": "../.." } } }],
       "durable_objects": { "bindings": [{ "name": "API_CONTAINER", "class_name": "TravelApiContainer" }] },
-      "exports": { "TravelApiContainer": { "type": "durable-object", "storage": "sqlite" } },
+      "exports": {
+        "TravelApiContainer": { "type": "durable-object", "storage": "sqlite", "container": "travel-api-production" },
+        "DataGateway": { "type": "worker" },
+        "TelemetryGateway": { "type": "worker" },
+        "FeedbackGateway": { "type": "worker" }
+      },
       "d1_databases": [{ "binding": "DB", "database_name": "travel-production", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "../d1/migrations" }],
       "r2_buckets": [{ "binding": "DOCUMENTS", "bucket_name": "travel-documents-production" }]
     }

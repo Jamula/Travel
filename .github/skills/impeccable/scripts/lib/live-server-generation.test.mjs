@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createLiveSessionStore } from '../live/session-store.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const server = path.resolve(here, '..', 'live-server.mjs');
+
+const preload = `
+import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
+import { promisify } from 'node:util';
+const original = childProcess.execFile;
+function gatedExec(file, args, options, callback) {
+  if (typeof options === 'function') { callback = options; options = {}; }
+  if (path.basename(args[0]) !== 'live-wrap.mjs') return original(file, args, options, callback);
+  const id = args[args.indexOf('--id') + 1];
+  fs.writeFileSync(path.join(process.cwd(), 'started-' + id), '');
+  const timer = setInterval(() => {
+    if (!fs.existsSync(path.join(process.cwd(), 'release-' + id))) return;
+    clearInterval(timer);
+    callback(null, JSON.stringify({ file: 'src/Page.html', sourceFile: 'src/Page.html', previewMode: 'source' }) + '\\n', '');
+  }, 10);
+  return {};
+}
+gatedExec[promisify.custom] = (...args) => new Promise((resolve, reject) => {
+  gatedExec(...args, (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr }));
+});
+childProcess.execFile = gatedExec;
+syncBuiltinESMExports();
+`;
+
+async function waitFor(check, description) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.fail('Timed out waiting for ' + description);
+}
+
+async function startServer(t) {
+  const root = fs.mkdtempSync(path.join(here, '.live-server-generation-'));
+  const project = path.join(root, 'project');
+  fs.mkdirSync(project);
+  fs.mkdirSync(path.join(project, '.git'));
+  const hook = path.join(root, 'preflight.mjs');
+  fs.writeFileSync(hook, preload);
+  const child = spawn(process.execPath, ['--import', pathToFileURL(hook).href, server], {
+    cwd: project,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  let errors = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { errors += chunk; });
+  const exited = new Promise((resolve) => {
+    child.once('exit', resolve);
+    child.once('error', resolve);
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const ready = await waitFor(() => {
+    if (child.exitCode !== null) assert.fail('Live server exited: ' + errors);
+    const port = output.match(/running on http:\/\/localhost:(\d+)/)?.[1];
+    const token = output.match(/Token: ([^\s]+)/)?.[1];
+    return port && token ? { port, token } : null;
+  }, 'live server startup');
+  const base = `http://127.0.0.1:${ready.port}`;
+  const token = ready.token;
+  async function request(route, data, query = {}) {
+    const url = new URL(route, base);
+    url.search = new URLSearchParams({ token, ...query });
+    const response = await fetch(url, data ? {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token, ...data }),
+    } : {});
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  function poll(types = 'generate') {
+    const result = request('/poll', null, { types, timeout: 4000, leaseMs: 30000 });
+    result.catch(() => {});
+    return result;
+  }
+  return { project, request, poll };
+}
+
+function journal(project, id) {
+  return fs.readFileSync(path.join(project, '.impeccable', 'live', 'sessions', id + '.jsonl'), 'utf8')
+    .trim().split('\n').map((line) => JSON.parse(line).event);
+}
+
+function generate(id) {
+  return {
+    type: 'generate', id, count: 3, action: 'bolder', pageUrl: '/',
+    element: { id: 'target', tagName: 'p', outerHTML: '<p id="target">test</p>' },
+  };
+}
+
+function release(project, id) {
+  fs.writeFileSync(path.join(project, 'release-' + id), '');
+}
+
+async function started(project, id) {
+  await waitFor(() => fs.existsSync(path.join(project, 'started-' + id)), 'preflight start');
+}
+
+function assertNoDelivery(events) {
+  assert.ok(events.some((event) => event.type === 'agent_phase' && event.phase === 'picked_up'));
+  assert.ok(events.some((event) => event.type === 'agent_phase' && event.phase === 'scaffolding'));
+  assert.ok(!events.some((event) => event.type === 'agent_phase'
+    && ['source_ready', 'scaffold_fallback', 'generation_ready'].includes(event.phase)));
+  assert.equal(events.filter((event) => event.type === 'generate').length, 1);
+  assert.ok(!events.some((event) => event.type === 'generate' && (event.scaffoldAttempted || event.generationReadyAt)));
+}
+
+for (const type of ['accept', 'discard']) {
+  for (const parked of [false, true]) {
+    test(`${type} retires ${parked ? 'a parked' : 'an immediate'} generation poll while preflight is awaiting`, async (t) => {
+      const { project, request, poll } = await startServer(t);
+      const id = type === 'accept' ? 'aabbcc01' : 'aabbcc02';
+      let delivery;
+      if (parked) {
+        delivery = poll();
+        await waitFor(async () => (await request('/status')).agentPolling, 'parked poll');
+      }
+      assert.deepEqual(await request('/events', generate(id)), { ok: true });
+      if (!parked) delivery = poll();
+      await started(project, id);
+      assert.deepEqual(await request('/events', type === 'accept' ? { type, id, variantId: '1' } : { type, id }), { ok: true });
+      assert.deepEqual((await request('/status')).pendingEvents.map((entry) => entry.type), [type]);
+      release(project, id);
+      assert.deepEqual(await delivery, { type: 'timeout' });
+      assertNoDelivery(journal(project, id));
+      const status = await request('/status');
+      assert.deepEqual(status.pendingEvents.map((entry) => entry.type), [type]);
+      assert.equal(status.activeSessions.find((session) => session.id === id).generationCanceled, true);
+      const next = await poll(type);
+      assert.equal(next.type, type);
+      assert.equal(next.id, id);
+    });
+  }
+}
+
+test('removing a leased generation from the queue without a cancellation fence still returns timeout', async (t) => {
+  const { project, request, poll } = await startServer(t);
+  const id = 'aabbcc03';
+  assert.deepEqual(await request('/events', generate(id)), { ok: true });
+  const delivery = poll();
+  await started(project, id);
+  assert.deepEqual(await request('/poll', { type: 'complete', id, sourceEventType: 'generate' }), { ok: true });
+  assert.deepEqual((await request('/status')).pendingEvents, []);
+  release(project, id);
+  assert.deepEqual(await delivery, { type: 'timeout' });
+  assertNoDelivery(journal(project, id));
+  assert.equal(journal(project, id).at(-1).type, 'complete');
+  assert.deepEqual((await request('/status')).pendingEvents, []);
+});
+
+test('a durable cancellation fence retires a still-queued generation when preflight settles', async (t) => {
+  const { project, request, poll } = await startServer(t);
+  const id = 'aabbcc05';
+  assert.deepEqual(await request('/events', generate(id)), { ok: true });
+  const delivery = poll();
+  await started(project, id);
+  createLiveSessionStore({ cwd: project }).appendEvent({ type: 'accept_intent', id, variantId: '1' });
+  assert.deepEqual((await request('/status')).pendingEvents.map((entry) => entry.type), ['generate']);
+  release(project, id);
+  assert.deepEqual(await delivery, { type: 'timeout' });
+  assertNoDelivery(journal(project, id));
+  assert.deepEqual((await request('/status')).pendingEvents, []);
+});
+
+test('an active generation still journals and returns the completed preflight', async (t) => {
+  const { project, request, poll } = await startServer(t);
+  const id = 'aabbcc04';
+  assert.deepEqual(await request('/events', generate(id)), { ok: true });
+  const delivery = poll();
+  await started(project, id);
+  release(project, id);
+  const event = await delivery;
+  assert.equal(event.type, 'generate');
+  assert.equal(event.id, id);
+  assert.equal(event.scaffoldAttempted, true);
+  assert.equal(event.scaffold.sourceFile, 'src/Page.html');
+  assert.equal(typeof event.generationReadyAt, 'number');
+  const events = journal(project, id);
+  assert.deepEqual(events.filter((entry) => entry.type === 'agent_phase').map((entry) => entry.phase),
+    ['picked_up', 'scaffolding', 'source_ready', 'generation_ready']);
+  assert.equal(events.filter((entry) => entry.type === 'generate').length, 3);
+  assert.equal(events.filter((entry) => entry.type === 'generate').at(-1).generationReadyAt, event.generationReadyAt);
+});

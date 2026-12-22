@@ -64,6 +64,49 @@ public sealed class TravelApiTests
         Assert.AreEqual("viewer", result.Value!.Single().Role);
     }
 
+    [TestMethod]
+    public async Task McpGrantAndRevocationUseAuthenticatedVersionedRoutes()
+    {
+        var requests = new List<(string Path, string? Csrf)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add((path, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null));
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}"""
+                : path == "/api/v1/mcp/authorizations" ? """{"id":"grant","token":"synthetic-token","tripId":"trip","scope":"read"}"""
+                : """{"id":"grant","revoked":true}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("http://localhost:5080/") });
+        Assert.AreEqual("http://localhost:5080/mcp", api.McpEndpoint);
+        var granted = await api.GrantMcpAsync("trip", "read");
+        Assert.AreEqual("synthetic-token", granted.Value!.Token);
+        var revoked = await api.RevokeMcpAsync("grant");
+        Assert.IsTrue(revoked.Value!.Revoked);
+        CollectionAssert.AreEqual(new[] { "/api/v1/auth/session", "/api/v1/mcp/authorizations", "/api/v1/mcp/authorizations/grant" },
+            requests.Select(item => item.Path).ToArray());
+        Assert.AreEqual("synthetic-csrf", requests[1].Csrf);
+        Assert.AreEqual("synthetic-csrf", requests[2].Csrf);
+    }
+
+    [TestMethod]
+    public async Task TripCreationUsesAnExplicitSessionRequestBeforeMutation()
+    {
+        var requests = new List<(string Path, string Method, string? Csrf)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add((path, request.Method.Method, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null));
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}"""
+                : """{"id":"trip","slug":"new","title":"New","revision":1,"role":"owner","state":"unscheduled"}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var client = new TemplateApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await client.CreateTripAsync(new { title = "New", slug = "new" });
+        Assert.IsTrue(result.IsSuccess);
+        CollectionAssert.AreEqual(new[] { ("/api/v1/auth/session", "GET", (string?)null), ("/api/v1/trips", "POST", "synthetic-csrf") }, requests);
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> respond) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(respond(request, cancellationToken));

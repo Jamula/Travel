@@ -2,7 +2,26 @@
 @inject TravelApi Api
 
 <PageTitle>Jamula Travel</PageTitle>
-<h1>Plan together. Travel smarter.</h1>
-<p>Keep your family’s trips in one private place.</p>
-<p><a class="button" href="/trips">View your trips</a> <a href="/login">Family access</a></p>
-<p>Access is invite-based; a ChatGPT account is not required.</p>
+<section class="home-hero" aria-labelledby="home-title">
+    <div>
+        <h1 id="home-title">Plan together.<br />Travel smarter.</h1>
+        <p class="hero-copy">Keep your family’s trips in one private place.</p>
+        <div class="hero-actions">
+            <a class="button" href="/trips">View your trips <span aria-hidden="true">→</span></a>
+            <a class="text-link" href="/login">Family access</a>
+        </div>
+        <p class="hero-note">Access is invite-based; a ChatGPT account is not required.</p>
+    </div>
+    <div class="route-art" aria-hidden="true">
+        <svg viewBox="0 0 420 280" fill="none">
+            <circle cx="334" cy="68" r="43" stroke="currentColor" stroke-width="1.5" opacity=".25" />
+            <circle cx="334" cy="68" r="29" stroke="currentColor" stroke-width="1.5" opacity=".35" />
+            <path d="M52 220C111 220 103 153 160 153S238 202 280 143 295 72 334 68" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-dasharray="7 9" />
+            <circle cx="52" cy="220" r="9" fill="currentColor" />
+            <circle cx="160" cy="153" r="7" fill="var(--surface)" stroke="currentColor" stroke-width="3" />
+            <circle cx="280" cy="143" r="7" fill="var(--surface)" stroke="currentColor" stroke-width="3" />
+            <path d="m334 56 6 12-12-6 6-6Z" fill="currentColor" />
+        </svg>
+    </div>
+</section>
+<p class="home-help"><a href="/help">Need help getting connected?</a></p>

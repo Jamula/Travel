@@ -1,0 +1,52 @@
+name: Publish Travel release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v-prefixed release tag
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release-gates:
+    uses: ./.github/workflows/release-gates.yml
+    with:
+      ref: refs/tags/${{ inputs.tag }}
+  publish:
+    needs: release-gates
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Verify release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RESOLVED_SHA: ${{ needs.release-gates.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then echo "A v-prefixed release tag is required" >&2; exit 1; fi
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character gate SHA is required" >&2; exit 1; fi
+          object=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object | [.type, .sha] | @tsv')
+          for attempt in {1..11}; do
+            type="${object%%$'\t'*}"
+            sha="${object#*$'\t'}"
+            if [[ "$type" == "commit" ]]; then break; fi
+            if [[ "$type" != "tag" || ! "$sha" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "Release tag does not resolve to a commit" >&2; exit 1; fi
+            object=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object | [.type, .sha] | @tsv')
+          done
+          if [[ "$type" != "commit" || ! "$sha" =~ ^[0-9a-fA-F]{64}$ || "${sha,,}" != "${RESOLVED_SHA,,}" ]]; then
+            echo "Release tag no longer matches the commit verified by gates" >&2; exit 1
+          fi
+          echo "Verified release tag $TAG at $sha"
+      - name: Publish existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

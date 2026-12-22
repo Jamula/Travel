@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.AspNetCore.Components.WebAssembly.Http;
 
 namespace Travel.Web;
 
@@ -29,10 +30,12 @@ public sealed class TemplateApi(HttpClient http)
         try
         {
             using var request = new HttpRequestMessage(method, path);
+            if (OperatingSystem.IsBrowser()) request.SetBrowserRequestCredentials(BrowserRequestCredentials.Include);
             if (method != HttpMethod.Get)
             {
-                var session = await http.GetFromJsonAsync<SessionInfo>("api/v1/auth/session");
-                if (session?.CsrfToken is not null) request.Headers.Add("X-Travel-CSRF", session.CsrfToken);
+                var session = await Get<SessionInfo>("api/v1/auth/session");
+                if (!session.IsSuccess) return new(session.Status, default, session.Error);
+                if (session.Value?.CsrfToken is not null) request.Headers.Add("X-Travel-CSRF", session.Value.CsrfToken);
                 request.Headers.Add("X-Travel-Client", "pwa");
                 request.Headers.Add("X-Requested-With", "TravelPwa");
             }

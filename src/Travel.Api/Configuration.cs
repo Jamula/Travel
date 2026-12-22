@@ -15,6 +15,12 @@ public sealed class TravelOptions
     [Range(1, 365)] public int SessionDays { get; set; } = 14;
     [Range(1, 3650)] public int RecoveryDays { get; set; } = 365;
     public string? OtelEndpoint { get; set; }
+    public string? FeedbackTurnstileSiteKey { get; set; }
+    public string? FeedbackTurnstileSecret { get; set; }
+    public string? FeedbackGitHubToken { get; set; }
+    public string? FeedbackGatewayUrl { get; set; }
+    public bool FeedbackConfigured { get; set; }
+    public string? FeedbackOrigin { get; set; }
 }
 
 public sealed class TravelOptionsValidator(IHostEnvironment environment) : IValidateOptions<TravelOptions>
@@ -37,6 +43,14 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment) : IVali
         if (options.OtelEndpoint is not null && (!Uri.TryCreate(options.OtelEndpoint, UriKind.Absolute, out var otel) ||
             (otel.Scheme != "http" && otel.Scheme != "https") || otel.UserInfo.Length != 0))
             errors.Add("Travel:OtelEndpoint must be an HTTP(S) endpoint without embedded credentials.");
+        if (options.FeedbackGatewayUrl is not null && (!Uri.TryCreate(options.FeedbackGatewayUrl, UriKind.Absolute, out var feedback) ||
+            feedback.Scheme != "http" || feedback.Host.Length == 0 || feedback.UserInfo.Length != 0 ||
+            (environment.IsProduction() ? options.FeedbackGatewayUrl != "http://travel-feedback.internal" : !feedback.IsLoopback && feedback.Host != "travel-feedback.internal")))
+            errors.Add("Travel:FeedbackGatewayUrl must be the private feedback gateway.");
+        if (options.FeedbackOrigin is not null && (!Uri.TryCreate(options.FeedbackOrigin, UriKind.Absolute, out var origin) ||
+            origin.AbsolutePath != "/" || origin.Query.Length != 0 || origin.Fragment.Length != 0 || origin.UserInfo.Length != 0 ||
+            (origin.Scheme != "https" && !(environment.IsDevelopment() && origin.Scheme == "http" && origin.IsLoopback))))
+            errors.Add("Travel:FeedbackOrigin must be an explicit HTTPS origin, except development localhost.");
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
 }

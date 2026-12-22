@@ -1,0 +1,144 @@
+name: Deploy Travel
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Cloudflare environment
+        type: choice
+        required: true
+        default: preview
+        options: [preview, production]
+
+permissions:
+  contents: read
+
+jobs:
+  release-gates:
+    uses: ./.github/workflows/release-gates.yml
+  deploy:
+    needs: release-gates
+    if: ${{ needs.release-gates.result == 'success' && (inputs.environment == 'preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Initialize SHA-256 checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESOLVED_SHA: ${{ needs.release-gates.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character gate SHA is required" >&2; exit 1; fi
+          RESOLVED_SHA="${RESOLVED_SHA,,}"
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git fetch --no-tags origin "$RESOLVED_SHA"
+          git checkout --detach "$RESOLVED_SHA"
+          test "$(git rev-parse HEAD)" = "$RESOLVED_SHA"
+          echo "Deploying commit $RESOLVED_SHA"
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: infra/worker/package-lock.json
+      - name: Publish PWA
+        run: |
+          dotnet restore Travel.sln
+          dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
+      - name: Install Worker dependencies
+        run: npm --prefix infra/worker ci
+      - name: Determine feedback configuration
+        id: feedback
+        env:
+          TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY: ${{ vars.TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY }}
+          TRAVEL_FEEDBACK_TURNSTILE_SECRET: ${{ secrets.TRAVEL_FEEDBACK_TURNSTILE_SECRET }}
+          TRAVEL_GITHUB_FEEDBACK_TOKEN: ${{ secrets.TRAVEL_GITHUB_FEEDBACK_TOKEN }}
+        run: |
+          if [[ -n "$TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY" && -n "$TRAVEL_FEEDBACK_TURNSTILE_SECRET" && -n "$TRAVEL_GITHUB_FEEDBACK_TOKEN" ]]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Configure Wrangler
+        id: configure
+        working-directory: infra/worker
+        env:
+          TRAVEL_D1_ID: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_D1_ID || (inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_D1_ID) }}
+          TRAVEL_PUBLIC_ORIGIN: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_ORIGIN || (inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_ORIGIN) }}
+          TRAVEL_OTEL_ENDPOINT: ${{ vars.TRAVEL_OTEL_ENDPOINT }}
+          TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY: ${{ steps.feedback.outputs.enabled == 'true' && vars.TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY || '' }}
+        run: node configure-release.mjs "${{ inputs.environment }}"
+      - name: Apply D1 migrations
+        working-directory: infra/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 migrations apply "travel-${{ inputs.environment }}" --remote --env "${{ inputs.environment }}" --config wrangler.release.json
+      - name: Configure private runtime secrets
+        working-directory: infra/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TRAVEL_BOOTSTRAP_SECRET: ${{ secrets.TRAVEL_BOOTSTRAP_SECRET }}
+          TRAVEL_OTEL_ENDPOINT: ${{ vars.TRAVEL_OTEL_ENDPOINT }}
+          TRAVEL_OTEL_AUTH: ${{ secrets.TRAVEL_OTEL_AUTH }}
+          TRAVEL_FEEDBACK_ENABLED: ${{ steps.feedback.outputs.enabled }}
+          TRAVEL_FEEDBACK_TURNSTILE_SECRET: ${{ secrets.TRAVEL_FEEDBACK_TURNSTILE_SECRET }}
+          TRAVEL_GITHUB_FEEDBACK_TOKEN: ${{ secrets.TRAVEL_GITHUB_FEEDBACK_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! node -e 'const value = process.env.TRAVEL_BOOTSTRAP_SECRET ?? ""; if (value.trim().length < 32) process.exit(1);'; then
+            echo "TRAVEL_BOOTSTRAP_SECRET must contain at least 32 non-padding characters" >&2; exit 1
+          fi
+          printf '%s' "$TRAVEL_BOOTSTRAP_SECRET" | npx wrangler secret put BOOTSTRAP_SECRET --env "${{ inputs.environment }}" --config wrangler.release.json
+          secrets=$(npx wrangler secret list --env "${{ inputs.environment }}" --config wrangler.release.json --format json)
+          node -e 'const list = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (!Array.isArray(list) || !list.every(secret => typeof secret?.name === "string")) process.exit(1);' <<< "$secrets"
+          clear_secret() {
+            if node -e 'const list = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.exit(list.some(secret => secret.name === process.argv[1]) ? 0 : 1);' "$1" <<< "$secrets"; then
+              npx wrangler secret delete "$1" --env "${{ inputs.environment }}" --config wrangler.release.json
+            fi
+          }
+          if [[ -n "$TRAVEL_OTEL_ENDPOINT" && -n "$TRAVEL_OTEL_AUTH" ]]; then
+            printf '%s' "$TRAVEL_OTEL_AUTH" | npx wrangler secret put OTEL_AUTH --env "${{ inputs.environment }}" --config wrangler.release.json
+          else
+            clear_secret OTEL_AUTH
+          fi
+          if [[ "$TRAVEL_FEEDBACK_ENABLED" == "true" ]]; then
+            printf '%s' "$TRAVEL_FEEDBACK_TURNSTILE_SECRET" | npx wrangler secret put FEEDBACK_TURNSTILE_SECRET --env "${{ inputs.environment }}" --config wrangler.release.json
+            printf '%s' "$TRAVEL_GITHUB_FEEDBACK_TOKEN" | npx wrangler secret put GITHUB_FEEDBACK_TOKEN --env "${{ inputs.environment }}" --config wrangler.release.json
+          else
+            clear_secret FEEDBACK_TURNSTILE_SECRET
+            clear_secret GITHUB_FEEDBACK_TOKEN
+          fi
+      - name: Deploy Cloudflare Worker and container
+        working-directory: infra/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --env "${{ inputs.environment }}" --config wrangler.release.json
+      - name: Verify deployed health
+        timeout-minutes: 5
+        env:
+          TRAVEL_PUBLIC_ORIGIN: ${{ steps.configure.outputs.origin }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TRAVEL_PUBLIC_ORIGIN" ]]; then echo "Deployed origin is required" >&2; exit 1; fi
+          for attempt in {1..18}; do
+            if status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 5 --max-time 10 "${TRAVEL_PUBLIC_ORIGIN}/healthz") && [[ "$status" == "200" ]]; then
+              echo "Health check returned 200 on attempt $attempt"
+              exit 0
+            fi
+            echo "Health check attempt $attempt returned ${status:-no response}; retrying"
+            if (( attempt < 18 )); then sleep 5; fi
+          done
+          echo "Deployed /healthz did not return 200" >&2
+          exit 1

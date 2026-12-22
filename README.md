@@ -155,6 +155,9 @@ The [roadmap workflow](.github/workflows/roadmap.yml) refreshes this README and 
 - [Design and milestone requirements](docs/design.md)
 - [Test cases and release gates](docs/test-cases.md)
 - [Checkpoint skill](.github/skills/checkpoint/SKILL.md) for progress review, GitHub tracking, CI triage, and retrospectives.
+- [Impeccable design skill](.github/skills/impeccable/README.md) for UI refinement, accessibility, and responsive design.
+- [Family setup and trip guide](docs/family-setup.md) and [MCP connection guide](docs/mcp-setup.md).
+- [Deployment and first-run verification](docs/deployment.md).
 
 These planning documents were approved by @cyrusjamula on 2026-12-21. .NET is the owner preference, OpenTelemetry is required, and Cloudflare Containers / Workers Paid is selected; account and cost verification remain open. Invite-based family access comes first; external identity follows.
 
@@ -181,4 +184,4 @@ dotnet run --project src/Travel.AppHost
 
 Aspire starts the API at `http://localhost:5080`, the PWA at `http://localhost:5173`, and a local SQLite/R2 gateway at `http://localhost:8788`. The gateway is development-only and stores disposable data outside Git. The dashboard receives API OpenTelemetry when configured by Aspire; Cloudflare deployment remains separate.
 
-See the [API development guide](src/Travel.Api/README.md) for the invite/bootstrap flow and local configuration. The Worker dry-run does not deploy; Cloudflare account/D1 IDs, DNS, protected bootstrap secret and OTLP destination still need owner configuration. Use GitHub issues to track work, keep changes scoped, and require verification before merging.
+See the [API development guide](src/Travel.Api/README.md) for the invite/bootstrap flow and local configuration. The [public feedback guide](docs/feedback.md) covers the in-app public GitHub issue flow and owner configuration. The Worker dry-run does not deploy; Cloudflare account/D1 IDs, DNS, protected bootstrap secret and OTLP destination still need owner configuration. Use GitHub issues to track work, keep changes scoped, and require verification before merging.

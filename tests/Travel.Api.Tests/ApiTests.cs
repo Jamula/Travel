@@ -173,6 +173,20 @@ public sealed class ApiTests
     }
 
     [TestMethod]
+    public async Task Public_health_checks_the_gateway_without_requiring_a_session()
+    {
+        using var factory = new Factory();
+        using var client = factory.Client();
+        var response = await client.GetAsync("/healthz");
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("no-store", response.Headers.CacheControl!.ToString());
+        factory.Gateway.Available = false;
+        response = await client.GetAsync("/healthz");
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.IsFalse((await response.Content.ReadAsStringAsync()).Contains("private", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [TestMethod]
     public async Task Configuration_requires_a_bootstrap_secret()
     {
         using var factory = new Factory(configureSecret: false);

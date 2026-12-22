@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gatewayFetch, publicFetch, telemetryFetch, traceHeaders } from "../src/core.mjs";
+import { canonicalOrigin, ContainerReadiness, feedbackFetch, gatewayFetch, publicFetch, registerBindings, telemetryFetch, traceHeaders } from "../src/core.mjs";
 
 const trace = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
 const privateUrl = "http://travel-data.internal";
@@ -47,6 +47,8 @@ test("public Worker proxies versioned API and W3C context, not data bindings", a
   assert.equal((await publicFetch(new Request("https://travel.test/api/v2/trips"), env)).status, 404);
   assert.equal((await publicFetch(new Request("https://travel.test/mcp", { method: "POST" }), env)).status, 200);
   assert.equal(new URL(seen.at(-1).url).pathname, "/mcp");
+  assert.equal((await publicFetch(new Request("https://travel.test/healthz"), env)).status, 200);
+  assert.equal(new URL(seen.at(-1).url).pathname, "/healthz");
 });
 
 test("telemetry gateway never exposes a public proxy or arbitrary outbound routes", async () => {
@@ -74,6 +76,86 @@ test("private gateway binds parameterized SQL and redacts failures", async () =>
   assert.equal((await gatewayFetch(new Request("https://external.test/health"), env)).status, 404);
 });
 
+test("container registers instantiated Worker entrypoints and optional telemetry", async () => {
+  const calls = [];
+  const data = {}, telemetry = {}, feedback = {};
+  const container = { async interceptOutboundHttp(host, entrypoint) { calls.push([host, entrypoint]); } };
+  const exports = { DataGateway: () => data, TelemetryGateway: () => telemetry, FeedbackGateway: () => feedback };
+  await registerBindings(container, exports, true);
+  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback], ["travel-otel.internal", telemetry]]);
+  calls.length = 0;
+  await registerBindings(container, exports, false);
+  assert.deepEqual(calls, [["travel-data.internal", data], ["travel-feedback.internal", feedback]]);
+});
+
+test("container readiness is cached and invalidated when the container stops or restarts", async () => {
+  const state = new ContainerReadiness();
+  const stops = [];
+  const container = { running: true, monitor() { return new Promise(resolve => stops.push(resolve)); } };
+  let checks = 0, starts = 0;
+  const probe = async () => { checks++; return true; };
+  const start = async () => { starts++; container.running = true; };
+  await Promise.all([state.ensure(container, start, probe), state.ensure(container, start, probe)]);
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 1);
+  assert.equal(starts, 0);
+  assert.equal(stops.length, 1);
+  stops[0]();
+  await Promise.resolve();
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 2);
+  container.running = false;
+  await state.ensure(container, start, probe);
+  assert.equal(starts, 1);
+  assert.equal(checks, 3);
+  stops[1]();
+  await Promise.resolve();
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 3);
+  stops[2]();
+  await Promise.resolve();
+  await state.ensure(container, start, probe);
+  assert.equal(checks, 4);
+});
+
+test("container retries failed readiness and does not mark 503 as ready", async () => {
+  const state = new ContainerReadiness();
+  const container = { running: true };
+  let checks = 0;
+  const probe = async () => ++checks > 1;
+  await state.ensure(container, () => {}, probe);
+  await state.ensure(container, () => {}, probe);
+  assert.equal(checks, 2);
+  assert.equal(state.ready, true);
+});
+
+test("origin normalization matches the browser but does not accept credentials or non-origins", () => {
+  assert.equal(canonicalOrigin("HTTPS://TRAVEL.JAMULA.NET:443/"), "https://travel.jamula.net");
+  assert.equal(canonicalOrigin("https://PREVIEW.test:8443"), "https://preview.test:8443");
+  for (const origin of ["https://user@travel.test", "https://travel.test/path", "https://travel.test?", "https://travel.test#"]) {
+    assert.throws(() => canonicalOrigin(origin), /HTTPS origin/);
+  }
+});
+
+test("private feedback gateway only forwards fixed endpoints and injects server secrets", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return new Response("ok"); };
+  try {
+    const env = { FEEDBACK_TURNSTILE_SECRET: "private-turnstile", GITHUB_FEEDBACK_TOKEN: "private-github" };
+    assert.equal((await feedbackFetch(new Request("https://external.test/issues", { method: "POST" }), env)).status, 404);
+    assert.equal((await feedbackFetch(new Request("http://travel-feedback.internal/other", { method: "POST" }), env)).status, 404);
+    assert.equal((await feedbackFetch(new Request("http://travel-feedback.internal/issues", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), {})).status, 503);
+    const form = new URLSearchParams({ response: "synthetic.challenge-token" });
+    await feedbackFetch(new Request("http://travel-feedback.internal/turnstile", { method: "POST", body: form }), env);
+    assert.equal(calls[0].url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
+    assert.equal(calls[0].options.body.get("secret"), "private-turnstile");
+    await feedbackFetch(new Request("http://travel-feedback.internal/issues", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), env);
+    assert.equal(calls[1].url, "https://api.github.com/repos/Jamula/Travel/issues");
+    assert.equal(calls[1].options.headers.get("authorization"), "Bearer private-github");
+  } finally { globalThis.fetch = original; }
+});
+
 test("private R2 documents are round-tripped and cannot traverse paths", async () => {
   const env = fakeEnv();
   assert.equal((await gatewayFetch(new Request(`${privateUrl}/documents/missing`), env)).status, 404);
@@ -91,5 +173,9 @@ test("SPA requests serve the private-safe shell without caching and missing asse
   const result = await publicFetch(new Request("https://travel.test/trips/id"), env);
   assert.equal(await result.text(), "/index.html");
   assert.equal(result.headers.get("cache-control"), "no-store");
+  const help = await publicFetch(new Request("https://travel.test/help"), env);
+  assert.equal(await help.text(), "/index.html");
+  assert.equal(help.headers.get("cache-control"), "no-store");
   assert.equal((await publicFetch(new Request("https://travel.test/missing"), env)).status, 404);
+  assert.equal((await publicFetch(new Request("https://travel.test/feedback.js"), env)).status, 200);
 });
