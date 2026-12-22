@@ -129,15 +129,21 @@ else
     private async Task BootstrapAsync()
     {
         busy = true;
+        message = null;
         var result = await Api.BootstrapAsync(ownerName, bootstrapKey);
-        bootstrapKey = "";
         if (result.IsSuccess)
         {
+            bootstrapKey = "";
             session = new(result.Value?.UserId, result.Value?.SessionId, true, result.Value?.CsrfToken);
             newRecoveryToken = result.Value?.RecoveryToken;
             await LoadTripsAsync();
         }
-        else message = result.Error;
+        else message = result.Status switch
+        {
+            403 => "Bootstrap was denied. Check the administrator-provided key and use the approved site address. If an owner is already configured, use recovery or an invitation.",
+            409 => "An owner is already configured. Use Recover owner access with the saved recovery token, or ask the owner for an invitation.",
+            _ => result.Error
+        };
         busy = false;
     }
 

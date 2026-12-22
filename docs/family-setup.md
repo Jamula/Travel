@@ -52,6 +52,7 @@ See [Connect to Travel MCP](mcp-setup.md) for the endpoint, token scopes, suppor
 | --- | --- |
 | `401` / signed out | The session expired or was revoked. Use a new family invitation or owner recovery token; do not share an existing session cookie. |
 | `403` | The role does not permit that operation, or the origin/CSRF check failed. Check the role and use the same approved origin. |
+| `403` during first-owner setup | Bootstrap was denied. Check the administrator-provided key and approved origin. If an owner already exists, use **Recover owner access** with the saved recovery token or ask that owner for an invitation; bootstrap cannot run twice. |
 | `404` | The trip may not exist or may not be shared with you. Ask an owner to verify membership; inaccessible trips deliberately look like missing trips. |
 | `409` | The invitation/bootstrap state or trip revision conflicts. Refresh and retry with the latest revision, or use a fresh invitation. |
 | `503` / unavailable | The data service is unavailable. Check the Aspire gateway locally or contact the administrator for a deployed instance. |
