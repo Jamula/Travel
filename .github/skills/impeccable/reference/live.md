@@ -88,6 +88,7 @@ node ".github/skills/impeccable/scripts/live-complete.mjs" --id SESSION_ID
 - `live-status.mjs` prints connected helper state, active durable sessions, and queued pending events. It works even when the helper is down by reading the journal directly.
 - `live-resume.mjs` prints the active snapshot, pending event, checkpoint phase, visible variant, parameter values, and the next safe agent action.
 - `live-complete.mjs` is the canonical manual final acknowledgement. Use it after carbonize/manual cleanup is verified and no further poll acknowledgement will happen automatically.
+- If an updated CLI cannot authenticate to a Live helper started before the update, restart the Live helper. CLI replies now send the session token in an `Authorization: Bearer` header, not in the JSON reply.
 
 Server restart rule: start `live-server.mjs` again, then poll. Startup requeues unacknowledged pending events from the journal, so do not ask the user to click Go again unless `live-resume.mjs` says no active session exists.
 

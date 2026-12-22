@@ -38,10 +38,6 @@ function readServerInfo() {
   return record.info;
 }
 
-export function buildPollReplyPayload(token, { id, type, message, file, data, sourceEventType }) {
-  return { token, id, type, message, file, data, sourceEventType };
-}
-
 export function manualApplyPollBanner(event = {}) {
   const id = event.id || 'EVENT_ID';
   return [
@@ -111,18 +107,24 @@ export function requiresAgentReply(event) {
   return EVENT_TYPES_NEEDING_AGENT_REPLY.has(event?.type);
 }
 
-export async function postReply(base, token, reply) {
-  const res = await fetch(`${base}/poll`, {
+export async function postReply(base, token, { id, type, message, file, data, sourceEventType }, { signal } = {}) {
+  const url = new URL('/poll', base);
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password) {
+    throw new Error('Live poll replies require a loopback HTTP endpoint.');
+  }
+  const res = await fetch(url, {
     method: 'POST',
     redirect: 'error',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(buildPollReplyPayload(token, reply)),
+    signal,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ id, type, message, file, data, sourceEventType }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     const parts = [body.error || res.statusText, body.reason, body.hint].filter(Boolean);
     throw new Error(parts.join(': '));
   }
+  if ((await res.json())?.ok !== true) throw new Error('Invalid Live poll acknowledgement.');
 }
 
 export async function fetchServerStatus(base, token) {

@@ -5,6 +5,7 @@
 
 import { createLiveSessionStore } from './live/session-store.mjs';
 import { liveServerOrigin, readLiveServerInfo } from './lib/impeccable-paths.mjs';
+import { postReply } from './live-poll.mjs';
 
 function parseArgs(argv) {
   const out = { status: 'complete' };
@@ -27,9 +28,8 @@ export async function completeCli() {
     process.exit(args.help ? 0 : 1);
   }
 
-  const serverInfo = readServerInfo();
-  const serverResult = serverInfo ? await completeThroughServer(serverInfo, args) : null;
-  if (serverResult?.ok) {
+  const serverInfo = readLiveServerInfo(process.cwd())?.info;
+  if (serverInfo && await completeThroughServer(serverInfo, args)) {
     const store = createLiveSessionStore({ cwd: process.cwd(), sessionId: args.id });
     const snapshot = store.getSnapshot(args.id, { includeCompleted: true });
     console.log(JSON.stringify({ ok: true, id: args.id, phase: snapshot?.phase || args.status, snapshot }, null, 2));
@@ -46,10 +46,6 @@ export async function completeCli() {
   console.log(JSON.stringify({ ok: true, id: args.id, phase: snapshot.phase, snapshot }, null, 2));
 }
 
-function readServerInfo() {
-  return readLiveServerInfo(process.cwd())?.info || null;
-}
-
 async function completeThroughServer(info, args) {
   const type = args.status === 'discarded'
     ? 'discarded'
@@ -57,21 +53,20 @@ async function completeThroughServer(info, args) {
       ? 'error'
       : 'complete';
   try {
-    const res = await fetch(`${liveServerOrigin(info.port)}/poll`, {
-      method: 'POST',
-      redirect: 'error',
-      signal: AbortSignal.timeout(5000),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: info.token, id: args.id, type, message: args.message }),
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
+    await postReply(liveServerOrigin(info.port), info.token, {
+      id: args.id, type, message: args.message,
+    }, { signal: AbortSignal.timeout(5000) });
+    return true;
+  } catch (error) {
+    if (error.cause?.code === 'ECONNREFUSED') return false;
+    throw error;
   }
 }
 
 const _running = process.argv[1];
 if (_running?.endsWith('live-complete.mjs') || _running?.endsWith('live-complete.mjs/')) {
-  completeCli();
+  completeCli().catch(error => {
+    console.error('Completion failed:', error.message);
+    process.exitCode = 1;
+  });
 }

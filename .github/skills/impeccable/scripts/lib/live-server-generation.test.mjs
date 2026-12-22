@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { postReply } from '../live-poll.mjs';
 import { createLiveSessionStore } from '../live/session-store.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const server = path.resolve(here, '..', 'live-server.mjs');
+const runCli = promisify(execFile);
 
 const preload = `
 import childProcess from 'node:child_process';
@@ -170,6 +173,50 @@ async function started(project, id) {
   await waitFor(() => fs.existsSync(path.join(project, 'started-' + id)), 'preflight start');
 }
 
+test('poll reply and completion CLIs authenticate outside the JSON body', async (t) => {
+  const { base, token, project, request } = await startServer(t);
+  const generateId = 'aabbcc06';
+  const completeId = 'aabbcc07';
+  const cliOptions = { cwd: project, timeout: 5000 };
+  await request('/events', generate(generateId));
+  await request('/events', generate(completeId));
+  const reply = (body, authorization) => fetch(`${base}/poll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(authorization && { Authorization: authorization }) },
+    body,
+  });
+
+  const legacyBody = JSON.stringify({ token, id: completeId, type: 'complete' });
+  const legacy = await reply(legacyBody);
+  assert.equal(legacy.status, 401);
+  await legacy.body.cancel();
+  const wrongCredential = await reply('not JSON', 'Bearer invalid');
+  assert.equal(wrongCredential.status, 401);
+  await wrongCredential.body.cancel();
+  const invalidBody = await reply('null', `Bearer ${token}`);
+  assert.equal(invalidBody.status, 400);
+  await invalidBody.body.cancel();
+  const redundantToken = await reply(legacyBody, `Bearer ${token}`);
+  assert.equal(redundantToken.status, 400);
+  assert.match((await redundantToken.json()).error, /only in the Authorization header/);
+  assert.deepEqual((await request('/status')).pendingEvents.map(entry => entry.id), [generateId, completeId]);
+
+  await runCli(process.execPath, [path.join(here, '..', 'live-poll.mjs'), '--reply', generateId, 'done', '--file', 'src/Page.html'], cliOptions);
+  assert.equal(journal(project, generateId).at(-1).type, 'agent_done');
+  assert.deepEqual((await request('/status')).pendingEvents.map(entry => entry.id), [completeId]);
+
+  const completeScript = path.join(here, '..', 'live-complete.mjs');
+  const { stdout } = await runCli(process.execPath, [completeScript, '--id', completeId], cliOptions);
+  assert.equal(JSON.parse(stdout).phase, 'completed');
+  assert.equal(journal(project, completeId).at(-1).type, 'complete');
+  assert.deepEqual((await request('/status')).pendingEvents, []);
+
+  const unknownId = 'aabbcc08';
+  await assert.rejects(runCli(process.execPath, [completeScript, '--id', unknownId], cliOptions),
+    error => error.code === 1 && /unknown_poll_reply_id/.test(error.stderr));
+  assert.equal(fs.existsSync(path.join(project, '.impeccable', 'live', 'sessions', `${unknownId}.jsonl`)), false);
+});
+
 function assertNoDelivery(events) {
   assert.ok(events.some((event) => event.type === 'agent_phase' && event.phase === 'picked_up'));
   assert.ok(events.some((event) => event.type === 'agent_phase' && event.phase === 'scaffolding'));
@@ -208,12 +255,12 @@ for (const type of ['accept', 'discard']) {
 }
 
 test('removing a leased generation from the queue without a cancellation fence still returns timeout', async (t) => {
-  const { project, request, poll } = await startServer(t);
+  const { base, token, project, request, poll } = await startServer(t);
   const id = 'aabbcc03';
   assert.deepEqual(await request('/events', generate(id)), { ok: true });
   const delivery = poll();
   await started(project, id);
-  assert.deepEqual(await request('/poll', { type: 'complete', id, sourceEventType: 'generate' }), { ok: true });
+  await postReply(base, token, { type: 'complete', id, sourceEventType: 'generate' });
   assert.deepEqual((await request('/status')).pendingEvents, []);
   release(project, id);
   assert.deepEqual(await delivery, { type: 'timeout' });
