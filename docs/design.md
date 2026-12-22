@@ -21,7 +21,7 @@
 
 - `[Validated]`: verified from repository/GitHub evidence; source is named. `[Assumed: verify]`: proposed decision requiring owner sign-off before the relevant implementation. `[Unknown: TBD]`: missing evidence with an owner and deadline below.
 - Confidence: **H** >70%, **M** 40-70%, **L** <40%; L assumptions are explicitly called out. AC quality: **3** = binary-testable using an explicit observable condition or automated assertion; **2** = outsider-testable; **0-1** would need rewriting.
-- The milestones are product roadmap labels, not GitHub milestone objects. All requirement IDs below are proposed traceability IDs, not GitHub issues. The GitHub inventory was checked on 2026-12-21.
+- M01-M07 are [GitHub milestones](https://github.com/Jamula/Travel/milestones) as well as product roadmap labels; they were created on 2026-12-22. The requirement IDs below are proposed traceability IDs, not GitHub issues. The generated status links the real milestones and open issues.
 - Numbered planning identifiers use two digits (for example `S01`, `X01`, `DEP01`, `A01`, `P00`); GitHub issue/PR numbers and external framework names are not changed.
 
 ## 1. Outcome Statement
@@ -55,7 +55,7 @@
 | X03 | A separate deployed site/repository per trip; private trip information in Git | README requires reusable configuration and no real trip records in Git. |
 | X04 | Public sharing, accountless access to protected trips, and unrestricted offline sensitive caching | The README requires secure access; public/anonymous sharing and private caching are not approved. |
 | X05 | Microservices, a realtime platform and provider-specific automation as M01 prerequisites | No existing implementation or demonstrated requirement; reconsider only when an in-scope milestone needs it. |
-| X06 | New GitHub milestone/issue creation without explicit instruction | The planning phase did not create issues or implementation; all three docs are now approved and application implementation is authorized, but issue creation was not requested. |
+| X06 | New GitHub milestone/issue creation without explicit instruction | The planning phase did not create issues; the owner requested GitHub milestone/issue tracking on 2026-12-22. Future unrelated issue creation still requires an explicit request or a clear repository policy. |
 
 ### Scope Dependencies
 
@@ -281,17 +281,17 @@ The following are proposed testable requirements for owner approval; sources for
 **AI-agent scenario:** 4-6 concurrent agents plus owner review, integration/QA gates and prompt responses. **8-14 calendar weeks** is the planning range; **6-10 weeks** is an optimistic scenario, not a delivery commitment. The repository has no application baseline or measured agent velocity. M01 is the 1-2 week critical-path pilot; reforecast after accepted M01 work and observed QA/rework. External Singapore data, live provider credentials/scopes and Travel notification delivery are unverified; they can add **2-6+ weeks**, with no fixed upper bound if unavailable. The chart shows an illustrative **8-9 week** path, not a promised kickoff or completion date.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-22 06:39 UTC**. 1 issue(s) are not mapped to M01-M07.
+Last GitHub refresh: **2026-12-22 18:35 UTC**. 0 issue(s) are not mapped to M01-M07.
 
-| Milestone | GitHub milestone | Issues closed | Status | Last closure (UTC) |
-| --- | --- | --- | --- | --- |
-| M01 | Not linked | — | Implemented locally; live gate pending | — |
-| M02 | Not linked | — | Synthetic implemented; real source pending | — |
-| M03 | Not linked | — | Implemented locally | — |
-| M04 | Not linked | — | Implemented locally; device E2E pending | — |
-| M05 | Not linked | — | Implemented locally | — |
-| M06 | Not linked | — | Local foundations; live provider gates pending | — |
-| M07 | Not linked | — | Local foundations; notification gate pending | — |
+| Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
+| --- | --- | --- | --- | --- | --- |
+| M01 | [#1](https://github.com/Jamula/Travel/milestone/1) (open) | 0/4 | [#15](https://github.com/Jamula/Travel/issues/15), [#16](https://github.com/Jamula/Travel/issues/16), [#17](https://github.com/Jamula/Travel/issues/17), [#18](https://github.com/Jamula/Travel/issues/18) | Azure release, DNS, ASF onboarding and recovery gates | — |
+| M02 | [#2](https://github.com/Jamula/Travel/milestone/2) (open) | 0/3 | [#2](https://github.com/Jamula/Travel/issues/2), [#12](https://github.com/Jamula/Travel/issues/12), [#20](https://github.com/Jamula/Travel/issues/20) | Synthetic implementation; real Singapore import gate | — |
+| M03 | [#3](https://github.com/Jamula/Travel/milestone/3) (open) | 0/1 | [#19](https://github.com/Jamula/Travel/issues/19) | Local implementation; production verification gate | — |
+| M04 | [#4](https://github.com/Jamula/Travel/milestone/4) (open) | 0/3 | [#13](https://github.com/Jamula/Travel/issues/13), [#21](https://github.com/Jamula/Travel/issues/21), [#22](https://github.com/Jamula/Travel/issues/22) | Local implementation; OIDC and device E2E gates | — |
+| M05 | [#5](https://github.com/Jamula/Travel/milestone/5) (open) | 0/1 | [#24](https://github.com/Jamula/Travel/issues/24) | Local MCP; ChatGPT integration gate | — |
+| M06 | [#6](https://github.com/Jamula/Travel/milestone/6) (open) | 0/1 | [#14](https://github.com/Jamula/Travel/issues/14) | Local foundations; live provider access gate | — |
+| M07 | [#7](https://github.com/Jamula/Travel/milestone/7) (open) | 0/1 | [#23](https://github.com/Jamula/Travel/issues/23) | Local foundations; notification delivery gate | — |
 <!-- roadmap:status:end -->
 
 <!-- roadmap:gantt:start -->
@@ -306,8 +306,8 @@ gantt
     M02 Singapore synthetic import and auth :active, m02, after m01, 10d
     M03 Multi-trip and membership :active, m03, after m01, 10d
     section Parallel features
-    M04 PWA, collaboration and external identity B :active, m04, after m03, 14d
-    M05 MCP and approval scopes :active, m05, after m03, 10d
+    M04 PWA, collaboration and OIDC :active, m04, after m03, 14d
+    M05 MCP and ChatGPT :active, m05, after m03, 10d
     M06 Five fixture-tested adapters in parallel :active, m06, after m03, 21d
     M07 Reminders and archive :active, m07, after m03, 14d
     section External gates
@@ -362,9 +362,9 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 
 ### Weakness 2: Roadmap labels may be mistaken for issue tracking
 
-- **Assumption:** M01-M07 are useful traceability labels without implying GitHub objects exist.
+- **Assumption:** M01-M07 are linked to GitHub milestones and issues.
 - **If wrong:** Work could be assigned to nonexistent issue IDs or milestones.
-- **Watch:** References to M01-M07 must link to this design/README, not an invented GitHub issue or milestone.
+- **Watch:** Use the generated milestone/issue links in this design and README; do not invent GitHub objects.
 
 ### Weakness 3: PWA/MCP convenience may bypass security
 
@@ -394,4 +394,4 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 ## Appendix
 
 - [Architecture](architecture.md), [test cases](test-cases.md), and the [project README](../README.md) are the planning sources.
-- GitHub inventory refreshed 2026-12-21: [issue #2](https://github.com/Jamula/Travel/issues/2) is open and unmapped; [milestones](https://github.com/Jamula/Travel/milestones) returned none. [PR #1](https://github.com/Jamula/Travel/pull/1) is merged documentation work.
+- GitHub inventory refreshed 2026-12-22: [issue #2](https://github.com/Jamula/Travel/issues/2) is mapped to M02; [milestones](https://github.com/Jamula/Travel/milestones) M01-M07 exist. [PR #1](https://github.com/Jamula/Travel/pull/1) is merged documentation work.

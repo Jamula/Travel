@@ -1,6 +1,6 @@
 # Architecture: Jamula Travel
 
-**Status:** Travel is standalone. Azure Static Web Apps Free hosts the deployed foundation. Cosmos resources and separate certificate-based production/preview identities are provisioned; the latest API, MCP feedback and live acceptance still need deployment. The original Cloudflare implementation remains an opt-in legacy reference.
+**Status:** Travel is standalone. Azure Static Web Apps Free hosts the deployed foundation. Cosmos resources and separate certificate-based production/preview identities are provisioned; the full API adapter is implemented but not deployed after Azure rejected its Functions routing in preview. The original Cloudflare implementation remains an opt-in legacy reference.
 
 **Decision owner:** @cyrusjamula
 
@@ -122,12 +122,12 @@ Azure persistence must preserve the existing authorization and atomicity guarant
 | M01 | Deploy the full API/auth/data path on Azure; prove atomic operations, restore and telemetry before real data |
 | M02 | Synthetic Singapore import is implemented; real source inventory and owner reconciliation remain |
 | M03 | Multi-trip, templates, lifecycle and membership are implemented locally; live verification remains |
-| M04 | PWA/collaboration is implemented locally; physical-device E2E and external identity selection remain |
-| M05 | Authenticated MCP is implemented locally; Azure-hosted compatibility remains |
+| M04 | PWA/collaboration is implemented locally; physical-device E2E and real OIDC provider selection/verification remain |
+| M05 | Authenticated MCP is implemented locally; Azure-hosted compatibility and a real ChatGPT connection remain |
 | M06 | Provider-neutral adapters exist; live provider credentials and scopes remain separate gates |
 | M07 | Reminder/archive foundations exist; Travel-owned delivery and live retry/idempotency remain |
 
-Roadmap labels are not GitHub milestone objects. No other project, repository, or resource group is required to close a Travel milestone.
+M01-M07 are [GitHub milestones](https://github.com/Jamula/Travel/milestones); see the README for linked open issues. ASF onboarding is tracked separately with [Jamula/SoftwareFactory](https://github.com/Jamula/SoftwareFactory/issues/316); it does not transfer ownership of Travel data, access, notifications or Azure resources.
 
 ## 7. Operational and security boundaries
 

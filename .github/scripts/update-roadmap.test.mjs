@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { ganttBlock, replaceBlock, statusBlock, summarize } from "./update-roadmap.mjs";
 
@@ -23,18 +24,46 @@ test("maps milestone and issue identifiers without exposing issue titles", () =>
   const summary = summarize(fixture);
   assert.equal(summary.rows[0].status, "Closed");
   assert.equal(summary.rows[0].lastClosure, "2026-12-20");
-  assert.equal(summary.rows[1].status, "In progress (GitHub)");
+  assert.equal(summary.rows[1].status, "In progress (GitHub); Synthetic implementation; real Singapore import gate");
   assert.equal(summary.rows[1].closed.length, 1);
   assert.equal(summary.rows[1].linkedIssues.length, 2);
   assert.equal(summary.rows[2].status, "Closed");
-  assert.equal(summary.rows[3].status, "Implemented locally; device E2E pending");
-  assert.equal(summary.rows[5].status, "Local foundations; live provider gates pending");
-  assert.equal(summary.rows[6].status, "Local foundations; notification gate pending");
+  assert.equal(summary.rows[3].status, "Local implementation; OIDC and device E2E gates");
+  assert.equal(summary.rows[4].status, "Local MCP; ChatGPT integration gate");
+  assert.equal(summary.rows[5].status, "Local foundations; live provider access gate");
+  assert.equal(summary.rows[6].status, "Local foundations; notification delivery gate");
   assert.equal(summary.unmapped, 1);
   const status = statusBlock(summary);
   assert.match(status, /\[#10\]\(https:\/\/github.com\/Jamula\/Travel\/milestone\/10\)/);
+  assert.match(status, /\(closed\)/);
+  assert.match(status, /\(open\)/);
   assert.match(status, /1\/2/);
+  assert.match(status, /\[#5\]\(https:\/\/github.com\/Jamula\/Travel\/issues\/5\)/);
+  assert.match(status, /\[#2\]\(https:\/\/github.com\/Jamula\/Travel\/issues\/2\)/);
   assert.doesNotMatch(status, /Unmapped planning|Remaining import|M04 PR/);
+});
+
+test("open issue links are numeric, exclude closed issues and never expose issue titles", () => {
+  const summary = summarize({
+    ...fixture,
+    issues: [
+      { number: 12, title: "M01 private title", state: "open" },
+      { number: 3, title: "M01 another title", state: "open" },
+      { number: 4, title: "M01 closed title", state: "closed" },
+    ],
+  });
+  const status = statusBlock(summary);
+  assert.match(status, /\[#3\]\(https:\/\/github.com\/Jamula\/Travel\/issues\/3\), \[#12\]\(https:\/\/github.com\/Jamula\/Travel\/issues\/12\)/);
+  assert.doesNotMatch(status, /issues\/4|private title|another title|closed title/);
+});
+
+test("all linked issues closed does not imply an open milestone is closed", () => {
+  const summary = summarize({
+    ...fixture,
+    issues: [{ number: 8, title: "M02 done", state: "closed" }],
+  });
+  assert.equal(summary.rows[1].status, "All linked issues closed; milestone still open");
+  assert.equal(summary.rows[1].tag, "active");
 });
 
 test("Gantt distinguishes completed and active work and preserves external gates", () => {
@@ -55,4 +84,16 @@ test("replacement is bounded and duplicate markers fail", () => {
   assert.throws(() => replaceBlock(document + "\n<!-- roadmap:gantt:end -->", "gantt", "new"), /duplicate/);
   const windows = document.replace(/\n/g, "\r\n");
   assert.equal(replaceBlock(windows, "gantt", "one\ntwo"), "before\r\n<!-- roadmap:gantt:start -->\r\none\r\ntwo\r\n<!-- roadmap:gantt:end -->\r\nafter");
+});
+
+test("roadmap publishing uses a protected pull request and explicitly dispatches checks", async () => {
+  const workflow = await readFile(new URL("../workflows/roadmap.yml", import.meta.url), "utf8");
+  assert.match(workflow, /pull-requests: write/);
+  assert.match(workflow, /actions: write/);
+  assert.match(workflow, /git push "--force-with-lease=refs\/heads\/\$branch:\$remote"/);
+  assert.match(workflow, /gh pr create --repo/);
+  assert.match(workflow, /gh workflow run ci\.yml/);
+  assert.match(workflow, /gh workflow run release-gates\.yml/);
+  assert.match(workflow, /gh pr merge "\$number" --repo "\$GITHUB_REPOSITORY" --auto --squash/);
+  assert.doesNotMatch(workflow, /git push origin "HEAD:\$DEFAULT_BRANCH"/);
 });
