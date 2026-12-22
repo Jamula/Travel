@@ -36,9 +36,13 @@ internal static class CosmosCollaborationCommands
                 return identity.OrderBy(row => row.Text("provider") == S(a[0]) && row.Text("subject_hash") == S(a[1]) ? 0 : 1)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Cast<object?>().ToArray();
             case "mcp-authenticate":
-                var grant = (await c.List("grant")).FirstOrDefault(row => row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
-                    CosmosCommands.Active(row.Text("expires_at"), S(a[1])));
-                if (grant is null || await c.Session(grant.Text("session_id")) is not { } session || session.Text("user_id") != grant.Text("actor_id") ||
+                if (S(a[0]) is not { } hash) return [];
+                var tokenIndex = await c.Read("grant-token", hash);
+                var grant = tokenIndex is null ? (await c.List("grant")).FirstOrDefault(row => row.Text("token_hash") == hash) :
+                    tokenIndex.Text("grant_id") is { } grantId ? await c.Read("grant", grantId) : null;
+                if (grant is null || grant.Text("token_hash") != hash || grant.Text("revoked_at") is not null ||
+                    !CosmosCommands.Active(grant.Text("expires_at"), S(a[1])) ||
+                    await c.Session(grant.Text("session_id")) is not { } session || session.Text("user_id") != grant.Text("actor_id") ||
                     session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), S(a[2])) ||
                     await c.User(grant.Text("actor_id")) is not { } user) return [];
                 return [CosmosRow.Map(("actor_id", grant.Text("actor_id")), ("trip_id", grant.Text("trip_id")), ("scope", grant.Text("scope")),
@@ -95,7 +99,9 @@ internal static class CosmosCollaborationCommands
             case "grant" or "grant-bound":
                 var session = await c.Session(S(a[3]));
                 if (session is null || session.Text("user_id") != S(a[1]) || session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), S(a[12])) ||
-                    await c.Member(S(a[2]), S(a[1])) is null || (await c.List("grant")).Any(row => row.Text("token_hash") == S(a[4]))) return [];
+                    await c.Member(S(a[2]), S(a[1])) is null || S(a[4]) is not { } tokenHash ||
+                    await c.Read("grant-token", tokenHash) is not null ||
+                    (await c.List("grant")).Any(row => row.Text("token_hash") == tokenHash)) return [];
                 var expiry = Compare(S(a[7]), session.Text("expires_at")) < 0 ? S(a[7]) : session.Text("expires_at");
                 if (n == "grant-bound")
                 {
@@ -113,12 +119,15 @@ internal static class CosmosCollaborationCommands
                     ("token_hash", a[4]), ("scope", a[5]), ("created_at", a[6]), ("expires_at", expiry), ("revoked_at", null),
                     ("external_issuer", n == "grant-bound" ? a[13] : null), ("external_subject_hash", n == "grant-bound" ? a[14] : null),
                     ("external_bound_at", n == "grant-bound" ? a[6] : null)), S(a[2]));
+                c.New("grant-token", [tokenHash], CosmosRow.Map(("grant_id", a[0]), ("trip_id", a[2])), S(a[2]));
                 return [CosmosRow.Map(("id", a[0]), ("expires_at", expiry))];
             case "mcp-revoke":
                 var revoke = await c.Read("grant", S(a[1])!);
                 if (revoke is null || revoke.Text("actor_id") != S(a[2]) || revoke.Text("revoked_at") is not null) return [];
                 revoke.Values["revoked_at"] = a[0];
                 revoke.Values["external_issuer"] = null; revoke.Values["external_subject_hash"] = null; revoke.Values["external_bound_at"] = null; c.Put(revoke);
+                if (revoke.Text("token_hash") is { } revokeHash && await c.Read("grant-token", revokeHash) is { } revokeIndex &&
+                    revokeIndex.Text("grant_id") == revoke.Text("id")) c.Delete(revokeIndex);
                 return [CosmosRow.Map(("id", a[1]))];
             case "mcp-bind" or "mcp-unbind":
                 var binding = await c.Read("grant", S(n == "mcp-bind" ? a[3] : a[0])!);
