@@ -44,7 +44,7 @@ try {
     Invoke-DotNet $sdkDll tool restore
     Invoke-DotNet $sdkDll restore Travel.sln
     # .NET 10 SourceLink may reject native SHA-256 OIDs on this host.
-    Invoke-DotNet $sdkDll build Travel.sln -c Release --no-restore -p:EnableSourceLink=false
+    Invoke-DotNet $sdkDll build Travel.sln -c Release --no-restore '-p:EnableSourceLink=false'
 
     $assemblies = @('Travel.Api', 'Travel.Web', 'Travel.Azure')
     $projects = @(
