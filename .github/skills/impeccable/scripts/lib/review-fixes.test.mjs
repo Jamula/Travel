@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { walkDir } from '../detector/node/file-system.mjs';
@@ -192,6 +193,23 @@ test('image CLI sends only the selected prompt and saves only a validated PNG', 
   const prompt = write(project, 'prompt.txt', 'only this prompt');
   const output = path.join(project, 'result.png');
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQD+gDAAGPAP4smeNqAAAAAElFTkSuQmCC', 'base64');
+  const crc32 = (bytes) => {
+    let crc = 0xffffffff;
+    for (const byte of bytes) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit++) crc = (crc & 1) ? (0xedb88320 ^ (crc >>> 1)) : (crc >>> 1);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const idatData = zlib.deflateSync(Buffer.from([5, 0, 0, 0]));
+  const idatChunk = Buffer.alloc(12 + idatData.length);
+  idatChunk.writeUInt32BE(idatData.length, 0);
+  idatChunk.write('IDAT', 4, 'ascii');
+  idatData.copy(idatChunk, 8);
+  idatChunk.writeUInt32BE(crc32(idatChunk.subarray(4, 8 + idatData.length)), 8 + idatData.length);
+  const idatOffset = 33;
+  const idatEnd = idatOffset + 12 + png.readUInt32BE(idatOffset);
+  const invalidScanline = Buffer.concat([png.subarray(0, idatOffset), idatChunk, png.subarray(idatEnd)]);
   const preload = write(root, 'fetch.mjs', `process.umask(0o027);
   globalThis.fetch = async (url, options) => {
     const body = JSON.parse(options.body);
@@ -217,7 +235,7 @@ test('image CLI sends only the selected prompt and saves only a validated PNG', 
   const withoutImageData = Buffer.concat([png.subarray(0, 33), png.subarray(-12)]);
   const damaged = Buffer.from(png);
   damaged[44] ^= 1;
-  for (const bytes of [Buffer.from('not an image'), withoutImageData, damaged]) {
+  for (const bytes of [Buffer.from('not an image'), withoutImageData, damaged, invalidScanline]) {
     const invalid = run(bytes);
     assert.equal(invalid.status, 1);
     assert.match(invalid.stderr, /expected a valid PNG/);
