@@ -60,7 +60,7 @@ try {
         $assembly = Join-Path (Split-Path $project) 'bin' 'Release' 'net10.0' "$name.dll"
         $stem = Join-Path $out $name.Replace('.', '-')
         $targetArgs = "`"$sdkDll`" test `"$project`" -c Release --no-build --no-restore --results-directory `"$out`" --logger `"trx;LogFileName=$name.trx`""
-        $options = @('tool', 'run', 'coverlet', $assembly, '--target', 'dotnet',
+        $options = @($sdkDll, 'tool', 'run', 'coverlet', $assembly, '--target', 'dotnet',
             '--targetargs', $targetArgs, '--output', $stem, '--format', 'json',
             '--format', 'cobertura')
         foreach ($module in $assemblies) { $options += @('--include', "[$module]*") }
