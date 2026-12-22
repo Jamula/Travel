@@ -5,6 +5,7 @@ import test from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { walkDir } from '../detector/node/file-system.mjs';
+import { extractOriginal, extractVariant } from '../live-accept.mjs';
 import { createManualEditRoutes } from '../live/manual-edit-routes.mjs';
 import { countByPage, stageEntry } from '../live/manual-edits-buffer.mjs';
 import {
@@ -13,7 +14,9 @@ import {
   isManualApplyTransactionOwnerActive,
   manualApplyTransactionPath,
   readManualApplyTransaction,
+  rollbackApplySnapshot,
   rollbackManualApplyTransaction,
+  snapshotApplyEventFiles,
   writeManualApplyTransaction,
 } from '../live/manual-apply.mjs';
 import { acquireSourceLockSync, sourceLockPath, withSourceLockSync } from '../live/source-lock.mjs';
@@ -163,29 +166,63 @@ test('detector directory scans discover Razor without changing explicit file beh
   assert.deepEqual(JSON.parse(explicit.stdout), directoryFindings.filter((finding) => finding.file?.endsWith('Home.razor')));
 });
 
+test('variant extraction ignores CSS inside multiline style elements', () => {
+  const lines = [
+    '<div data-impeccable-variant="original">',
+    '<style',
+    '  data-impeccable-css="abc">',
+    '  p::after { content: "</div>"; }',
+    '</style>',
+    '<p>Original</p>',
+    '</div>',
+    '<div data-impeccable-variant="1">',
+    '<p>Start</p><style',
+    '  title="a > b">',
+    '  p::after { content: "</div>"; }',
+    '</style><p>End</p>',
+    '</div>',
+  ];
+  const block = { start: 0, end: lines.length - 1 };
+  assert.equal(extractOriginal(lines, block).join('\n').trim(), '<p>Original</p>');
+  assert.deepEqual(extractVariant(lines, block, 1), ['<p>Start</p> <p>End</p>']);
+});
+
 test('image CLI sends only the selected prompt and saves only a validated PNG', (t) => {
   const { root, project } = fixture(t);
   const prompt = write(project, 'prompt.txt', 'only this prompt');
   const output = path.join(project, 'result.png');
-  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jrysAAAAASUVORK5CYII=';
-  const preload = write(root, 'fetch.mjs', `globalThis.fetch = async (url, options) => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQD+gDAAGPAP4smeNqAAAAAElFTkSuQmCC', 'base64');
+  const preload = write(root, 'fetch.mjs', `process.umask(0o027);
+  globalThis.fetch = async (url, options) => {
     const body = JSON.parse(options.body);
     if (url !== 'https://api.openai.com/v1/images/generations' || options.redirect !== 'error' ||
         body.prompt !== 'only this prompt' || body.model !== 'gpt-image-2' || body.output_format !== 'png') throw new Error('wrong request');
     return { ok: true, json: async () => ({ data: [{ b64_json: process.env.IMAGE_TEST_RESPONSE }] }) };
   };`);
-  const run = (b64) => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, path.join(scripts, 'generate-image.mjs'), '--prompt-file', prompt, '--out', output], {
+  const run = (bytes) => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, path.join(scripts, 'generate-image.mjs'), '--prompt-file', prompt, '--out', output], {
     cwd: project,
     encoding: 'utf8',
-    env: { ...process.env, OPENAI_API_KEY: 'test-key', IMPECCABLE_IMAGE_GEN_FAKE: '', IMAGE_TEST_RESPONSE: b64 },
+    env: { ...process.env, OPENAI_API_KEY: 'test-key', IMPECCABLE_IMAGE_GEN_FAKE: '', IMAGE_TEST_RESPONSE: bytes.toString('base64') },
   });
   const child = run(png);
   assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(fs.readFileSync(output), Buffer.from(png, 'base64'));
-  const invalid = run(Buffer.from('not an image').toString('base64'));
-  assert.equal(invalid.status, 1);
-  assert.match(invalid.stderr, /expected a valid PNG/);
-  assert.deepEqual(fs.readFileSync(output), Buffer.from(png, 'base64'));
+  assert.deepEqual(fs.readFileSync(output), png);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(output).mode & 0o777, 0o640);
+    fs.chmodSync(output, 0o664);
+    const replacement = run(png);
+    assert.equal(replacement.status, 0, replacement.stderr);
+    assert.equal(fs.statSync(output).mode & 0o777, 0o664);
+  }
+  const withoutImageData = Buffer.concat([png.subarray(0, 33), png.subarray(-12)]);
+  const damaged = Buffer.from(png);
+  damaged[44] ^= 1;
+  for (const bytes of [Buffer.from('not an image'), withoutImageData, damaged]) {
+    const invalid = run(bytes);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /expected a valid PNG/);
+    assert.deepEqual(fs.readFileSync(output), png);
+  }
 });
 
 test('source lock keeps a replacement acquired after a stale read and serializes live contenders', (t) => {
@@ -296,6 +333,23 @@ test('manual Apply serializes the project before recovery and transaction, inclu
   assert.equal(readManualApplyTransaction(project, transactionDir), null);
   assert.equal(request(route).status, 202);
   await new Promise((resolve) => setTimeout(resolve, 250));
+});
+
+test('manual Apply does not treat an existing directory link as a missing file', (t) => {
+  const { root, project } = fixture(t);
+  const transactionDir = path.join(root, 'transactions');
+  const directory = path.join(project, 'directory');
+  const link = path.join(project, 'linked.html');
+  fs.mkdirSync(directory);
+  const batch = { entries: [{ ops: [{ sourceHint: { file: 'linked.html' } }] }] };
+  const snapshot = snapshotApplyEventFiles(batch, project);
+  assert.deepEqual(snapshot.get('linked.html'), { exists: false, content: '' });
+  fs.symlinkSync(directory, link, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(snapshotApplyEventFiles(batch, project).has('linked.html'), false);
+  assert.throws(() => writeManualApplyTransaction({ cwd: project, transactionDir, batch }), /requires a regular file/);
+  const rollback = rollbackApplySnapshot(batch, snapshot, [], undefined, project);
+  assert.equal(rollback.rollbackFailures[0]?.file, 'linked.html');
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
 });
 
 test('manual Apply preserves active transactions and recovers only an inactive owner', (t) => {

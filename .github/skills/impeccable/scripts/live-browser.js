@@ -21,12 +21,13 @@
 
   const TOKEN = window.__IMPECCABLE_TOKEN__;
   const PORT = window.__IMPECCABLE_PORT__;
-  const liveScriptSrc = document.currentScript?.src;
   const assetIntegrity = window.__IMPECCABLE_ASSET_INTEGRITY__;
   if (!TOKEN || !PORT) {
     window.__IMPECCABLE_LIVE_INIT__ = false; // reset so the real load can init
     return;
   }
+  const messageOrigin = window.origin;
+  const messageTarget = messageOrigin === 'null' ? '*' : messageOrigin;
 
   //
   // Design tokens
@@ -7132,11 +7133,11 @@
   let msLoadPromise = null;
   function createLiveAssetScript(route) {
     const integrity = assetIntegrity?.[route];
-    if (!liveScriptSrc || !integrity) throw new Error('Missing integrity metadata for ' + route);
+    if (!integrity) throw new Error('Missing integrity metadata for ' + route);
     const script = document.createElement('script');
     script.integrity = integrity;
     script.crossOrigin = 'anonymous';
-    script.src = new URL(route, liveScriptSrc).href;
+    script.src = new URL(route, 'http://localhost:' + PORT).href;
     return script;
   }
 
@@ -10347,7 +10348,7 @@ void main() {
       source: 'impeccable-command',
       action: 'scan',
       config: { scanId },
-    }, location.origin);
+    }, messageTarget);
   }
 
   function toggleDetect() {
@@ -10365,7 +10366,7 @@ void main() {
         detectPendingScan = true;
       }
     } else {
-      window.postMessage({ source: 'impeccable-command', action: 'remove' }, location.origin);
+      window.postMessage({ source: 'impeccable-command', action: 'remove' }, messageTarget);
       activeDetectScanId = null;
       pendingDetectScanId = null;
       detectCount = 0;
@@ -10444,7 +10445,7 @@ void main() {
   }
 
   function onDetectMessage(e) {
-    if (e.source !== window || e.origin !== location.origin) return;
+    if (e.source !== window || e.origin !== messageOrigin) return;
     if (!e.data || typeof e.data.source !== 'string') return;
     // Detection script is loaded and ready
     if (e.data.source === 'impeccable-ready') {
@@ -10522,7 +10523,7 @@ void main() {
     document.removeEventListener('keydown', handleKeyDown, true);
     window.removeEventListener('message', onDetectMessage);
     // Remove detection overlays
-    window.postMessage({ source: 'impeccable-command', action: 'remove' }, location.origin);
+    window.postMessage({ source: 'impeccable-command', action: 'remove' }, messageTarget);
     setLiveState('IDLE');
     document.getElementById(PICK_CURSOR_STYLE_ID)?.remove();
     removeVariantStateStylesheet();

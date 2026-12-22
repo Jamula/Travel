@@ -17,7 +17,6 @@ import zlib from 'node:zlib';
 import { readOptionalTextFile } from './lib/read-file.mjs';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex');
 
 function arg(name, fallback = null) {
   const i = process.argv.indexOf(`--${name}`);
@@ -202,19 +201,81 @@ function decodePng(value) {
       value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
   const bytes = Buffer.from(value, 'base64');
   if (bytes.length < 45 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE) ||
-      bytes.readUInt32BE(8) !== 13 || bytes.toString('ascii', 12, 16) !== 'IHDR' ||
-      bytes.readUInt32BE(16) === 0 || bytes.readUInt32BE(16) > 4096 ||
-      bytes.readUInt32BE(20) === 0 || bytes.readUInt32BE(20) > 4096 ||
-      !bytes.subarray(-12).equals(PNG_END)) return null;
-  return bytes;
+      bytes.readUInt32BE(8) !== 13 || bytes.toString('latin1', 12, 16) !== 'IHDR') return null;
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  const [depth, color, compression, filter, interlace] = bytes.subarray(24, 29);
+  const channels = [1, 0, 3, 1, 2, 0, 4][color];
+  if (!width || width > 4096 || !height || height > 4096 ||
+      !channels || ![1, 2, 4, 8, 16].includes(depth) || (channels > 1 && depth < 8) ||
+      (color === 3 && depth === 16) || compression !== 0 || filter !== 0 || interlace > 1) return null;
+
+  const data = Buffer.allocUnsafe(bytes.length);
+  let size = 0;
+  let seenData = false;
+  let endedData = false;
+  let seenPalette = false;
+  for (let start = 8; start + 12 <= bytes.length;) {
+    const length = bytes.readUInt32BE(start);
+    const end = start + 8 + length;
+    if (end + 4 > bytes.length || crc32(bytes.subarray(start + 4, end)) !== bytes.readUInt32BE(end)) return null;
+    const type = bytes.toString('latin1', start + 4, start + 8);
+    if (type === 'IDAT') {
+      if (endedData || (color === 3 && !seenPalette)) return null;
+      seenData = true;
+      size += bytes.copy(data, size, start + 8, end);
+    } else {
+      endedData = seenData;
+      if (type === 'IEND') {
+        return length === 0 && end + 4 === bytes.length && size > 0 &&
+          validPngScanlines(data.subarray(0, size), width, height, depth * channels, interlace) ? bytes : null;
+      }
+      if (type === 'PLTE') {
+        const colors = length / 3;
+        if (seenPalette || seenData || color === 0 || color === 4 ||
+            !Number.isInteger(colors) || colors < 1 || colors > (color === 3 ? 2 ** depth : 256)) return null;
+        seenPalette = true;
+      } else if (start !== 8 && !/^[a-z][A-Za-z]{3}$/.test(type)) {
+        return null;
+      }
+    }
+    start = end + 4;
+  }
+  return null;
+}
+
+function validPngScanlines(data, width, height, bitsPerPixel, interlace) {
+  // Adam7 uses seven independently filtered passes; noninterlaced PNGs use one.
+  const passes = interlace
+    ? [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+    : [[0, 0, 1, 1]];
+  const layout = passes.filter(([x, y]) => x < width && y < height)
+    .map(([x, y, dx, dy]) => [1 + Math.ceil(Math.ceil((width - x) / dx) * bitsPerPixel / 8), Math.ceil((height - y) / dy)]);
+  const expectedSize = layout.reduce((size, [stride, rows]) => size + stride * rows, 0);
+  let stream;
+  try {
+    stream = zlib.inflateSync(data, { maxOutputLength: expectedSize, info: true });
+  } catch {
+    return false;
+  }
+  if (stream.buffer.length !== expectedSize || stream.engine.bytesWritten !== data.length) return false;
+  let offset = 0;
+  for (const [stride, rows] of layout) {
+    for (let row = 0; row < rows; row++, offset += stride) {
+      if (stream.buffer[offset] > 4) return false;
+    }
+  }
+  return true;
 }
 
 function saveImage(out, bytes) {
   // Stage next to the destination so replacing it never writes through a symlink.
+  const existing = fs.lstatSync(out, { throwIfNoEntry: false });
   const dir = fs.mkdtempSync(path.join(path.dirname(path.resolve(out)), '.impeccable-image-'));
   const temporary = path.join(dir, 'image');
   try {
-    fs.writeFileSync(temporary, bytes, { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(temporary, bytes, { flag: 'wx' });
+    if (existing?.isFile()) fs.chmodSync(temporary, existing.mode & 0o777);
     fs.renameSync(temporary, out);
   } finally {
     fs.rmSync(temporary, { force: true });

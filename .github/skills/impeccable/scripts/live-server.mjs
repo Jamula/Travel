@@ -17,6 +17,7 @@ import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -733,6 +734,8 @@ function createRequestHandler({ assets, assetIntegrity, liveScriptParts }) {
     if (p === '/detect.js' || p === '/' || p === '/modern-screenshot.js') {
       const asset = assets.get(p === '/' ? '/detect.js' : p);
       if (!asset) { res.writeHead(404); res.end('Script unavailable'); return; }
+      // Only public, token-free helpers need anonymous CORS for SRI on local previews.
+      if (p !== '/') res.setHeader('Access-Control-Allow-Origin', '*');
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(asset);
       return;
@@ -1345,14 +1348,26 @@ function cleanupSvelteComponentSessionsBeforeExit() {
   }
 }
 
-function applyLegacyDeferredAcceptsOnStartup() {
+function recoverDeferredAcceptsOnStartup() {
+  const cwd = process.cwd();
   try {
-    const result = applyDeferredSvelteComponentAccepts(process.cwd());
+    const result = applyDeferredSvelteComponentAccepts(cwd);
     if (result.applied > 0 || result.failed > 0) {
-      console.log('[impeccable] applied legacy deferred Svelte component accepts:', JSON.stringify(result));
+      console.log('[impeccable] applied deferred Svelte component accepts:', JSON.stringify(result));
     }
   } catch (err) {
-    console.warn('[impeccable] legacy deferred Svelte component accept apply failed:', err.message);
+    console.warn('[impeccable] deferred Svelte component accept apply failed:', err.message);
+  }
+  // Identify the old queue without opening or trusting anything in the shared temp directory.
+  const legacyKey = createHash('sha1').update(path.resolve(cwd)).digest('hex').slice(0, 16);
+  const legacyFile = path.join(os.tmpdir(), 'impeccable-live', legacyKey, 'deferred-svelte-component-accepts.json');
+  try {
+    if (fs.lstatSync(legacyFile, { throwIfNoEntry: false })) {
+      console.warn('[impeccable] Legacy deferred Svelte accepts were not imported:', legacyFile);
+      console.warn('[impeccable] Confirm and accept the intended variants again. See .github/skills/impeccable/reference/live.md for recovery.');
+    }
+  } catch (err) {
+    console.warn('[impeccable] Could not check for a legacy deferred Svelte accept file:', err.message);
   }
 }
 
@@ -1495,7 +1510,7 @@ try {
 } catch (err) {
   if (err?.code !== 'SOURCE_LOCKED') throw err;
 }
-applyLegacyDeferredAcceptsOnStartup();
+recoverDeferredAcceptsOnStartup();
 restorePendingEventsFromStore();
 manualApply.pruneStaleEvidence();
 const portArg = args.find(a => a.startsWith('--port='));

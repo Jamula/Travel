@@ -669,7 +669,7 @@ function hasVariantWrapperAttr(line, id) {
  */
 function stripStyleAndJoin(lines, block) {
   return lines.slice(block.start, block.end + 1).join('\n')
-    .replace(/<style(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>\n])*?(?:\/\s*>|>[\s\S]*?(?:<\/style\s*>|$))/gi, ' ');
+    .replace(/<style(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*?(?:\/\s*>|>[\s\S]*?(?:<\/style\s*>|$))/gi, ' ');
 }
 
 /**
