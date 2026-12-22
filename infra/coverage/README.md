@@ -7,7 +7,7 @@ pwsh -File infra/coverage/measure.ps1 -OutputDirectory path-to-new-results-direc
 ```
 
 Use a new output directory outside the checkout. The command restores pinned
-Coverlet tooling, builds Release, and unions the API, Web, and Azure Functions
+Coverlet tooling, rebuilds Release, and unions the API, Web, and Azure Functions
 MSTest coverage. It prints and saves `coverage-receipt.json` beside the raw
 Cobertura and Coverlet JSON reports. It exits unsuccessfully if the exact-head
 receipt is invalid or either line or branch coverage is below 95%, without
