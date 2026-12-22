@@ -1,0 +1,382 @@
+import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const token = /^[A-Za-z0-9_-]{43}$/;
+const build = /^[0-9a-f]{64}$/i;
+const prefix = "m03-synthetic-";
+const privateFields = ["bookingReference", "privateDocument", "travelerName"];
+const privateValues = ["M03-BOOKING-SENTINEL", "M03-DOCUMENT-SENTINEL", "M03-PII-SENTINEL"];
+const privateKeys = new Set(privateFields.map(field => field.toLowerCase()));
+const configuration = [
+  ["M03_PUBLIC_ORIGIN", "origin"], ["M03_BUILD_ID", "buildId"], ["M03_A_TRIP_ID", "tripA"], ["M03_B_TRIP_ID", "tripB"],
+  ["M03_A_SESSION", "accountA", "session"], ["M03_A_CSRF", "accountA", "csrf"],
+  ["M03_B_SESSION", "accountB", "session"], ["M03_B_CSRF", "accountB", "csrf"],
+];
+
+export function missingM03Configuration(options) {
+  return configuration.filter(([, ...keys]) => {
+    const value = keys.reduce((current, key) => current?.[key], options);
+    return typeof value !== "string" || value.trim() === "";
+  }).map(([name]) => name);
+}
+
+export async function verifyM03({
+  origin, buildId, tripA, tripB, accountA, accountB, mutate = false, fetchImpl = fetch,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+}) {
+  const check = (value, message) => { if (!value) throw new Error(message); };
+  const missing = missingM03Configuration({ origin, buildId, tripA, tripB, accountA, accountB });
+  check(missing.length === 0, `Missing M03 configuration: ${missing.join(", ")}`);
+  const account = (value, name) => {
+    check(value && typeof value.session === "string" && token.test(value.session) &&
+      typeof value.csrf === "string" && token.test(value.csrf), `${name}: valid protected session and CSRF are required`);
+    return value;
+  };
+  check(typeof origin === "string" && origin.length > 0, "M03_PUBLIC_ORIGIN is required");
+  let url;
+  try { url = new URL(origin); } catch { throw new Error("M03_PUBLIC_ORIGIN must be an HTTPS origin"); }
+  check(url.protocol === "https:" && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash,
+    "M03_PUBLIC_ORIGIN must be an HTTPS origin without credentials, path, query or fragment");
+  check(typeof buildId === "string" && build.test(buildId), "M03_BUILD_ID must be the 64-character deployed revision");
+  for (const [name, id] of [["M03_A_TRIP_ID", tripA], ["M03_B_TRIP_ID", tripB]])
+    check(typeof id === "string" && uuid.test(id), `${name} must be a UUID`);
+  check(tripA.toLowerCase() !== tripB.toLowerCase(), "The synthetic trips must be distinct");
+  accountA = account(accountA, "M03_A"); accountB = account(accountB, "M03_B");
+  check(accountA.session !== accountB.session && accountA.csrf !== accountB.csrf, "The synthetic accounts must have distinct credentials");
+  check(typeof mutate === "boolean", "M03 mutation mode must be boolean");
+  check(typeof sleep === "function", "M03 retry sleep must be a function");
+
+  const root = url.origin;
+  const call = async (actor, path, method = "GET", body) => {
+    const headers = { Accept: "application/json" };
+    if (actor) headers.Cookie = `__Host-travel_session=${actor.session}; __Host-travel_csrf=${actor.csrf}`;
+    if (method !== "GET") {
+      headers.Origin = root;
+      headers["X-Travel-CSRF"] = actor.csrf;
+      if (body !== undefined) headers["Content-Type"] = "application/json";
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let response;
+      try { response = await fetchImpl(`${root}${path}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        redirect: "manual", signal: AbortSignal.timeout(10000) }); }
+      catch {
+        if (method === "GET" && attempt < 2) { await sleep(1000); continue; }
+        throw new Error("M03 request failed");
+      }
+      if (method === "GET" && (response.status === 429 || response.status === 503) && attempt < 2) {
+        await sleep(1000); continue;
+      }
+      let data;
+      try { data = await response.json(); } catch { data = null; }
+      return { status: response.status, data };
+    }
+  };
+  const status = (result, expected, label) => {
+    if (result.status !== expected) {
+      const error = new Error(`${label}: expected HTTP ${expected}, got ${result.status}`);
+      error.status = result.status;
+      throw error;
+    }
+  };
+  const request = async (actor, path, expected, label, method = "GET", body) => {
+    const result = await call(actor, path, method, body);
+    status(result, expected, label);
+    return result.data;
+  };
+  const validId = value => typeof value === "string" && uuid.test(value);
+  const id = (value, label) => { check(validId(value), `${label}: expected a UUID`); return value; };
+  const tripPath = trip => `/api/v1/trips/${trip}`;
+  const templatePath = template => `/api/v1/templates/${template}`;
+  const sameId = (value, expected, label) => check(value?.toLowerCase() === expected.toLowerCase(), `${label}: unexpected identifier`);
+  const list = async (actor, label) => {
+    const data = await request(actor, "/api/v1/trips", 200, label);
+    check(Array.isArray(data?.trips), `${label}: missing trips`);
+    return data.trips;
+  };
+  const trip = async (actor, target, label) => request(actor, tripPath(target), 200, label);
+  const entries = async (actor, target, label) => {
+    const data = await request(actor, `${tripPath(target)}/template-entries`, 200, label);
+    check(Array.isArray(data?.entries), `${label}: missing entries`);
+    return data.entries;
+  };
+  const itinerary = async (actor, target, label) => {
+    const data = await request(actor, `${tripPath(target)}/itinerary`, 200, label);
+    check(Array.isArray(data?.itinerary), `${label}: missing itinerary`);
+    return data.itinerary;
+  };
+  const template = async (actor, target, label) => {
+    const data = await request(actor, templatePath(target), 200, label);
+    check(Array.isArray(data?.entries), `${label}: missing entries`);
+    return data;
+  };
+  const noPrivateFields = (data, label) => {
+    const unsafe = value => {
+      if (Array.isArray(value)) return value.some(unsafe);
+      if (value !== null && typeof value === "object")
+        return Object.entries(value).some(([key, child]) => privateKeys.has(key.toLowerCase().replaceAll("_", "")) || unsafe(child));
+      return typeof value === "string" && privateValues.some(sentinel => value.includes(sentinel));
+    };
+    check(!unsafe(data), `${label}: private sentinel leaked`);
+  };
+  const unique = (values, label) => {
+    check(values.every(validId) && new Set(values.map(value => value.toLowerCase())).size === values.length, `${label}: expected distinct UUIDs`);
+  };
+  const expectedEntries = (rows, label) => {
+    check(rows.length === 2 && rows[0]?.title === "Synthetic museum" && rows[0]?.dayOffset === 1 &&
+      rows[0]?.sortOrder === 1 && rows[1]?.title === "Synthetic park" && rows[1]?.dayOffset === 0 && rows[1]?.sortOrder === 2,
+      `${label}: unexpected entries`);
+    for (const row of rows) noPrivateFields(row, label);
+  };
+  const expectedItinerary = (rows, label) => {
+    check(rows.length === 2 && rows[0]?.title === "Synthetic museum" && rows[0]?.day === "2099-06-11" &&
+      rows[1]?.title === "Synthetic park" && rows[1]?.day === "2099-06-10" &&
+      rows.every((row, index) => row.position === index + 1 && row.dateOnly === true && row.status === "optional" &&
+        row.sourceReference === "template" && row.reservationId === null), `${label}: unexpected itinerary`);
+    for (const row of rows) noPrivateFields(row, label);
+  };
+  const roles = (data, label) => {
+    check(Array.isArray(data?.members), `${label}: missing members`);
+    return data.members;
+  };
+  const memberRole = (data, userId, label) => {
+    const member = roles(data, label).find(row => row.userId?.toLowerCase() === userId.toLowerCase());
+    check(member, `${label}: member missing`);
+    return member.role;
+  };
+  const memberPath = (target, userId) => `${tripPath(target)}/members/${userId}`;
+  const settings = (actor, target, revision, values, expected, label) =>
+    request(actor, `${tripPath(target)}/settings`, expected, label, "PATCH", { revision, ...values });
+  const lifecycle = (actor, target, action, revision, expected, label) =>
+    request(actor, `${tripPath(target)}/${action}`, expected, label, "POST", { revision });
+  const visible = (rows, target) => rows.some(row => row.id?.toLowerCase() === target.toLowerCase());
+  const hidden = (rows, target, label) => check(!visible(rows, target), `${label}: inaccessible trip disclosed`);
+  const shown = (rows, target, label) => check(visible(rows, target), `${label}: authorized trip missing`);
+  const denial = (result, label) => {
+    status(result, 404, label);
+    check(result.data?.error?.code === "not_found", `${label}: expected generic not-found error`);
+    return result.data.error;
+  };
+  const archive = async (target, label) => {
+    const current = await trip(accountA, target, label);
+    if (current.state === "archived") return;
+    await lifecycle(accountA, target, "archive", current.revision, 200, label);
+  };
+  const evidence = [];
+  const record = label => { evidence.push(label); };
+
+  const live = await request(null, "/api/live", 200, "Azure liveness");
+  check(live?.status === "alive" && typeof live.buildId === "string" && live.buildId.toLowerCase() === buildId.toLowerCase(),
+    "Azure liveness: deployed revision does not match M03_BUILD_ID");
+  record("deployed revision matches");
+  const health = await request(accountA, "/api/v1/health", 200, "Persistence readiness");
+  check(health?.status === "ok", "Persistence readiness: expected status ok");
+  const sessionA = await request(accountA, "/api/v1/auth/session", 200, "Synthetic account A session");
+  const sessionB = await request(accountB, "/api/v1/auth/session", 200, "Synthetic account B session");
+  for (const [session, actor, label] of [[sessionA, accountA, "A"], [sessionB, accountB, "B"]]) {
+    id(session?.userId, `Synthetic account ${label}`); id(session?.sessionId, `Synthetic account ${label} session`);
+    check(session.csrfToken === actor.csrf, `Synthetic account ${label}: CSRF does not match`);
+    check(session.isOwner === false, `Synthetic account ${label}: global operator sessions are not permitted`);
+  }
+  check(sessionA.userId.toLowerCase() !== sessionB.userId.toLowerCase(), "The synthetic accounts must be distinct");
+  const sourceA = await trip(accountA, tripA, "Synthetic trip A");
+  const sourceB = await trip(accountB, tripB, "Synthetic trip B");
+  for (const [source, target, label] of [[sourceA, tripA, "A"], [sourceB, tripB, "B"]]) {
+    sameId(source?.id, target, `Synthetic trip ${label}`);
+    check(typeof source.slug === "string" && source.slug.startsWith(prefix) && source.slug.length > prefix.length &&
+      source.role === "owner", `Synthetic trip ${label}: dedicated m03-synthetic- slug and owner role required`);
+  }
+  check(sourceA.slug !== sourceB.slug, "The synthetic trip slugs must be distinct");
+  const aList = await list(accountA, "A dashboard"); const bList = await list(accountB, "B dashboard");
+  shown(aList, tripA, "A dashboard"); hidden(aList, tripB, "A dashboard");
+  shown(bList, tripB, "B dashboard"); hidden(bList, tripA, "B dashboard");
+  const deniedA = denial(await call(accountB, tripPath(tripA)), "B cannot read A");
+  const deniedB = denial(await call(accountA, tripPath(tripB)), "A cannot read B");
+  const unknown = denial(await call(accountB, tripPath(randomUUID())), "Unknown trip");
+  check(JSON.stringify(deniedA) === JSON.stringify(deniedB) && JSON.stringify(deniedA) === JSON.stringify(unknown),
+    "Cross-trip and unknown trips must have identical errors");
+  record("cross-group dashboards and equivalent 404s");
+  if (!mutate) return { mode: "read-only", revision: buildId.toLowerCase(), evidence };
+
+  const run = randomUUID().replaceAll("-", "").slice(0, 12);
+  const templateName = `M03 synthetic verification ${run}`;
+  const snapshotName = `M03 synthetic snapshot ${run}`;
+  const templates = new Map();
+  const clones = new Map();
+  let memberAdded = false;
+  let failure;
+  const cleanupFailures = [];
+  const clean = async (label, action) => { try { await action(); } catch { cleanupFailures.push(label); } };
+  try {
+    templates.set(templateName, null);
+    const created = await request(accountA, "/api/v1/templates", 201, "Create template", "POST", {
+      name: templateName, travelerName: privateValues[2],
+      entries: [
+        { title: "Synthetic museum", dayOffset: 1, sortOrder: 1, bookingReference: privateValues[0], privateDocument: privateValues[1] },
+        { title: "Synthetic park", dayOffset: 0, sortOrder: 2 },
+      ],
+    });
+    const templateId = id(created?.id, "Create template");
+    templates.set(templateName, templateId);
+    noPrivateFields(created, "Create template");
+    const source = await template(accountA, templateId, "Template read");
+    noPrivateFields(source, "Template read"); expectedEntries(source.entries, "Template read");
+    denial(await call(accountB, templatePath(templateId)), "B cannot read A template");
+    const clone = async suffix => {
+      const slug = `${prefix}${run}-${suffix}`;
+      clones.set(slug, null);
+      const data = await request(accountA, `${templatePath(templateId)}/trips`, 201, "Clone template", "POST",
+        { title: "M03 synthetic clone", slug, startDate: "2099-06-10", endDate: "2099-06-12" });
+      const cloneId = id(data?.id, "Clone template"); clones.set(slug, cloneId);
+      sameId(data.id, cloneId, "Clone template"); return cloneId;
+    };
+    const first = await clone("one"); const second = await clone("two");
+    const firstEntries = await entries(accountA, first, "First cloned entries");
+    const secondEntries = await entries(accountA, second, "Second cloned entries");
+    expectedEntries(firstEntries, "First cloned entries"); expectedEntries(secondEntries, "Second cloned entries");
+    unique([templateId, first, second, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
+      ...secondEntries.map(row => row.id)], "Template and trip entry IDs");
+    const firstItinerary = await itinerary(accountA, first, "First itinerary");
+    const secondItinerary = await itinerary(accountA, second, "Second itinerary");
+    expectedItinerary(firstItinerary, "First itinerary"); expectedItinerary(secondItinerary, "Second itinerary");
+    unique([firstItinerary[0].id, firstItinerary[1].id, secondItinerary[0].id, secondItinerary[1].id], "Itinerary IDs");
+    unique([firstItinerary[0].sourceId, secondItinerary[0].sourceId], "Itinerary source IDs");
+    check(firstItinerary[0].sourceId === firstItinerary[1].sourceId && secondItinerary[0].sourceId === secondItinerary[1].sourceId,
+      "Itinerary source IDs: sibling entries must share their trip source");
+    const original = await trip(accountA, first, "First clone");
+    const changed = await settings(accountA, first, original.revision, { title: "M03 synthetic changed", budget: 125.50, currency: "USD",
+      timeZone: "UTC", preferences: { dietary: "vegetarian" } }, 200, "Editor-safe settings");
+    check(changed.title === "M03 synthetic changed" && changed.budget === 125.5 && changed.currency === "USD" &&
+      changed.timeZone === "UTC" && changed.preferences?.dietary === "vegetarian" && changed.revision === original.revision + 1,
+      "Editor-safe settings: update was not persisted");
+    const unchanged = await trip(accountA, second, "Second clone");
+    check(unchanged.title === "M03 synthetic clone" && unchanged.budget === null, "Second clone: sibling settings changed");
+    templates.set(snapshotName, null);
+    const snapshot = await request(accountA, `${tripPath(second)}/template`, 201, "Snapshot clone", "POST", { name: snapshotName });
+    const snapshotId = id(snapshot?.id, "Snapshot clone"); templates.set(snapshotName, snapshotId);
+    const snapshotData = await template(accountA, snapshotId, "Snapshot read");
+    expectedEntries(snapshotData.entries, "Snapshot read");
+    unique([templateId, snapshotId, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
+      ...secondEntries.map(row => row.id), ...snapshotData.entries.map(row => row.id)], "Snapshot template IDs");
+    await request(accountA, templatePath(templateId), 200, "Update template", "PATCH",
+      { name: "M03 synthetic updated", entries: [{ title: "Synthetic replacement", dayOffset: 0 }] });
+    const afterUpdate = await entries(accountA, second, "Sibling after template update");
+    check(JSON.stringify(afterUpdate) === JSON.stringify(secondEntries), "Sibling after template update: cloned data changed");
+    record("independent template, trip, itinerary and source IDs; private sentinels excluded");
+
+    const memberList = () => request(accountA, `${tripPath(tripA)}/members`, 200, "A member list");
+    const role = async (value, label) => check(memberRole(await memberList(), sessionB.userId, label) === value, `${label}: unexpected role`);
+    const currentA = await trip(accountA, tripA, "A before membership");
+    try {
+      await request(accountA, `${tripPath(tripA)}/members`, 200, "Add B as viewer", "POST", { userId: sessionB.userId, role: "viewer" });
+      memberAdded = true;
+    } catch (error) {
+      if (!error.status || error.status >= 500) memberAdded = true;
+      throw error;
+    }
+    await role("viewer", "Viewer membership");
+    check((await trip(accountB, tripA, "B viewer reads A")).role === "viewer", "B viewer reads A: unexpected role");
+    await settings(accountB, tripA, currentA.revision, { title: currentA.title }, 403, "Viewer cannot edit");
+    await request(accountB, `${tripPath(tripA)}/members`, 403, "Viewer cannot manage members", "POST", { userId: sessionA.userId, role: "viewer" });
+    await lifecycle(accountB, tripA, "archive", currentA.revision, 403, "Viewer cannot archive A");
+    await lifecycle(accountB, first, "archive", changed.revision, 404, "Viewer cannot access sibling");
+    await request(accountA, memberPath(tripA, sessionA.userId), 409, "Last owner removal", "DELETE");
+    await request(accountA, memberPath(tripA, sessionA.userId), 409, "Last owner demotion", "PUT", { role: "viewer" });
+    await request(accountA, memberPath(tripA, sessionB.userId), 200, "Promote B to editor", "PUT", { role: "editor" });
+    await role("editor", "Editor membership");
+    const editorEdit = await settings(accountB, tripA, currentA.revision, { title: currentA.title }, 200, "Editor edits A");
+    check(editorEdit.revision === currentA.revision + 1, "Editor edits A: revision did not advance");
+    await request(accountB, `${tripPath(tripA)}/members`, 403, "Editor cannot manage members", "POST", { userId: sessionA.userId, role: "viewer" });
+    await request(accountA, memberPath(tripA, sessionB.userId), 200, "Promote B to owner", "PUT", { role: "owner" });
+    await role("owner", "Owner membership");
+    await request(accountA, memberPath(tripA, sessionB.userId), 200, "Demote B to editor", "PUT", { role: "editor" });
+    await role("editor", "Owner demotion");
+    await request(accountA, memberPath(tripA, sessionB.userId), 200, "Demote B to viewer", "PUT", { role: "viewer" });
+    await role("viewer", "Viewer demotion");
+    await settings(accountB, tripA, editorEdit.revision, { title: currentA.title }, 403, "Demoted viewer cannot edit");
+    check((await trip(accountB, tripB, "B still owns B")).role === "owner", "B still owns B: unexpected role");
+    denial(await call(accountA, tripPath(tripB)), "A remains denied B");
+    await request(accountA, memberPath(tripA, sessionB.userId), 200, "Revoke B membership", "DELETE");
+    memberAdded = false;
+    denial(await call(accountB, tripPath(tripA)), "B revoked from A");
+    check((await trip(accountB, tripB, "B still reads B")).role === "owner", "B still reads B: unexpected role");
+    hidden(await list(accountB, "B dashboard after revocation"), tripA, "B dashboard after revocation");
+    record("viewer/editor/owner changes, last-owner protection and next-request revocation");
+
+    const archived = await lifecycle(accountA, first, "archive", changed.revision, 200, "Archive clone");
+    noPrivateFields(archived, "Archive clone");
+    check(archived.state === "archived" && archived.revision === changed.revision + 1 && archived.title === changed.title &&
+      archived.budget === 125.5 && archived.timeZone === "UTC" && archived.preferences?.dietary === "vegetarian",
+      "Archive clone: data or revision changed unexpectedly");
+    await lifecycle(accountA, first, "archive", archived.revision, 409, "Repeated archive");
+    const archivedDashboard = await request(accountA, "/api/v1/trips", 200, "Archived dashboard");
+    check(Array.isArray(archivedDashboard?.archived), "Archived dashboard: missing archived list");
+    shown(archivedDashboard.archived, first, "Archived dashboard");
+    check(JSON.stringify(await itinerary(accountA, first, "Archived itinerary")) === JSON.stringify(firstItinerary),
+      "Archived itinerary: data changed");
+    const restored = await lifecycle(accountA, first, "restore", archived.revision, 200, "Restore clone");
+    noPrivateFields(restored, "Restore clone");
+    check(restored.state === "upcoming" && restored.revision === archived.revision + 1 && restored.title === changed.title &&
+      restored.budget === 125.5 && restored.timeZone === "UTC", "Restore clone: data or revision changed unexpectedly");
+    await lifecycle(accountA, first, "restore", restored.revision, 409, "Repeated restore");
+    check(JSON.stringify(await itinerary(accountA, first, "Restored itinerary")) === JSON.stringify(firstItinerary),
+      "Restored itinerary: data changed");
+    check((await trip(accountA, second, "Sibling after lifecycle")).title === unchanged.title, "Sibling after lifecycle: data changed");
+    record(`archive/restore revisions ${changed.revision}->${archived.revision}->${restored.revision}; data retained`);
+  } catch (error) {
+    failure = error;
+  } finally {
+    if (memberAdded) await clean("remove temporary A membership", async () => {
+      const current = await request(accountA, `${tripPath(tripA)}/members`, 200, "Cleanup member list");
+      if (roles(current, "Cleanup member list").some(row => row.userId?.toLowerCase() === sessionB.userId.toLowerCase()))
+        await request(accountA, memberPath(tripA, sessionB.userId), 200, "Cleanup membership", "DELETE");
+    });
+    if ([...clones.values()].some(value => !value)) await clean("discover disposable clones", async () => {
+      const current = await list(accountA, "Cleanup clone list");
+      for (const [slug, known] of clones) if (!known) {
+        const found = current.find(row => row.slug === slug && row.title === "M03 synthetic clone");
+        if (found) clones.set(slug, id(found.id, "Cleanup clone list"));
+      }
+    });
+    for (const clone of new Set([...clones.values()].filter(Boolean))) await clean("archive disposable clone", () => archive(clone, "Cleanup clone"));
+    if ([...templates.values()].some(value => !value)) await clean("discover disposable templates", async () => {
+      const current = await request(accountA, "/api/v1/templates", 200, "Cleanup template list");
+      check(Array.isArray(current?.templates), "Cleanup template list: missing templates");
+      for (const [name, known] of templates) if (!known) {
+        const found = current.templates.find(row => row.name === name);
+        if (found) templates.set(name, id(found.id, "Cleanup template list"));
+      }
+    });
+    for (const templateId of new Set([...templates.values()].filter(Boolean))) await clean("delete disposable template", () =>
+      request(accountA, templatePath(templateId), 200, "Cleanup template", "DELETE"));
+  }
+  if (failure && cleanupFailures.length) throw new Error(`${failure.message}; synthetic cleanup failed: ${cleanupFailures.join(", ")}`);
+  if (failure) throw failure;
+  check(cleanupFailures.length === 0, `Synthetic cleanup failed: ${cleanupFailures.join(", ")}`);
+  return { mode: "synthetic-mutations", revision: buildId.toLowerCase(), evidence };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const args = process.argv.slice(2);
+  if (args.includes("--help")) {
+    console.log("node infra/azure/verify-m03.mjs [--read-only|--mutate-synthetic]");
+    console.log("Requires M03_PUBLIC_ORIGIN, M03_BUILD_ID, M03_A_TRIP_ID, M03_B_TRIP_ID, M03_A_SESSION, M03_A_CSRF, M03_B_SESSION and M03_B_CSRF.");
+    console.log("Provide two distinct synthetic trip-owner accounts and dedicated trips; do not provide operator sessions or recovery tokens.");
+  } else if (args.some(arg => arg !== "--read-only" && arg !== "--mutate-synthetic") ||
+    args.includes("--read-only") && args.includes("--mutate-synthetic")) {
+    console.error("Use --read-only (default) or --mutate-synthetic, not both.");
+    process.exitCode = 1;
+  } else {
+    await verifyM03({
+      origin: process.env.M03_PUBLIC_ORIGIN, buildId: process.env.M03_BUILD_ID,
+      tripA: process.env.M03_A_TRIP_ID, tripB: process.env.M03_B_TRIP_ID,
+      accountA: { session: process.env.M03_A_SESSION, csrf: process.env.M03_A_CSRF },
+      accountB: { session: process.env.M03_B_SESSION, csrf: process.env.M03_B_CSRF },
+      mutate: args.includes("--mutate-synthetic"),
+    }).then(result => {
+      console.log(`M03 ${result.mode} passed; deployed revision ${result.revision}`);
+      for (const item of result.evidence) console.log(`- ${item}`);
+    }).catch(error => { console.error(error.message); process.exitCode = 1; });
+  }
+}

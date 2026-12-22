@@ -204,6 +204,69 @@ public sealed class TravelHttpTests
     }
 
     [TestMethod]
+    public async Task M03_dashboard_trip_and_lifecycle_routes_preserve_authentication_and_trip_isolation()
+    {
+        var gateway = new Gateway();
+        await using var pipeline = Pipeline(gateway);
+        var functions = new TravelHttp(pipeline);
+        var anonymous = Request("GET", "/api/v1/trips");
+        await functions.Api(anonymous.Request);
+        Assert.AreEqual(401, anonymous.Response.StatusCode);
+
+        var bootstrap = Request("POST", "/api/v1/auth/bootstrap", """{"displayName":"Azure owner","tripTitle":"Azure trip","tripSlug":"azure-trip"}""");
+        bootstrap.Request.Headers[Travel.Api.Http.BootstrapHeader] = Secret;
+        bootstrap.Request.Headers.Origin = Origin;
+        await functions.Api(bootstrap.Request);
+        Assert.AreEqual(201, bootstrap.Response.StatusCode);
+        var owner = Body(bootstrap);
+        var trip = owner.GetProperty("tripId").GetString()!;
+        var cookie = string.Join("; ", bootstrap.Response.Headers.SetCookie.Select(value => value!.Split(';')[0]));
+        var csrf = owner.GetProperty("csrfToken").GetString()!;
+
+        async Task<DefaultHttpContext> Send(string method, string path, string? body = null, bool authenticated = true, bool validCsrf = true)
+        {
+            var context = Request(method, path, body);
+            if (authenticated) context.Request.Headers.Cookie = cookie;
+            if (method != "GET")
+            {
+                context.Request.Headers.Origin = Origin;
+                if (validCsrf) context.Request.Headers[Travel.Api.Http.CsrfHeader] = csrf;
+            }
+            await functions.Api(context.Request);
+            return context;
+        }
+
+        var health = await Send("GET", "/api/v1/health");
+        Assert.AreEqual(200, health.Response.StatusCode);
+        Assert.AreEqual("ok", Body(health).GetProperty("status").GetString());
+        var dashboard = await Send("GET", "/api/v1/trips");
+        Assert.AreEqual(200, dashboard.Response.StatusCode);
+        Assert.AreEqual(trip, Body(dashboard).GetProperty("trips")[0].GetProperty("id").GetString());
+        var read = await Send("GET", $"/api/v1/trips/{trip}");
+        Assert.AreEqual(200, read.Response.StatusCode);
+        Assert.AreEqual(trip, Body(read).GetProperty("id").GetString());
+        Assert.AreEqual("owner", Body(read).GetProperty("role").GetString());
+        var inaccessible = await Send("GET", $"/api/v1/trips/{Guid.NewGuid():D}");
+        Assert.AreEqual(404, inaccessible.Response.StatusCode);
+        Assert.AreEqual("not_found", Body(inaccessible).GetProperty("error").GetProperty("code").GetString());
+        var wrongCsrf = await Send("POST", $"/api/v1/trips/{trip}/archive", """{"revision":1}""", validCsrf: false);
+        Assert.AreEqual(403, wrongCsrf.Response.StatusCode);
+        var afterDenied = await Send("GET", $"/api/v1/trips/{trip}");
+        Assert.AreEqual("unscheduled", Body(afterDenied).GetProperty("state").GetString());
+
+        var archive = await Send("POST", $"/api/v1/trips/{trip}/archive", """{"revision":1}""");
+        Assert.AreEqual(200, archive.Response.StatusCode);
+        Assert.AreEqual("archived", Body(archive).GetProperty("state").GetString());
+        Assert.AreEqual(2, Body(archive).GetProperty("revision").GetInt64());
+        var archived = await Send("GET", "/api/v1/trips");
+        Assert.AreEqual(trip, Body(archived).GetProperty("archived")[0].GetProperty("id").GetString());
+        var restore = await Send("POST", $"/api/v1/trips/{trip}/restore", """{"revision":2}""");
+        Assert.AreEqual(200, restore.Response.StatusCode);
+        Assert.AreEqual("unscheduled", Body(restore).GetProperty("state").GetString());
+        Assert.AreEqual(3, Body(restore).GetProperty("revision").GetInt64());
+    }
+
+    [TestMethod]
     public async Task Persistence_failure_is_explicit_and_does_not_affect_liveness()
     {
         var gateway = new Gateway { Available = false };
@@ -373,6 +436,8 @@ public sealed class TravelHttpTests
         public bool Available { get; set; } = true;
         public int Queries { get; private set; }
         private string? sessionHash, sessionId, userId, csrfHash, tripId, grantHash;
+        private long tripRevision = 1;
+        private string? archivedAt;
         private readonly Dictionary<string, byte[]> documents = [];
 
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
@@ -401,8 +466,17 @@ public sealed class TravelHttpTests
                 return Task.FromResult(Rows(new { actor_id = userId, trip_id = tripId, scope = "read", session_id = sessionId,
                     csrf_hash = csrfHash, is_owner = true }));
             if (sql.Contains("FROM trips t JOIN trip_members m", StringComparison.Ordinal) &&
-                userId == (string)parameters[0]! && tripId == (string)parameters[1]!)
-                return Task.FromResult(Rows(new { title = "Azure trip", slug = "azure-trip", revision = 1, role = "owner" }));
+                userId == (string)parameters[0]! && (parameters.Length == 1 || tripId == (string)parameters[1]!))
+                return Task.FromResult(Rows(new { id = tripId, title = "Azure trip", slug = "azure-trip", revision = tripRevision, role = "owner",
+                    archived_at = archivedAt }));
+            if (sql.StartsWith("INSERT INTO m03_commands(id,kind,actor_id,trip_id,revision,created_at)", StringComparison.Ordinal) &&
+                tripId == (string)parameters[3]! && (parameters[4] is null || tripRevision == (long)parameters[4]!) &&
+                (parameters[1] is "trip_archive" && archivedAt is null || parameters[1] is "trip_restore" && archivedAt is not null))
+            {
+                archivedAt = parameters[1] is "trip_archive" ? (string)parameters[5]! : null;
+                tripRevision++;
+                return Task.FromResult(Rows(new { trip_id = tripId }));
+            }
             if (sql == Sql.Document)
                 return Task.FromResult(Rows(new { object_key = parameters[0] + "." + parameters[1] }));
             if (sql == Sql.SaveDocument)
