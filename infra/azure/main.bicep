@@ -113,6 +113,34 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
             path: '/data/?'
           }
         ]
+        compositeIndexes: [
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderDueAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderClaimedAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/tripId', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderDueAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/tripId', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderClaimedAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
+        ]
       }
     }
   }
@@ -141,6 +169,34 @@ resource previewContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/co
           {
             path: '/data/?'
           }
+        ]
+        compositeIndexes: [
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderDueAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderClaimedAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/tripId', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderDueAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
+          [
+            { path: '/type', order: 'ascending' }
+            { path: '/tripId', order: 'ascending' }
+            { path: '/reminderState', order: 'ascending' }
+            { path: '/reminderClaimedAt', order: 'ascending' }
+            { path: '/reminderId', order: 'ascending' }
+          ]
         ]
       }
     }

@@ -11,9 +11,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($CredentialYears -lt 1 -or $CredentialYears -gt 2) { throw 'CredentialYears must be between 1 and 2.' }
-if ($Preview -and $SiteName -eq 'travel-web') { $SiteName = 'travel-web-preview' }
+if ($Preview -and -not $PSBoundParameters.ContainsKey('SiteName')) { $SiteName = 'travel-web-preview' }
 if ($Preview -and $PrincipalName -eq 'Travel Cosmos API') { $PrincipalName = 'Travel Cosmos Preview' }
-if ($Preview -and $Container -eq 'data') { $Container = 'preview-data' }
+if ($Preview -and -not $PSBoundParameters.ContainsKey('Container')) { $Container = 'preview-data' }
 
 $tenant = az account show --query tenantId -o tsv
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tenant)) { throw 'Microsoft Entra tenant could not be resolved.' }
@@ -50,6 +50,8 @@ $credentialSettings = @("AZURE_TENANT_ID=$tenant", "AZURE_CLIENT_ID=$appId", "Tr
 az staticwebapp appsettings set --name $SiteName --resource-group $ResourceGroup --setting-names @credentialSettings --output none --only-show-errors
 if ($LASTEXITCODE -ne 0) { throw 'Protected Azure app settings could not be updated.' }
 $principalParameter = if ($Preview) { 'previewCosmosPrincipalId' } else { 'cosmosPrincipalId' }
-az deployment group create --name travel-cosmos --resource-group $ResourceGroup --template-file (Join-Path $PSScriptRoot 'main.bicep') --parameters "cosmosAccountName=$CosmosAccountName" "cosmosDatabaseName=$Database" "$principalParameter=$principalId" --output none --only-show-errors
+$siteParameter = if ($Preview) { 'previewSiteName' } else { 'siteName' }
+$containerParameter = if ($Preview) { 'previewCosmosContainerName' } else { 'cosmosContainerName' }
+az deployment group create --name travel-cosmos --resource-group $ResourceGroup --template-file (Join-Path $PSScriptRoot 'main.bicep') --parameters "cosmosAccountName=$CosmosAccountName" "cosmosDatabaseName=$Database" "$principalParameter=$principalId" "$siteParameter=$SiteName" "$containerParameter=$Container" --output none --only-show-errors
 if ($LASTEXITCODE -ne 0) { throw 'Cosmos data role could not be assigned; retry after Microsoft Entra propagation.' }
 Write-Output "Configured $PrincipalName with container-scoped Cosmos access for $SiteName. The credential is stored only in Azure app settings."

@@ -7,9 +7,9 @@ Travel exposes a stateless MCP Streamable HTTP endpoint. It is **not** an stdio 
 | Environment | Endpoint |
 | --- | --- |
 | Local Aspire | `http://localhost:5080/mcp` |
-| Production (when deployed) | `https://travel.jamula.net/mcp` |
+| Azure (when deployed) | `https://travel.jamula.net/api/mcp` (or `<azure-generated-origin>/api/mcp`) |
 
-`/api/v1/mcp` is an alias. The transport supports JSON-RPC `POST`, not SSE subscriptions or session creation: `GET` and `DELETE` at the MCP root return `405` for an authenticated caller. An assistant must support remote HTTP MCP and static bearer headers; no OAuth discovery is implemented.
+Azure Static Web Apps forwards managed Functions under `/api`; `/mcp` remains a direct Functions/local alias, and `/api/v1/mcp` remains a cookie/CSRF compatibility alias for the PWA. The transport supports JSON-RPC `POST`, not SSE subscriptions or session creation: `GET` and `DELETE` at the MCP root return `405` for an authenticated caller. An assistant must support remote HTTP MCP and static bearer headers; no OAuth discovery is implemented.
 
 ## 2. Obtain a trip-scoped token
 
@@ -19,7 +19,7 @@ Travel exposes a stateless MCP Streamable HTTP endpoint. It is **not** an stdio 
 4. Copy the token immediately and store it in your MCP client's protected secret store. It is displayed once, and it never belongs in Git, screenshots, public issues or chat. The grant ID is shown separately for revocation.
 5. The default expiration is 60 minutes; the API accepts 60-3600 seconds. The token also stops working when its originating Travel session expires, is logged out or is revoked; removing trip membership also removes access. Use a fresh token as needed.
 
-If you cannot use the PWA, an authenticated owner/editor/viewer can call `POST /api/v1/mcp/authorizations` (or `/mcp/authorizations`) with their Travel session cookie, allowlisted `Origin` and `X-Travel-CSRF` header. The request body is `{"tripId":"<UUID>","scope":"read","expiresInSeconds":3600}`. The response contains `id`, `token`, `tripId`, `scope` and `expiresAt`. This is not a public minting endpoint.
+If you cannot use the PWA, an authenticated owner/editor/viewer can call `POST /api/v1/mcp/authorizations` (or `/api/mcp/authorizations` on Azure, or `/mcp/authorizations` directly) with their Travel session cookie, allowlisted `Origin` and `X-Travel-CSRF` header. The request body is `{"tripId":"<UUID>","scope":"read","expiresInSeconds":3600}`. The response contains `id`, `token`, `tripId`, `scope` and `expiresAt`. This is not a public minting endpoint.
 
 ## 3. Configure the client
 
@@ -44,7 +44,7 @@ For a VS Code workspace that supports remote HTTP MCP, an example `.vscode/mcp.j
   "servers": {
     "travel": {
       "type": "http",
-      "url": "https://travel.jamula.net/mcp",
+      "url": "https://travel.jamula.net/api/mcp",
       "headers": {
         "Authorization": "Bearer ${input:travel-token}"
       }
@@ -95,7 +95,7 @@ Feedback is an explicit public side effect, not a trip operation. Call `travel.s
 
 ## 5. Revoke and troubleshoot
 
-- Revoke a grant from **Help** > **MCP access** while its ID is still visible, or send authenticated `DELETE /api/v1/mcp/authorizations/{id}` (or `/mcp/authorizations/{id}`) using the Travel session cookie, allowed origin and CSRF header. Logging out, session expiry and membership removal also invalidate access.
+- Revoke a grant from **Help** > **MCP access** while its ID is still visible, or send authenticated `DELETE /api/v1/mcp/authorizations/{id}` (or `/api/mcp/authorizations/{id}` on Azure, or `/mcp/authorizations/{id}` directly) using the Travel session cookie, allowed origin and CSRF header. Logging out, session expiry and membership removal also invalidate access.
 - `401`: token missing, expired, revoked, or its Travel session ended. Mint a new token.
 - `403`: wrong trip, insufficient scope, viewer attempting a write, invalid origin/CSRF for cookie auth, or an unapproved consequential action.
 - `404`: unknown or inaccessible trip; the response deliberately does not distinguish the two.

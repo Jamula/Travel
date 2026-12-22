@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using Travel.Api;
 using Travel.Api.Data;
 
@@ -32,6 +33,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
 {
     private readonly WebApplication app;
     private readonly RequestDelegate pipeline;
+    private bool schedulerStarted;
 
     public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
 
@@ -61,8 +63,18 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         pipeline = ((IApplicationBuilder)app).Build();
     }
 
-    internal Task StartSchedulerAsync(CancellationToken token) => Scheduler.StartAsync(token);
-    internal Task StopSchedulerAsync(CancellationToken token) => Scheduler.StopAsync(token);
+    internal async Task StartSchedulerAsync(CancellationToken token)
+    {
+        if (app.Services.GetRequiredService<IOptions<TravelOptions>>().Value.UnattendedRemindersEnabled != true) return;
+        await Scheduler.StartAsync(token);
+        schedulerStarted = true;
+    }
+    internal async Task StopSchedulerAsync(CancellationToken token)
+    {
+        if (!schedulerStarted) return;
+        await Scheduler.StopAsync(token);
+        schedulerStarted = false;
+    }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
 
     public async Task Invoke(HttpContext outer)

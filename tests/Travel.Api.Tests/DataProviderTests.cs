@@ -43,8 +43,45 @@ public sealed class DataProviderTests
         builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
         using var provider = builder.Services.BuildServiceProvider();
         Assert.IsInstanceOfType<CosmosGateway>(provider.GetRequiredService<IWorkerGateway>());
+        Assert.IsNotNull(provider.GetRequiredService<CosmosClient>());
+        Assert.AreEqual(connection, CosmosRegistration.ResolveConnectionString(builder.Configuration, provider.GetRequiredService<IOptions<TravelOptions>>().Value));
         Assert.IsTrue(CosmosRegistration.IsEmulatorConnection(connection));
         Assert.IsFalse(CosmosRegistration.IsEmulatorConnection("AccountEndpoint=https://travel.documents.azure.com:443/;AccountKey=synthetic"));
+    }
+
+    [TestMethod]
+    [DataRow("Travel:CosmosConnectionString")]
+    [DataRow("ConnectionStrings:cosmos")]
+    public async Task Development_rejects_remote_Cosmos_connections_from_either_key(string key)
+    {
+        var connection = "AccountEndpoint=https://travel.documents.azure.com:443/;AccountKey=synthetic";
+        var builder = Builder(new() { [key] = connection });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        using var provider = builder.Services.BuildServiceProvider();
+        var exception = Assert.ThrowsExactly<OptionsValidationException>(() => provider.GetRequiredService<IOptions<TravelOptions>>().Value);
+        Assert.IsTrue(exception.Failures.Any(failure => failure.Contains("development localhost emulator", StringComparison.Ordinal)));
+        Assert.IsFalse(exception.ToString().Contains("synthetic", StringComparison.Ordinal));
+        var gateway = provider.GetRequiredService<IWorkerGateway>();
+        Assert.IsInstanceOfType<UnavailableGateway>(gateway);
+        Assert.IsFalse(await gateway.Health(default));
+    }
+
+    [TestMethod]
+    public void Explicit_Cosmos_connection_takes_precedence_over_the_Aspire_fallback()
+    {
+        var local = "AccountEndpoint=https://localhost:8081/;AccountKey=" + Convert.ToBase64String(new byte[64]);
+        var remote = "AccountEndpoint=https://travel.documents.azure.com:443/;AccountKey=synthetic";
+        var builder = Builder(new() { ["Travel:CosmosConnectionString"] = local, ["ConnectionStrings:cosmos"] = remote });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        using var provider = builder.Services.BuildServiceProvider();
+        Assert.AreEqual(local, CosmosRegistration.ResolveConnectionString(builder.Configuration, provider.GetRequiredService<IOptions<TravelOptions>>().Value));
+        Assert.IsInstanceOfType<CosmosGateway>(provider.GetRequiredService<IWorkerGateway>());
+
+        var reversed = Builder(new() { ["Travel:CosmosConnectionString"] = remote, ["ConnectionStrings:cosmos"] = local });
+        reversed.Services.AddTravelApi(reversed.Configuration, reversed.Environment);
+        using var reversedProvider = reversed.Services.BuildServiceProvider();
+        Assert.ThrowsExactly<OptionsValidationException>(() => reversedProvider.GetRequiredService<IOptions<TravelOptions>>().Value);
+        Assert.IsInstanceOfType<UnavailableGateway>(reversedProvider.GetRequiredService<IWorkerGateway>());
     }
 
     [TestMethod]
@@ -61,17 +98,37 @@ public sealed class DataProviderTests
     }
 
     [TestMethod]
-    public void Production_rejects_key_based_Cosmos_configuration()
+    [DataRow("Travel:CosmosConnectionString")]
+    [DataRow("ConnectionStrings:cosmos")]
+    public void Production_rejects_key_based_Cosmos_configuration(string key)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
-            ["Travel:CosmosConnectionString"] = "AccountEndpoint=https://localhost:8081/;AccountKey=synthetic"
+            [key] = "AccountEndpoint=https://localhost:8081/;AccountKey=synthetic"
         });
         builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
         using var provider = builder.Services.BuildServiceProvider();
         Assert.ThrowsExactly<OptionsValidationException>(() => provider.GetRequiredService<IOptions<TravelOptions>>().Value);
+        Assert.IsInstanceOfType<UnavailableGateway>(provider.GetRequiredService<IWorkerGateway>());
+    }
+
+    [TestMethod]
+    [DataRow("Travel:CosmosConnectionString")]
+    [DataRow("ConnectionStrings:cosmos")]
+    public void Staging_rejects_emulator_connections_from_either_key(string key)
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Staging" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
+            [key] = "AccountEndpoint=https://localhost:8081/;AccountKey=synthetic"
+        });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        using var provider = builder.Services.BuildServiceProvider();
+        Assert.ThrowsExactly<OptionsValidationException>(() => provider.GetRequiredService<IOptions<TravelOptions>>().Value);
+        Assert.IsInstanceOfType<UnavailableGateway>(provider.GetRequiredService<IWorkerGateway>());
     }
 
     [TestMethod]

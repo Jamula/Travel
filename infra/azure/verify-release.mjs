@@ -4,22 +4,24 @@ import { pathToFileURL } from "node:url";
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 
 export async function verify({
-  origin, previewOrigin, session, csrf, tripId, requireApi = true, fetchImpl = fetch,
+  origin, previewOrigin, session, csrf, tripId, mcpToken, requireApi = true, fetchImpl = fetch,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console,
 }) {
+  requireApi = requireApi !== false && requireApi !== "false";
   if (typeof origin !== "string" || !origin) throw new Error("The Azure public origin is required");
   const publicUrl = new URL(origin);
   if (publicUrl.protocol !== "https:" || publicUrl.username || publicUrl.password || publicUrl.pathname !== "/" ||
     publicUrl.search || publicUrl.hash) throw new Error("The Azure public origin must be HTTPS without a path, query or fragment");
   if (previewOrigin && new URL(previewOrigin).origin === publicUrl.origin)
     throw new Error("Production and preview must have distinct Azure public origins");
-  if (requireApi && (!session || !csrf || !tripId))
-    throw new Error("Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF and RELEASE_TRIP_ID");
+  if (requireApi && (!session || !csrf || !tripId || !mcpToken))
+    throw new Error("Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID and RELEASE_MCP_TOKEN");
 
   const root = publicUrl.origin;
   const cookie = `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`;
   const auth = { Cookie: cookie };
-  const mutation = { ...auth, Origin: root, "X-Travel-CSRF": csrf, "Content-Type": "application/json", Accept: "application/json" };
+  const mcpHeaders = { "Content-Type": "application/json", Accept: "application/json" };
+  const bearer = { ...mcpHeaders, Authorization: `Bearer ${mcpToken}` };
   const call = async (path, options = {}) => {
     const response = await fetchImpl(`${root}${path}`, { ...options, redirect: "manual", signal: AbortSignal.timeout(10000) });
     const text = await response.text();
@@ -42,7 +44,7 @@ export async function verify({
     expected(live.body?.status === "alive", "Azure liveness: expected status alive");
     if (!requireApi) return;
     status(await call("/api/v1/auth/session"), 401, "Anonymous auth");
-    status(await call("/api/v1/mcp", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
+    status(await call("/api/mcp", { method: "POST", headers: mcpHeaders,
       body: JSON.stringify(mcp(1, "tools/list")) }), 401, "Anonymous MCP");
     const sessionResult = await call("/api/v1/auth/session", { headers: auth });
     status(sessionResult, 200, "Authenticated session");
@@ -51,10 +53,10 @@ export async function verify({
     const readiness = await call("/api/v1/health", { headers: auth });
     status(readiness, 200, "Persistence readiness");
     expected(readiness.body?.status === "ok", "Persistence readiness: expected status ok");
-    const tools = rpc(await call("/api/v1/mcp", { method: "POST", headers: mutation, body: JSON.stringify(mcp(2, "tools/list")) }), 2, "Authenticated MCP tools");
+    const tools = rpc(await call("/api/mcp", { method: "POST", headers: bearer, body: JSON.stringify(mcp(2, "tools/list")) }), 2, "Authenticated MCP tools");
     expected(Array.isArray(tools.tools) && tools.tools.some(tool => tool.name === "travel.get_trip"), "Authenticated MCP tools: travel.get_trip missing");
     expected(tools.tools.some(tool => tool.name === "travel.send_feedback"), "Authenticated MCP tools: travel.send_feedback missing");
-    const trip = rpc(await call("/api/v1/mcp", { method: "POST", headers: mutation,
+    const trip = rpc(await call("/api/mcp", { method: "POST", headers: bearer,
       body: JSON.stringify(mcp(3, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 3, "Authenticated MCP trip");
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");
   };
@@ -79,6 +81,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     session: process.env.RELEASE_SESSION,
     csrf: process.env.RELEASE_CSRF,
     tripId: process.env.RELEASE_TRIP_ID,
-    requireApi: process.env.REQUIRE_TRAVEL_API === "true",
+    mcpToken: process.env.RELEASE_MCP_TOKEN,
+    requireApi: process.env.REQUIRE_TRAVEL_API,
   }).catch(error => { console.error(error.message); process.exitCode = 1; });
 }

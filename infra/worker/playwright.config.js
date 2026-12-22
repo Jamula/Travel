@@ -9,6 +9,7 @@ const data = join(tmpdir(), `travel-e2e-${process.pid}`);
 const executable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
 const environment = {
   ASPNETCORE_ENVIRONMENT: "Development",
+  Travel__DataProvider: "worker",
   Travel__GatewayUrl: "http://localhost:5182",
   Travel__AllowedOrigins__0: "http://localhost:5181",
   Travel__BootstrapSecret: "synthetic-playwright-bootstrap-key-0001",

@@ -9,7 +9,7 @@ public sealed class ReminderScheduler(IServiceScopeFactory scopes, IOptions<Trav
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var seconds = options.Value.ReminderSchedulingSeconds;
-        if (seconds == 0) return;
+        if (seconds == 0 || options.Value.UnattendedRemindersEnabled == false) return;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(seconds), clock ?? TimeProvider.System);
         try
         {

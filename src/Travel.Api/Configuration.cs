@@ -21,6 +21,7 @@ public sealed class TravelOptions
     [Range(1, 365)] public int SessionDays { get; set; } = 14;
     [Range(1, 3650)] public int RecoveryDays { get; set; } = 365;
     [Range(0, 3600)] public int ReminderSchedulingSeconds { get; set; } = 30;
+    public bool? UnattendedRemindersEnabled { get; set; }
     public string? OtelEndpoint { get; set; }
     public string? FeedbackTurnstileSiteKey { get; set; }
     public string? FeedbackTurnstileSecret { get; set; }
@@ -31,7 +32,7 @@ public sealed class TravelOptions
     public string? FeedbackOrigin { get; set; }
 }
 
-public sealed class TravelOptionsValidator(IHostEnvironment environment) : IValidateOptions<TravelOptions>
+public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfiguration configuration) : IValidateOptions<TravelOptions>
 {
     public ValidateOptionsResult Validate(string? name, TravelOptions options)
     {
@@ -51,8 +52,9 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment) : IVali
         if (options.CosmosEndpoint is not null && (!Uri.TryCreate(options.CosmosEndpoint, UriKind.Absolute, out var cosmos) ||
             cosmos.UserInfo.Length != 0 || (cosmos.Scheme != "https" && !(environment.IsDevelopment() && cosmos.Scheme == "http" && cosmos.IsLoopback))))
             errors.Add("Travel:CosmosEndpoint must be HTTPS, except an explicit development localhost endpoint.");
-        if (options.CosmosConnectionString is not null && (environment.IsProduction() || !Travel.Api.Data.CosmosRegistration.IsEmulatorConnection(options.CosmosConnectionString)))
-            errors.Add("Travel:CosmosConnectionString is allowed only for a development localhost emulator; production uses Microsoft Entra identity.");
+        var cosmosConnection = Travel.Api.Data.CosmosRegistration.ResolveConnectionString(configuration, options);
+        if (cosmosConnection is not null && (!environment.IsDevelopment() || !Travel.Api.Data.CosmosRegistration.IsEmulatorConnection(cosmosConnection)))
+            errors.Add("Travel:CosmosConnectionString is allowed only for a development localhost emulator; production uses Microsoft Entra identity. This also applies to ConnectionStrings:cosmos.");
         if (options.AllowedOrigins.Length == 0 || options.AllowedOrigins.Any(origin =>
             !Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.AbsolutePath != "/" ||
             !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment) || uri.UserInfo.Length != 0 ||

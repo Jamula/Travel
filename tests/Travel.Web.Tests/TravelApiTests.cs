@@ -90,6 +90,18 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public void McpEndpointAdvertisesTheAzureManagedApiRoute()
+    {
+        foreach (var origin in new[] { "https://travel.jamula.net", "https://app.5.azurestaticapps.net", "https://app-preview.centralus.5.azurestaticapps.net" })
+        {
+            var api = new TravelApi(new HttpClient { BaseAddress = new Uri(origin + "/help?old=1#old") });
+            Assert.AreEqual(origin + "/api/mcp", api.McpEndpoint);
+        }
+        var legacy = new TravelApi(new HttpClient { BaseAddress = new Uri("https://travel.jamula.com/") });
+        Assert.AreEqual("https://travel.jamula.com/mcp", legacy.McpEndpoint);
+    }
+
+    [TestMethod]
     public async Task TripCreationUsesAnExplicitSessionRequestBeforeMutation()
     {
         var requests = new List<(string Path, string Method, string? Csrf)>();

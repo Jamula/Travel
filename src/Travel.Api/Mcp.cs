@@ -18,13 +18,13 @@ public static class Mcp
         return services;
     }
 
-    /// <summary>Maps stateless Streamable HTTP at /mcp (and /api/v1/mcp on the root). Grouped mapping uses /mcp relative to the group.</summary>
+    /// <summary>Maps stateless Streamable HTTP at /mcp, /api/mcp and /api/v1/mcp on the root. Grouped mapping uses /mcp relative to the group.</summary>
     public static IEndpointRouteBuilder MapMcp(this IEndpointRouteBuilder routes)
     {
         if (routes is RouteGroupBuilder group) return group.MapMcp();
-        var mcp = routes.MapGroup("/mcp");
-        MapRoutes(mcp);
-        // The /api/v1 alias also works with cookie authentication in the M01 middleware. Prefer /mcp for native bearer clients.
+        MapRoutes(routes.MapGroup("/mcp"));
+        MapRoutes(routes.MapGroup("/api/mcp"));
+        // The /api/v1 alias is kept for cookie authentication and grant management in the M01 middleware.
         MapRoutes(routes.MapGroup("/api/v1/mcp"));
         return routes;
     }

@@ -1,6 +1,10 @@
 using System.Collections.Concurrent;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using Microsoft.Azure.Cosmos;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -103,6 +107,21 @@ public sealed class ReminderSchedulerTests
     }
 
     [TestMethod]
+    public async Task Scheduler_can_explicitly_disable_unattended_reminders()
+    {
+        var clock = new ManualClock();
+        var gateway = new SchedulerGateway();
+        var logger = new SchedulerLogger();
+        using var provider = Services(gateway, clock);
+        using var scheduler = new ReminderScheduler(provider.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new TravelOptions { ReminderSchedulingSeconds = 1, UnattendedRemindersEnabled = false }), logger, clock);
+        await scheduler.StartAsync(default);
+        await scheduler.ExecuteTask!;
+        Assert.IsTrue(scheduler.ExecuteTask.IsCompletedSuccessfully);
+        Assert.IsTrue(logger.Entries.IsEmpty);
+    }
+
+    [TestMethod]
     public async Task SQLite_recovery_drains_global_backlog_in_batches_before_dispatch_and_keeps_trip_scope()
     {
         using var gateway = new TestGateway();
@@ -171,6 +190,98 @@ public sealed class ReminderSchedulerTests
         Assert.AreEqual("submitting", store.Snapshot().Single(item => item.Data.Text("id") == active).Data.Text("state"));
         Assert.AreEqual("submitting", store.Snapshot().Single(item => item.Data.Text("id") == unclaimed).Data.Text("state"));
         Assert.IsTrue(store.HasCoordinator);
+        CollectionAssert.AreEqual(new[] { (CosmosReminderQuery.Interrupted, (string?)null, 99), (CosmosReminderQuery.Interrupted, (string?)null, 99),
+            (CosmosReminderQuery.Due, (string?)null, 100) }, store.Queries.Select(query => (query.Query, query.Trip, query.Limit)).ToArray());
+        Assert.AreEqual(0, store.Lists);
+    }
+
+    [TestMethod]
+    public async Task Cosmos_dispatch_queries_only_due_candidates_and_uses_indexed_trip_and_tie_order()
+    {
+        var store = new LimitedStore();
+        var gateway = new CosmosGateway(store);
+        var service = new ReliabilityService(gateway, new TestClock(), new AcceptedDelivery());
+        var first = Guid.NewGuid().ToString();
+        var second = Guid.NewGuid().ToString();
+        var now = "2026-12-21T12:00:00.0000000Z";
+        var earlier = "2026-12-21T11:59:00.0000000Z";
+        var future = "2026-12-21T12:01:00.0000000Z";
+        var firstId = "00000000-0000-0000-0000-000000000001";
+        var secondId = "00000000-0000-0000-0000-000000000002";
+        store.Seed(secondId, second, null, "pending", now);
+        store.Seed(firstId, first, null, "pending", now);
+        store.Seed(Guid.NewGuid().ToString(), first, null, "pending", future);
+        store.Seed(Guid.NewGuid().ToString(), first, null, "accepted", earlier);
+        store.Seed(Guid.NewGuid().ToString(), first, null, "failed", earlier);
+        var global = await service.DispatchDueAsync(null, 1, default);
+        Assert.HasCount(1, global);
+        Assert.AreEqual(firstId, global[0].Text("id"));
+        var scoped = await service.DispatchDueAsync(second, 2, default);
+        Assert.HasCount(1, scoped);
+        Assert.AreEqual(secondId, scoped[0].Text("id"));
+        Assert.HasCount(0, await service.DispatchDueAsync(first, 100, default));
+        CollectionAssert.AreEqual(new[] { (CosmosReminderQuery.Interrupted, (string?)null, 99), (CosmosReminderQuery.Due, (string?)null, 1),
+            (CosmosReminderQuery.Interrupted, second, 99), (CosmosReminderQuery.Due, second, 2),
+            (CosmosReminderQuery.Interrupted, first, 99), (CosmosReminderQuery.Due, first, 100) },
+            store.Queries.Select(query => (query.Query, query.Trip, query.Limit)).ToArray());
+        Assert.AreEqual(0, store.Lists);
+    }
+
+    [TestMethod]
+    public void Cosmos_reminder_queries_use_server_limits_and_indexed_fields_and_writes_publish_them()
+    {
+        var index = typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.ReminderIndex")!;
+        var queryMethod = index.GetMethod("Query", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var due = (QueryDefinition)queryMethod.Invoke(null, [CosmosReminderQuery.Due, "now", null, 100])!;
+        var interrupted = (QueryDefinition)queryMethod.Invoke(null, [CosmosReminderQuery.Interrupted, "threshold", "trip", 99])!;
+        StringAssert.Contains(due.QueryText, "SELECT TOP @limit");
+        StringAssert.Contains(due.QueryText, "c.reminderState = @state");
+        StringAssert.Contains(due.QueryText, "c.reminderDueAt <= @threshold");
+        StringAssert.Contains(due.QueryText, "ORDER BY c.reminderDueAt ASC,c.reminderId ASC");
+        StringAssert.Contains(due.QueryText, "c.data");
+        Assert.IsFalse(due.QueryText.Contains("c.tripId = @trip", StringComparison.Ordinal));
+        Assert.IsFalse(due.QueryText.Contains("CONTAINS", StringComparison.Ordinal));
+        StringAssert.Contains(interrupted.QueryText, "IS_STRING(c.reminderClaimedAt)");
+        StringAssert.Contains(interrupted.QueryText, "c.reminderClaimedAt <= @threshold");
+        StringAssert.Contains(interrupted.QueryText, "c.tripId = @trip");
+        StringAssert.Contains(interrupted.QueryText, "ORDER BY c.reminderClaimedAt ASC,c.reminderId ASC");
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)100), ("@type", (object)"reminder"), ("@state", (object)"pending"), ("@threshold", (object)"now") },
+            due.GetQueryParameters().ToArray());
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)99), ("@type", (object)"reminder"), ("@state", (object)"submitting"), ("@threshold", (object)"threshold"), ("@trip", (object)"trip") },
+            interrupted.GetQueryParameters().ToArray());
+        var encode = typeof(CosmosStore).GetMethod("Encode", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var data = JsonSerializer.SerializeToElement(new { id = "id", state = "submitting", due_at = "due", claimed_at = "claimed" });
+        var encoded = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("physical", "reminder", "trip", data)])!;
+        Assert.AreEqual("id", encoded["reminderId"]);
+        Assert.AreEqual("submitting", encoded["reminderState"]);
+        Assert.AreEqual("due", encoded["reminderDueAt"]);
+        Assert.AreEqual("claimed", encoded["reminderClaimedAt"]);
+        var cleared = JsonSerializer.SerializeToElement(new { id = "id", state = "failed", due_at = "due", claimed_at = (string?)null });
+        var failed = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("physical", "reminder", "trip", cleared)])!;
+        Assert.AreEqual("failed", failed["reminderState"]);
+        Assert.IsFalse(failed.ContainsKey("reminderClaimedAt"));
+        var unrelated = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("physical", "trip", "trip", data)])!;
+        Assert.IsFalse(unrelated.ContainsKey("reminderState"));
+    }
+
+    [TestMethod]
+    public void Cosmos_reminder_index_backfill_preserves_unrelated_fields_and_is_idempotent()
+    {
+        var index = typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.ReminderIndex")!;
+        var backfill = index.GetMethod("Backfill", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var data = JsonSerializer.SerializeToElement(new { id = "id", state = "submitting", due_at = "due", claimed_at = "claimed" });
+        var item = new Dictionary<string, string> { ["id"] = "physical", ["data"] = data.GetRawText(), ["custom"] = "keep", ["reminderState"] = "stale" };
+        Assert.IsTrue((bool)backfill.Invoke(null, [item])!);
+        Assert.AreEqual("keep", item["custom"]);
+        Assert.AreEqual("id", item["reminderId"]);
+        Assert.AreEqual("submitting", item["reminderState"]);
+        Assert.AreEqual("due", item["reminderDueAt"]);
+        Assert.AreEqual("claimed", item["reminderClaimedAt"]);
+        Assert.IsFalse((bool)backfill.Invoke(null, [item])!);
+        item["data"] = JsonSerializer.Serialize(new { id = "id", state = "failed", due_at = "due", claimed_at = (string?)null });
+        Assert.IsTrue((bool)backfill.Invoke(null, [item])!);
+        Assert.AreEqual("failed", item["reminderState"]);
+        Assert.IsFalse(item.ContainsKey("reminderClaimedAt"));
     }
 
     private static ServiceProvider Services(IWorkerGateway gateway, TimeProvider clock)
@@ -270,10 +381,27 @@ public sealed class ReminderSchedulerTests
         private readonly ConcurrentDictionary<string, CosmosItem> items = new();
         private int revision;
         public List<int> BatchSizes { get; } = [];
+        public List<(CosmosReminderQuery Query, string? Trip, int Limit)> Queries { get; } = [];
+        public int Lists { get; private set; }
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
         public Task<CosmosItem?> Get(string id, CancellationToken token) => Task.FromResult(items.GetValueOrDefault(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) =>
-            Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+            Task.FromResult<IReadOnlyList<CosmosItem>>(ReadList(type, tripId));
+        public Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
+        {
+            Queries.Add((query, tripId, limit));
+            var interrupted = query == CosmosReminderQuery.Interrupted;
+            var field = interrupted ? "claimed_at" : "due_at";
+            var state = interrupted ? "submitting" : "pending";
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "reminder" && (tripId is null || item.TripId == tripId) &&
+                item.Data.Text("state") == state && item.Data.OptionalText(field) is { } value && string.CompareOrdinal(value, threshold) <= 0)
+                .OrderBy(item => item.Data.Text(field), StringComparer.Ordinal).ThenBy(item => item.Data.Text("id"), StringComparer.Ordinal).Take(limit).ToArray());
+        }
+        private CosmosItem[] ReadList(string type, string? tripId)
+        {
+            Lists++;
+            return items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray();
+        }
         public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
             BatchSizes.Add(writes.Count);
@@ -284,14 +412,16 @@ public sealed class ReminderSchedulerTests
                 else items[write.Item.Id] = write.Item with { ETag = (++revision).ToString() };
             return Task.FromResult(true);
         }
-        public void Seed(string id, string trip, string? claimed)
+        public void Seed(string id, string trip, string? claimed, string state = "submitting", string due = "2026-12-21T12:00:00.0000000Z")
         {
             var data = JsonSerializer.SerializeToElement(new
             {
-                id, trip_id = trip, state = "submitting", attempts = 1, claimed_at = claimed, due_at = "2026-12-21T12:00:00.0000000Z",
+                id, trip_id = trip, key = id, kind = "deadline", message = "Synthetic", idempotency_key = id, state, attempts = state == "pending" ? 0 : 1,
+                claimed_at = claimed, due_at = due, created_at = due, updated_at = due,
                 attempt_history = new Dictionary<string, object?> { ["1"] = new Dictionary<string, object?> { ["state"] = "submitting" } }
             });
-            items[id] = new CosmosItem(id, "reminder", trip, data, (++revision).ToString());
+            var physical = "reminder-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(trip + "\0" + id))).ToLowerInvariant();
+            items[physical] = new CosmosItem(physical, "reminder", trip, data, (++revision).ToString());
         }
         public CosmosItem[] Snapshot() => items.Values.Where(item => item.Type == "reminder").ToArray();
         public bool HasCoordinator => items.Values.Any(item => item.Type == "coordinator");
