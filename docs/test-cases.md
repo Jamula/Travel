@@ -11,7 +11,7 @@
 ## 1. Baseline and execution policy
 
 - Repository baseline: only `README.md`, `LICENSE` and `.gitignore` were tracked at the initial audit. M01-M05 now have local implementations and tests; no live deployment or production test result is claimed.
-- GitHub baseline (2026-12-21): the initial audit found no issues or milestones; [issue #2](https://github.com/Jamula/Travel/issues/2) was subsequently observed open and unmapped. No GitHub milestones were observed. M01-M07 are README roadmap labels, not GitHub milestone IDs.
+- GitHub baseline (2026-12-21): the initial audit found no issues or milestones; [issue #2](https://github.com/Jamula/Travel/issues/2) was subsequently observed open and unmapped. On 2026-12-22 M01-M07 became [GitHub milestones](https://github.com/Jamula/Travel/milestones); issue #2 and the remaining work are mapped to them.
 - These case IDs are proposed traceability identifiers, not GitHub issue IDs. The tables describe expected behavior; the local verification summary below is separate.
 - **P00**: release-blocking privacy, authorization, data integrity, or explicitly requested approval gate. **P01**: milestone gate. **P02**: later regression/operational depth, not a substitute for P00/P01.
 - Proposed gates: unit/contract plus relevant integration/security tests on every PR; E2E for user-facing flows; synthetic data and fakes for default CI; live-provider tests opt-in only. Local .NET, Worker and roadmap checks exist; GitHub CI has not been observed as green.
@@ -147,4 +147,4 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M06 integrations | Default tests use synthetic adapters; each live provider needs owner-approved scope/credentials and separate opt-in verification. |
 | M07 reliability/archive | Reminder failure, restoration and authorization P00 tests pass; Travel's notification delivery contract is verified and no provider or access secrets appear in exports. |
 
-Coverage is a proposal: later milestones are not marked complete merely because earlier gates pass. Add/renumber cases when the owner changes requirements; do not invent GitHub issue IDs to substitute for the currently absent issue/milestone inventory.
+Coverage is a proposal: later milestones are not marked complete merely because earlier gates pass. Add/renumber cases when the owner changes requirements; use the linked GitHub issue/milestone inventory and do not invent GitHub IDs.

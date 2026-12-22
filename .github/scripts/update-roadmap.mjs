@@ -2,13 +2,13 @@ import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 export const roadmap = [
-  ["M01", "Bootstrap and auth", "Implemented locally; live gate pending", "active"],
-  ["M02", "Singapore import", "Synthetic implemented; real source pending", "active"],
-  ["M03", "Multi-trip and membership", "Implemented locally", "active"],
-  ["M04", "PWA and collaboration", "Implemented locally; device E2E pending", "active"],
-  ["M05", "MCP and approval scopes", "Implemented locally", "active"],
-  ["M06", "Integrations", "Local foundations; live provider gates pending", "active"],
-  ["M07", "Reminders and archive", "Local foundations; notification gate pending", "active"],
+  ["M01", "Bootstrap, Azure release and auth", "Azure release, DNS, ASF onboarding and recovery gates", "active"],
+  ["M02", "Singapore and first-trip migration", "Synthetic implementation; real Singapore import gate", "active"],
+  ["M03", "Multi-trip, templates and membership", "Local implementation; production verification gate", "active"],
+  ["M04", "PWA, collaboration and OIDC identity", "Local implementation; OIDC and device E2E gates", "active"],
+  ["M05", "MCP and ChatGPT integration", "Local MCP; ChatGPT integration gate", "active"],
+  ["M06", "Integrations and travel rewards", "Local foundations; live provider access gate", "active"],
+  ["M07", "Reminders, freshness and archive", "Local foundations; notification delivery gate", "active"],
 ];
 
 const markers = {
@@ -47,6 +47,7 @@ export function summarize({ issues = [], milestones = [], repository = "Jamula/T
     const linkedIssues = actualIssues.filter(issue => issueIds(issue).has(id));
     linkedIssues.forEach(issue => mapped.add(issue.number));
     const closed = linkedIssues.filter(issue => issue.state === "closed");
+    const open = linkedIssues.filter(issue => issue.state !== "closed");
     const milestoneClosed = linkedMilestones.length > 0 && linkedMilestones.every(milestone => milestone.state === "closed");
     const issuesClosed = linkedIssues.length > 0 && closed.length === linkedIssues.length;
     const closedDates = [
@@ -58,34 +59,39 @@ export function summarize({ issues = [], milestones = [], repository = "Jamula/T
     if (milestoneClosed || (linkedMilestones.length === 0 && issuesClosed)) {
       status = "Closed";
       tag = "done";
+    } else if (issuesClosed) {
+      status = "All linked issues closed; milestone still open";
+      tag = "active";
     } else if (closed.length > 0) {
-      status = "In progress (GitHub)";
+      status = `In progress (GitHub); ${manual}`;
       tag = "active";
     } else if (linkedMilestones.length > 0 || linkedIssues.length > 0) {
       status = manualTag ? manual : "Linked / planned";
     }
     return {
-      id, title, status, tag, linkedMilestones, linkedIssues, closed,
+      id, title, status, tag, linkedMilestones, linkedIssues, closed, open,
       lastClosure: closedDates.at(-1) ?? null,
     };
   });
-  const unmapped = actualIssues.filter(issue => !mapped.has(issue.number)).length;
-  return { rows, unmapped, repository, refreshed: refresh.toISOString().slice(0, 16).replace("T", " ") + " UTC" };
+  const unmappedIssues = actualIssues.filter(issue => !mapped.has(issue.number));
+  return { rows, unmapped: unmappedIssues.length, unmappedIssues, repository, refreshed: refresh.toISOString().slice(0, 16).replace("T", " ") + " UTC" };
 }
 
 export function statusBlock(summary) {
+  const issueLinks = issues => [...issues].sort((a, b) => a.number - b.number)
+    .map(issue => `[#${issue.number}](https://github.com/${summary.repository}/issues/${issue.number})`).join(", ") || "—";
   const lines = [
-    `Last GitHub refresh: **${summary.refreshed}**. ${summary.unmapped} issue(s) are not mapped to M01-M07.`,
+    `Last GitHub refresh: **${summary.refreshed}**. ${summary.unmapped} issue(s) are not mapped to M01-M07${summary.unmappedIssues?.length ? `: ${issueLinks(summary.unmappedIssues)}` : ""}.`,
     "",
-    "| Milestone | GitHub milestone | Issues closed | Status | Last closure (UTC) |",
-    "| --- | --- | --- | --- | --- |",
+    "| Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |",
+    "| --- | --- | --- | --- | --- | --- |",
   ];
   for (const row of summary.rows) {
     const milestone = row.linkedMilestones.length
-      ? row.linkedMilestones.map(item => `[#${item.number}](https://github.com/${summary.repository}/milestone/${item.number})`).join(", ")
+      ? row.linkedMilestones.map(item => `[#${item.number}](https://github.com/${summary.repository}/milestone/${item.number}) (${item.state})`).join(", ")
       : "Not linked";
     const count = row.linkedIssues.length ? `${row.closed.length}/${row.linkedIssues.length}` : "—";
-    lines.push(`| ${row.id} | ${milestone} | ${count} | ${row.status} | ${row.lastClosure ?? "—"} |`);
+    lines.push(`| ${row.id} | ${milestone} | ${count} | ${issueLinks(row.open)} | ${row.status} | ${row.lastClosure ?? "—"} |`);
   }
   return lines.join("\n");
 }
@@ -107,8 +113,8 @@ export function ganttBlock(summary) {
     `    M02 Singapore synthetic import and auth :${tag("M02")}m02, after m01, 10d`,
     `    M03 Multi-trip and membership :${tag("M03")}m03, after m01, 10d`,
     "    section Parallel features",
-    `    M04 PWA, collaboration and external identity B :${tag("M04")}m04, after m03, 14d`,
-    `    M05 MCP and approval scopes :${tag("M05")}m05, after m03, 10d`,
+    `    M04 PWA, collaboration and OIDC :${tag("M04")}m04, after m03, 14d`,
+    `    M05 MCP and ChatGPT :${tag("M05")}m05, after m03, 10d`,
     `    M06 Five fixture-tested adapters in parallel :${tag("M06")}m06, after m03, 21d`,
     `    M07 Reminders and archive :${tag("M07")}m07, after m03, 14d`,
     "    section External gates",

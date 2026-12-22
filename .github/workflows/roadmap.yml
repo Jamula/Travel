@@ -10,6 +10,8 @@ on:
 permissions:
   contents: write
   issues: read
+  pull-requests: write
+  actions: write
 
 concurrency:
   group: roadmap-status
@@ -37,10 +39,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node .github/scripts/update-roadmap.mjs
-      - name: Commit roadmap changes
+      - name: Publish roadmap status through a pull request
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md docs/design.md
@@ -48,4 +52,22 @@ jobs:
             exit 0
           fi
           git commit -m "docs: refresh roadmap from GitHub" -m "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>"
-          git push origin "HEAD:$DEFAULT_BRANCH"
+          branch=roadmap-status
+          remote=$(git ls-remote origin "refs/heads/$branch" | awk '{print $1}')
+          if [[ -n "$remote" && ! "$remote" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "Invalid roadmap branch revision" >&2; exit 1; fi
+          git push "--force-with-lease=refs/heads/$branch:$remote" origin "HEAD:refs/heads/$branch"
+          roadmap_pr_number() {
+            gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$DEFAULT_BRANCH" --head "$branch" --limit 100 --json number,headRepository \
+              --jq '[.[] | select((.headRepository.nameWithOwner // "" | ascii_downcase) == (env.GITHUB_REPOSITORY | ascii_downcase)) | .number][0] // empty'
+          }
+          number=$(roadmap_pr_number)
+          if [[ -z "$number" ]]; then
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$DEFAULT_BRANCH" --head "$branch" --title "docs: refresh roadmap from GitHub" --body "Automated refresh of generated README and design status from GitHub milestones and issues. Only generated roadmap blocks are changed; issue titles and private trip data are not copied."
+            number=$(roadmap_pr_number)
+          fi
+          if [[ ! "$number" =~ ^[0-9]+$ ]]; then echo "Unable to identify the roadmap pull request" >&2; exit 1; fi
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          gh workflow run release-gates.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          if [[ $(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest != null') != true ]]; then
+            gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --auto --squash
+          fi
