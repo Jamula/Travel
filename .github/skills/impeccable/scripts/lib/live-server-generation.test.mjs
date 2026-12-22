@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { postReply } from '../live-poll.mjs';
 import { createLiveSessionStore } from '../live/session-store.mjs';
+import { writeLiveServerInfo } from './impeccable-paths.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const server = path.resolve(here, '..', 'live-server.mjs');
@@ -215,6 +216,56 @@ test('poll reply and completion CLIs authenticate outside the JSON body', async 
   await assert.rejects(runCli(process.execPath, [completeScript, '--id', unknownId], cliOptions),
     error => error.code === 1 && /unknown_poll_reply_id/.test(error.stderr));
   assert.equal(fs.existsSync(path.join(project, '.impeccable', 'live', 'sessions', `${unknownId}.jsonl`)), false);
+});
+
+test('poll replies reject non-loopback HTTP endpoints before sending credentials', async (t) => {
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }));
+  for (const base of ['https://127.0.0.1:12345', 'http://example.test:12345', 'http://user:pass@127.0.0.1:12345']) {
+    await assert.rejects(postReply(base, 'test-token', { id: 'aabbcc01', type: 'done' }), /require a loopback HTTP endpoint/);
+  }
+  assert.equal(request.mock.callCount(), 0);
+});
+
+test('poll replies require a positive acknowledgement and explain authentication failures', async (t) => {
+  const base = 'http://127.0.0.1:12345';
+  const reply = { id: 'aabbcc01', type: 'complete' };
+  let response = Response.json({});
+  t.mock.method(globalThis, 'fetch', async () => response);
+  await assert.rejects(postReply(base, 'test-token', reply), /Invalid Live poll acknowledgement/);
+  response = Response.json({ ok: false });
+  await assert.rejects(postReply(base, 'test-token', reply), /Invalid Live poll acknowledgement/);
+  response = Response.json({ error: 'Unauthorized' }, { status: 401 });
+  await assert.rejects(postReply(base, 'test-token', reply), {
+    code: 'AUTH_FAILED',
+    message: /live-server\.mjs" stop && .*live\.mjs"\nReload the app/,
+  });
+});
+
+test('completion journals only definite connection refusals as offline', async (t) => {
+  const project = fs.mkdtempSync(path.join(here, '.live-completion-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(project, '.git'));
+  writeLiveServerInfo(project, { pid: process.pid, port: 12345, token: randomUUID() });
+  const hook = path.join(project, 'transport.mjs');
+  fs.writeFileSync(hook, `
+globalThis.fetch = async () => {
+  const cause = Object.assign(new Error('Simulated transport failure'), { code: process.env.LIVE_TEST_TRANSPORT_ERROR });
+  throw new TypeError('fetch failed', { cause });
+};
+`);
+  const id = 'aabbcc09';
+  const completeScript = path.join(here, '..', 'live-complete.mjs');
+  const complete = (code) => runCli(process.execPath, ['--import', pathToFileURL(hook).href, completeScript, '--id', id], {
+    cwd: project,
+    timeout: 5000,
+    env: { ...process.env, LIVE_TEST_TRANSPORT_ERROR: code },
+  });
+
+  await assert.rejects(complete('ECONNRESET'), error => error.code === 1 && /Completion failed: fetch failed/.test(error.stderr));
+  assert.equal(fs.existsSync(path.join(project, '.impeccable', 'live', 'sessions', `${id}.jsonl`)), false);
+  const { stdout } = await complete('ECONNREFUSED');
+  assert.equal(JSON.parse(stdout).phase, 'completed');
+  assert.equal(journal(project, id).at(-1).type, 'complete');
 });
 
 function assertNoDelivery(events) {
