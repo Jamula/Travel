@@ -53,9 +53,9 @@ flowchart LR
     Prod --> Web[Blazor static assets]
     Prod --> ProdFn[Managed Azure Functions]
     PreviewApp --> PreviewFn[Separate managed Azure Functions]
-    ProdFn --> Live[GET /api/live: deployed foundation]
-    ProdFn -.-> API[Travel API, auth and MCP: implemented, not deployed]
-    PreviewFn -.-> API
+    ProdFn --> Live[GET /api/live: deployed liveness]
+    ProdFn --> API[Travel API, auth and MCP: public routing deployed]
+    PreviewFn --> API
     API -.-> ProdData[Cosmos: travel / data]
     API -.-> PreviewData[Cosmos: travel / preview-data]
     ProdIdentity[Production Entra certificate identity] --> ProdData
