@@ -6,6 +6,16 @@
     {
       "route": "/build.json",
       "headers": { "Cache-Control": "no-store" }
+    },
+    {
+      "route": "/.well-known/oauth-protected-resource/api/mcp",
+      "redirect": "/api/.well-known/oauth-protected-resource/api/mcp",
+      "statusCode": 302
+    },
+    {
+      "route": "/.well-known/oauth-protected-resource",
+      "redirect": "/api/.well-known/oauth-protected-resource",
+      "statusCode": 302
     }
   ],
   "navigationFallback": {
@@ -14,6 +24,8 @@
       "/api",
       "/api/*",
       "/.auth/*",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/*",
       "/_framework/*",
       "/css/*",
       "/*.{js,json,webmanifest,png,svg,ico}"

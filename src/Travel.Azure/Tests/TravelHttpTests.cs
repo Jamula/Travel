@@ -263,23 +263,39 @@ public sealed class TravelHttpTests
     public void Functions_routes_and_host_prefix_preserve_live_and_expose_both_mcp_paths()
     {
         var live = Trigger(typeof(Health), nameof(Health.Run));
-        Assert.AreEqual("api/live", live.Route);
+        Assert.AreEqual("live", live.Route);
         Assert.AreEqual(AuthorizationLevel.Anonymous, live.AuthLevel);
         CollectionAssert.AreEqual(new[] { "get" }, live.Methods);
-        Assert.AreEqual("api/v1/{*path}", Trigger(typeof(TravelHttp), nameof(TravelHttp.Api)).Route);
+        Assert.AreEqual("v1/{*path}", Trigger(typeof(TravelHttp), nameof(TravelHttp.Api)).Route);
         Assert.AreEqual("mcp/{*path}", Trigger(typeof(TravelHttp), nameof(TravelHttp.Mcp)).Route);
-        Assert.AreEqual("api/mcp/{*path}", Trigger(typeof(TravelHttp), nameof(TravelHttp.AzureMcp)).Route);
         Assert.AreEqual("healthz", Trigger(typeof(TravelHttp), nameof(TravelHttp.Readiness)).Route);
-        foreach (var method in new[] { nameof(TravelHttp.Api), nameof(TravelHttp.Mcp), nameof(TravelHttp.AzureMcp), nameof(TravelHttp.Readiness) })
+        foreach (var method in new[] { nameof(TravelHttp.Api), nameof(TravelHttp.Mcp), nameof(TravelHttp.Readiness) })
         {
             Assert.AreEqual(AuthorizationLevel.Anonymous, Trigger(typeof(TravelHttp), method).AuthLevel);
             Assert.IsNotNull(typeof(TravelHttp).GetMethod(method)!.GetCustomAttribute<FunctionAttribute>());
         }
         Assert.IsNull(Trigger(typeof(TravelHttp), nameof(TravelHttp.Api)).Methods);
         Assert.IsNull(Trigger(typeof(TravelHttp), nameof(TravelHttp.Mcp)).Methods);
-        Assert.IsNull(Trigger(typeof(TravelHttp), nameof(TravelHttp.AzureMcp)).Methods);
+        Assert.IsNull(typeof(TravelHttp).GetMethod(nameof(TravelHttp.AzureMcp))!.GetCustomAttribute<FunctionAttribute>());
         using var host = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "host.json")));
-        Assert.AreEqual("", host.RootElement.GetProperty("extensions").GetProperty("http").GetProperty("routePrefix").GetString());
+        Assert.AreEqual("api", host.RootElement.GetProperty("extensions").GetProperty("http").GetProperty("routePrefix").GetString());
+    }
+
+    [TestMethod]
+    public async Task Indexed_worker_metadata_registers_canonical_routes_once()
+    {
+        var metadata = await new GeneratedFunctionMetadataProvider().GetFunctionMetadataAsync(AppContext.BaseDirectory);
+        var routes = new Dictionary<string, string>();
+        foreach (var function in metadata)
+        {
+            var trigger = function.RawBindings!.Select(binding => JsonSerializer.Deserialize<JsonElement>(binding))
+                .Single(binding => binding.GetProperty("type").GetString() == "httpTrigger");
+            Assert.AreEqual("Anonymous", trigger.GetProperty("authLevel").GetString());
+            Assert.IsTrue(routes.TryAdd(function.Name!, trigger.GetProperty("route").GetString()!));
+        }
+        foreach (var route in new[] { "Health:live", "Api:v1/{*path}", "Mcp:mcp/{*path}", "Readiness:healthz" })
+            Assert.IsTrue(routes.Select(value => value.Key + ":" + value.Value).Contains(route), route);
+        Assert.AreEqual(routes.Count, routes.Values.Distinct().Count());
     }
 
     [TestMethod]
