@@ -401,6 +401,21 @@ public sealed class IntegrationService(IWorkerGateway data, IIntegrationCredenti
         return IntegrationResult<IntegrationSuggestion>.Ok(suggestion);
     }
 
+    public async Task<IntegrationResult<IntegrationLoyaltyPlan>> PlanLoyaltyAsync(string tripId, string actorId,
+        IntegrationLoyaltyPlanRequest request, CancellationToken token = default)
+    {
+        using var activity = IntegrationTelemetry.Start(IntegrationKind.Loyalty, "plan");
+        if (!IntegrationContracts.ValidIdentifier(tripId) || !IntegrationContracts.ValidIdentifier(actorId) || !IntegrationLoyaltyPlanning.Valid(request))
+            return Fail<IntegrationLoyaltyPlan>(activity, IntegrationFailure.InvalidRequest);
+        if (await Access(tripId, actorId, token) is not true) return Fail<IntegrationLoyaltyPlan>(activity, IntegrationFailure.Forbidden);
+        var plan = await IntegrationLoyaltyPlanning.Plan(data, tripId, request, clock, token);
+        if (plan is null) return Fail<IntegrationLoyaltyPlan>(activity, IntegrationFailure.InvalidRequest);
+        var outcome = plan.Accounts.Any(account => account.Verification == IntegrationSuggestionStatus.Sourced) ||
+            plan.Itinerary.Any(entry => entry.Rewards.Any(reward => reward.Source is not null)) ? "sourced" : "unverified";
+        IntegrationTelemetry.Finish(activity, outcome);
+        return IntegrationResult<IntegrationLoyaltyPlan>.Ok(plan);
+    }
+
     private async Task<IntegrationCredential?> Credential(string provider, string credentialId, CancellationToken token)
     {
         IntegrationCredential? credential;
@@ -457,7 +472,7 @@ public static class IntegrationTelemetry
 
     public static Activity? Start(IntegrationKind kind, string operation)
     {
-        if (!IntegrationContracts.ValidKind(kind) || operation is not ("ingest" or "fetch" or "revoke" or "fallback" or "suggest")) return null;
+        if (!IntegrationContracts.ValidKind(kind) || operation is not ("ingest" or "fetch" or "revoke" or "fallback" or "suggest" or "plan")) return null;
         var activity = Observability.Activities.StartActivity("integration." + operation, ActivityKind.Client) ??
             new Activity("integration." + operation).SetStartTime(DateTime.UtcNow);
         activity.SetTag("operation", "integration." + IntegrationContracts.Kind(kind) + "." + operation);

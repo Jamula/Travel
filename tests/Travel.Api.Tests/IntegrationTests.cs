@@ -372,10 +372,305 @@ public sealed class IntegrationTests
         }
         var travelBenefit = await fixture.Service.SuggestAsync(Trip, Owner, new IntegrationSuggestionRequest(IntegrationKind.Travel, "travel", IntegrationSuggestionType.Benefit));
         Assert.AreEqual(IntegrationSuggestionStatus.Unverified, travelBenefit.Value!.Status);
+        var travelSource = new IntegrationSuggestionSource("travel", IntegrationKind.Travel, IntegrationSuggestionType.Benefit, "fixture:travel", Now);
+        var sourcedTravel = await fixture.Service.SuggestAsync(Trip, Owner, new(IntegrationKind.Travel, "travel", IntegrationSuggestionType.Benefit, travelSource));
+        Assert.AreEqual(IntegrationSuggestionStatus.Sourced, sourcedTravel.Value!.Status);
+        Assert.AreEqual("fixture:travel", sourcedTravel.Value.SourceReference);
+        var invalidSources = new[]
+        {
+            travelSource with { Kind = IntegrationKind.Loyalty }, travelSource with { Type = IntegrationSuggestionType.Credit },
+            travelSource with { Reference = "invalid reference" }, travelSource with { CheckedAt = Now.AddSeconds(1) },
+            travelSource with { CheckedAt = default }
+        };
+        foreach (var invalid in invalidSources)
+        {
+            var suggestion = await fixture.Service.SuggestAsync(Trip, Owner, new(IntegrationKind.Travel, "travel", IntegrationSuggestionType.Benefit, invalid));
+            Assert.AreEqual(IntegrationSuggestionStatus.Unverified, suggestion.Value!.Status);
+            Assert.IsNull(suggestion.Value.SourceReference);
+            Assert.IsNull(suggestion.Value.CheckedAt);
+            Assert.IsFalse(suggestion.Value.Guaranteed);
+            Assert.IsFalse(suggestion.Value.SpendingExecuted);
+        }
         Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.SuggestAsync(Trip, Owner,
             new IntegrationSuggestionRequest(IntegrationKind.Loyalty, "loyalty", IntegrationSuggestionType.Credit))).Failure);
         Assert.AreEqual(IntegrationFailure.Forbidden, (await fixture.Service.SuggestAsync(Trip, Editor,
             new IntegrationSuggestionRequest(IntegrationKind.Loyalty, "loyalty", IntegrationSuggestionType.Benefit))).Failure);
+        Assert.AreEqual(0, fixture.Transport.Calls);
+    }
+
+    [TestMethod]
+    public async Task Default_provider_registration_denies_every_kind_without_a_live_transport()
+    {
+        await using var fixture = await Fixture.Start();
+        var credential = fixture.Credentials.Add("unregistered");
+        var service = new IntegrationService(fixture.Gateway, fixture.Credentials, [], new FixedClock(), transport: fixture.Transport);
+        foreach (var kind in Enum.GetValues<IntegrationKind>())
+        {
+            var result = await service.FetchAsync(Trip, Owner, kind, "unregistered", credential.Id);
+            Assert.AreEqual(IntegrationFailure.ProviderUnavailable, result.Failure, kind.ToString());
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsFalse(result.BookingConfirmed);
+            Assert.IsFalse(result.Retryable);
+        }
+        Assert.AreEqual(0, fixture.Transport.Calls);
+    }
+
+    [TestMethod]
+    public async Task Owner_import_only_fallback_is_isolated_for_every_kind_and_trip()
+    {
+        await using var fixture = await Fixture.Start();
+        foreach (var kind in Enum.GetValues<IntegrationKind>())
+        {
+            var key = IntegrationContracts.Kind(kind);
+            var source = "fixture:" + key;
+            var selected = await fixture.Service.SelectFallbackAsync(Trip, Owner, kind, new("shared", source, Now.AddMinutes(-1)));
+            Assert.IsTrue(selected.Succeeded, key);
+            Assert.AreEqual(source, selected.Value!.Source);
+            Assert.IsFalse(selected.Value.AutomaticSync);
+            var read = await fixture.Service.FallbackAsync(Trip, Owner, kind, "shared");
+            Assert.AreEqual(source, read.Value!.Source);
+            Assert.AreEqual(Now.AddMinutes(-1), read.Value.CheckedAt);
+            Assert.AreEqual(IntegrationFailure.NotFound, (await fixture.Service.FallbackAsync(OtherTrip, OtherOwner, kind, "shared")).Failure);
+            Assert.AreEqual(IntegrationFailure.Forbidden, (await fixture.Service.SelectFallbackAsync(Trip, Editor, kind, new("shared", source, Now))).Failure);
+            Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.SelectFallbackAsync(Trip, Owner, kind,
+                new("shared", source, Now, true))).Failure);
+            Assert.AreEqual(source, (await fixture.Service.FallbackAsync(Trip, Owner, kind, "shared")).Value!.Source);
+        }
+        var other = await fixture.Service.SelectFallbackAsync(OtherTrip, OtherOwner, IntegrationKind.Loyalty, new("shared", "fixture:other", Now));
+        Assert.IsTrue(other.Succeeded);
+        Assert.AreEqual("fixture:other", (await fixture.Service.FallbackAsync(OtherTrip, OtherOwner, IntegrationKind.Loyalty, "shared")).Value!.Source);
+        Assert.AreEqual("fixture:loyalty", (await fixture.Service.FallbackAsync(Trip, Owner, IntegrationKind.Loyalty, "shared")).Value!.Source);
+        Assert.AreEqual(0, fixture.Transport.Calls);
+    }
+
+    [TestMethod]
+    public async Task Loyalty_planning_separates_balances_status_expiry_and_unverified_itinerary_estimates()
+    {
+        await using var fixture = await Fixture.Start();
+        await Itinerary(fixture.Gateway, Trip, "arrival", "fixture:arrival", Now.AddHours(-1));
+        await Itinerary(fixture.Gateway, Trip, "optional", "fixture:optional", null);
+        var current = new IntegrationLoyaltySource("fixture:account", Now.AddSeconds(-59), 60);
+        var stale = new IntegrationLoyaltySource("fixture:old", Now.AddSeconds(-60), 60);
+        var unknown = new IntegrationLoyaltySource("fixture:unknown-age", Now.AddHours(-2));
+        var request = new IntegrationLoyaltyPlanRequest(
+            [new("loyalty", "Air Miles & More", IntegrationLoyaltyUnit.Miles, 1250.5m, "Gold", new(2026, 12, 20), new(2026, 12, 21), current),
+             new("loyalty", "Hotel Points", IntegrationLoyaltyUnit.Points, 0, null, new(2026, 12, 20), null, stale),
+             new("other", "Hotel Points", IntegrationLoyaltyUnit.Points, 20, "Silver", null, null, unknown),
+             new("other", "Unverified", IntegrationLoyaltyUnit.Miles)],
+            [new("arrival", "loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles, 125.25m, current),
+             new("arrival", "loyalty", "Hotel Points", IntegrationLoyaltyUnit.Points, 0),
+             new("optional", "other", "Hotel Points", IntegrationLoyaltyUnit.Points, 400, stale)]);
+        fixture.Gateway.Statements.Clear();
+        var result = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, request);
+        Assert.IsTrue(result.Succeeded);
+        Assert.IsFalse(result.BookingConfirmed);
+        var plan = result.Value!;
+        Assert.IsFalse(plan.Persisted);
+        Assert.IsFalse(plan.SpendingExecuted);
+        Assert.IsFalse(plan.RedemptionExecuted);
+        Assert.IsFalse(plan.TransferExecuted);
+        Assert.IsFalse(plan.ProviderVerified);
+        Assert.AreEqual(4, plan.Accounts.Count);
+        var miles = plan.Accounts[0];
+        Assert.AreEqual(1250.5m, miles.Balance);
+        Assert.AreEqual("Air Miles & More", miles.Program);
+        Assert.AreEqual(IntegrationLoyaltyUnit.Miles, miles.Unit);
+        Assert.AreEqual("Gold", miles.Status);
+        Assert.AreEqual(IntegrationSuggestionStatus.Sourced, miles.Verification);
+        Assert.AreEqual(IntegrationLoyaltyExpiryState.Expired, miles.StatusExpiry.State);
+        Assert.AreEqual(IntegrationLoyaltyExpiryState.ExpiresToday, miles.BalanceExpiry.State);
+        Assert.AreEqual(IntegrationLoyaltyFreshness.Current, miles.Source!.Freshness);
+        Assert.AreEqual(59L, miles.Source.AgeSeconds);
+        var points = plan.Accounts[1];
+        Assert.AreEqual(0m, points.Balance);
+        Assert.AreEqual(IntegrationLoyaltyUnit.Points, points.Unit);
+        Assert.AreEqual(IntegrationSuggestionStatus.Unverified, points.Verification);
+        Assert.AreEqual(IntegrationLoyaltyFreshness.Stale, points.Source!.Freshness);
+        Assert.AreEqual("fixture:old", points.Source.Reference);
+        Assert.AreEqual(60L, points.Source.AgeSeconds);
+        Assert.AreEqual(IntegrationLoyaltyExpiryState.Unknown, points.BalanceExpiry.State);
+        Assert.AreEqual(IntegrationSuggestionStatus.Sourced, plan.Accounts[2].Verification);
+        Assert.AreEqual(IntegrationLoyaltyFreshness.Unknown, plan.Accounts[2].Source!.Freshness);
+        Assert.IsNull(plan.Accounts[2].Source!.MaxAgeSeconds);
+        Assert.AreEqual(IntegrationSuggestionStatus.Unverified, plan.Accounts[3].Verification);
+        Assert.IsNull(plan.Accounts[3].Source);
+        Assert.IsNull(plan.Accounts[3].Balance);
+        Assert.AreEqual("arrival", plan.Itinerary[0].Key);
+        Assert.AreEqual("fixture:arrival", plan.Itinerary[0].SourceReference);
+        Assert.AreEqual(Now.AddHours(-1), plan.Itinerary[0].SourceCheckedAt);
+        Assert.AreEqual("confirmed", plan.Itinerary[0].SourceStatus);
+        Assert.IsNull(plan.Itinerary[1].SourceCheckedAt);
+        Assert.AreEqual("unverified", plan.Itinerary[1].SourceStatus);
+        Assert.AreEqual(2, plan.Itinerary[0].Rewards.Count);
+        var reward = plan.Itinerary[0].Rewards[0];
+        Assert.AreEqual("arrival", reward.ItineraryKey);
+        Assert.AreEqual(125.25m, reward.Amount);
+        Assert.AreEqual(IntegrationLoyaltyUnit.Miles, reward.Unit);
+        Assert.AreEqual(IntegrationSuggestionStatus.Unverified, reward.Verification);
+        Assert.IsTrue(reward.Estimated);
+        Assert.IsFalse(reward.Guaranteed);
+        Assert.AreEqual("fixture:account", reward.Source!.Reference);
+        Assert.AreEqual(0m, plan.Itinerary[0].Rewards[1].Amount);
+        Assert.IsNull(plan.Itinerary[0].Rewards[1].Source);
+        Assert.AreEqual(IntegrationSuggestionStatus.Unverified, plan.Itinerary[1].Rewards.Single().Verification);
+        Assert.AreEqual(IntegrationLoyaltyFreshness.Stale, plan.Itinerary[1].Rewards.Single().Source!.Freshness);
+        Assert.AreEqual(2, fixture.Gateway.Statements.Count);
+        Assert.IsTrue(fixture.Gateway.Statements.All(statement => statement.StartsWith("SELECT", StringComparison.Ordinal)));
+        Assert.AreEqual(0, fixture.Transport.Calls);
+        var repeat = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new());
+        Assert.IsTrue(repeat.Succeeded);
+        Assert.AreEqual(0, repeat.Value!.Accounts.Count);
+        Assert.AreEqual(2, repeat.Value.Itinerary.Count);
+        Assert.IsTrue(repeat.Value.Itinerary.All(entry => entry.Rewards.Count == 0));
+    }
+
+    [TestMethod]
+    public async Task Loyalty_planning_rejects_invalid_targets_and_data_without_disclosing_other_trips()
+    {
+        await using var fixture = await Fixture.Start();
+        await Itinerary(fixture.Gateway, Trip, "arrival", "fixture:mine", null);
+        await Itinerary(fixture.Gateway, OtherTrip, "private", "fixture:other", null);
+        var valid = new IntegrationLoyaltyRewardRequest("arrival", "loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles, 1);
+        var account = new IntegrationLoyaltyAccountRequest("loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles);
+        var forbidden = await fixture.Service.PlanLoyaltyAsync(Trip, Editor, new());
+        Assert.AreEqual(IntegrationFailure.Forbidden, forbidden.Failure);
+        Assert.AreEqual(IntegrationFailure.Forbidden, (await fixture.Service.PlanLoyaltyAsync(Trip, OtherOwner, new())).Failure);
+        Assert.AreEqual(IntegrationFailure.Forbidden, (await fixture.Service.PlanLoyaltyAsync(Trip, Viewer, new())).Failure);
+        var crossTrip = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Rewards: [valid with { ItineraryKey = "private" }]));
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, crossTrip.Failure);
+        Assert.IsNull(crossTrip.Value);
+        var mine = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Rewards: [valid]));
+        Assert.AreEqual("arrival", mine.Value!.Itinerary.Single().Key);
+        Assert.AreEqual("fixture:mine", mine.Value.Itinerary[0].SourceReference);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account, account]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account, account with { Program = "AIR MILES" }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account], Rewards: [valid with { Program = "AIR MILES", Unit = IntegrationLoyaltyUnit.Points }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Rewards: [valid, valid]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Rewards: [valid, valid with { Program = "AIR MILES", Unit = IntegrationLoyaltyUnit.Points }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account with { Balance = -1 }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account with { Provider = "bad provider" }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account with { Unit = null }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account with { Unit = (IntegrationLoyaltyUnit)9 }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account with { Status = "bad:status" }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account with { Source = new("fixture:age", Now, 0) }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: [account with { Source = new("fixture:age", Now, 31536001) }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Rewards: [valid with { Amount = null }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Rewards: [valid with { Amount = -1 }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Rewards: [valid with { ItineraryKey = "bad key" }]))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Accounts: Enumerable.Range(0, 101).Select(index => account with { Program = "Program-" + index }).ToArray()))).Failure);
+        Assert.AreEqual(IntegrationFailure.InvalidRequest, (await fixture.Service.PlanLoyaltyAsync(Trip, Owner,
+            new(Rewards: Enumerable.Repeat(valid, 201).ToArray()))).Failure);
+        Assert.AreEqual(0, fixture.Transport.Calls);
+    }
+
+    [TestMethod]
+    public async Task Loyalty_planning_rejects_control_characters_in_programs_and_statuses()
+    {
+        await using var fixture = await Fixture.Start();
+        await Itinerary(fixture.Gateway, Trip, "arrival", "fixture:arrival", null);
+        var account = new IntegrationLoyaltyAccountRequest("loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles);
+        var reward = new IntegrationLoyaltyRewardRequest("arrival", "loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles, 1);
+        foreach (var suffix in new[] { "\n", "\r\n", "\r", "\t" })
+        {
+            var invalidProgram = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts: [account with { Program = "Air Miles" + suffix }]));
+            Assert.AreEqual(IntegrationFailure.InvalidRequest, invalidProgram.Failure);
+            Assert.IsNull(invalidProgram.Value);
+            var invalidStatus = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts: [account with { Status = "Gold" + suffix }]));
+            Assert.AreEqual(IntegrationFailure.InvalidRequest, invalidStatus.Failure);
+            Assert.IsNull(invalidStatus.Value);
+            var invalidReward = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Rewards: [reward with { Program = "Air Miles" + suffix }]));
+            Assert.AreEqual(IntegrationFailure.InvalidRequest, invalidReward.Failure);
+            Assert.IsNull(invalidReward.Value);
+        }
+        var valid = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts: [account with { Status = "Gold" }], Rewards: [reward]));
+        Assert.IsTrue(valid.Succeeded);
+        Assert.AreEqual("Air Miles", valid.Value!.Accounts.Single().Program);
+        Assert.AreEqual("Gold", valid.Value.Accounts.Single().Status);
+        Assert.AreEqual("Air Miles", valid.Value.Itinerary.Single().Rewards.Single().Program);
+    }
+
+    [TestMethod]
+    public async Task Loyalty_planning_marks_absent_invalid_and_future_sources_unverified_and_dates_active()
+    {
+        await using var fixture = await Fixture.Start();
+        var active = new DateOnly(2026, 12, 23);
+        var sources = new IntegrationLoyaltySource?[]
+        {
+            null, new("bad reference", Now), new("fixture:future", Now.AddSeconds(1)), new("fixture:default", default),
+            new("fixture:now", Now, 1)
+        };
+        var requests = sources.Select((source, index) => new IntegrationLoyaltyAccountRequest("loyalty", "Program-" + index,
+            IntegrationLoyaltyUnit.Points, 100, "Silver", active, active, source)).ToArray();
+        var plan = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts: requests));
+        Assert.IsTrue(plan.Succeeded);
+        Assert.AreEqual(0, plan.Value!.Itinerary.Count);
+        for (var index = 0; index < 4; index++)
+        {
+            Assert.AreEqual(IntegrationSuggestionStatus.Unverified, plan.Value.Accounts[index].Verification);
+            Assert.IsNull(plan.Value.Accounts[index].Source);
+            Assert.AreEqual(IntegrationLoyaltyExpiryState.Active, plan.Value.Accounts[index].StatusExpiry.State);
+            Assert.AreEqual(active, plan.Value.Accounts[index].BalanceExpiry.Date);
+        }
+        Assert.AreEqual(IntegrationSuggestionStatus.Sourced, plan.Value.Accounts[4].Verification);
+        Assert.AreEqual(IntegrationLoyaltyFreshness.Current, plan.Value.Accounts[4].Source!.Freshness);
+        Assert.AreEqual(0L, plan.Value.Accounts[4].Source!.AgeSeconds);
+        var sourceOnly = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts:
+            [new("loyalty", "Source Only", IntegrationLoyaltyUnit.Miles, Source: new("fixture:source-only", Now))]));
+        Assert.AreEqual(IntegrationSuggestionStatus.Unverified, sourceOnly.Value!.Accounts.Single().Verification);
+        Assert.AreEqual("fixture:source-only", sourceOnly.Value.Accounts.Single().Source!.Reference);
+        Assert.AreEqual(0, fixture.Transport.Calls);
+    }
+
+    [TestMethod]
+    public async Task Loyalty_planning_uses_trip_itinerary_dates_and_source_freshness_including_template_entries()
+    {
+        await using var fixture = await Fixture.Start();
+        await Itinerary(fixture.Gateway, Trip, "template", "template", null);
+        await fixture.Gateway.Query("UPDATE sources SET type='template',status='suggested' WHERE trip_id=? AND key='template'", [Trip], default);
+        var source = "timed-source";
+        await fixture.Gateway.Query("INSERT INTO sources(id,trip_id,key,reference,type,status,checked_at) VALUES(?,?,?,?,?,?,?)",
+            [source, Trip, "timed", "fixture:timed", "fixture", "confirmed", Http.Stamp(Now.AddDays(-2))], default);
+        await fixture.Gateway.Query("INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,starts_at_utc,ends_at_utc,time_zone,date_only,position) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ["timed-entry", Trip, "timed", "Timed entry", "arrival", "confirmed", source, "fixture:timed", "2026-12-21T01:30:00Z",
+                "2026-12-21T02:30:00Z", "America/New_York", 0, 1], default);
+        var reward = new IntegrationLoyaltyRewardRequest("timed", "loyalty", "Air Miles", IntegrationLoyaltyUnit.Miles, 25);
+        var result = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Rewards:
+            [reward, reward with { ItineraryKey = "template", Amount = 0 }]));
+        Assert.IsTrue(result.Succeeded);
+        var template = result.Value!.Itinerary.Single(entry => entry.Key == "template");
+        Assert.AreEqual("2026-12-21", template.LocalDate);
+        Assert.AreEqual("template", template.SourceReference);
+        Assert.AreEqual("suggested", template.SourceStatus);
+        Assert.IsNull(template.StartsAtUtc);
+        Assert.AreEqual(0m, template.Rewards.Single().Amount);
+        var timed = result.Value.Itinerary.Single(entry => entry.Key == "timed");
+        Assert.AreEqual("2026-12-20", timed.LocalDate);
+        Assert.AreEqual("2026-12-21T01:30:00Z", timed.StartsAtUtc);
+        Assert.AreEqual("2026-12-21T02:30:00Z", timed.EndsAtUtc);
+        Assert.AreEqual("America/New_York", timed.TimeZone);
+        Assert.AreEqual("confirmed", timed.SourceStatus);
+        Assert.AreEqual(Now.AddDays(-2), timed.SourceCheckedAt);
+        await fixture.Gateway.Query("INSERT INTO m07_source_freshness(trip_id,source_id,stale,max_age_seconds,updated_at) VALUES(?,?,?,?,?)",
+            [Trip, source, 1, 86400, Http.Stamp(Now)], default);
+        var stale = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new());
+        Assert.AreEqual("stale", stale.Value!.Itinerary.Single(entry => entry.Key == "timed").SourceStatus);
+        Assert.AreEqual(Now.AddDays(-2), stale.Value.Itinerary.Single(entry => entry.Key == "timed").SourceCheckedAt);
         Assert.AreEqual(0, fixture.Transport.Calls);
     }
 
@@ -479,16 +774,24 @@ public sealed class IntegrationTests
         await fixture.Service.RevokeAsync(Trip, Owner, IntegrationKind.Travel, "travel", credential.Id);
         var revoked = await fixture.Service.FetchAsync(Trip, Owner, IntegrationKind.Travel, "travel", credential.Id, "booking-A");
         Assert.AreEqual(IntegrationFailure.Revoked, revoked.Failure);
+        var planning = await fixture.Service.PlanLoyaltyAsync(Trip, Owner, new(Accounts:
+            [new("private-provider", "private-program", IntegrationLoyaltyUnit.Miles, 123, "private-status",
+                Source: new("private-reference", Now))]));
+        Assert.IsTrue(planning.Succeeded);
         Assert.IsTrue(metrics.Any(item => item.Name == "travel.integration.retries"));
         Assert.IsTrue(metrics.Any(item => item.Name == "travel.integration.duration" && item.Value >= 0));
         Assert.IsTrue(metrics.Any(item => item.Tags.Contains("server_error", StringComparison.OrdinalIgnoreCase) || item.Tags.Contains("ServerError", StringComparison.OrdinalIgnoreCase)));
         Assert.IsTrue(metrics.Any(item => item.Tags.Contains("revoked", StringComparison.OrdinalIgnoreCase)));
         Assert.IsTrue(activities.Any(item => item.Tags.Contains("travel", StringComparison.OrdinalIgnoreCase)));
+        Assert.IsTrue(metrics.Any(item => item.Tags.Contains("integration.loyalty.plan", StringComparison.Ordinal) &&
+            item.Tags.Contains("sourced", StringComparison.Ordinal)));
         var captured = string.Join("\n", metrics.Select(item => $"{item.Name}|{item.Tags}").Concat(activities.Select(item => $"{item.Name}|{item.Tags}")));
         Assert.IsFalse(captured.Contains(Secret, StringComparison.Ordinal));
         Assert.IsFalse(captured.Contains(PayloadSentinel, StringComparison.Ordinal));
         Assert.IsFalse(captured.Contains(Trip, StringComparison.Ordinal));
         Assert.IsFalse(captured.Contains(credential.Id, StringComparison.Ordinal));
+        foreach (var privateValue in new[] { "private-provider", "private-program", "private-status", "private-reference" })
+            Assert.IsFalse(captured.Contains(privateValue, StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -557,6 +860,15 @@ public sealed class IntegrationTests
     private static IntegrationDelivery Delivery(IntegrationCredential credential, IntegrationEvent evt) =>
         new(evt.Provider, evt.Kind, credential.Id, evt.EventId, evt.Sequence, evt.OccurredAt, IntegrationSignature.Sign(credential, evt),
             evt.Payload, evt.SubjectId, evt.Status);
+
+    private static async Task Itinerary(TestGateway gateway, string trip, string key, string reference, DateTimeOffset? checkedAt)
+    {
+        var source = trip + "-" + key;
+        await gateway.Query("INSERT INTO sources(id,trip_id,key,reference,type,status,checked_at) VALUES(?,?,?,?,?,?,?)",
+            [source, trip, key, reference, "fixture", "confirmed", checkedAt is { } time ? Http.Stamp(time) : null], default);
+        await gateway.Query("INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,local_date,date_only,position) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            [source, trip, key, key, "activity", "confirmed", source, reference, "2026-12-21", 1, 0], default);
+    }
 
     private static string Tags(ReadOnlySpan<KeyValuePair<string, object?>> tags)
     {
