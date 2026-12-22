@@ -1,0 +1,204 @@
+using System.Text.Json;
+
+namespace Travel.Api.Data;
+
+internal static class CosmosImportCommands
+{
+    private static readonly string[] Fields = ["sources", "reservations", "itinerary", "documents", "conflicts", "transportation"];
+
+    internal static async Task<IReadOnlyList<object?>> Read(string n, object?[] a, CosmosContext c)
+    {
+        var trip = S(a[0])!;
+        var import = await c.Read("import", trip);
+        if (n == "readiness")
+        {
+            var readiness = import?.Values.GetValueOrDefault("readiness") as Dictionary<string, object?>;
+            if (readiness is null) return [];
+            var result = new Dictionary<string, object?>(readiness) { ["trip_id"] = trip };
+            if (result.GetValueOrDefault("suitable_options") is object?[] options) result["suitable_options"] = JsonSerializer.Serialize(options);
+            return [result];
+        }
+        var source = n is "source" or "freshness-source" ? S(a[1]) : null;
+        var key = n == "import-document" ? S(a[1]) : null;
+        var section = n switch
+        {
+            "itinerary" or "suggestions" or "archive-itinerary" => "itinerary",
+            "reservations" or "archive-reservations" => "reservations",
+            "sources" or "source" or "freshness-sources" or "freshness-source" => "sources",
+            "import-documents" or "import-document" => "documents",
+            "import-conflicts" => "conflicts", "transportation" => "transportation", _ => ""
+        };
+        var list = Items(import, section);
+        if (n is "sources" or "source" or "freshness-sources" or "freshness-source")
+        {
+            list = list.Where(item => source is null || Text(item, "key") == source).OrderBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
+            if (n is "freshness-sources" or "freshness-source")
+            {
+                var freshness = import?.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>;
+                return list.Select(item =>
+                {
+                    var values = new Dictionary<string, object?>(item);
+                    var current = freshness?.GetValueOrDefault(Text(item, "id")!) as Dictionary<string, object?>;
+                    values["stale"] = current?.GetValueOrDefault("stale"); values["max_age_seconds"] = current?.GetValueOrDefault("max_age_seconds");
+                    values["updated_at"] = current?.GetValueOrDefault("updated_at");
+                    return (object?)values;
+                }).ToArray();
+            }
+            return list.Select(item => (object?)Project(item, "id", "key", "reference", "type", "status", "checked_at", "url")).ToArray();
+        }
+        if (n == "import-document") list = list.Where(item => Text(item, "key") == key).ToArray();
+        if (n is "itinerary" or "reservations" or "suggestions" or "import-documents" or "import-document")
+        {
+            var sources = Items(import, "sources");
+            list = list.Where(item => n != "suggestions" || a[1] is null || sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "key") == S(a[1]))).Select(item =>
+            {
+                var values = new Dictionary<string, object?>(item);
+                values["source_status"] = sources.FirstOrDefault(value => Text(value, "id") == Text(item, "source_id")) is { } matched ? Text(matched, "status") : null;
+                if (section == "documents") values["object_key"] = trip + "." + Text(item, "key");
+                return values;
+            }).ToArray();
+        }
+        if (n is "itinerary" or "suggestions" or "archive-itinerary")
+            list = list.OrderBy(item => Number(item, "position")).ThenBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
+        if (n == "suggestions") list = list.Take(20).ToArray();
+        if (n is "reservations" or "archive-reservations" or "import-documents" or "transportation")
+            list = list.OrderBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
+        if (n == "import-conflicts") list = list.OrderBy(item => Text(item, "target_id"), StringComparer.Ordinal).ThenBy(item => Text(item, "source_id"), StringComparer.Ordinal).ToArray();
+        var names = n switch
+        {
+            "itinerary" => new[] { "id", "key", "title", "kind", "status", "source_id", "source_reference", "reservation_id", "local_date",
+                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status" },
+            "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone", "source_status"],
+            "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference", "source_status"],
+            "import-conflicts" => ["id", "target_type", "target_id", "source_id", "other_source_id", "detail"],
+            "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
+                "time_zone", "buffer_minutes", "required_buffer_minutes", "status"],
+            "suggestions" => ["title", "source_id", "source_reference", "source_status"],
+            "archive-itinerary" => ["id", "key", "title", "kind", "status", "source_reference", "local_date", "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position"],
+            "archive-reservations" => ["id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone"],
+            _ => []
+        };
+        return names.Length == 0 ? list.Cast<object?>().ToArray() : list.Select(item => (object?)Project(item, names)).ToArray();
+    }
+
+    internal static async Task<IReadOnlyList<object?>> Write(string n, object?[] a, CosmosContext c)
+    {
+        if (n == "import")
+        {
+            var trip = S(a[1])!;
+            if (S(a[2]) != "SG-TEST" || !await c.Owner(trip, S(a[3])) || await c.Trip(trip) is null) return [];
+            var existing = await c.Read("import", trip);
+            if (existing is not null)
+            {
+                existing.Values["runs"] = existing.Number("runs") + 1; c.Put(existing);
+                return [CosmosRow.Map(("id", existing.Text("id")), ("trip_id", trip), ("fixture", a[2]), ("runs", existing.Number("runs")))];
+            }
+            if (await c.Read("import-id", S(a[0])!) is not null) throw new DataUnavailableException();
+            using var json = JsonDocument.Parse(S(a[5])!);
+            var fields = CosmosRow.ValuesOf(json.RootElement);
+            var data = new Dictionary<string, object?> { ["id"] = a[0], ["trip_id"] = trip, ["fixture"] = a[2], ["runs"] = 1, ["freshness"] = new Dictionary<string, object?>() };
+            foreach (var section in Fields)
+            {
+                if (fields.GetValueOrDefault(section) is not object?[] items) throw new DataUnavailableException();
+                var normalized = items.Select(value => Normalize(value is Dictionary<string, object?> item ? item : throw new DataUnavailableException())).ToArray();
+                Validate(section, normalized);
+                data[section] = normalized;
+            }
+            if (fields.GetValueOrDefault("readiness") is not Dictionary<string, object?> readiness) throw new DataUnavailableException();
+            data["readiness"] = Normalize(readiness);
+            if (data["readiness"] is not Dictionary<string, object?> readyFields || Text(readyFields, "display_time_zone") is null ||
+                Text(readyFields, "dietary_requirement") is null || Text(readyFields, "entry_requirement") is null ||
+                Text(readyFields, "entry_status") is not ("confirmed" or "optional" or "unverified" or "conflicted") ||
+                readyFields.GetValueOrDefault("suitable_options") is not object?[]) throw new DataUnavailableException();
+            var sources = (object?[])data["sources"]!;
+            var sourceMap = sources.Cast<Dictionary<string, object?>>().ToDictionary(row => Text(row, "id")!, StringComparer.Ordinal);
+            foreach (var section in new[] { "reservations", "itinerary", "documents", "transportation" })
+                foreach (var item in ((object?[])data[section]!).Cast<Dictionary<string, object?>>())
+                    if (!sourceMap.TryGetValue(Text(item, "source_id")!, out var source) || Text(source, "reference") != Text(item, "source_reference")) throw new DataUnavailableException();
+            if (data["readiness"] is Dictionary<string, object?> ready && Text(ready, "source_id") is { } sourceId &&
+                (!sourceMap.TryGetValue(sourceId, out var readinessSource) || Text(readinessSource, "reference") != Text(ready, "source_reference"))) throw new DataUnavailableException();
+            if (((object?[])data["conflicts"]!).Cast<Dictionary<string, object?>>().Any(item =>
+                ((object?[])data["reservations"]!).Cast<Dictionary<string, object?>>().Any(reservation => Text(reservation, "id") == Text(item, "target_id") && Text(reservation, "status") == "confirmed")))
+                throw new DataUnavailableException();
+            foreach (var document in ((object?[])data["documents"]!).Cast<Dictionary<string, object?>>())
+            {
+                var key = Text(document, "key")!;
+                var doc = await c.Read("document", trip, key);
+                if (doc is not null) throw new DataUnavailableException();
+                c.New("document", [trip, key], CosmosRow.Map(("trip_id", trip), ("key", key), ("object_key", trip + "." + key),
+                    ("created_by", a[3]), ("created_at", a[4])), trip);
+                c.Audit(S(a[3])!, trip, "document.write", S(a[4])!);
+            }
+            c.New("import", [trip], data, trip);
+            c.New("import-id", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("trip_id", trip)));
+            c.Audit(S(a[3])!, trip, "import.synthetic", S(a[4])!);
+            return [CosmosRow.Map(("id", a[0]), ("trip_id", trip), ("fixture", a[2]), ("runs", 1))];
+        }
+        var importRow = await c.Read("import", S(a[n == "freshness" ? 5 : 1])!);
+        if (importRow is null) return [];
+        var list = Items(importRow, "sources");
+        var selected = list.FirstOrDefault(item => Text(item, "key") == S(a[n == "freshness" ? 6 : 2]));
+        if (selected is null) return [];
+        if (n == "update-source")
+        {
+            if (!await c.Owner(S(a[3]), S(a[4]))) return [];
+            selected["checked_at"] = a[0];
+        }
+        else
+        {
+            if (!await c.Owner(S(a[5]), S(a[7]))) return [];
+            var freshness = importRow.Values.GetValueOrDefault("freshness") as Dictionary<string, object?> ?? new();
+            var id = Text(selected, "id")!;
+            freshness[id] = CosmosRow.Map(("stale", a[1]), ("max_age_seconds", a[2]), ("updated_at", a[4]));
+            importRow.Values["freshness"] = freshness;
+            if (a[3] is not null) selected["checked_at"] = a[3];
+        }
+        c.Put(importRow);
+        return n == "freshness" ? [CosmosRow.Map(("source_id", Text(selected, "id")))] : [selected];
+    }
+
+    private static void Validate(string section, Dictionary<string, object?>[] items)
+    {
+        foreach (var item in items)
+        {
+            if (Text(item, "id") is null || section == "conflicts" && (Text(item, "target_id") is null || Text(item, "source_id") is null || Text(item, "other_source_id") is null) ||
+                section != "conflicts" && Text(item, "key") is null) throw new DataUnavailableException();
+            if (section == "sources" && (Text(item, "reference") is null || Text(item, "status") is null)) throw new DataUnavailableException();
+            if (section is "reservations" or "itinerary" && (string.IsNullOrWhiteSpace(Text(item, "title")) || Text(item, "source_id") is null || Text(item, "source_reference") is null)) throw new DataUnavailableException();
+            if (section == "sources" && Text(item, "status") is not ("confirmed" or "suggested" or "unverified" or "conflicted") ||
+                section is "reservations" or "itinerary" or "documents" or "transportation" && Text(item, "status") is not ("confirmed" or "optional" or "unverified" or "conflicted"))
+                throw new DataUnavailableException();
+            if (section == "itinerary" && (Number(item, "date_only") == 1 && (Text(item, "local_date") is null || !DateOnly.TryParseExact(Text(item, "local_date"), "yyyy-MM-dd", out _)) ||
+                Number(item, "date_only") == 0 && (Text(item, "starts_at_utc") is null || Text(item, "time_zone") is null))) throw new DataUnavailableException();
+        }
+    }
+
+    private static Dictionary<string, object?> Normalize(Dictionary<string, object?> input)
+    {
+        var row = new Dictionary<string, object?>();
+        foreach (var field in input)
+        {
+            var name = string.Concat(field.Key.Select((character, index) => char.IsUpper(character) ? (index == 0 ? "" : "_") + char.ToLowerInvariant(character) : character.ToString()));
+            if (AllowedFields.Contains(name) == false) continue;
+            if (name == "suitable_options" && field.Value is object?[] options) row[name] = options;
+            else if (field.Value is JsonElement value) row[name] = CosmosRow.ConvertValue(value);
+            else row[name] = field.Value;
+        }
+        if (row.TryGetValue("date_only", out var date) && date is bool flag) row["date_only"] = flag ? 1 : 0;
+        if (row.TryGetValue("target_id", out _) && !row.ContainsKey("target_type")) row["target_type"] = "reservation";
+        return row;
+    }
+
+    private static readonly HashSet<string> AllowedFields = ["id", "key", "reference", "type", "status", "checked_at", "url", "title", "category",
+        "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone", "kind", "reservation_id", "local_date", "date_only",
+        "position", "media_type", "target_id", "other_source_id", "detail", "origin", "destination", "buffer_minutes", "required_buffer_minutes",
+        "display_time_zone", "dietary_requirement", "suitable_options", "entry_requirement", "entry_status", "source_url"];
+
+    private static Dictionary<string, object?>[] Items(CosmosRow? row, string field) => row?.Values.GetValueOrDefault(field) is object?[] items ?
+        items.Cast<Dictionary<string, object?>>().ToArray() : [];
+    private static string? Text(Dictionary<string, object?> row, string name) => row.GetValueOrDefault(name) as string;
+    private static long Number(Dictionary<string, object?> row, string name) => CosmosRow.OptionalNumber(row.GetValueOrDefault(name)) ?? 0;
+    private static Dictionary<string, object?> Project(Dictionary<string, object?> row, params string[] names) =>
+        names.ToDictionary(name => name, name => row.GetValueOrDefault(name));
+    private static string? S(object? value) => CosmosCommands.S(value);
+}

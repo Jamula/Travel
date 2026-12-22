@@ -1,0 +1,183 @@
+using System.Text.Json;
+
+namespace Travel.Api.Data;
+
+internal static class CosmosCollaborationCommands
+{
+    internal static async Task<IReadOnlyList<object?>> Read(string n, object?[] a, CosmosContext c)
+    {
+        switch (n)
+        {
+            case "messages" or "message":
+                var messages = await c.List("message", S(a[0]));
+                return messages.Where(row => n == "message" ? row.Text("id") == S(a[1]) : a[1] is null || row.Text("kind") == S(a[1]))
+                    .OrderBy(row => row.Text("created_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal).Cast<object?>().ToArray();
+            case "m04-trip":
+                var trip = await c.Trip(S(a[0]));
+                return trip is null ? [] : [CosmosFeatureCommands.Project(trip, "title", "revision")];
+            case "collaboration-command":
+                var command = await c.Read("collaboration", S(a[0])!, S(a[1])!, S(a[2])!);
+                return command is null ? [] : [command];
+            case "conflicts":
+                return (await c.List("conflict", S(a[0]))).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
+                    .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Cast<object?>().ToArray();
+            case "conflict":
+                var conflict = (await c.List("conflict")).FirstOrDefault(row => row.Text("command_id") == S(a[0]));
+                return conflict is null ? [] : [conflict];
+            case "history":
+                return (await c.List("audit", S(a[0]))).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
+                    .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "actor_id", "action", "revision", "created_at")).ToArray();
+            case "identities":
+                return (await c.List("identity")).Where(row => row.Text("user_id") == S(a[0])).OrderBy(row => row.Text("provider"), StringComparer.Ordinal)
+                    .Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "provider", "linked_at")).ToArray();
+            case "identity":
+                var identity = (await c.List("identity")).Where(row => row.Text("provider") == S(a[0]) && row.Text("subject_hash") == S(a[1]) ||
+                    row.Text("user_id") == S(a[2]) && row.Text("provider") == S(a[3])).ToArray();
+                return identity.Cast<object?>().ToArray();
+            case "mcp-authenticate":
+                var grant = (await c.List("grant")).FirstOrDefault(row => row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
+                    CosmosCommands.Active(row.Text("expires_at"), S(a[1])));
+                if (grant is null || await c.Session(grant.Text("session_id")) is not { } session || session.Text("user_id") != grant.Text("actor_id") ||
+                    session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), S(a[2])) ||
+                    await c.User(grant.Text("actor_id")) is not { } user) return [];
+                return [CosmosRow.Map(("actor_id", grant.Text("actor_id")), ("trip_id", grant.Text("trip_id")), ("scope", grant.Text("scope")),
+                    ("session_id", session.Text("id")), ("csrf_hash", session.Text("csrf_hash")), ("is_owner", user.Number("is_owner")))];
+            case "mcp-find":
+                var mcp = await c.Read("mcp", S(a[0])!, S(a[1])!, S(a[2])!);
+                return mcp is null ? [] : [CosmosFeatureCommands.Project(mcp, "id", "tool", "fingerprint", "result")];
+            default: throw new DataUnavailableException();
+        }
+    }
+
+    internal static async Task<IReadOnlyList<object?>> Write(string n, object?[] a, CosmosContext c)
+    {
+        switch (n)
+        {
+            case "identity-link":
+                if (await c.User(S(a[1])) is null || (await c.List("identity")).Any(row => row.Text("provider") == S(a[2]) && row.Text("subject_hash") == S(a[3]) ||
+                    row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2])) || await c.Read("identity", S(a[0])!) is not null) return [];
+                c.New("identity", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("subject_hash", a[3]), ("linked_at", a[4])));
+                c.Audit(S(a[1])!, null, "identity.link", S(a[4])!);
+                return [CosmosRow.Map(("id", a[0]))];
+            case "identity-unlink":
+                var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[0]) && row.Text("provider") == S(a[1]));
+                if (identity is null) return [];
+                c.Delete(identity);
+                c.Audit(S(a[0])!, null, "identity.unlink", Http.Stamp(TimeProvider.System.GetUtcNow()));
+                return [CosmosRow.Map(("id", identity.Text("id")))];
+            case "message-create" or "message-edit" or "m04-edit":
+                return await Collaboration(n, a, c);
+            case "grant":
+                var session = await c.Session(S(a[3]));
+                if (session is null || session.Text("user_id") != S(a[1]) || session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), S(a[12])) ||
+                    await c.Member(S(a[2]), S(a[1])) is null || (await c.List("grant")).Any(row => row.Text("token_hash") == S(a[4]))) return [];
+                var expiry = Compare(S(a[7]), session.Text("expires_at")) < 0 ? S(a[7]) : session.Text("expires_at");
+                c.New("grant", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("actor_id", a[1]), ("trip_id", a[2]), ("session_id", a[3]),
+                    ("token_hash", a[4]), ("scope", a[5]), ("created_at", a[6]), ("expires_at", expiry), ("revoked_at", null)), S(a[2]));
+                return [CosmosRow.Map(("id", a[0]), ("expires_at", expiry))];
+            case "mcp-revoke":
+                var revoke = await c.Read("grant", S(a[1])!);
+                if (revoke is null || revoke.Text("actor_id") != S(a[2]) || revoke.Text("revoked_at") is not null) return [];
+                revoke.Values["revoked_at"] = a[0]; c.Put(revoke);
+                return [CosmosRow.Map(("id", a[1]))];
+            case "mcp-command":
+                return await Mcp(a, c);
+            default: throw new DataUnavailableException();
+        }
+    }
+
+    private static async Task<IReadOnlyList<object?>> Collaboration(string n, object?[] a, CosmosContext c)
+    {
+        var tripId = S(a[1])!;
+        var actor = S(a[2])!;
+        var resource = S(a[6])!;
+        var trip = await c.Trip(tripId);
+        var message = n == "message-edit" ? await c.Read("message", tripId, resource) : null;
+        if (trip is null || !await c.Editor(tripId, actor) || n == "message-edit" && message is null ||
+            await c.Read("collaboration", tripId, actor, S(a[4])!) is not null) return [];
+        var revision = n == "message-edit" ? message!.Number("revision") : trip.Number("revision");
+        var status = (n == "message-create" ? a[7] is null || revision == N(a[7]) : revision == N(a[7])) ? "applied" : "conflicted";
+        var command = c.New("collaboration", [tripId, actor, S(a[4])!], CosmosRow.Map(("id", a[0]), ("trip_id", tripId), ("actor_id", actor),
+            ("operation", a[3]), ("key", a[4]), ("fingerprint", a[5]), ("resource_id", resource), ("revision", a[7]), ("status", status),
+            ("created_at", a[8]), ("message_kind", a[9]), ("body", null)), tripId);
+        if (status == "conflicted")
+        {
+            var id = Guid.NewGuid().ToString("D");
+            c.New("conflict", [id], CosmosRow.Map(("id", id), ("trip_id", tripId), ("actor_id", actor), ("command_id", a[0]),
+                ("resource_id", resource), ("operation", a[3]), ("expected_revision", a[7]), ("current_revision", revision), ("created_at", a[8])), tripId);
+        }
+        else if (n == "message-create")
+        {
+            c.New("message", [tripId, resource], CosmosRow.Map(("id", resource), ("trip_id", tripId), ("author_id", actor), ("kind", a[9]), ("body", a[10]),
+                ("revision", 1), ("created_at", a[8]), ("updated_at", a[8])), tripId);
+            c.Audit(actor, tripId, "collaboration.message.create", S(a[8])!, trip.Number("revision"));
+        }
+        else if (n == "message-edit")
+        {
+            message!.Values["body"] = a[10]; message.Values["revision"] = revision + 1; message.Values["updated_at"] = a[8]; c.Put(message);
+            c.Audit(actor, tripId, "collaboration.message.edit", S(a[8])!, trip.Number("revision"));
+        }
+        else if (trip.Text("title") != S(a[10]))
+        {
+            trip.Values["title"] = a[10]; trip.Values["revision"] = revision + 1; trip.Values["updated_at"] = a[8]; trip.Values["updated_by"] = actor; c.Put(trip);
+            c.Audit(actor, tripId, "trip.edit", S(a[8])!, revision + 1);
+        }
+        return [command];
+    }
+
+    private static async Task<IReadOnlyList<object?>> Mcp(object?[] a, CosmosContext c)
+    {
+        var id = S(a[0])!; var actor = S(a[1])!; var trip = S(a[2])!; var tool = S(a[3])!; var key = S(a[4])!;
+        if (await c.Read("mcp", actor, trip, key) is not null || !await c.Editor(trip, actor)) return [];
+        var tripRow = await c.Trip(trip);
+        if (tripRow is null) return [];
+        var approval = await c.Read("approval", S(a[6]) ?? "");
+        var decision = S(a[13]);
+        if (tool == "travel.update_trip" && tripRow.Number("revision") != N(a[10])) return [];
+        if (tool == "travel.external_action" && (approval is null || approval.Text("actor_id") != actor || approval.Text("trip_id") != trip ||
+            approval.Text("action") != S(a[7]) || approval.Text("target") != S(a[8]) || approval.Text("consumed_at") is not null ||
+            approval.Text("rejected_at") is not null || !CosmosCommands.Active(approval.Text("expires_at"), S(a[11])))) return [];
+        var result = new Dictionary<string, object?>();
+        if (tool == "travel.approve_action")
+        {
+            if (decision == "approve")
+            {
+                if (approval is not null) return [];
+                c.New("approval", [S(a[6])!], CosmosRow.Map(("id", a[6]), ("actor_id", actor), ("trip_id", trip), ("action", a[7]), ("target", a[8]),
+                    ("created_at", a[11]), ("expires_at", a[12]), ("consumed_at", null), ("rejected_at", null)), trip);
+                result = CosmosRow.Map(("approvalId", a[6]), ("tripId", trip), ("action", a[7]), ("target", a[8]), ("decision", "approved"), ("expiresAt", a[12]));
+            }
+            else
+            {
+                foreach (var row in await c.List("approval", trip))
+                    if (row.Text("actor_id") == actor && row.Text("action") == S(a[7]) && row.Text("target") == S(a[8]) &&
+                        row.Text("consumed_at") is null && row.Text("rejected_at") is null && (a[6] is null || row.Text("id") == S(a[6])))
+                    { row.Values["rejected_at"] = a[11]; c.Put(row); }
+                c.New("approval", [id], CosmosRow.Map(("id", id), ("actor_id", actor), ("trip_id", trip), ("action", a[7]), ("target", a[8]),
+                    ("created_at", a[11]), ("expires_at", a[12]), ("consumed_at", null), ("rejected_at", a[11])), trip);
+                result = CosmosRow.Map(("approvalId", id), ("tripId", trip), ("action", a[7]), ("target", a[8]), ("decision", "rejected"), ("expiresAt", a[12]));
+            }
+        }
+        else if (tool == "travel.update_trip")
+        {
+            var changed = tripRow.Text("title") != S(a[9]);
+            tripRow.Values["title"] = a[9]; tripRow.Values["revision"] = tripRow.Number("revision") + 1; tripRow.Values["updated_at"] = a[11]; tripRow.Values["updated_by"] = actor; c.Put(tripRow);
+            result = CosmosRow.Map(("tripId", trip), ("title", a[9]), ("revision", tripRow.Number("revision")));
+            if (changed) c.Audit(actor, trip, "trip.edit", S(a[11])!, tripRow.Number("revision"));
+        }
+        else if (tool == "travel.external_action")
+        {
+            approval!.Values["consumed_at"] = a[11]; approval.Values["command_id"] = id; c.Put(approval);
+            c.New("effect", [id], CosmosRow.Map(("command_id", id), ("trip_id", trip), ("action", a[7]), ("target", a[8]), ("created_at", a[11])), trip);
+            c.Audit(actor, trip, "mcp.external_action", S(a[11])!, tripRow.Number("revision"));
+            result = CosmosRow.Map(("tripId", trip), ("action", a[7]), ("target", a[8]), ("effectId", id), ("simulated", true));
+        }
+        else return [];
+        c.New("mcp", [actor, trip, key], CosmosRow.Map(("id", id), ("tool", tool), ("fingerprint", a[5]), ("result", JsonSerializer.Serialize(result))), trip);
+        return [CosmosRow.Map(("id", id))];
+    }
+
+    private static string? S(object? value) => CosmosCommands.S(value);
+    private static long N(object? value) => CosmosCommands.N(value);
+    private static int Compare(string? left, string? right) => CosmosFeatureCommands.Compare(left, right);
+}
