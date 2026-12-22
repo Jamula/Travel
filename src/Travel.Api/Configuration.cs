@@ -44,7 +44,32 @@ public sealed class McpOAuthIssuerOptions
     public string Issuer { get; set; } = "";
     public string? JwksUri { get; set; }
     public string? TokenAudience { get; set; }
+    public Dictionary<string, string> ScopeGrants { get; set; } = new(StringComparer.Ordinal);
+    public McpOAuthScopeMapping[] ScopeMappings { get; set; } = [];
     public string[] Algorithms { get; set; } = [];
+
+    public IReadOnlyDictionary<string, string> EffectiveScopeGrants()
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (ScopeGrants is not null)
+            foreach (var mapping in ScopeGrants)
+                if (mapping.Key is not null) result[mapping.Key] = mapping.Value;
+        if (ScopeMappings is not null)
+            foreach (var mapping in ScopeMappings)
+            {
+                if (mapping is null || mapping.Scope is null || mapping.Grant is null) return new Dictionary<string, string>(StringComparer.Ordinal);
+                if (result.TryGetValue(mapping.Scope, out var existing) && existing != mapping.Grant)
+                    return new Dictionary<string, string>(StringComparer.Ordinal);
+                result[mapping.Scope] = mapping.Grant;
+            }
+        return result;
+    }
+}
+
+public sealed class McpOAuthScopeMapping
+{
+    public string Scope { get; set; } = "";
+    public string Grant { get; set; } = "";
 }
 
 public sealed class OidcOptions
@@ -93,6 +118,11 @@ public sealed class OidcProviderOptions
 
 public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfiguration configuration) : IValidateOptions<TravelOptions>
 {
+    private static readonly Dictionary<string, string> McpBuiltInScopes = new(StringComparer.Ordinal)
+    {
+        ["travel:read"] = "read", ["travel:write"] = "write", ["read"] = "read", ["write"] = "write"
+    };
+
     public ValidateOptionsResult Validate(string? name, TravelOptions options)
     {
         var errors = new List<string>();
@@ -190,6 +220,9 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             options.McpOAuthScopes.Distinct(StringComparer.Ordinal).Count() != options.McpOAuthScopes.Length ||
             options.McpOAuthScopes.Length > 0 && options.McpAuthorizationServers.Length == 0)
             errors.Add("Travel:McpOAuthScopes must contain distinct OAuth scope tokens and requires MCP authorization servers.");
+        if (options.McpOAuthScopes.Any(scope => scope is not null && !McpBuiltInScopes.ContainsKey(scope) &&
+            !options.McpOAuthIssuers.Any(issuer => issuer.EffectiveScopeGrants().ContainsKey(scope))))
+            errors.Add("Travel:McpOAuthScopes must use built-in MCP scopes or names explicitly mapped by an issuer.");
         if (options.McpOAuthAudience is not null && (options.McpPublicOrigin is null ||
             !McpOAuthConfiguration.Audience(options.McpPublicOrigin, options.McpOAuthAudience) ||
             options.McpAuthorizationServers.Length == 0))
@@ -198,11 +231,12 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             !options.McpAuthorizationServers.Contains(issuer.Issuer, StringComparer.Ordinal) ||
             issuer.JwksUri is not null && !McpOAuthConfiguration.Https(issuer.JwksUri, environment.IsDevelopment()) ||
             issuer.TokenAudience is not null && !McpOAuthConfiguration.TokenAudience(issuer.TokenAudience) ||
+            !ValidMcpScopeMappings(issuer) ||
             issuer.Algorithms.Any(algorithm => !McpOAuthConfiguration.AllowedAlgorithms.Contains(algorithm, StringComparer.Ordinal)) ||
             issuer.Algorithms.Distinct(StringComparer.Ordinal).Count() != issuer.Algorithms.Length) ||
             options.McpOAuthIssuers.Select(issuer => issuer.Issuer).Distinct(StringComparer.Ordinal).Count() != options.McpOAuthIssuers.Length ||
             options.McpOAuthIssuers.Length > 0 && options.McpOAuthAudience is null)
-            errors.Add("Travel:McpOAuthIssuers must be distinct advertised issuers with safe HTTPS JWKS URLs, optional exact token audiences (URI or GUID), and approved algorithms, and requires a canonical audience.");
+            errors.Add("Travel:McpOAuthIssuers must be distinct advertised issuers with safe HTTPS JWKS URLs, optional exact token audiences (URI or GUID), explicit scope grants (read/write), and approved algorithms, and requires a canonical audience.");
         if (options.McpOAuthGatewayUrl is not null && (options.DataProvider != "worker" ||
             !string.Equals(options.McpOAuthGatewayUrl, "http://travel-mcp-oauth.internal", StringComparison.Ordinal) &&
             !(environment.IsDevelopment() && Uri.TryCreate(options.McpOAuthGatewayUrl, UriKind.Absolute, out var oauth) &&
@@ -210,6 +244,26 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                 oauth.Query.Length == 0 && oauth.Fragment.Length == 0)))
             errors.Add("Travel:McpOAuthGatewayUrl must be the private OAuth gateway in production or an explicit development localhost.");
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
+    }
+
+    private static bool McpScope(string? scope) => scope is { Length: > 0 and <= 256 } &&
+        System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static bool ValidMcpScopeMappings(McpOAuthIssuerOptions issuer)
+    {
+        if (issuer.ScopeGrants is null || issuer.ScopeMappings is null || issuer.ScopeGrants.Count + issuer.ScopeMappings.Length > 64) return false;
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var mapping in issuer.ScopeGrants)
+        {
+            if (!McpScope(mapping.Key) || mapping.Value is not ("read" or "write") ||
+                McpBuiltInScopes.TryGetValue(mapping.Key, out var builtIn) && builtIn != mapping.Value || !names.Add(mapping.Key)) return false;
+        }
+        foreach (var mapping in issuer.ScopeMappings)
+        {
+            if (mapping is null || !McpScope(mapping.Scope) || mapping.Grant is not ("read" or "write") ||
+                McpBuiltInScopes.TryGetValue(mapping.Scope, out var builtIn) && builtIn != mapping.Grant || !names.Add(mapping.Scope)) return false;
+        }
+        return true;
     }
 
     private static bool Https(string? value, IHostEnvironment environment) =>

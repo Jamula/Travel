@@ -3,6 +3,7 @@ const tracePattern = /^(?!ff)[0-9a-f]{2}-(?!00000000000000000000000000000000)[0-
 const statePattern = /^[\x20-\x7e]{1,512}$/;
 const keyPattern = /^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,511}$/;
 const safeContentType = /^(?:application\/(?:octet-stream|pdf|json)|image\/(?:png|jpeg|webp)|text\/plain)(?:;[^\r\n]*)?$/i;
+const builtInMcpScopes = { "travel:read": "read", "travel:write": "write", read: "read", write: "write" };
 
 export const internalHost = "travel-data.internal";
 export const telemetryHost = "travel-otel.internal";
@@ -66,23 +67,113 @@ export async function registerBindings(container, exports, telemetry) {
 
 export function mcpOAuthConfig(value) {
   if (!value) return [];
-  const parsed = JSON.parse(value);
+  let parsed;
+  try { parsed = JSON.parse(value); } catch { throw new Error("MCP_OAUTH_CONFIG must be an explicit issuer array."); }
   if (!Array.isArray(parsed) || parsed.length > 16) throw new Error("MCP_OAUTH_CONFIG must be an explicit issuer array.");
+  const issuers = new Set();
   return parsed.map(item => {
-    if (!item || typeof item.issuer !== "string" || (item.jwksUri !== undefined && typeof item.jwksUri !== "string") ||
-        (item.tokenAudience !== undefined && typeof item.tokenAudience !== "string") ||
-        (item.algorithms !== undefined && (!Array.isArray(item.algorithms) || item.algorithms.some(value => !["RS256", "ES256", "PS256"].includes(value)))))
+    if (!item || !issuerUrl(item.issuer) || issuers.has(item.issuer) ||
+        (item.jwksUri !== undefined && !issuerUrl(item.jwksUri)) ||
+        (item.tokenAudience !== undefined && !mcpTokenAudience(item.tokenAudience)) ||
+        (item.algorithms !== undefined && (!Array.isArray(item.algorithms) || item.algorithms.some(value => !["RS256", "ES256", "PS256"].includes(value)) ||
+          new Set(item.algorithms).size !== item.algorithms.length)) ||
+        (item.scopes !== undefined && (!Array.isArray(item.scopes) || item.scopes.some(scope => !scopeToken(scope)) || new Set(item.scopes).size !== item.scopes.length)) ||
+        (item.scopeGrants !== undefined && (!item.scopeGrants || typeof item.scopeGrants !== "object" || Array.isArray(item.scopeGrants) ||
+          Object.keys(item.scopeGrants).length > 64 || Object.entries(item.scopeGrants).some(([scope, grant]) =>
+            !scopeToken(scope) || !["read", "write"].includes(grant) || Object.hasOwn(builtInMcpScopes, scope) && builtInMcpScopes[scope] !== grant))))
       throw new Error("MCP_OAUTH_CONFIG contains an invalid issuer.");
+    issuers.add(item.issuer);
     return item;
   });
 }
 
 function issuerUrl(value) {
-  if (typeof value !== "string" || /[?#]/.test(value)) return null;
+  if (typeof value !== "string" || /[\s?#]/.test(value)) return null;
   try {
     const url = new URL(value);
     return url.protocol === "https:" && !url.username && !url.password ? url : null;
   } catch { return null; }
+}
+
+function mcpTokenAudience(value) {
+  if (typeof value !== "string" || value.length > 2048 || /[\s*?#]/.test(value)) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return true;
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password && (["https:", "api:"].includes(url.protocol) && Boolean(url.hostname) ||
+      url.protocol === "urn:" && value.length > 4);
+  } catch { return false; }
+}
+
+function scopeToken(value) {
+  return typeof value === "string" && value.length <= 256 && /^[\x21\x23-\x5b\x5d-\x7e]+$/.test(value);
+}
+
+export function mcpOAuthScopes(value) {
+  if (value === undefined || value === null || typeof value === "string" && !value.trim()) return [];
+  let scopes;
+  if (typeof value === "string" && value.trim().startsWith("[")) {
+    try { scopes = JSON.parse(value); } catch { throw new Error("MCP_OAUTH_SCOPES must contain distinct OAuth scope tokens."); }
+  } else if (typeof value === "string") {
+    scopes = value.trim().split(/[,\s]+/);
+  } else {
+    scopes = value;
+  }
+  if (!Array.isArray(scopes) || scopes.some(scope => !scopeToken(scope)) ||
+      new Set(scopes).size !== scopes.length)
+    throw new Error("MCP_OAUTH_SCOPES must contain distinct OAuth scope tokens.");
+  return scopes;
+}
+
+export function mcpOAuthAudience(value, origin) {
+  if (value === undefined || value === null || value === "") return;
+  const base = canonicalOrigin(origin);
+  if (![base, `${base}/mcp`, `${base}/api/mcp`].includes(value))
+    throw new Error("MCP_OAUTH_AUDIENCE must be the explicit canonical MCP resource (public origin or /mcp or /api/mcp).");
+  return value;
+}
+
+export function configuredMcpOAuthScopes(value, issuers) {
+  if (value !== undefined && value !== null && !(typeof value === "string" && !value.trim())) return mcpOAuthScopes(value);
+  return [...new Set(issuers.flatMap(item => item.scopes ?? []))];
+}
+
+export function validateMcpOAuthScopes(scopes, issuers, audience) {
+  if (!scopes.length) return;
+  if (!issuers.length) throw new Error("MCP_OAUTH_AUDIENCE and MCP_OAUTH_SCOPES require MCP_OAUTH_CONFIG issuers.");
+  if (scopes.some(scope => !Object.hasOwn(builtInMcpScopes, scope) && !issuers.some(item => Object.hasOwn(item.scopeGrants ?? {}, scope))))
+    throw new Error("MCP_OAUTH_SCOPES must use built-in MCP scopes or names explicitly mapped by an issuer.");
+  if (!audience && scopes.some(scope => !Object.hasOwn(builtInMcpScopes, scope)))
+    throw new Error("MCP_OAUTH_AUDIENCE is required for explicitly mapped issuer scopes.");
+}
+
+export function mcpOAuthEnvironment(env, origin) {
+  const issuers = mcpOAuthConfig(env.MCP_OAUTH_CONFIG);
+  const oauth = {};
+  if (!issuers.length) return oauth;
+  oauth.Travel__McpPublicOrigin = origin;
+  const scopes = configuredMcpOAuthScopes(env.MCP_OAUTH_SCOPES, issuers);
+  for (const [index, scope] of scopes.entries()) oauth[`Travel__McpOAuthScopes__${index}`] = scope;
+  const audience = mcpOAuthAudience(env.MCP_OAUTH_AUDIENCE, origin);
+  if (audience) {
+    oauth.Travel__McpOAuthAudience = audience;
+    oauth.Travel__McpOAuthGatewayUrl = `http://${mcpOAuthHost}`;
+  }
+  for (const [index, item] of issuers.entries()) {
+    oauth[`Travel__McpAuthorizationServers__${index}`] = item.issuer;
+    if (audience) {
+      oauth[`Travel__McpOAuthIssuers__${index}__Issuer`] = item.issuer;
+      if (item.jwksUri) oauth[`Travel__McpOAuthIssuers__${index}__JwksUri`] = item.jwksUri;
+      if (item.tokenAudience) oauth[`Travel__McpOAuthIssuers__${index}__TokenAudience`] = item.tokenAudience;
+      if (item.algorithms) for (const [position, algorithm] of item.algorithms.entries())
+        oauth[`Travel__McpOAuthIssuers__${index}__Algorithms__${position}`] = algorithm;
+      if (item.scopeGrants) for (const [position, [scope, grant]] of Object.entries(item.scopeGrants).entries()) {
+        oauth[`Travel__McpOAuthIssuers__${index}__ScopeMappings__${position}__Scope`] = scope;
+        oauth[`Travel__McpOAuthIssuers__${index}__ScopeMappings__${position}__Grant`] = grant;
+      }
+    }
+  }
+  return oauth;
 }
 
 export async function mcpOAuthFetch(request, env) {
@@ -95,10 +186,10 @@ export async function mcpOAuthFetch(request, env) {
   const allowed = configuration.some(item => {
     const issuer = issuerUrl(item.issuer);
     if (!issuer) return false;
-    if (item.jwksUri && raw === item.jwksUri) return issuerUrl(item.jwksUri) !== null;
+    if (item.jwksUri) return target.href === issuerUrl(item.jwksUri).href;
     const base = issuer.origin + "/.well-known/oauth-authorization-server" + (issuer.pathname === "/" ? "" : issuer.pathname);
-    const oidc = item.issuer.replace(/\/$/, "") + "/.well-known/openid-configuration";
-    return raw === base || raw === oidc || target.origin === issuer.origin;
+    const oidc = issuer.href.replace(/\/$/, "") + "/.well-known/openid-configuration";
+    return target.href === base || target.href === oidc || target.origin === issuer.origin;
   });
   if (!allowed) return error(403, "forbidden");
   const response = await fetch(target, { method: "GET", headers: { Accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(8000) });
@@ -115,9 +206,14 @@ function mcpPath(path) {
   return ["/mcp", "/api/mcp", "/api/v1/mcp"].some(base => path === base || path.startsWith(`${base}/`));
 }
 
+function mcpDiscoveryPath(path) {
+  return ["/.well-known/oauth-protected-resource", "/api/.well-known/oauth-protected-resource"]
+    .some(base => path === base || path === `${base}/mcp` || path === `${base}/api/mcp`);
+}
+
 export function operation(path) {
   if (path === "/healthz") return "health";
-  if (mcpPath(path)) return "mcp";
+  if (mcpPath(path) || mcpDiscoveryPath(path)) return "mcp";
   if (path === "/api/v1/auth/session") return "session";
   if (path === "/api/v1/auth/bootstrap") return "bootstrap";
   if (path === "/api/v1/auth/invites") return "invite";
@@ -163,8 +259,9 @@ export async function publicFetch(request, env, ctx) {
   if (url.hostname === internalHost) return error(404, "not_found");
   const mcp = mcpPath(url.pathname);
   const health = url.pathname === "/healthz";
-  if (mcp || health || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
-    if (!mcp && !health && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");
+  const discovery = mcpDiscoveryPath(url.pathname);
+  if (mcp || health || discovery || url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+    if (!mcp && !health && !discovery && !url.pathname.startsWith("/api/v1/") && url.pathname !== "/api/v1") return error(404, "not_found");
     const start = Date.now();
     const headers = new Headers(request.headers);
     const trace = traceHeaders(request);

@@ -81,6 +81,9 @@ jobs:
           TRAVEL_PUBLIC_ORIGIN: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_ORIGIN || (inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_ORIGIN) }}
           TRAVEL_OTEL_ENDPOINT: ${{ vars.TRAVEL_OTEL_ENDPOINT }}
           TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY: ${{ steps.feedback.outputs.enabled == 'true' && vars.TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY || '' }}
+          TRAVEL_MCP_OAUTH_CONFIG: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_MCP_OAUTH_CONFIG || (inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_MCP_OAUTH_CONFIG) }}
+          TRAVEL_MCP_OAUTH_AUDIENCE: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_MCP_OAUTH_AUDIENCE || (inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_MCP_OAUTH_AUDIENCE) }}
+          TRAVEL_MCP_OAUTH_SCOPES: ${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_MCP_OAUTH_SCOPES || (inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_MCP_OAUTH_SCOPES) }}
         run: node configure-release.mjs "${{ inputs.environment }}"
       - name: Apply D1 migrations
         working-directory: infra/worker
