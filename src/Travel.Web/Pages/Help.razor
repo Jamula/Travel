@@ -25,6 +25,7 @@
         <li>Copy the token into your client's secret store. It is shown once and expires after one hour or when its Travel session ends.</li>
         <li>Configure your client with the endpoint and <code>Authorization: Bearer &lt;token&gt;</code>. The server supports stateless HTTP POST; it does not provide an stdio command or OAuth discovery.</li>
         <li>Use <code>travel.get_trip</code> or <code>travel.suggest_itinerary</code> with your trip ID. Write tools require a write grant and editor/owner access. External actions are simulated, not real bookings or payments.</li>
+        <li>Use <code>travel.send_feedback</code> to create a public GitHub issue. It needs explicit <code>publish=true</code> consent, works with a read grant, and never includes trip data.</li>
     </ol>
     @if (session?.Authenticated != true)
     {

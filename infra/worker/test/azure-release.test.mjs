@@ -76,7 +76,8 @@ const mock = (failure = "") => {
       if (failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32000 } });
       if (failure === "wrong-rpc-id") return response(200, { jsonrpc: "2.0", id: body.id + 1, result: {} });
       if (body.method === "tools/list") return failure === "missing-handler" ? response(404) : response(200,
-        { jsonrpc: "2.0", id: body.id, result: { tools: failure === "missing-tool" ? [] : [{ name: "travel.get_trip" }] } });
+        { jsonrpc: "2.0", id: body.id, result: { tools: failure === "missing-tool" ? [] :
+          failure === "missing-feedback-tool" ? [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] } });
       return response(200, { jsonrpc: "2.0", id: body.id, result: failure === "trip" ? { isError: true } :
         { isError: false, structuredContent: { tripId } } });
     }
@@ -89,7 +90,7 @@ test("Azure verification allows explicit foundation preview but blocks missing A
   const { requests, fetchImpl } = mock("anonymous-auth");
   await verify({ origin, requireApi: false, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/", "/api/live"]);
-  for (const failure of ["anonymous-auth", "anonymous-mcp", "readiness", "missing-handler", "missing-tool", "rpc-error", "wrong-rpc-id", "trip"]) {
+  for (const failure of ["anonymous-auth", "anonymous-mcp", "readiness", "missing-handler", "missing-tool", "missing-feedback-tool", "rpc-error", "wrong-rpc-id", "trip"]) {
     const failed = mock(failure);
     await assert.rejects(verify({ ...credentials, fetchImpl: failed.fetchImpl, sleep: noDelay, log: quiet }), /Azure|Anonymous|Authenticated|Persistence/);
   }

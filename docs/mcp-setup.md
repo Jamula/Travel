@@ -87,8 +87,11 @@ Remove-Variable token
 | `travel.update_trip` | Write | Changes trip title; requires editor/owner, current revision and an idempotency key. |
 | `travel.approve_action` | Write | Approves/rejects one exact action/target; approval expires after ten minutes and is single-use. |
 | `travel.external_action` | Write | Simulates `booking`, `payment` or `seat_change` only. Requires exact approval and an idempotency key; never performs a real external action. |
+| `travel.send_feedback` | Authenticated, including read grants | Creates a public GitHub issue. Requires `kind`, `title`, `details` and explicit `publish:true`; no `tripId` is accepted or attached. |
 
-`tools/call` arguments always include `tripId`. A grant is trip-bound; mint separate grants for separate trips. `read` permits read tools only. A cookie session defaults to read-only for MCP; mint a `write` grant to enable writes. A viewer remains read-only regardless of scope.
+Trip tools require `tripId` in `tools/call` arguments. A grant is trip-bound; mint separate grants for separate trips. `read` permits read tools and global feedback; it does not permit trip writes. A cookie session defaults to read-only for trip tools; mint a `write` grant to enable trip writes. A viewer remains read-only for trip data regardless of scope.
+
+Feedback is an explicit public side effect, not a trip operation. Call `travel.send_feedback` only after the user approves publication; use `kind` `Bug`, `Feature` or `General`, a 3–120 character title and 10–4,000 character details. Do not include private trip data, names, booking references or access tokens. Authenticated MCP feedback does not require a browser Turnstile challenge; it uses the same GitHub issue capture as the PWA and returns `{issueUrl}`. If GitHub capture is unavailable, the tool returns `503` with the direct issue link. A retry after an unconfirmed GitHub response can duplicate an issue; check GitHub before retrying.
 
 ## 5. Revoke and troubleshoot
 

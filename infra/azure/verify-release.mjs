@@ -53,6 +53,7 @@ export async function verify({
     expected(readiness.body?.status === "ok", "Persistence readiness: expected status ok");
     const tools = rpc(await call("/api/v1/mcp", { method: "POST", headers: mutation, body: JSON.stringify(mcp(2, "tools/list")) }), 2, "Authenticated MCP tools");
     expected(Array.isArray(tools.tools) && tools.tools.some(tool => tool.name === "travel.get_trip"), "Authenticated MCP tools: travel.get_trip missing");
+    expected(tools.tools.some(tool => tool.name === "travel.send_feedback"), "Authenticated MCP tools: travel.send_feedback missing");
     const trip = rpc(await call("/api/v1/mcp", { method: "POST", headers: mutation,
       body: JSON.stringify(mcp(3, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 3, "Authenticated MCP trip");
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");

@@ -27,6 +27,7 @@ public sealed class TravelOptions
     public string? FeedbackGitHubToken { get; set; }
     public string? FeedbackGatewayUrl { get; set; }
     public bool FeedbackConfigured { get; set; }
+    public bool FeedbackGitHubConfigured { get; set; }
     public string? FeedbackOrigin { get; set; }
 }
 

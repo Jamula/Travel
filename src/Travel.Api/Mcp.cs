@@ -62,9 +62,10 @@ public sealed class FakeMcpExternalAction : IMcpExternalAction
 }
 
 public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions<TravelOptions> options,
-    ILogger<McpService> logger, IMcpExternalAction externalAction)
+    ILogger<McpService> logger, IMcpExternalAction externalAction, FeedbackService feedback)
 {
     private const string Latest = "2025-11-25";
+    private const string FeedbackTool = "travel.send_feedback";
     private const int MaxBody = 65_536;
     private static readonly string[] Versions = ["2025-03-26", "2025-06-18", Latest];
     private static readonly string[] Actions = ["booking", "payment", "seat_change"];
@@ -197,7 +198,20 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 if (args.TryGetProperty("arguments", out var arguments) && arguments.ValueKind != JsonValueKind.Object)
                     return Rpc(id, -32602, "Tool arguments must be an object.", 400);
                 var toolArgs = args.TryGetProperty("arguments", out var provided) ? provided : default;
-                if (toolArgs.ValueKind != JsonValueKind.Object || !Property(toolArgs, "tripId", out var trip))
+                var tool = Tools.Single(value => value.Name == name);
+                if (toolArgs.ValueKind != JsonValueKind.Object)
+                    return Rpc(id, -32602, "Tool arguments must be an object.", 400);
+                if (tool.Name == FeedbackTool)
+                {
+                    if (context.Items[typeof(McpGrant)] is McpGrant feedbackGrant && await Role(feedbackGrant.TripId, context, token) is null)
+                        return Rpc(id, -32003, "The MCP authorization is no longer active.", 403);
+                    var feedbackResult = await Feedback(toolArgs, context, token);
+                    outcome = feedbackResult.Outcome;
+                    return feedbackResult.Error is { } feedbackError ? Rpc(id, feedbackError.Code, feedbackError.Message, feedbackError.Status) :
+                        Rpc(id, new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(feedbackResult.Value, JsonOptions) } },
+                            structuredContent = feedbackResult.Value, isError = false });
+                }
+                if (!Property(toolArgs, "tripId", out var trip))
                     return Rpc(id, -32602, "tripId is required.", 400);
                 if (!Id(trip))
                 {
@@ -212,7 +226,6 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                     outcome = "forbidden";
                     return Rpc(id, -32003, "The MCP authorization does not cover this trip.", 403);
                 }
-                var tool = Tools.Single(value => value.Name == name);
                 if (tool.Write && (grant is null || grant.Scope != "write"))
                 {
                     Denied("mcp.scope"); outcome = "forbidden";
@@ -243,6 +256,19 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             activity?.SetTag("outcome", outcome);
             Measure(operation, outcome);
         }
+    }
+
+    private async Task<Invocation> Feedback(JsonElement args, HttpContext context, CancellationToken token)
+    {
+        if (args.EnumerateObject().Any(item => item.Name is not ("kind" or "title" or "details" or "publish")) ||
+            !Property(args, "kind", out var kind) || !Property(args, "title", out var title) ||
+            !Property(args, "details", out var details) || !args.TryGetProperty("publish", out var publish) ||
+            publish.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return Invalid();
+        var submission = await feedback.SubmitMcp(kind, title, details, publish.GetBoolean(), Http.Principal(context).UserId, token);
+        return submission.Status == 201 ? Ok(new { issueUrl = submission.IssueUrl }) :
+            new(null, submission.Status switch { 400 => "invalid", 429 => "limited", 503 => "unavailable", _ => "failure" },
+                new(submission.Status == 400 ? -32602 : -32000, submission.Error!, submission.Status));
     }
 
     private async Task<Invocation> Invoke(Tool tool, JsonElement args, string trip, HttpContext context, CancellationToken token)
@@ -487,7 +513,12 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
         new("travel.external_action", "Simulate a consequential action; never books or pays. Requires exact approval for this actor, trip, action and target plus an idempotency key.", true,
             Schema(["tripId", "action", "target", "approvalId", "idempotencyKey"], new() { ["tripId"] = IdSchema(), ["action"] = ActionSchema(),
                 ["target"] = new { type = "string", maxLength = 64 }, ["approvalId"] = IdSchema(), ["idempotencyKey"] = KeySchema() }),
-            new { readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false })
+            new { readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false }),
+        new(FeedbackTool, "Create a public GitHub feedback issue. Requires explicit publish=true consent; no trip data is attached. Any authenticated traveler can use it; a read grant is sufficient. Do not include private data. Retries can duplicate issues if GitHub confirmation is lost.", false,
+            Schema(["kind", "title", "details", "publish"], new() { ["kind"] = new { type = "string", @enum = new[] { "Bug", "Feature", "General" } },
+                ["title"] = new { type = "string", minLength = 3, maxLength = 120 }, ["details"] = new { type = "string", minLength = 10, maxLength = 4000 },
+                ["publish"] = new { type = "boolean", @const = true } }),
+            new { readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = true })
     ];
 
     private static object Schema(string[] required, Dictionary<string, object> properties) => new { type = "object", properties, required, additionalProperties = false };

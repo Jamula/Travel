@@ -133,8 +133,10 @@ test("deploy validates bootstrap and explicitly clears stale optional secrets", 
   assert.match(text, /value\.trim\(\)\.length < 32/);
   assert.match(text, /TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY: \$\{\{ steps\.feedback\.outputs\.enabled == 'true' && vars\.TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY \|\| '' \}\}/);
   assert.match(text, /-n "\$TRAVEL_FEEDBACK_TURNSTILE_SITE_KEY" && -n "\$TRAVEL_FEEDBACK_TURNSTILE_SECRET" && -n "\$TRAVEL_GITHUB_FEEDBACK_TOKEN"/);
+  assert.match(text, /if \[\[ -n "\$TRAVEL_GITHUB_FEEDBACK_TOKEN" \]\]; then\s+echo 'github=true'/);
   assert.match(text, /if \[\[ -n "\$TRAVEL_OTEL_ENDPOINT" && -n "\$TRAVEL_OTEL_AUTH" \]\]; then[\s\S]*else\s+clear_secret OTEL_AUTH/);
-  assert.match(text, /if \[\[ "\$TRAVEL_FEEDBACK_ENABLED" == "true" \]\]; then[\s\S]*else\s+clear_secret FEEDBACK_TURNSTILE_SECRET\s+clear_secret GITHUB_FEEDBACK_TOKEN/);
+  assert.match(text, /if \[\[ "\$TRAVEL_FEEDBACK_ENABLED" == "true" \]\]; then[\s\S]*else\s+clear_secret FEEDBACK_TURNSTILE_SECRET/);
+  assert.match(text, /if \[\[ "\$TRAVEL_FEEDBACK_GITHUB_ENABLED" == "true" \]\]; then[\s\S]*else\s+clear_secret GITHUB_FEEDBACK_TOKEN/);
   assert.match(text, /npx wrangler secret list[\s\S]*Array\.isArray\(list\)[\s\S]*npx wrangler secret delete "\$1"/);
 });
 
@@ -153,19 +155,23 @@ test("deploy health retries cold starts and fails if 200 is never observed", asy
 test("deploy secret script clears stale optional secrets and rejects whitespace bootstrap", async () => {
   const script = step(await workflow("deploy"), "Configure private runtime secrets");
   const mock = `npx() { if [[ "$3" == list ]]; then printf '%s' '[{"name":"OTEL_AUTH"},{"name":"FEEDBACK_TURNSTILE_SECRET"},{"name":"GITHUB_FEEDBACK_TOKEN"}]'; else printf '%s\\n' "$3 $4" >&2; if [[ "$3" == put ]]; then cat >/dev/null; fi; fi; }\n`;
-  const env = { TRAVEL_BOOTSTRAP_SECRET: "x".repeat(32), TRAVEL_OTEL_ENDPOINT: "", TRAVEL_OTEL_AUTH: "", TRAVEL_FEEDBACK_ENABLED: "false", TRAVEL_FEEDBACK_TURNSTILE_SECRET: "", TRAVEL_GITHUB_FEEDBACK_TOKEN: "" };
+  const env = { TRAVEL_BOOTSTRAP_SECRET: "x".repeat(32), TRAVEL_OTEL_ENDPOINT: "", TRAVEL_OTEL_AUTH: "", TRAVEL_FEEDBACK_ENABLED: "false", TRAVEL_FEEDBACK_GITHUB_ENABLED: "false", TRAVEL_FEEDBACK_TURNSTILE_SECRET: "", TRAVEL_GITHUB_FEEDBACK_TOKEN: "" };
   const disabled = bash(`${mock}${script}`, env);
   assert.equal(disabled.status, 0, disabled.stderr);
   assert.match(disabled.stderr, /put BOOTSTRAP_SECRET/);
   assert.match(disabled.stderr, /delete OTEL_AUTH/);
   assert.match(disabled.stderr, /delete FEEDBACK_TURNSTILE_SECRET/);
   assert.match(disabled.stderr, /delete GITHUB_FEEDBACK_TOKEN/);
-  const enabled = bash(`${mock}${script}`, { ...env, TRAVEL_OTEL_ENDPOINT: "https://otel.test", TRAVEL_OTEL_AUTH: "synthetic", TRAVEL_FEEDBACK_ENABLED: "true", TRAVEL_FEEDBACK_TURNSTILE_SECRET: "synthetic", TRAVEL_GITHUB_FEEDBACK_TOKEN: "synthetic" });
+  const enabled = bash(`${mock}${script}`, { ...env, TRAVEL_OTEL_ENDPOINT: "https://otel.test", TRAVEL_OTEL_AUTH: "synthetic", TRAVEL_FEEDBACK_ENABLED: "true", TRAVEL_FEEDBACK_GITHUB_ENABLED: "true", TRAVEL_FEEDBACK_TURNSTILE_SECRET: "synthetic", TRAVEL_GITHUB_FEEDBACK_TOKEN: "synthetic" });
   assert.equal(enabled.status, 0, enabled.stderr);
   assert.match(enabled.stderr, /put OTEL_AUTH/);
   assert.match(enabled.stderr, /put FEEDBACK_TURNSTILE_SECRET/);
   assert.match(enabled.stderr, /put GITHUB_FEEDBACK_TOKEN/);
   assert.doesNotMatch(enabled.stderr, /delete/);
+  const githubOnly = bash(`${mock}${script}`, { ...env, TRAVEL_FEEDBACK_GITHUB_ENABLED: "true", TRAVEL_GITHUB_FEEDBACK_TOKEN: "synthetic" });
+  assert.equal(githubOnly.status, 0, githubOnly.stderr);
+  assert.match(githubOnly.stderr, /delete FEEDBACK_TURNSTILE_SECRET/);
+  assert.match(githubOnly.stderr, /put GITHUB_FEEDBACK_TOKEN/);
   for (const secret of ["x".repeat(31), " ".repeat(32), ` ${"x".repeat(31)} `]) {
     const invalid = bash(`${mock}${script}`, { ...env, TRAVEL_BOOTSTRAP_SECRET: secret });
     assert.equal(invalid.status, 1);

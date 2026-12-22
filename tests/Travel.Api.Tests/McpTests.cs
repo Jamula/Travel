@@ -34,16 +34,70 @@ public sealed class McpTests
         var list = await host.Rpc(owner, "tools/list", new { });
         Assert.AreEqual(HttpStatusCode.OK, list.Status);
         var tools = list.Body.GetProperty("result").GetProperty("tools").EnumerateArray().ToArray();
-        Assert.AreEqual(5, tools.Length);
+        Assert.AreEqual(6, tools.Length);
         Assert.IsTrue(tools.Any(tool => tool.GetProperty("name").GetString() == "travel.external_action" &&
             tool.GetProperty("annotations").GetProperty("destructiveHint").GetBoolean() &&
             tool.GetProperty("inputSchema").GetProperty("required").EnumerateArray().Any(value => value.GetString() == "approvalId")));
+        var feedback = tools.Single(tool => tool.GetProperty("name").GetString() == "travel.send_feedback");
+        Assert.IsFalse(feedback.GetProperty("inputSchema").GetProperty("required").EnumerateArray().Any(value => value.GetString() == "tripId"));
+        Assert.IsTrue(feedback.GetProperty("inputSchema").GetProperty("properties").GetProperty("publish").GetProperty("const").GetBoolean());
+        Assert.IsTrue(feedback.GetProperty("annotations").GetProperty("openWorldHint").GetBoolean());
         Assert.AreEqual(HttpStatusCode.Accepted, (await host.Rpc(owner, "notifications/initialized", new { }, notification: true)).Status);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(owner, "ping", new { })).Status);
         Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Rpc(owner, "not_a_method", new { })).Status);
         Assert.AreEqual(HttpStatusCode.MethodNotAllowed, (await host.Send("GET", "/mcp", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(owner, "tools/list", new { }, "/api/v1/mcp")).Status);
         await host.Gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0005_m05.sql")), [], default);
+    }
+
+    [TestMethod]
+    public async Task Feedback_requires_explicit_publication_consent_and_never_attaches_trip_data()
+    {
+        await using var host = await Host.Start(feedback: true);
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read");
+        var args = new { kind = "Feature", title = "Synthetic feedback", details = "Synthetic public feedback details.", publish = false };
+        var denied = await host.Tool(grant, "travel.send_feedback", args);
+        Assert.AreEqual(HttpStatusCode.BadRequest, denied.Status);
+        Assert.IsTrue(denied.Body.GetProperty("error").GetProperty("message").GetString()!.Contains("publish=true", StringComparison.Ordinal));
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Tool(grant, "travel.send_feedback",
+            new { kind = "Feature", title = "Synthetic feedback", details = "Synthetic public feedback details.", publish = true, tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Tool(grant, "travel.send_feedback",
+            new { kind = "Feature", title = "x", details = "Synthetic public feedback details.", publish = true })).Status);
+        Assert.AreEqual(0, host.Feedback.Calls.Count);
+        var sent = await host.Tool(grant, "travel.send_feedback",
+            new { kind = "Feature", title = "Synthetic feedback", details = "Synthetic public feedback details.", publish = true });
+        Assert.AreEqual(HttpStatusCode.OK, sent.Status);
+        Assert.AreEqual("https://github.com/Jamula/Travel/issues/42", sent.Structured.GetProperty("issueUrl").GetString());
+        Assert.AreEqual(1, host.Feedback.Calls.Count);
+        Assert.AreEqual("https://api.github.com/repos/Jamula/Travel/issues", host.Feedback.Calls[0]);
+        var issue = host.Feedback.Issue;
+        Assert.AreEqual("[User feedback] [Feature] Synthetic feedback", issue.GetProperty("title").GetString());
+        var body = issue.GetProperty("body").GetString()!;
+        StringAssert.Contains(body, "authenticated Jamula Travel MCP feedback");
+        Assert.IsFalse(body.Contains(owner.Trip, StringComparison.Ordinal));
+        Assert.IsFalse(body.Contains(owner.UserId, StringComparison.Ordinal));
+        Assert.IsFalse(body.Contains(grant.Token, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Feedback_is_available_to_viewers_but_revoked_membership_and_missing_GitHub_fail_closed()
+    {
+        await using var host = await Host.Start(feedback: true);
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
+        var grant = await host.Grant(viewer, owner.Trip, "read");
+        var args = new { kind = "General", title = "Viewer feedback", details = "Synthetic feedback from a viewer.", publish = true };
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(grant, "travel.send_feedback", args)).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{viewer.UserId}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(grant, "travel.send_feedback", args)).Status);
+        Assert.AreEqual(1, host.Feedback.Calls.Count);
+        await using var unavailable = await Host.Start();
+        var other = await unavailable.Bootstrap();
+        var failure = await unavailable.Tool(other, "travel.send_feedback", args);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failure.Status);
+        StringAssert.Contains(failure.Body.GetProperty("error").GetProperty("message").GetString()!, "https://github.com/Jamula/Travel/issues/new");
+        Assert.AreEqual(0, unavailable.Feedback.Calls.Count);
     }
 
     [TestMethod]
@@ -282,6 +336,23 @@ public sealed class McpTests
         }
     }
 
+    private sealed class FeedbackHandler : HttpMessageHandler
+    {
+        public List<string> Calls { get; } = [];
+        public JsonElement Issue { get; private set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls.Add(request.RequestUri!.AbsoluteUri);
+            Issue = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken);
+            return new(HttpStatusCode.Created) { Content = JsonContent.Create(new { html_url = "https://github.com/Jamula/Travel/issues/42" }) };
+        }
+    }
+
+    private sealed class FeedbackClientFactory(FeedbackHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
     private sealed record Session(string UserId, string Token, string Csrf, string Trip);
     private sealed record Grant(string Id, string Token);
     private sealed record Response(HttpStatusCode Status, JsonElement Body)
@@ -296,28 +367,36 @@ public sealed class McpTests
         public TestGateway Gateway { get; }
         public TestClock Clock { get; }
         public Fake Fake { get; }
-        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake)
-        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; }
+        public FeedbackHandler Feedback { get; }
+        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback)
+        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; }
 
-        public static async Task<Host> Start()
+        public static async Task<Host> Start(bool feedback = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
-            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001", ["Travel:AllowedOrigins:0"] = "https://travel.test" });
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
+                ["Travel:AllowedOrigins:0"] = "https://travel.test",
+                ["Travel:FeedbackGitHubToken"] = feedback ? "synthetic-github-feedback-token" : null
+            });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             builder.Services.AddMcp();
             var gateway = new TestGateway();
             await gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0005_m05.sql")), [], default);
             var clock = new TestClock();
             var fake = new Fake();
+            var feedbackHandler = new FeedbackHandler();
             builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
             builder.Services.RemoveAll<IMcpExternalAction>(); builder.Services.AddSingleton<IMcpExternalAction>(fake);
+            builder.Services.RemoveAll<IHttpClientFactory>(); builder.Services.AddSingleton<IHttpClientFactory>(new FeedbackClientFactory(feedbackHandler));
             var app = builder.Build();
             app.UseTravelApi();
             app.MapMcp();
             await app.StartAsync();
-            return new Host(app, gateway, clock, fake);
+            return new Host(app, gateway, clock, fake, feedbackHandler);
         }
 
         public async Task<Session> Bootstrap()

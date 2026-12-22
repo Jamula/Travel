@@ -68,6 +68,11 @@ jobs:
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
           fi
+          if [[ -n "$TRAVEL_GITHUB_FEEDBACK_TOKEN" ]]; then
+            echo 'github=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'github=false' >> "$GITHUB_OUTPUT"
+          fi
       - name: Configure Wrangler
         id: configure
         working-directory: infra/worker
@@ -92,6 +97,7 @@ jobs:
           TRAVEL_OTEL_ENDPOINT: ${{ vars.TRAVEL_OTEL_ENDPOINT }}
           TRAVEL_OTEL_AUTH: ${{ secrets.TRAVEL_OTEL_AUTH }}
           TRAVEL_FEEDBACK_ENABLED: ${{ steps.feedback.outputs.enabled }}
+          TRAVEL_FEEDBACK_GITHUB_ENABLED: ${{ steps.feedback.outputs.github }}
           TRAVEL_FEEDBACK_TURNSTILE_SECRET: ${{ secrets.TRAVEL_FEEDBACK_TURNSTILE_SECRET }}
           TRAVEL_GITHUB_FEEDBACK_TOKEN: ${{ secrets.TRAVEL_GITHUB_FEEDBACK_TOKEN }}
         run: |
@@ -114,9 +120,12 @@ jobs:
           fi
           if [[ "$TRAVEL_FEEDBACK_ENABLED" == "true" ]]; then
             printf '%s' "$TRAVEL_FEEDBACK_TURNSTILE_SECRET" | npx wrangler secret put FEEDBACK_TURNSTILE_SECRET --env "${{ inputs.environment }}" --config wrangler.release.json
-            printf '%s' "$TRAVEL_GITHUB_FEEDBACK_TOKEN" | npx wrangler secret put GITHUB_FEEDBACK_TOKEN --env "${{ inputs.environment }}" --config wrangler.release.json
           else
             clear_secret FEEDBACK_TURNSTILE_SECRET
+          fi
+          if [[ "$TRAVEL_FEEDBACK_GITHUB_ENABLED" == "true" ]]; then
+            printf '%s' "$TRAVEL_GITHUB_FEEDBACK_TOKEN" | npx wrangler secret put GITHUB_FEEDBACK_TOKEN --env "${{ inputs.environment }}" --config wrangler.release.json
+          else
             clear_secret GITHUB_FEEDBACK_TOKEN
           fi
       - name: Deploy Cloudflare Worker and container
