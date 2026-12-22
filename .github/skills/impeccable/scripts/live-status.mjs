@@ -4,7 +4,7 @@
  */
 
 import { createLiveSessionStore } from './live/session-store.mjs';
-import { readLiveServerInfo } from './lib/impeccable-paths.mjs';
+import { liveServerOrigin, readLiveServerInfo } from './lib/impeccable-paths.mjs';
 import { manualApplyResumeHint } from './live-resume.mjs';
 
 function readServerInfo() {
@@ -14,7 +14,9 @@ function readServerInfo() {
 async function fetchServerStatus(info) {
   if (!info) return null;
   try {
-    const res = await fetch(`http://localhost:${info.port}/status?token=${info.token}`);
+    const res = await fetch(`${liveServerOrigin(info.port)}/status?${new URLSearchParams({ token: info.token })}`, {
+      redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
     if (!res.ok) return null;
     return await res.json();
   } catch {

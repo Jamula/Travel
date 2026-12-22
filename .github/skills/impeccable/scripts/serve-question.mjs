@@ -80,6 +80,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readOptionalTextFile } from './lib/read-file.mjs';
 
 function arg(name, fallback = null) {
   const i = process.argv.indexOf(`--${name}`);
@@ -220,7 +221,7 @@ if (hasFlag('start')) {
   if (!payloadPath) { console.error('serve-question: --start needs --payload <file>'); process.exit(1); }
   JSON.parse(fs.readFileSync(payloadPath, 'utf8'));
   fs.mkdirSync(QUESTION_DIR, { recursive: true });
-  const key = arg('key') || Math.random().toString(16).slice(2, 10);
+  const key = arg('key') || randomBytes(4).toString('hex');
   // In start mode the agent is alive and owns browser routing; the server
   // only opens the system browser itself when --open forces it.
   // The daemon's output lands in a per-key log so a startup failure can say
@@ -234,15 +235,19 @@ if (hasFlag('start')) {
   child.unref();
   fs.closeSync(logFd);
   const deadline = Date.now() + 8000;
-  while (Date.now() < deadline && !fs.existsSync(stateFile(key))) await new Promise((r) => setTimeout(r, 100));
-  if (!fs.existsSync(stateFile(key))) {
-    let tail = '';
-    try { tail = fs.readFileSync(logFile, 'utf8').trim().split('\n').slice(-4).join('\n  '); } catch { /* log never written */ }
+  const file = stateFile(key);
+  let stateText = readOptionalTextFile(file)?.text;
+  while (!stateText && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    stateText = readOptionalTextFile(file)?.text;
+  }
+  if (!stateText) {
+    const tail = readOptionalTextFile(logFile)?.text.trim().split('\n').slice(-4).join('\n  ');
     console.error(`serve-question: server failed to start${tail ? `\n  ${tail}` : ''}`);
     console.error(`serve-question: log at ${path.relative(process.cwd(), logFile) || logFile}. A sandboxed exec that cannot listen on localhost causes exactly this; rerun this command once through the harness's network-enabled or unsandboxed command tool before falling back.`);
     process.exit(1);
   }
-  const state = JSON.parse(fs.readFileSync(stateFile(key), 'utf8'));
+  const state = JSON.parse(stateText);
   console.log(`QUESTION URL: ${state.url}`);
   console.log(`QUESTION KEY: ${key}`);
   console.log('Open the URL for the user now: in-app browser when the harness has one, otherwise the system opener (macOS `open`, Linux `xdg-open`), otherwise show the URL.');

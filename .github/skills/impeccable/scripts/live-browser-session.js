@@ -11,7 +11,9 @@
   function createLiveBrowserSessionState({ prefix, storage, idFactory }) {
     if (!prefix) throw new Error('prefix required');
     const store = storage || root.localStorage;
-    const makeId = idFactory || function () { return Math.random().toString(16).slice(2, 10); };
+    const makeId = idFactory || (() => Array.from(
+      root.crypto.getRandomValues(new Uint8Array(4)), byte => byte.toString(16).padStart(2, '0'),
+    ).join(''));
     const sessionKey = prefix + '-session';
     const handledKey = sessionKey + '-handled';
     const scrollKey = sessionKey + '-scroll';

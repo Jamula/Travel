@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { resolveProjectRoot } from '../context.mjs';
 import { designSidecarCandidatesFor } from './staleness.mjs';
+import { readOptionalTextFile } from './read-file.mjs';
 export { IMPECCABLE_COMMAND_PREFIX } from './provider.mjs';
 
 export const IMPECCABLE_DIR = '.impeccable';
@@ -61,17 +63,31 @@ export function getLegacyLiveServerPath(cwd = process.cwd(), options = {}) {
 export function readLiveServerInfo(cwd = process.cwd(), options = {}) {
   for (const filePath of [getLiveServerPath(cwd, options), getLegacyLiveServerPath(cwd, options)]) {
     try {
-      const info = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-      if (info && typeof info.pid === 'number' && !isLiveServerPidReachable(info.pid)) {
-        try { fs.unlinkSync(filePath); } catch {}
+      const file = readOptionalTextFile(filePath, 4096, { noFollow: true });
+      if (!file) continue;
+      const info = JSON.parse(file.text);
+      if (!Number.isInteger(info?.pid) || info.pid <= 0 ||
+          !validLivePort(info.port) || typeof info.token !== 'string' || info.token.length !== 36 ||
+          !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(info.token)) {
+        console.warn(`Ignoring invalid live server record: ${filePath}`);
         continue;
       }
+      if (!isLiveServerPidReachable(info.pid)) continue;
       return { info, path: filePath };
-    } catch {
-      /* try next */
+    } catch (error) {
+      console.warn(`Cannot read live server record ${filePath}: ${error.code || error.name}`);
     }
   }
   return null;
+}
+
+function validLivePort(port) {
+  return Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+export function liveServerOrigin(port) {
+  if (!validLivePort(port)) throw new Error('Invalid live server port');
+  return `http://127.0.0.1:${port}`;
 }
 
 export function isLiveServerPidReachable(pid) {
@@ -88,7 +104,13 @@ export function isLiveServerPidReachable(pid) {
 export function writeLiveServerInfo(cwd = process.cwd(), info, options = {}) {
   const filePath = getLiveServerPath(cwd, options);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(info));
+  const temporary = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(info), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temporary, filePath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
   return filePath;
 }
 

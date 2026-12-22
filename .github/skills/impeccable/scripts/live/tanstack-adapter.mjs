@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildLiveScriptSrc } from '../live-inject.mjs';
+import { readOptionalTextFile, updateTextFile } from '../lib/read-file.mjs';
 
 export const TANSTACK_MARKER_OPEN = '{/* impeccable-live-tanstack-start */}';
 export const TANSTACK_MARKER_CLOSE = '{/* impeccable-live-tanstack-end */}';
@@ -59,34 +60,37 @@ export function applyTanStackLiveAdapter({ cwd = process.cwd(), port, token, pro
     throw new Error('TanStack Start live adapter requires a numeric port');
   }
 
-  // Write the managed mount component.
+  const rootAbs = path.join(cwd, project.rootRoute);
   const componentAbs = path.join(cwd, project.componentFile);
   const componentBody = buildTanStackLiveRootComponent(Number(port), token);
-  const componentExisted = fs.existsSync(componentAbs);
-  if (componentExisted && !isManagedComponent(fs.readFileSync(componentAbs, 'utf-8'))) {
-    return tanstackComponentConflict(project);
-  }
-
-  // Patch the root document to import + render the mount component.
-  const rootAbs = path.join(cwd, project.rootRoute);
-  const before = fs.readFileSync(rootAbs, 'utf-8');
-  if (hasConflictingRootImport(before, project.componentImport)) {
+  let importConflict = false;
+  let componentConflict = false;
+  let componentCreated = false;
+  const { existed, changed } = updateTextFile(rootAbs, (before) => {
+    importConflict = hasConflictingRootImport(before, project.componentImport);
+    if (importConflict) return null;
+    const after = patchTanStackRoot(before, project.componentImport);
+    const component = updateTextFile(componentAbs, (existing) => {
+      componentConflict = existing !== null && !isManagedComponent(existing);
+      return componentConflict ? null : componentBody;
+    }, { create: true });
+    componentCreated = !component.existed;
+    return componentConflict ? null : after;
+  });
+  if (!existed) return { file: project.rootRoute, error: 'file_not_found' };
+  if (componentConflict) return tanstackComponentConflict(project);
+  if (importConflict) {
     return {
       file: project.rootRoute,
       error: 'tanstack_import_conflict',
       hint: 'ImpeccableLiveRoot is already imported from a different path',
     };
   }
-  const after = patchTanStackRoot(before, project.componentImport);
-  const changed = after !== before;
-  fs.mkdirSync(path.dirname(componentAbs), { recursive: true });
-  fs.writeFileSync(componentAbs, componentBody, 'utf-8');
-  if (changed) fs.writeFileSync(rootAbs, after, 'utf-8');
 
   return {
     file: project.rootRoute,
     adapter: 'tanstack-start',
-    inserted: changed || !componentExisted,
+    inserted: changed || componentCreated,
     componentFile: project.componentFile,
     devOnly: true,
   };
@@ -94,33 +98,23 @@ export function applyTanStackLiveAdapter({ cwd = process.cwd(), port, token, pro
 
 export function removeTanStackLiveAdapter({ cwd = process.cwd(), project = detectTanStackStartProject(cwd) } = {}) {
   if (!project) return { error: 'tanstack_not_detected' };
-  let removed = false;
-
   const componentAbs = path.join(cwd, project.componentFile);
-  const componentExists = fs.existsSync(componentAbs);
-  const componentManaged = componentExists && isManagedComponent(fs.readFileSync(componentAbs, 'utf-8'));
-  if (componentExists && !componentManaged) return tanstackComponentConflict(project);
+  const component = readOptionalTextFile(componentAbs);
+  const componentManaged = component !== null && isManagedComponent(component.text);
+  if (component !== null && !componentManaged) return tanstackComponentConflict(project);
 
   const rootAbs = path.join(cwd, project.rootRoute);
-  if (fs.existsSync(rootAbs)) {
-    const before = fs.readFileSync(rootAbs, 'utf-8');
-    const after = unpatchTanStackRoot(before, componentManaged ? project.componentImport : null);
-    if (after !== before) {
-      fs.writeFileSync(rootAbs, after, 'utf-8');
-      removed = true;
-    }
-  }
+  const { changed } = updateTextFile(rootAbs, (before) => unpatchTanStackRoot(before, componentManaged ? project.componentImport : null));
 
   if (componentManaged) {
     fs.rmSync(componentAbs, { force: true });
-    removed = true;
   }
   pruneEmptyDir(path.dirname(componentAbs), path.join(cwd, 'src'));
 
   return {
     file: project.rootRoute,
     adapter: 'tanstack-start',
-    removed,
+    removed: changed || componentManaged,
     componentFile: project.componentFile,
   };
 }

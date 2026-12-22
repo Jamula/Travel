@@ -163,25 +163,29 @@ test('detector directory scans discover Razor without changing explicit file beh
   assert.deepEqual(JSON.parse(explicit.stdout), directoryFindings.filter((finding) => finding.file?.endsWith('Home.razor')));
 });
 
-test('image CLI keeps explicit prompt-file/OpenAI and output flows with adjacent CodeQL suppressions', (t) => {
+test('image CLI sends only the selected prompt and saves only a validated PNG', (t) => {
   const { root, project } = fixture(t);
   const prompt = write(project, 'prompt.txt', 'only this prompt');
   const output = path.join(project, 'result.png');
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jrysAAAAASUVORK5CYII=';
   const preload = write(root, 'fetch.mjs', `globalThis.fetch = async (url, options) => {
     const body = JSON.parse(options.body);
-    if (url !== 'https://api.openai.com/v1/images/generations' || body.prompt !== 'only this prompt' || body.model !== 'gpt-image-2') throw new Error('wrong prompt');
-    return { ok: true, json: async () => ({ data: [{ b64_json: Buffer.from('test image').toString('base64') }] }) };
+    if (url !== 'https://api.openai.com/v1/images/generations' || options.redirect !== 'error' ||
+        body.prompt !== 'only this prompt' || body.model !== 'gpt-image-2' || body.output_format !== 'png') throw new Error('wrong request');
+    return { ok: true, json: async () => ({ data: [{ b64_json: process.env.IMAGE_TEST_RESPONSE }] }) };
   };`);
-  const child = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, path.join(scripts, 'generate-image.mjs'), '--prompt-file', prompt, '--out', output], {
+  const run = (b64) => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, path.join(scripts, 'generate-image.mjs'), '--prompt-file', prompt, '--out', output], {
     cwd: project,
     encoding: 'utf8',
-    env: { ...process.env, OPENAI_API_KEY: 'test-key', IMPECCABLE_IMAGE_GEN_FAKE: '' },
+    env: { ...process.env, OPENAI_API_KEY: 'test-key', IMPECCABLE_IMAGE_GEN_FAKE: '', IMAGE_TEST_RESPONSE: b64 },
   });
+  const child = run(png);
   assert.equal(child.status, 0, child.stderr);
-  assert.equal(fs.readFileSync(output, 'utf8'), 'test image');
-  const source = fs.readFileSync(path.join(scripts, 'generate-image.mjs'), 'utf8');
-  assert.match(source, /\/\/ codeql\[js\/file-access-to-http\][^\n]*\n\s*body: JSON\.stringify/);
-  assert.match(source, /\/\/ codeql\[js\/http-to-file-access\][^\n]*\nfs\.writeFileSync\(out, Buffer\.from\(b64, 'base64'\)\)/);
+  assert.deepEqual(fs.readFileSync(output), Buffer.from(png, 'base64'));
+  const invalid = run(Buffer.from('not an image').toString('base64'));
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /expected a valid PNG/);
+  assert.deepEqual(fs.readFileSync(output), Buffer.from(png, 'base64'));
 });
 
 test('source lock keeps a replacement acquired after a stale read and serializes live contenders', (t) => {
@@ -213,10 +217,9 @@ test('source lock keeps a replacement acquired after a stale read and serializes
   assert.equal(child.stdout.trim(), 'SOURCE_LOCKED');
   assert.equal(withSourceLockSync('src/Other.html', 'other', () => 42, { cwd: project }), 42);
   release();
-  assert.equal(fs.existsSync(lock), false);
-  fs.writeFileSync(lock, JSON.stringify({ pid: deadPid(), token: 'dead' }));
+  fs.writeFileSync(lock, JSON.stringify({ pid: deadPid(), token: 'dead' }), { flag: 'wx' });
   assert.equal(withSourceLockSync('src/Page.html', 'third', () => 7, { cwd: project }), 7);
-  fs.writeFileSync(lock, JSON.stringify({ pid: 0, token: 'invalid-owner' }));
+  fs.writeFileSync(lock, JSON.stringify({ pid: 0, token: 'invalid-owner' }), { flag: 'wx' });
   assert.equal(withSourceLockSync('src/Page.html', 'fourth', () => 8, { cwd: project }), 8);
 });
 

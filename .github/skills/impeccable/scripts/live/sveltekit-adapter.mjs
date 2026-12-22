@@ -9,6 +9,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { readOptionalTextFile, updateTextFile } from '../lib/read-file.mjs';
 
 export const SVELTE_LIVE_ROOT_COMPONENT = 'src/lib/impeccable/ImpeccableLiveRoot.svelte';
 export const SVELTE_ROOT_MARKER = '<!-- impeccable-live-svelte-root: managed by Impeccable Live -->';
@@ -51,16 +52,12 @@ export function applySvelteKitLiveAdapter({ cwd = process.cwd(), port, token, co
 
   const layoutRel = detected.layoutFile;
   const layoutAbs = path.join(cwd, layoutRel);
-  fs.mkdirSync(path.dirname(layoutAbs), { recursive: true });
-  const layoutExisted = fs.existsSync(layoutAbs);
-  const before = layoutExisted ? fs.readFileSync(layoutAbs, 'utf-8') : defaultSvelteLayout();
-  const after = patchSvelteLayout(before);
-  fs.writeFileSync(layoutAbs, after, 'utf-8');
+  const { changed } = updateTextFile(layoutAbs, (before) => patchSvelteLayout(before ?? defaultSvelteLayout()), { create: true });
 
   return {
     file: layoutRel,
     adapter: 'sveltekit',
-    inserted: after !== before || !layoutExisted,
+    inserted: changed,
     appHtmlUntouched: true,
     rootComponent: SVELTE_LIVE_ROOT_COMPONENT,
   };
@@ -71,26 +68,17 @@ export function removeSvelteKitLiveAdapter({ cwd = process.cwd(), config = null 
   if (!detected) return null;
 
   const rootAbs = path.join(cwd, SVELTE_LIVE_ROOT_COMPONENT);
-  const rootExists = fs.existsSync(rootAbs);
-  const rootManaged = rootExists && isManagedSvelteRoot(fs.readFileSync(rootAbs, 'utf-8'));
-  if (rootExists && !rootManaged) {
+  const root = readOptionalTextFile(rootAbs);
+  const rootManaged = root !== null && isManagedSvelteRoot(root.text);
+  if (root !== null && !rootManaged) {
     return svelteComponentConflict();
   }
 
   const layoutAbs = path.join(cwd, detected.layoutFile);
-  let removed = false;
-  if (fs.existsSync(layoutAbs)) {
-    const before = fs.readFileSync(layoutAbs, 'utf-8');
-    const after = unpatchSvelteLayout(before, rootManaged);
-    if (after !== before) {
-      fs.writeFileSync(layoutAbs, after, 'utf-8');
-      removed = true;
-    }
-  }
+  const { changed } = updateTextFile(layoutAbs, (before) => unpatchSvelteLayout(before, rootManaged));
 
   if (rootManaged) {
     fs.rmSync(rootAbs, { force: true });
-    removed = true;
   }
 
   pruneEmptyDir(path.dirname(rootAbs), path.join(cwd, 'src'));
@@ -98,7 +86,7 @@ export function removeSvelteKitLiveAdapter({ cwd = process.cwd(), config = null 
   return {
     file: detected.layoutFile,
     adapter: 'sveltekit',
-    removed,
+    removed: changed || rootManaged,
     appHtmlUntouched: true,
     rootComponent: SVELTE_LIVE_ROOT_COMPONENT,
   };
@@ -150,10 +138,12 @@ export function unpatchSvelteLayout(content, rootManaged = true) {
 
 export function ensureSvelteLiveRootComponent(cwd, port, token) {
   const file = path.join(cwd, SVELTE_LIVE_ROOT_COMPONENT);
-  if (fs.existsSync(file) && !isManagedSvelteRoot(fs.readFileSync(file, 'utf-8'))) return null;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, buildSvelteLiveRootComponent(port, token), 'utf-8');
-  return file;
+  let conflict = false;
+  updateTextFile(file, (existing) => {
+    conflict = existing !== null && !isManagedSvelteRoot(existing);
+    return conflict ? null : buildSvelteLiveRootComponent(port, token);
+  }, { create: true });
+  return conflict ? null : file;
 }
 
 export function buildSvelteLiveRootComponent(port, token) {

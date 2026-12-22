@@ -4,7 +4,7 @@
  */
 
 import { createLiveSessionStore } from './live/session-store.mjs';
-import { readLiveServerInfo } from './lib/impeccable-paths.mjs';
+import { liveServerOrigin, readLiveServerInfo } from './lib/impeccable-paths.mjs';
 
 function parseArgs(argv) {
   const out = { status: 'complete' };
@@ -57,8 +57,10 @@ async function completeThroughServer(info, args) {
       ? 'error'
       : 'complete';
   try {
-    const res = await fetch(`http://localhost:${info.port}/poll`, {
+    const res = await fetch(`${liveServerOrigin(info.port)}/poll`, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: info.token, id: args.id, type, message: args.message }),
     });

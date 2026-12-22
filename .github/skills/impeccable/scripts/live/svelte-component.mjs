@@ -8,12 +8,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
-import { createHash } from 'node:crypto';
+import { getLiveDir } from '../lib/impeccable-paths.mjs';
+import { readOptionalTextFile, writeNewTextFile } from '../lib/read-file.mjs';
 
 export const SVELTE_COMPONENT_ROOT = 'node_modules/.impeccable-live';
 export const SVELTE_RUNTIME_FILE = `${SVELTE_COMPONENT_ROOT}/__runtime.js`;
-export const DEFERRED_ACCEPTS_FILE = '.impeccable/live/deferred-svelte-component-accepts.json';
+const DEFERRED_ACCEPTS_FILENAME = 'deferred-svelte-component-accepts.json';
 
 const MUSTACHE_RE = /\{([^{}]+)\}/g;
 const RESERVED_PROP_NAMES = new Set([
@@ -39,9 +39,8 @@ export function manifestPathForSession(id, cwd = process.cwd()) {
 
 export function ensureRuntimeHelper(cwd = process.cwd()) {
   const file = path.join(cwd, SVELTE_RUNTIME_FILE);
-  if (fs.existsSync(file)) return file;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `export { mount, unmount } from 'svelte';\n`, 'utf-8');
+  writeNewTextFile(file, `export { mount, unmount } from 'svelte';\n`);
   return file;
 }
 
@@ -198,9 +197,7 @@ export function scaffoldSvelteComponentSession({
 
   for (let n = 1; n <= count; n++) {
     const variantFile = path.join(dir, `v${n}.svelte`);
-    if (!fs.existsSync(variantFile)) {
-      fs.writeFileSync(variantFile, buildVariantStub(n, originalWithProps, contract), 'utf-8');
-    }
+    writeNewTextFile(variantFile, buildVariantStub(n, originalWithProps, contract));
   }
 
   return {
@@ -249,9 +246,7 @@ export function scaffoldSvelteComponentInsertSession({
 
   for (let n = 1; n <= count; n++) {
     const variantFile = path.join(dir, `v${n}.svelte`);
-    if (!fs.existsSync(variantFile)) {
-      fs.writeFileSync(variantFile, buildInsertVariantStub(n), 'utf-8');
-    }
+    writeNewTextFile(variantFile, buildInsertVariantStub(n));
   }
 
   return {
@@ -715,14 +710,13 @@ function inlineSvelteComponentInsertAccept({
 }
 
 function svelteMarkupHasVisibleContent(markup) {
-  const text = String(markup || '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
+  const visibleMarkup = String(markup || '').replace(/<!--[\s\S]*?(?:-->|$)|<style(?=[\s>])[^>]*>[\s\S]*?(?:<\/style\s*>|$)/gi, ' ');
+  const text = visibleMarkup
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (text.length > 0) return true;
-  return /<(img|svg|canvas|video|audio|picture|input|button|select|textarea)\b/i.test(markup || '');
+  return /<(img|svg|canvas|video|audio|picture|input|button|select|textarea)\b/i.test(visibleMarkup);
 }
 
 function mergeOriginalTopLevelAttrs(markup, originalMarkup) {
@@ -824,26 +818,22 @@ export function removeAllSvelteComponentSessions(cwd = process.cwd()) {
 }
 
 export function deferredAcceptsPath(cwd = process.cwd()) {
-  const key = createHash('sha1').update(path.resolve(cwd)).digest('hex').slice(0, 16);
-  return path.join(os.tmpdir(), 'impeccable-live', key, 'deferred-svelte-component-accepts.json');
+  return path.join(getLiveDir(cwd), DEFERRED_ACCEPTS_FILENAME);
 }
 
 export function readDeferredAccepts(cwd = process.cwd()) {
   const file = deferredAcceptsPath(cwd);
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf-8'));
-  } catch {
-    return { accepts: [] };
-  }
+  const stored = readOptionalTextFile(file, Infinity, { noFollow: true });
+  return stored ? JSON.parse(stored.text) : { accepts: [] };
 }
 
 export function writeDeferredAccept(entry, cwd = process.cwd()) {
   const file = deferredAcceptsPath(cwd);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const data = readDeferredAccepts(cwd);
   data.accepts = (data.accepts || []).filter((item) => item.id !== entry.id);
   data.accepts.push({ ...entry, createdAt: new Date().toISOString() });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+  writeDeferredAcceptsFile(file, data);
 }
 
 export function applyDeferredSvelteComponentAccepts(cwd = process.cwd()) {
@@ -874,11 +864,23 @@ export function applyDeferredSvelteComponentAccepts(cwd = process.cwd()) {
     }
   }
   if (remaining.length > 0) {
-    fs.writeFileSync(file, JSON.stringify({ accepts: remaining }, null, 2) + '\n', 'utf-8');
+    writeDeferredAcceptsFile(file, { accepts: remaining });
   } else {
     try { fs.rmSync(file, { force: true }); } catch {}
   }
   return { applied: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
+}
+
+function writeDeferredAcceptsFile(file, data) {
+  const dir = fs.mkdtempSync(path.join(path.dirname(file), '.deferred-'));
+  const temporary = path.join(dir, DEFERRED_ACCEPTS_FILENAME);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+    fs.rmdirSync(dir);
+  }
 }
 
 export function buildSvelteComponentCssAuthoring(count) {

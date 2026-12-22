@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getLiveDir, isLiveServerPidReachable } from '../lib/impeccable-paths.mjs';
+import { readOptionalTextFile } from '../lib/read-file.mjs';
 import { readBufferStrict as readManualEditsBuffer } from './manual-edits-buffer.mjs';
 
 const APPLY_EVENT_HARD_TIMEOUT_MS = Number(process.env.IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS || 150_000);
@@ -743,10 +744,8 @@ export function snapshotApplyEventFiles(batch, cwd = process.cwd()) {
   for (const relativeFile of collectManualApplyFiles(batch, [], cwd)) {
     const absolute = path.resolve(cwd, relativeFile);
     try {
-      snapshot.set(relativeFile, {
-        exists: fs.existsSync(absolute),
-        content: fs.existsSync(absolute) ? fs.readFileSync(absolute, 'utf-8') : '',
-      });
+      const file = readOptionalTextFile(absolute);
+      snapshot.set(relativeFile, { exists: file !== null, content: file?.text ?? '' });
     } catch {
       // If a file cannot be read before dispatch, do not attempt late rollback.
     }
@@ -787,14 +786,10 @@ export function manualApplyTransactionPath(
 
 export function readManualApplyTransaction(cwd = process.cwd(), transactionDir) {
   const file = manualApplyTransactionPath(cwd, transactionDir);
+  const stored = readOptionalTextFile(file, Infinity, { noFollow: true });
+  if (!stored) return null;
   try {
-    if (!fs.lstatSync(file).isFile()) return null;
-  } catch (err) {
-    if (err?.code === 'ENOENT') return null;
-    throw err;
-  }
-  try {
-    const transaction = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const transaction = JSON.parse(stored.text);
     const projectRoot = fs.realpathSync(cwd);
     if (
       transaction?.version !== 1
@@ -849,11 +844,11 @@ export function writeManualApplyTransaction({ cwd = process.cwd(), pageUrl = nul
     entryIds: (batch?.entries || []).map((entry) => entry.id).filter(Boolean),
     files: files.map((relativeFile) => {
       const absolute = path.resolve(cwd, relativeFile);
-      const exists = fs.existsSync(absolute);
+      const file = readOptionalTextFile(absolute);
       return {
         file: relativeFile,
-        exists,
-        content: exists ? fs.readFileSync(absolute, 'utf-8') : '',
+        exists: file !== null,
+        content: file?.text ?? '',
       };
     }),
   };

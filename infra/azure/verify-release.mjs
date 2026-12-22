@@ -119,25 +119,30 @@ export async function verify({
         headers: { ...auth, "Content-Type": "application/json", Origin: root, "X-Travel-CSRF": csrf },
         body: JSON.stringify({ tripId, scope: "read" }) });
       status(grant, 201, "Fresh release MCP token");
-      expected(typeof grant.body?.token === "string" && tokenPattern.test(grant.body.token) &&
+      const token = grant.body?.token;
+      expected(typeof token === "string" && token.length === 43 && tokenPattern.test(token) &&
         grant.body.tripId === tripId && grant.body.scope === "read", "Fresh release MCP token: expected a trip-scoped read token");
-      await authenticated(grant.body.token);
-      writeFileSync(tokenFile, grant.body.token, { mode: 0o600, flag: "w" });
-      return;
+      await authenticated(token);
+      return token;
     }
     await authenticated(mcpToken);
   };
 
   for (let attempt = 1; attempt <= 18; attempt++) {
+    let token;
     try {
-      await once();
-      log.log(`Azure ${preflight ? "preflight" : "verification"} ${requireApi ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
-      return;
+      token = await once();
     } catch (error) {
       log.error(`Azure verification attempt ${attempt}: ${error.message}`);
       if (attempt === 18) throw error;
       await sleep(5000);
+      continue;
     }
+    // The verified token is intentionally handed to later steps in the same runner job.
+    // Never follow a symlink or reuse an existing file's permissions.
+    if (token !== undefined) writeFileSync(tokenFile, token, { mode: 0o600, flag: "wx" });
+    log.log(`Azure ${preflight ? "preflight" : "verification"} ${requireApi ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
+    return;
   }
 }
 

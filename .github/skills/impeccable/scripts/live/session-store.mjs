@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getLegacyLiveSessionsDir, getLiveSessionsDir, safeSessionId } from '../lib/impeccable-paths.mjs';
+import { readDirIfPresent, readOptionalTextFile } from '../lib/read-file.mjs';
 
 const COMPLETED_PHASES = new Set(['completed', 'discarded']);
 export const GENERATION_FENCED_PHASES = new Set([
@@ -21,12 +22,9 @@ export function createLiveSessionStore({ cwd = process.cwd(), sessionId } = {}) 
   // in-memory copy when the publisher/complete helpers append from another
   // process. A cache written but never read would grow per session for the
   // lifetime of the server without ever saving a rebuild.
-  function getReadableJournalPath(id) {
-    const primary = getJournalPath(rootDir, id);
-    if (fs.existsSync(primary)) return primary;
-    const legacy = getJournalPath(legacyRootDir, id);
-    if (fs.existsSync(legacy)) return legacy;
-    return primary;
+  function readJournal(id) {
+    const primary = readOptionalTextFile(getJournalPath(rootDir, id));
+    return primary?.text ?? readOptionalTextFile(getJournalPath(legacyRootDir, id))?.text ?? '';
   }
 
   return {
@@ -37,13 +35,15 @@ export function createLiveSessionStore({ cwd = process.cwd(), sessionId } = {}) 
       const journalPath = getJournalPath(rootDir, normalized.id);
       const snapshotPath = getSnapshotPath(rootDir, normalized.id);
       const legacyJournalPath = getJournalPath(legacyRootDir, normalized.id);
-      if (!fs.existsSync(journalPath) && fs.existsSync(legacyJournalPath)) {
-        fs.copyFileSync(legacyJournalPath, journalPath);
+      try {
+        fs.copyFileSync(legacyJournalPath, journalPath, fs.constants.COPYFILE_EXCL);
+      } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'EEXIST') throw error;
       }
       // Publisher/complete helpers can append from a separate process while
       // the server is alive. Rebuild here so sequence numbers and phase
       // fences never come from a stale in-memory cache.
-      const prior = rebuildSnapshotFromJournal(getReadableJournalPath(normalized.id), normalized.id);
+      const prior = rebuildSnapshotFromJournal(readJournal(normalized.id), normalized.id);
       const seq = prior.nextSeq;
       const entry = {
         seq,
@@ -59,9 +59,8 @@ export function createLiveSessionStore({ cwd = process.cwd(), sessionId } = {}) 
     },
     getSnapshot(id = sessionId, opts = {}) {
       if (!id) throw new Error('session id required');
-      const journalPath = getReadableJournalPath(id);
       const snapshotPath = getSnapshotPath(rootDir, id);
-      const rebuilt = rebuildSnapshotFromJournal(journalPath, id);
+      const rebuilt = rebuildSnapshotFromJournal(readJournal(id), id);
       writeSnapshot(snapshotPath, rebuilt.snapshot);
       if (!opts.includeCompleted && COMPLETED_PHASES.has(rebuilt.snapshot.phase)) return null;
       return rebuilt.snapshot;
@@ -69,8 +68,7 @@ export function createLiveSessionStore({ cwd = process.cwd(), sessionId } = {}) 
     listActiveSessions() {
       const ids = new Set();
       for (const dir of [legacyRootDir, rootDir]) {
-        if (!fs.existsSync(dir)) continue;
-        for (const name of fs.readdirSync(dir)) {
+        for (const name of readDirIfPresent(dir)) {
           if (name.endsWith('.jsonl')) ids.add(name.slice(0, -'.jsonl'.length));
         }
       }
@@ -132,13 +130,11 @@ function baseSnapshot(id) {
   };
 }
 
-function rebuildSnapshotFromJournal(journalPath, id) {
+function rebuildSnapshotFromJournal(journal, id) {
   let snapshot = baseSnapshot(id);
   const diagnostics = [];
   let nextSeq = 1;
-  if (!fs.existsSync(journalPath)) return { snapshot, diagnostics, nextSeq };
-
-  const lines = fs.readFileSync(journalPath, 'utf-8').split('\n');
+  const lines = journal.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line.trim()) continue;
