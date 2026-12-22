@@ -155,6 +155,30 @@ it does not authorize that separate work or any provider access.
   remain unverified. Use the owner-approved import-only fallback when an API
   is unavailable; never label it as automatic sync.
 
+## Privacy, security, accessibility and legal boundaries
+
+- The planning API is owner-only and returns explicit verification, freshness
+  and expiry strings (`Sourced`, `Unverified`, `Unknown`, `Current`, `Stale`,
+  `Active`, `ExpiresToday`, `Expired`) and booleans for estimates and actions.
+  They are reviewable without relying on color or an inferred guarantee. The
+  HTTP fixture verifies these machine-readable states, including missing expiry
+  and `ExpiresToday`. There is no M06 browser UI; assistive-technology, visual
+  and contrast checks are not claimed. Any future UI must expose the same
+  explicit labels and must not present an estimate as guaranteed.
+- The planning path accepts only owner-supplied data; it does not call a
+  provider, scrape credentials or persist balances, tier, expiry or rewards.
+  The existing fallback persists only owner-selected metadata, not account
+  facts. No real data or credentials are used in these fixtures. Provider
+  payloads and secrets are excluded from integration telemetry and logs; a
+  source reference is not authorization or proof of live verification.
+- The endpoint offers no purchase, redemption, transfer or booking; a future
+  consequential action requires its own exact owner approval and separate
+  boundary. This does not provide legal, tax or financial advice. Provider
+  terms, permitted use and retention, jurisdiction-specific requirements and
+  any partner approval must be independently reviewed before live access;
+  nothing here waives those gates. The owner has chosen to keep live access
+  blocked; no provider/program has been selected or qualified for live use.
+
 ## Owner and provider decisions
 
 The current decisions below describe the local contract, not approval for a live

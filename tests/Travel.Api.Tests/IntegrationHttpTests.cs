@@ -114,6 +114,7 @@ public sealed class IntegrationHttpTests
         var token = TokenService.NewToken();
         var csrf = TokenService.NewToken();
         var now = DateTimeOffset.UtcNow;
+        var today = DateOnly.FromDateTime(now.UtcDateTime).ToString("yyyy-MM-dd");
         await gateway.Query("INSERT INTO users(id,display_name,is_owner,created_at) VALUES(?,?,1,?)", [Owner, "Owner", Http.Stamp(now)], default);
         await gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES(?,?,?,?,?)", [Trip, "integration-http", "HTTP trip", Http.Stamp(now), Http.Stamp(now)], default);
         await gateway.Query("INSERT INTO trip_members(trip_id,user_id,role,created_at) VALUES(?,?, 'owner',?)", [Trip, Owner, Http.Stamp(now)], default);
@@ -126,7 +127,7 @@ public sealed class IntegrationHttpTests
         var request = new
         {
             accounts = new[] { new { provider = "loyalty", program = "Fixture Points", unit = "Points", balance = 0, status = "Silver",
-                statusExpiresOn = "2026-12-25", source = new { reference = "fixture:account", checkedAt = now.AddMinutes(-1) } } },
+                statusExpiresOn = today, source = new { reference = "fixture:account", checkedAt = now.AddMinutes(-1) } } },
             rewards = new[] { new { itineraryKey = "arrival", provider = "loyalty", program = "Fixture Points", unit = "Points", amount = 75,
                 source = new { reference = "fixture:reward", checkedAt = now.AddMinutes(-1), maxAgeSeconds = 60 } } }
         };
@@ -147,7 +148,10 @@ public sealed class IntegrationHttpTests
         Assert.AreEqual("Points", account.GetProperty("unit").GetString());
         Assert.AreEqual("Sourced", account.GetProperty("verification").GetString());
         Assert.AreEqual("Unknown", account.GetProperty("source").GetProperty("freshness").GetString());
-        Assert.AreEqual("2026-12-25", account.GetProperty("statusExpiry").GetProperty("date").GetString());
+        Assert.AreEqual(today, account.GetProperty("statusExpiry").GetProperty("date").GetString());
+        Assert.AreEqual("ExpiresToday", account.GetProperty("statusExpiry").GetProperty("state").GetString());
+        Assert.AreEqual("Unknown", account.GetProperty("balanceExpiry").GetProperty("state").GetString());
+        Assert.AreEqual(JsonValueKind.Null, account.GetProperty("balanceExpiry").GetProperty("date").ValueKind);
         var entry = plan.GetProperty("itinerary").EnumerateArray().Single(item => item.GetProperty("key").GetString() == "arrival");
         Assert.AreEqual("2027-04-02", entry.GetProperty("localDate").GetString());
         Assert.AreEqual("2027-04-02T01:30:00Z", entry.GetProperty("startsAtUtc").GetString());
