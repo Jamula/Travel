@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -19,6 +21,312 @@ namespace Travel.Api.Tests;
 [TestClass]
 public sealed class McpTests
 {
+    [TestMethod]
+    public async Task External_JWT_requires_a_live_exact_subject_grant_and_never_elevates_scope()
+    {
+        await using var host = await Host.Start(oauth: true, external: true, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var other = await host.Create(owner, "other");
+        var grant = await host.Grant(owner, owner.Trip, "write");
+        var token = host.OAuth.Jwt("subject-1", "travel:write");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", null,
+            new { issuer = "https://issuer.test/tenant", subject = "subject-1", proof = token })).StatusCode);
+        var bound = await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "subject-1", proof = token });
+        Assert.AreEqual(HttpStatusCode.OK, bound.StatusCode);
+        Assert.IsFalse((await bound.Content.ReadAsStringAsync()).Contains("subject-1", StringComparison.Ordinal));
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(token, "ping", new { })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(token, "travel.get_trip", new { tripId = other })).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Tool(host.OAuth.Jwt("subject-2", "travel:write"), "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(host.OAuth.Jwt("subject-1", "travel:read"), "travel.update_trip",
+            new { tripId = owner.Trip, title = "No", revision = 1, idempotencyKey = "no" })).Status);
+        var approval = await host.Tool(token, "travel.approve_action", new { tripId = owner.Trip, action = "booking", target = "hotel", idempotencyKey = "approval" });
+        Assert.AreEqual(HttpStatusCode.OK, approval.Status);
+        var approvalId = approval.Structured.GetProperty("approvalId").GetString();
+        var effect = await host.Tool(grant, "travel.external_action", new { tripId = owner.Trip, action = "booking", target = "hotel", approvalId, idempotencyKey = "effect" });
+        Assert.AreEqual(HttpStatusCode.OK, effect.Status);
+        Assert.AreEqual(1, host.Fake.Calls);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(token, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel", approvalId, idempotencyKey = "repeat" })).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/mcp/authorizations/{grant.Id}/binding", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(token, "ping", new { })).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(grant, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner, new { issuer = "https://issuer.test/tenant", subject = "subject-1", proof = token });
+        await host.Send("DELETE", $"/mcp/authorizations/{grant.Id}", owner);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(token, "ping", new { })).Status);
+        var fresh = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", $"/mcp/authorizations/{fresh.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "subject-1", proof = host.OAuth.Jwt("subject-1", "travel:read") })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(token, "travel.update_trip",
+            new { tripId = owner.Trip, title = "No", revision = 1, idempotencyKey = "read-grant" })).Status);
+        await host.Send("POST", "/api/v1/auth/logout", owner);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(token, "ping", new { })).Status);
+    }
+
+    [TestMethod]
+    public async Task External_JWT_rejects_untrusted_or_malformed_tokens_and_preserves_viewer_denial()
+    {
+        await using var host = await Host.Start(oauth: true, external: true, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
+        var grant = await host.Grant(viewer, owner.Trip, "write");
+        var valid = host.OAuth.Jwt("viewer", "travel:write");
+        await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", viewer, new { issuer = "https://issuer.test/tenant", subject = "viewer", proof = valid });
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(valid, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(valid, "travel.update_trip",
+            new { tripId = owner.Trip, title = "No", revision = 1, idempotencyKey = "viewer" })).Status);
+        var invalid = new[]
+        {
+            host.OAuth.Jwt("viewer", "travel:write", issuer: "https://other.test/tenant"),
+            host.OAuth.Jwt("viewer", "travel:write", audience: "https://other.test"),
+            host.OAuth.Jwt("viewer", "travel:write", audience: "https://travel.test/other"),
+            host.OAuth.Jwt("viewer", "travel:write", expiry: host.Clock.GetUtcNow().ToUnixTimeSeconds()),
+            host.OAuth.Jwt("viewer", "travel:write", nbf: host.Clock.GetUtcNow().AddMinutes(1).ToUnixTimeSeconds()),
+            host.OAuth.Jwt("viewer", "other:write"),
+            host.OAuth.Jwt("viewer", "travel:write", algorithm: "HS256"),
+            host.OAuth.Jwt("viewer", "travel:write", kid: "wrong"),
+            host.OAuth.Jwt("viewer", "travel:write", wrongSignature: true),
+            host.OAuth.Jwt("viewer", "travel:write", headers: new() { ["jku"] = "https://attacker.test/keys" }),
+            host.OAuth.Jwt("viewer", "travel:write", headers: new() { ["crit"] = new[] { "unknown" } }),
+            host.OAuth.Jwt("viewer", "travel:write", claims: new() { ["aud"] = new[] { "https://travel.test", "https://attacker.test" } }),
+            "invalid.jwt.value"
+        };
+        foreach (var token in invalid)
+            Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.IsTrue(host.OAuth.Calls.All(uri => uri == "https://issuer.test/keys"));
+        var wrongActor = await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "viewer", proof = valid });
+        Assert.AreEqual(HttpStatusCode.NotFound, wrongActor.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task External_binding_creation_is_atomic_and_issuer_metadata_is_approved()
+    {
+        await using var host = await Host.Start(oauth: true, external: true);
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
+        var grant = await host.Grant(owner, owner.Trip, "read", subject: "subject");
+        var token = host.OAuth.Jwt("subject", "travel:read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        CollectionAssert.AreEqual(new[] { "https://issuer.test/.well-known/oauth-authorization-server/tenant", "https://issuer.test/keys" }, host.OAuth.Calls.ToArray());
+        var conflict = await host.Send("POST", "/mcp/authorizations", viewer,
+            new { tripId = owner.Trip, scope = "write", issuer = "https://issuer.test/tenant", subject = "subject", proof = token });
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.IsFalse((await conflict.Content.ReadFromJsonAsync<JsonElement>()).TryGetProperty("id", out _));
+        var recovery = await host.Send("POST", "/api/mcp/authorizations", owner,
+            new { tripId = owner.Trip, scope = "write", issuer = "https://issuer.test/tenant", subject = "subject", proof = token });
+        Assert.AreEqual(HttpStatusCode.Conflict, recovery.StatusCode);
+        var recoveryBody = await recovery.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual(grant.Id, recoveryBody.GetProperty("id").GetString());
+        Assert.IsFalse(recoveryBody.TryGetProperty("token", out _));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_grants WHERE revoked_at IS NULL", [], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_oauth_bindings", [], default)).First!.Value.Number("n"));
+        var wrong = await host.Send("POST", "/mcp/authorizations", owner,
+            new { tripId = owner.Trip, scope = "read", issuer = "https://unlisted.test", subject = "subject", proof = token });
+        Assert.AreEqual(HttpStatusCode.BadRequest, wrong.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/mcp/authorizations/{recoveryBody.GetProperty("id").GetString()}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(token, "ping", new { })).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(grant, "ping", new { })).Status);
+        var viewerGrant = await host.Grant(viewer, owner.Trip, "read", subject: "subject");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(token, "travel.update_trip",
+            new { tripId = owner.Trip, title = "No", revision = 1, idempotencyKey = "viewer" })).Status);
+        Assert.IsNotNull(viewerGrant);
+    }
+
+    [TestMethod]
+    public async Task Binding_rejects_non_objects_without_mutation_and_preserves_static_grants()
+    {
+        await using var host = await Host.Start(oauth: true, external: true, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read");
+        var token = host.OAuth.Jwt("subject", "travel:read");
+        var args = new { issuer = "https://issuer.test/tenant", subject = "subject", proof = token };
+        var path = $"/mcp/authorizations/{grant.Id}/binding";
+        foreach (var body in new object?[] { Array.Empty<object>(), new[] { args }, "text", 42, true, JsonSerializer.SerializeToElement<object?>(null) })
+        {
+            var response = await host.Send("PUT", path, owner, body);
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, await response.Content.ReadAsStringAsync());
+            Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_oauth_bindings", [], default)).First!.Value.Number("n"));
+        }
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("POST", "/mcp/authorizations", owner, Array.Empty<object>())).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", path, owner, args)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(token, "ping", new { })).Status);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("PUT", path, owner, Array.Empty<object>())).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(token, "ping", new { })).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", path, owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(token, "ping", new { })).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(grant, "ping", new { })).Status);
+    }
+
+    [TestMethod]
+    public async Task Concurrent_bound_grant_retries_recover_the_same_id_without_orphans()
+    {
+        await using var host = await Host.Start(oauth: true, external: true, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var proof = host.OAuth.Jwt("subject", "travel:read");
+        var body = new { tripId = owner.Trip, scope = "read", issuer = "https://issuer.test/tenant", subject = "subject", proof };
+        var attempts = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => host.Send("POST", "/mcp/authorizations", owner, body)));
+        var created = attempts.Single(response => response.StatusCode == HttpStatusCode.Created);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString();
+        foreach (var conflict in attempts.Where(response => response != created))
+        {
+            Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+            var recovered = await conflict.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.AreEqual(id, recovered.GetProperty("id").GetString());
+            Assert.IsFalse(recovered.TryGetProperty("token", out _));
+        }
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_grants", [], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_oauth_bindings", [], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_grant_binding_requests", [], default)).First!.Value.Number("n"));
+        host.Gateway.Migrate();
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_oauth_bindings", [], default)).First!.Value.Number("n"));
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(proof, "ping", new { })).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/mcp/authorizations/{id}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(proof, "ping", new { })).Status);
+    }
+
+    [TestMethod]
+    public async Task Cosmos_bound_grants_are_atomic_and_allow_only_the_actor_to_recover()
+    {
+        var store = new CosmosGatewayTests.FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId(); var other = TokenService.NewId(); var trip = TokenService.NewId(); var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z"; var expiry = "2027-01-01T00:00:00Z";
+        var issuer = "https://issuer.test/tenant"; var hash = TokenService.Hash("subject");
+        var bootstrap = await gateway.Query(Sql.Bootstrap, [TokenService.NewId(), owner, trip, TokenService.Hash("recovery"), TokenService.Hash("session"),
+            session, TokenService.Hash("csrf"), "Owner", expiry, expiry, "Trip", "trip", TokenService.Hash("recovery"), now], default);
+        Assert.AreEqual(trip, bootstrap.First!.Value.Text("trip_id"));
+        var grant = TokenService.NewId();
+        object?[] Args(string id, string actor, string secret) => [id, actor, trip, session, TokenService.Hash(secret), "read", now, expiry, actor, trip, session, actor, now,
+            issuer, hash, issuer, hash, now, now];
+        var bound = await gateway.Query(McpSqlText("GrantBound"), Args(grant, owner, "first"), default);
+        Assert.AreEqual(grant, bound.First!.Value.Text("id"));
+        var recovery = await gateway.Query(McpSqlText("BoundGrant"), [issuer, hash, owner, now, now], default);
+        Assert.AreEqual(grant, recovery.First!.Value.Text("id"));
+        Assert.AreEqual(0, (await gateway.Query(McpSqlText("BoundGrant"), [issuer, hash, other, now, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(McpSqlText("GrantBound"), Args(TokenService.NewId(), owner, "retry"), default)).Rows.Count);
+        Assert.AreEqual(1, store.Snapshot().Count(item => item.Type == "grant"));
+        Assert.AreEqual(1, (await gateway.Query(McpSqlText("ExternalAuthenticate"), [issuer, hash, now, now], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(McpSqlText("Bind"), [issuer, hash, now, grant, owner, session, now, now, issuer, hash, now, now], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(McpSqlText("Unbind"), [grant, owner, session, now, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(McpSqlText("ExternalAuthenticate"), [issuer, hash, now, now], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(McpSqlText("Authenticate"), [TokenService.Hash("first"), now, now], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(McpSqlText("Revoke"), [now, grant, owner], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(McpSqlText("Authenticate"), [TokenService.Hash("first"), now, now], default)).Rows.Count);
+    }
+
+    private static string McpSqlText(string field) =>
+        (string)typeof(MultiTrip).Assembly.GetType("Travel.Api.McpSql")!.GetField(field,
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
+
+    [TestMethod]
+    public async Task Binding_requires_cryptographic_subject_proof_and_cannot_hijack_an_existing_subject()
+    {
+        await using var host = await Host.Start(oauth: true, external: true, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
+        var ownerGrant = await host.Grant(owner, owner.Trip, "read", subject: "owner-subject");
+        var viewerGrant = await host.Grant(viewer, owner.Trip, "read");
+        var ownerProof = host.OAuth.Jwt("owner-subject", "travel:read");
+        var viewerProof = host.OAuth.Jwt("viewer-subject", "travel:read");
+        var wrongIssuer = host.OAuth.Jwt("owner-subject", "travel:read", issuer: "https://other.test/tenant");
+        var wrongAudience = host.OAuth.Jwt("owner-subject", "travel:read", audience: "https://attacker.test");
+        var wrongSignature = host.OAuth.Jwt("owner-subject", "travel:read", wrongSignature: true);
+        var attempts = new object?[]
+        {
+            new { issuer = "https://issuer.test/tenant", subject = "owner-subject" },
+            new { issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = viewerProof },
+            new { issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = wrongIssuer },
+            new { issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = wrongAudience },
+            new { issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = wrongSignature },
+            new { issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = "invalid.jwt.value" }
+        };
+        foreach (var attempt in attempts)
+        {
+            var put = await host.Send("PUT", $"/mcp/authorizations/{viewerGrant.Id}/binding", viewer, attempt);
+            Assert.AreEqual(HttpStatusCode.BadRequest, put.StatusCode);
+            Assert.IsFalse((await put.Content.ReadAsStringAsync()).Contains(viewerProof, StringComparison.Ordinal));
+        }
+        var missing = await host.Send("POST", "/mcp/authorizations", viewer, new { tripId = owner.Trip, scope = "read",
+            issuer = "https://issuer.test/tenant", subject = "owner-subject" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, missing.StatusCode);
+        var mismatch = await host.Send("POST", "/mcp/authorizations", viewer, new { tripId = owner.Trip, scope = "read",
+            issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = viewerProof });
+        Assert.AreEqual(HttpStatusCode.BadRequest, mismatch.StatusCode);
+        var hijack = await host.Send("PUT", $"/mcp/authorizations/{viewerGrant.Id}/binding", viewer,
+            new { issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = ownerProof });
+        Assert.AreEqual(HttpStatusCode.NotFound, hijack.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(ownerProof, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Tool(viewerProof, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        var own = await host.Send("PUT", $"/mcp/authorizations/{viewerGrant.Id}/binding", viewer,
+            new { issuer = "https://issuer.test/tenant", subject = "viewer-subject", proof = viewerProof });
+        Assert.AreEqual(HttpStatusCode.OK, own.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(viewerProof, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        Assert.IsNotNull(ownerGrant);
+    }
+
+    [TestMethod]
+    public async Task External_resource_audience_must_match_the_explicit_canonical_resource()
+    {
+        await using var host = await Host.Start(oauth: true, external: true, audience: "https://travel.test/api/mcp", jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read", subject: "subject");
+        var token = host.OAuth.Jwt("subject", "travel:read", audience: "https://travel.test/api/mcp");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(token, "ping", new { }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(token, "ping", new { }, "/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(host.OAuth.Jwt("subject", "travel:read", audience: "https://travel.test"), "ping", new { }, "/api/mcp")).Status);
+        foreach (var path in new[] { "/.well-known/oauth-protected-resource/mcp", "/api/.well-known/oauth-protected-resource/mcp", "/mcp/.well-known/oauth-protected-resource" })
+            Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", path, null)).StatusCode, path);
+        foreach (var path in new[] { "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/api/mcp",
+            "/api/.well-known/oauth-protected-resource", "/api/.well-known/oauth-protected-resource/api/mcp", "/api/mcp/.well-known/oauth-protected-resource" })
+        {
+            var metadata = await host.Send("GET", path, null);
+            Assert.AreEqual(HttpStatusCode.OK, metadata.StatusCode, path);
+            Assert.AreEqual("https://travel.test/api/mcp", (await metadata.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("resource").GetString(), path);
+        }
+        var direct = await host.Send("GET", "/mcp", null);
+        Assert.AreEqual("Bearer", direct.Headers.WwwAuthenticate.ToString());
+        var invalid = await host.Send("GET", "/mcp", token);
+        Assert.AreEqual("Bearer error=\"invalid_token\"", invalid.Headers.WwwAuthenticate.ToString());
+        var canonical = await host.Send("GET", "/api/mcp", null);
+        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\", scope=\"travel:read travel:write\"",
+            canonical.Headers.WwwAuthenticate.ToString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(grant, "ping", new { }, "/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(grant, "ping", new { }, "/api/mcp")).Status);
+    }
+
+    [TestMethod]
+    public async Task Per_issuer_token_audience_is_exact_while_resource_and_proof_path_stay_canonical()
+    {
+        const string canonical = "https://travel.test/api/mcp";
+        const string tokenAudience = "11111111-2222-4333-8444-555555555555";
+        await using var host = await Host.Start(oauth: true, external: true, audience: canonical, tokenAudience: tokenAudience, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read", subject: "subject");
+        var token = host.OAuth.Jwt("subject", null, audience: tokenAudience, claims: new() { ["scp"] = "read" });
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(token, "ping", new { }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(host.OAuth.Jwt("subject", "travel:read", audience: canonical), "ping", new { }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(host.OAuth.Jwt("subject", "travel:read", audience: "22222222-2222-4222-8222-222222222222"), "ping", new { }, "/api/mcp")).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(host.OAuth.Jwt("subject", "travel:read", claims: new() { ["aud"] = new[] { tokenAudience, canonical } }), "ping", new { }, "/api/mcp")).Status);
+        var metadata = await host.Send("GET", "/api/mcp/.well-known/oauth-protected-resource", null);
+        Assert.AreEqual(canonical, (await metadata.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("resource").GetString());
+        var invalidProof = await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "subject", proof = host.OAuth.Jwt("subject", "travel:read", audience: canonical) });
+        Assert.AreEqual(HttpStatusCode.BadRequest, invalidProof.StatusCode);
+        var validProof = await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "subject", proof = token });
+        Assert.AreEqual(HttpStatusCode.OK, validProof.StatusCode);
+        await using var uriHost = await Host.Start(oauth: true, external: true, audience: canonical, tokenAudience: "api://11111111-2222-4333-8444-555555555555", jwks: "https://issuer.test/keys");
+        var uriOwner = await uriHost.Bootstrap();
+        await uriHost.Grant(uriOwner, uriOwner.Trip, "read", subject: "subject");
+        var uriToken = uriHost.OAuth.Jwt("subject", "travel:read", audience: "api://11111111-2222-4333-8444-555555555555");
+        Assert.AreEqual(HttpStatusCode.OK, (await uriHost.Rpc(uriToken, "ping", new { }, "/api/mcp")).Status);
+    }
+
     [TestMethod]
     public async Task Protocol_is_authenticated_and_discovers_schemas()
     {
@@ -239,6 +547,91 @@ public sealed class McpTests
         Assert.IsTrue(validator.Validate(null, valid).Failed);
         valid.McpOAuthScopes = [];
         Assert.IsTrue(validator.Validate(null, valid).Succeeded);
+        valid.McpOAuthAudience = "https://travel.test/api/mcp";
+        valid.McpAuthorizationServers = ["https://issuer.test/tenant"];
+        valid.McpOAuthIssuers = [new() { Issuer = "https://issuer.test/tenant", JwksUri = "https://keys.test/jwks", Algorithms = ["RS256"] }];
+        Assert.IsTrue(validator.Validate(null, valid).Succeeded);
+        foreach (var tokenAudience in new[] { "11111111-2222-4333-8444-555555555555", "api://11111111-2222-4333-8444-555555555555", "https://api.test/resource", "urn:travel:api" })
+        {
+            valid.McpOAuthIssuers[0].TokenAudience = tokenAudience;
+            Assert.IsTrue(validator.Validate(null, valid).Succeeded, tokenAudience);
+        }
+        foreach (var tokenAudience in new[] { "*", "plain-name", "https://api.test/resource?query", "https://api.test/resource#fragment", "http://api.test", "https://user@api.test", "https://api.test/white space" })
+        {
+            valid.McpOAuthIssuers[0].TokenAudience = tokenAudience;
+            Assert.IsTrue(validator.Validate(null, valid).Failed, tokenAudience);
+        }
+        valid.McpOAuthIssuers[0].TokenAudience = null;
+        valid.McpOAuthAudience = "https://attacker.test/api/mcp";
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthAudience = "https://travel.test/api/mcp";
+        valid.McpOAuthIssuers[0].JwksUri = "http://keys.test/jwks";
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthIssuers[0].JwksUri = "https://keys.test/jwks";
+        valid.McpOAuthIssuers[0].Algorithms = ["HS256"];
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthIssuers[0].Algorithms = ["RS256"];
+        valid.McpOAuthIssuers[0].Issuer = "https://unlisted.test";
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+        valid.McpOAuthIssuers[0].Issuer = "https://issuer.test/tenant";
+        valid.McpOAuthAudience = null;
+        Assert.IsTrue(validator.Validate(null, valid).Failed);
+    }
+
+    [TestMethod]
+    public void OAuth_scope_mapping_requires_explicit_safe_names_and_fixed_grants()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        var validator = new TravelOptionsValidator(builder.Environment, builder.Configuration);
+        var options = new TravelOptions
+        {
+            BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001",
+            McpPublicOrigin = "https://travel.test",
+            McpAuthorizationServers = ["https://issuer.test/tenant"],
+            McpOAuthAudience = "https://travel.test/api/mcp",
+            McpOAuthScopes = ["travel:read", "custom.read"],
+            McpOAuthIssuers = [new() { Issuer = "https://issuer.test/tenant", ScopeGrants = new(StringComparer.Ordinal) { ["custom.read"] = "read" } }]
+        };
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        options.McpOAuthIssuers[0].ScopeGrants["custom.write"] = "write";
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        options.McpOAuthIssuers[0].ScopeGrants["custom.read"] = "admin";
+        Assert.IsTrue(validator.Validate(null, options).Failed);
+        options.McpOAuthIssuers[0].ScopeGrants["custom.read"] = "read";
+        options.McpOAuthIssuers[0].ScopeGrants["bad scope"] = "read";
+        Assert.IsTrue(validator.Validate(null, options).Failed);
+        options.McpOAuthIssuers[0].ScopeGrants.Remove("bad scope");
+        options.McpOAuthIssuers[0].ScopeGrants["travel:read"] = "write";
+        Assert.IsTrue(validator.Validate(null, options).Failed);
+        options.McpOAuthIssuers[0].ScopeGrants.Remove("travel:read");
+        options.McpOAuthIssuers = [];
+        Assert.IsTrue(validator.Validate(null, options).Failed);
+        options.McpOAuthScopes = ["travel:read", "travel:write", "read", "write"];
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+    }
+
+    [TestMethod]
+    public void OAuth_scope_mapping_array_preserves_colons_in_configuration_values()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
+            ["Travel:McpPublicOrigin"] = "https://travel.test",
+            ["Travel:McpAuthorizationServers:0"] = "https://issuer.test/tenant",
+            ["Travel:McpOAuthAudience"] = "https://travel.test/api/mcp",
+            ["Travel:McpOAuthScopes:0"] = "api://11111111-2222-4333-8444-555555555555/read",
+            ["Travel:McpOAuthIssuers:0:Issuer"] = "https://issuer.test/tenant",
+            ["Travel:McpOAuthIssuers:0:ScopeMappings:0:Scope"] = "api://11111111-2222-4333-8444-555555555555/read",
+            ["Travel:McpOAuthIssuers:0:ScopeMappings:0:Grant"] = "read"
+        });
+        var options = builder.Configuration.GetSection(TravelOptions.SectionName).Get<TravelOptions>()!;
+        var validator = new TravelOptionsValidator(builder.Environment, builder.Configuration);
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        Assert.AreEqual("read", options.McpOAuthIssuers[0].EffectiveScopeGrants()["api://11111111-2222-4333-8444-555555555555/read"]);
+        options.McpOAuthIssuers[0].ScopeGrants["api://11111111-2222-4333-8444-555555555555/read"] = "write";
+        Assert.IsTrue(validator.Validate(null, options).Failed);
+        Assert.AreEqual(0, options.McpOAuthIssuers[0].EffectiveScopeGrants().Count);
     }
 
     private static void AssertOutput(JsonElement schema, Response response)
@@ -656,7 +1049,46 @@ public sealed class McpTests
 
     private sealed class FeedbackClientFactory(FeedbackHandler handler) : IHttpClientFactory
     {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+        public OAuthHandler? OAuth { get; set; }
+        public HttpClient CreateClient(string name) => new(name == "mcp-jwks" && OAuth is not null ? OAuth : handler, disposeHandler: false);
+    }
+
+    private sealed class OAuthHandler : HttpMessageHandler
+    {
+        private readonly RSA key = RSA.Create(2048);
+        public List<string> Calls { get; } = [];
+        public string Kid { get; } = "key-1";
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var uri = request.RequestUri!.AbsoluteUri; Calls.Add(uri);
+            if (uri.EndsWith("/keys", StringComparison.Ordinal))
+            {
+                var rsa = key.ExportParameters(false);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { keys = new[] { new
+                { kty = "RSA", kid = Kid, alg = "RS256", use = "sig", n = Encode(rsa.Modulus!), e = Encode(rsa.Exponent!) } } }) });
+            }
+            if (uri.Contains("/.well-known/", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { issuer = "https://issuer.test/tenant", jwks_uri = "https://issuer.test/keys" }) });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+        public string Jwt(string subject, string? scope, string issuer = "https://issuer.test/tenant", string audience = "https://travel.test",
+            long? expiry = null, long? nbf = null, string algorithm = "RS256", string? kid = null, bool wrongSignature = false,
+            Dictionary<string, object?>? headers = null, Dictionary<string, object?>? claims = null)
+        {
+            var head = new Dictionary<string, object?> { ["alg"] = algorithm, ["kid"] = kid ?? Kid, ["typ"] = "JWT" };
+            if (headers is not null) foreach (var pair in headers) head[pair.Key] = pair.Value;
+            var body = new Dictionary<string, object?> { ["iss"] = issuer, ["sub"] = subject, ["aud"] = audience,
+                ["exp"] = expiry ?? new DateTimeOffset(2026, 12, 21, 12, 10, 0, TimeSpan.Zero).ToUnixTimeSeconds() };
+            if (scope is not null) body["scope"] = scope;
+            if (nbf.HasValue) body["nbf"] = nbf.Value;
+            if (claims is not null) foreach (var pair in claims) body[pair.Key] = pair.Value;
+            var data = Encode(JsonSerializer.SerializeToUtf8Bytes(head)) + "." + Encode(JsonSerializer.SerializeToUtf8Bytes(body));
+            var signing = wrongSignature ? RSA.Create(2048) : key;
+            var signature = signing.SignData(Encoding.ASCII.GetBytes(data), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            if (wrongSignature) signing.Dispose();
+            return data + "." + Encode(signature);
+        }
+        private static string Encode(byte[] value) => Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }
 
     private sealed record Session(string UserId, string Token, string Csrf, string Trip);
@@ -674,10 +1106,13 @@ public sealed class McpTests
         public TestClock Clock { get; }
         public Fake Fake { get; }
         public FeedbackHandler Feedback { get; }
-        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback)
-        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; }
+        public OAuthHandler OAuth { get; }
+        public string Audience { get; }
+        public string TokenAudience { get; }
+        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback, OAuthHandler oauth, string audience, string tokenAudience)
+        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; OAuth = oauth; Audience = audience; TokenAudience = tokenAudience; }
 
-        public static async Task<Host> Start(bool feedback = false, bool oauth = false)
+        public static async Task<Host> Start(bool feedback = false, bool oauth = false, bool external = false, string? audience = null, string? jwks = null, string? tokenAudience = null)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -695,6 +1130,17 @@ public sealed class McpTests
                     ["Travel:McpOAuthScopes:0"] = "travel:read",
                     ["Travel:McpOAuthScopes:1"] = "travel:write"
                 });
+            if (external)
+            {
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:McpOAuthAudience"] = audience ?? "https://travel.test" });
+                if (jwks is not null || tokenAudience is not null)
+                    builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                    {
+                        ["Travel:McpOAuthIssuers:0:Issuer"] = "https://issuer.test/tenant",
+                        ["Travel:McpOAuthIssuers:0:JwksUri"] = jwks,
+                        ["Travel:McpOAuthIssuers:0:TokenAudience"] = tokenAudience
+                    });
+            }
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             builder.Services.AddMcp();
             var gateway = new TestGateway();
@@ -702,15 +1148,16 @@ public sealed class McpTests
             var clock = new TestClock();
             var fake = new Fake();
             var feedbackHandler = new FeedbackHandler();
+            var oauthHandler = new OAuthHandler();
             builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
             builder.Services.RemoveAll<IMcpExternalAction>(); builder.Services.AddSingleton<IMcpExternalAction>(fake);
-            builder.Services.RemoveAll<IHttpClientFactory>(); builder.Services.AddSingleton<IHttpClientFactory>(new FeedbackClientFactory(feedbackHandler));
+            builder.Services.RemoveAll<IHttpClientFactory>(); builder.Services.AddSingleton<IHttpClientFactory>(new FeedbackClientFactory(feedbackHandler) { OAuth = oauthHandler });
             var app = builder.Build();
             app.UseTravelApi();
             app.MapMcp();
             await app.StartAsync();
-            return new Host(app, gateway, clock, fake, feedbackHandler);
+            return new Host(app, gateway, clock, fake, feedbackHandler, oauthHandler, audience ?? "https://travel.test", tokenAudience ?? audience ?? "https://travel.test");
         }
 
         public async Task<Session> Bootstrap()
@@ -736,15 +1183,17 @@ public sealed class McpTests
             return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
         }
 
-        public async Task<Grant> Grant(Session session, string trip, string scope, int? seconds = null)
+        public async Task<Grant> Grant(Session session, string trip, string scope, int? seconds = null, string? subject = null)
         {
-            var response = await Send("POST", "/mcp/authorizations", session, new { tripId = trip, scope, expiresInSeconds = seconds });
+            var response = await Send("POST", "/mcp/authorizations", session, new { tripId = trip, scope, expiresInSeconds = seconds,
+                issuer = subject is null ? null : "https://issuer.test/tenant", subject,
+                proof = subject is null ? null : OAuth.Jwt(subject, "travel:read", audience: TokenAudience) });
             Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
             var result = await response.Content.ReadFromJsonAsync<JsonElement>();
             return new(result.GetProperty("id").GetString()!, result.GetProperty("token").GetString()!);
         }
 
-        public Task<Response> Tool(object? auth, string name, object args) => Rpc(auth, "tools/call", new { name, arguments = args });
+        public Task<Response> Tool(object? auth, string name, object args, string path = "/mcp") => Rpc(auth, "tools/call", new { name, arguments = args }, path);
 
         public async Task<Response> Rpc(object? auth, string method, object parameters, string path = "/mcp", bool notification = false)
         {
@@ -772,6 +1221,7 @@ public sealed class McpTests
                 request.Headers.Add(Http.CsrfHeader, session.Csrf);
             }
             if (auth is Grant grant) request.Headers.Add("Authorization", $"Bearer {grant.Token}");
+            if (auth is string external) request.Headers.Add("Authorization", $"Bearer {external}");
             if (origin is not null) request.Headers.Add("Origin", origin);
             if (bootstrap) request.Headers.Add(Http.BootstrapHeader, "synthetic-bootstrap-secret-for-test-only-0001");
             return await client.SendAsync(request);

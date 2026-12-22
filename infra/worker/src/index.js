@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { canonicalOrigin, ContainerReadiness, feedbackFetch, feedbackHost, gatewayFetch, internalHost, publicFetch, registerBindings, telemetryFetch, telemetryHost } from "./core.mjs";
+import { canonicalOrigin, ContainerReadiness, feedbackFetch, feedbackHost, gatewayFetch, internalHost, mcpOAuthEnvironment, mcpOAuthFetch, publicFetch, registerBindings, telemetryFetch, telemetryHost } from "./core.mjs";
 
 export class DataGateway extends WorkerEntrypoint {
   fetch(request) { return gatewayFetch(request, this.env); }
@@ -11,6 +11,10 @@ export class TelemetryGateway extends WorkerEntrypoint {
 
 export class FeedbackGateway extends WorkerEntrypoint {
   fetch(request) { return feedbackFetch(request, this.env); }
+}
+
+export class McpOAuthGateway extends WorkerEntrypoint {
+  fetch(request) { return mcpOAuthFetch(request, this.env); }
 }
 
 export class TravelApiContainer extends DurableObject {
@@ -37,6 +41,7 @@ export class TravelApiContainer extends DurableObject {
     const container = this.ctx.container;
     const origin = canonicalOrigin(this.env.PUBLIC_ORIGIN ?? "https://travel.jamula.net");
     await registerBindings(container, this.ctx.exports, this.env.OTEL_ENDPOINT);
+    const oauth = mcpOAuthEnvironment(this.env, origin);
     container.start({ image: container.images.base, instance: "lite", enableInternet: false, env: {
       ASPNETCORE_URLS: "http://0.0.0.0:8080",
       Travel__DataProvider: "worker",
@@ -48,7 +53,8 @@ export class TravelApiContainer extends DurableObject {
       Travel__FeedbackGatewayUrl: `http://${feedbackHost}`,
       Travel__FeedbackConfigured: Boolean(this.env.FEEDBACK_TURNSTILE_SECRET && this.env.GITHUB_FEEDBACK_TOKEN) ? "true" : "false",
       Travel__FeedbackGitHubConfigured: Boolean(this.env.GITHUB_FEEDBACK_TOKEN) ? "true" : "false",
-      ...(this.env.OTEL_ENDPOINT ? { Travel__OtelEndpoint: `http://${telemetryHost}` } : {})
+      ...(this.env.OTEL_ENDPOINT ? { Travel__OtelEndpoint: `http://${telemetryHost}` } : {}),
+      ...oauth
     } });
   }
 }

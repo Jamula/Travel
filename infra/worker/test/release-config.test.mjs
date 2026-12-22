@@ -7,6 +7,11 @@ import { configure } from "../configure-release.mjs";
 const config = await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8");
 const id = "11111111-2222-4333-8444-555555555555";
 const productionOrigin = "https://travel.jamula.net";
+const issuer = "https://06b3fa70-2f4e-4e65-87fe-bad522ac2705.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/v2.0";
+const jwksUri = "https://traveljamula.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/discovery/v2.0/keys";
+const audience = "49b3e142-2061-4918-8928-4ca4d638957e";
+const scope = `api://${audience}/read`;
+const oauth = [{ issuer, jwksUri, tokenAudience: audience, algorithms: ["RS256"], scopeGrants: { [scope]: "read" } }];
 const workflow = name => readFile(new URL(`../../../.github/workflows/${name}.yml`, import.meta.url), "utf8");
 
 function step(text, name) {
@@ -63,10 +68,42 @@ test("public origins are serialized exactly like browser Origin headers", () => 
   assert.equal(configure(config, "preview", id, "https://PREVIEW.Example.Test:8443/").env.preview.vars.PUBLIC_ORIGIN, "https://preview.example.test:8443");
 });
 
+test("release config wires explicit OAuth issuer-array, canonical audience and owner-approved scopes only to the selected environment", () => {
+  const previewOrigin = "https://preview.test";
+  const preview = configure(config, "preview", id, previewOrigin, undefined, undefined, JSON.stringify(oauth), `${previewOrigin}/api/mcp`, scope);
+  assert.deepEqual(JSON.parse(preview.env.preview.vars.MCP_OAUTH_CONFIG), oauth);
+  assert.equal(preview.env.preview.vars.MCP_OAUTH_AUDIENCE, `${previewOrigin}/api/mcp`);
+  assert.deepEqual(JSON.parse(preview.env.preview.vars.MCP_OAUTH_SCOPES), [scope]);
+  for (const key of ["MCP_OAUTH_CONFIG", "MCP_OAUTH_AUDIENCE", "MCP_OAUTH_SCOPES"]) assert.equal(preview.env.production.vars[key], undefined);
+  const production = configure(config, "production", id, productionOrigin, undefined, undefined, JSON.stringify(oauth), `${productionOrigin}/api/mcp`, JSON.stringify([scope, "travel:write"]));
+  assert.equal(production.env.production.vars.MCP_OAUTH_AUDIENCE, `${productionOrigin}/api/mcp`);
+  assert.deepEqual(JSON.parse(production.env.production.vars.MCP_OAUTH_SCOPES), [scope, "travel:write"]);
+  assert.equal(production.env.preview.vars.MCP_OAUTH_CONFIG, undefined);
+  const clear = configure(JSON.stringify(production), "production", id, productionOrigin);
+  for (const key of ["MCP_OAUTH_CONFIG", "MCP_OAUTH_AUDIENCE", "MCP_OAUTH_SCOPES"]) assert.equal(clear.env.production.vars[key], undefined);
+  const discovery = configure(config, "preview", id, previewOrigin, undefined, undefined, JSON.stringify([{ issuer }]));
+  assert.equal(discovery.env.preview.vars.MCP_OAUTH_AUDIENCE, undefined);
+  assert.equal(discovery.env.preview.vars.MCP_OAUTH_SCOPES, undefined);
+  const perIssuer = configure(config, "preview", id, previewOrigin, undefined, undefined, JSON.stringify([{ issuer, scopes: ["travel:read"] }]));
+  assert.deepEqual(JSON.parse(perIssuer.env.preview.vars.MCP_OAUTH_SCOPES), ["travel:read"]);
+  assert.throws(() => configure(config, "preview", id, previewOrigin, undefined, undefined, JSON.stringify(oauth), `${productionOrigin}/api/mcp`), /canonical MCP resource/);
+  assert.throws(() => configure(config, "preview", id, previewOrigin, undefined, undefined, "{}", `${previewOrigin}/api/mcp`), /issuer array/);
+  assert.throws(() => configure(config, "preview", id, previewOrigin, undefined, undefined, undefined, `${previewOrigin}/api/mcp`), /require MCP_OAUTH_CONFIG/);
+  assert.throws(() => configure(config, "preview", id, previewOrigin, undefined, undefined, undefined, undefined, "read"), /require MCP_OAUTH_CONFIG/);
+  assert.throws(() => configure(config, "preview", id, previewOrigin, undefined, undefined, JSON.stringify(oauth), `${previewOrigin}/api/mcp`, "read,read"), /distinct OAuth scope tokens/);
+  assert.throws(() => configure(config, "preview", id, previewOrigin, undefined, undefined, JSON.stringify([{ issuer }]), `${previewOrigin}/api/mcp`, scope), /explicitly mapped/);
+  assert.throws(() => configure(config, "preview", id, previewOrigin, undefined, undefined, JSON.stringify(oauth), undefined, scope), /required for explicitly mapped/);
+});
+
 test("deploy selects environment values strictly, serializes without cancellation and verifies health", async () => {
   const text = await workflow("deploy");
   assert.match(text, /TRAVEL_D1_ID: \$\{\{ inputs\.environment == 'production' && vars\.TRAVEL_PRODUCTION_D1_ID \|\| \(inputs\.environment == 'preview' && vars\.TRAVEL_PREVIEW_D1_ID\) \}\}/);
   assert.match(text, /TRAVEL_PUBLIC_ORIGIN: \$\{\{ inputs\.environment == 'production' && vars\.TRAVEL_PRODUCTION_ORIGIN \|\| \(inputs\.environment == 'preview' && vars\.TRAVEL_PREVIEW_ORIGIN\) \}\}/);
+  for (const name of ["MCP_OAUTH_CONFIG", "MCP_OAUTH_AUDIENCE", "MCP_OAUTH_SCOPES"])
+    assert.ok(text.includes(`TRAVEL_${name}: \${{ inputs.environment == 'production' && vars.TRAVEL_PRODUCTION_${name} || (inputs.environment == 'preview' && vars.TRAVEL_PREVIEW_${name}) }}`), name);
+  const script = await readFile(new URL("../configure-release.mjs", import.meta.url), "utf8");
+  for (const name of ["MCP_OAUTH_CONFIG", "MCP_OAUTH_AUDIENCE", "MCP_OAUTH_SCOPES"])
+    assert.ok(script.includes(`process.env.TRAVEL_${name}`), name);
   assert.doesNotMatch(text, /vars\.TRAVEL_PREVIEW_D1_ID\s*\}\}/);
   assert.doesNotMatch(text, /vars\.TRAVEL_PREVIEW_ORIGIN\s*\|\|/);
   assert.match(text, /group: deploy-\$\{\{ github\.repository \}\}-\$\{\{ inputs\.environment \}\}\s+cancel-in-progress: false/);
