@@ -1,0 +1,9 @@
+# M02 manual reservation editor
+
+Owners and editors can add and edit reservation planning metadata in the trip PWA. Viewers can read it but cannot mutate it. The existing trip membership and CSRF protections apply; inaccessible trips stay indistinguishable from missing trips.
+
+Supported fields: title (up to 120 characters), category (up to 40), optional start/end timestamps with explicit offsets and an IANA time zone, and `unverified` or `optional` planning status for manually created reservations. The editor never accepts booking references, confirmation codes, passport details, private documents, passenger data or secrets. Existing imported booking references are not displayed by the editor. Imported reservation status and provenance remain unchanged when editing safe metadata; imported conflicts cannot be silently cleared, and a manual edit cannot confirm an external booking.
+
+Manual reservations receive the trip-local `manual:reservation` source with `unverified` freshness and no checked time. The PWA shows the source reference and checked time when available, and explicitly identifies stale, suggested or unverified evidence. An existing imported confirmed reservation is shown as confirmed only when its source is currently confirmed; an unverified or stale source never implies confirmation. No booking, cancellation, payment or consequential action is performed.
+
+`GET /api/v1/trips/{tripId}/reservations` includes `revision`, `sourceStatus`, `sourceCheckedAt`, `sourceStale`, `sourceUrl`, `editableStatus` and `confirmed`. `POST` on that route adds metadata; `PATCH /api/v1/trips/{tripId}/reservations/{key}` edits it with the revision returned by the API. A stale edit returns `409` and does not overwrite the latest change. `GET` at the keyed route returns one reservation. Synthetic tests exercise role boundaries, privacy rejection, revisions, provenance and SQLite/Cosmos behavior.

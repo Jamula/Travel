@@ -69,6 +69,7 @@ public static class Api
         if (includeImportReview) api.MapTripImportReview();
         api.MapPdfImport();
         api.MapTripItCalendarPreview();
+        api.MapManualReservations();
         api.MapMultiTrip();
         api.MapCollaboration();
         api.MapOidc();

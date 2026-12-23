@@ -37,6 +37,7 @@ else if (trip is not null)
 {
     @if (trip.Slug is not null) { <p>@trip.Slug</p> }
     @if (trip.Role is not null) { <p>Your trip role: @trip.Role</p> }
+    <ReservationEditor Trip="@Id" Role="@trip.Role" />
     @if (trip.Role == "owner" && importErrorStatus is not (401 or 403))
     {
         <section aria-labelledby="import-heading">

@@ -63,6 +63,8 @@ internal static class CosmosFeatureCommands
                 return await CosmosImportCommands.Read(n, a, c);
             case "import-draft" or "import-existing" or "import-known":
                 return await CosmosImportReviewCommands.Read(n, a, c);
+            case "manual-reservations" or "manual-reservation":
+                return await CosmosManualReservations.Read(n, a, c);
             default: return await CosmosCollaborationCommands.Read(n, a, c);
         }
     }
@@ -75,6 +77,8 @@ internal static class CosmosFeatureCommands
                 "tripit-delete-owner-state" or "tripit-delete-owner-drafts" or "tripit-save-draft" or "tripit-delete-draft" or "tripit-cleanup-owner" or
                 "tripit-save-revocation" or "tripit-finish-revocation":
                 return await CosmosTripIt.Write(n, a, c);
+            case "manual-reservation-command":
+                return await CosmosManualReservations.Write(a, c);
             case "m03-create" or "clone":
                 var clone = n == "clone";
                 var template = clone ? await c.Read("template", S(a[3])!) : null;
