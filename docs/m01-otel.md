@@ -21,7 +21,7 @@ From the repository root, with the .NET 10 SDK:
 
 ```powershell
 dotnet 'C:\Program Files\dotnet\sdk\10.0.405\dotnet.dll' test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~ObservabilityTests '-p:EnableSourceLink=false' --verbosity quiet
-dotnet 'C:\Program Files\dotnet\sdk\10.0.405\dotnet.dll' test src/Travel.Azure/Tests/Travel.Azure.Tests.csproj --filter FullyQualifiedName~Managed_api_and_mcp_spans '-p:EnableSourceLink=false' --verbosity quiet
+dotnet 'C:\Program Files\dotnet\sdk\10.0.405\dotnet.dll' test src/Travel.Azure/Tests/Travel.Azure.Tests.csproj --filter 'FullyQualifiedName~Managed_pipeline_initializes|FullyQualifiedName~Managed_api_and_mcp_spans' '-p:EnableSourceLink=false' --verbosity quiet
 ```
 
 The first test captures actual in-process OTel trace, log and metric SDK outputs, with a fake Cosmos store (no network); it checks managed → API → Cosmos parentage, a known trace ID, fixed status/outcome and absence of synthetic trip, booking, document and token sentinels. It also invokes the real Cosmos SDK with a synthetic in-process HTTP handler and checks that the SDK's operation span is emitted and sanitized. The Azure tests send W3C headers to the real Functions adapter and shared API/MCP handlers; they check parentage, 401 outcomes and that its trace/metric providers export without starting another host. The SDK transport is synthetic, not a live Cosmos service call. The .NET 10 invocation avoids the default .NET 11 Azure SDK mismatch and disables SHA-256 worktree SourceLink validation on Windows; adjust the SDK path if installed elsewhere.
