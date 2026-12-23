@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reflection;
 using System.Net;
 using System.Security.Claims;
@@ -23,6 +25,52 @@ public sealed class TravelHttpTests
 {
     private const string Secret = "synthetic-azure-bootstrap-secret-for-test-only";
     private const string Origin = "https://travel.test";
+
+    [TestMethod]
+    public async Task Managed_api_and_mcp_spans_honor_w3c_without_private_headers()
+    {
+        var spans = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == Observability.Source,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => spans.Enqueue(activity)
+        };
+        ActivitySource.AddActivityListener(listener);
+        await using var pipeline = Pipeline(new Gateway());
+        var functions = new TravelHttp(pipeline);
+        const string trace = "11111111111111111111111111111111";
+        const string edge = "2222222222222222";
+        const string sentinel = "synthetic-azure-private-sentinel";
+
+        var api = Request("GET", "/api/v1/auth/session?booking=" + sentinel);
+        api.Request.Headers["traceparent"] = $"00-{trace}-{edge}-01";
+        api.Request.Headers["tracestate"] = "vendor=" + sentinel;
+        api.Request.Headers["Authorization"] = "Bearer " + sentinel;
+        await functions.Api(api.Request);
+        Assert.AreEqual(401, api.Response.StatusCode);
+        var managed = spans.Single(span => span.OperationName == "azure.request");
+        var request = spans.Single(span => span.OperationName == "http.request");
+        Assert.AreEqual(trace, managed.TraceId.ToString());
+        Assert.AreEqual(edge, managed.ParentSpanId.ToString());
+        Assert.AreEqual(managed.SpanId, request.ParentSpanId);
+        Assert.AreEqual("auth.session", request.GetTagItem("operation"));
+        Assert.AreEqual("unauthorized", request.GetTagItem("outcome"));
+        Assert.AreEqual("unauthorized", managed.GetTagItem("outcome"));
+
+        var mcp = Request("POST", "/api/mcp", """{"jsonrpc":"2.0","id":1,"method":"ping"}""");
+        mcp.Request.Headers["traceparent"] = $"00-{trace}-{edge}-01";
+        await functions.AzureMcp(mcp.Request);
+        Assert.AreEqual(401, mcp.Response.StatusCode);
+        managed = spans.Where(span => span.OperationName == "azure.request").Last();
+        var protocol = spans.Single(span => span.OperationName == "mcp.request");
+        Assert.AreEqual(trace, managed.TraceId.ToString());
+        Assert.AreEqual(managed.SpanId, protocol.ParentSpanId);
+        Assert.AreEqual("mcp.ping", protocol.GetTagItem("operation"));
+        Assert.AreEqual("unauthorized", protocol.GetTagItem("outcome"));
+        Assert.IsFalse(string.Join("\n", spans.Select(span => $"{span.DisplayName}|{span.TraceStateString}|" +
+            string.Join("|", span.TagObjects.Select(tag => $"{tag.Key}={tag.Value}")))).Contains(sentinel, StringComparison.Ordinal));
+    }
 
     [TestMethod]
     public async Task Anonymous_routes_are_wired_and_preserve_api_and_mcp_errors()
