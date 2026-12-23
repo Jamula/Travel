@@ -41,6 +41,7 @@ public sealed class TravelOptions
     public McpOAuthIssuerOptions[] McpOAuthIssuers { get; set; } = [];
     public string? McpOAuthGatewayUrl { get; set; }
     public PdfImportOptions PdfImport { get; set; } = new();
+    public TripItOptions TripIt { get; set; } = new();
 }
 
 public sealed class PdfImportOptions
@@ -139,6 +140,22 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
     public ValidateOptionsResult Validate(string? name, TravelOptions options)
     {
         var errors = new List<string>();
+        if (options.TripIt.Enabled)
+        {
+            if (string.IsNullOrWhiteSpace(options.TripIt.ConsumerKey) || string.IsNullOrWhiteSpace(options.TripIt.ConsumerSecret) ||
+                options.TripIt.ConsumerKey.Length > 256 || options.TripIt.ConsumerSecret.Length > 4096)
+                errors.Add("Travel:TripIt:ConsumerKey and ConsumerSecret must be configured when enabled.");
+            if (!Uri.TryCreate(options.TripIt.CallbackUrl, UriKind.Absolute, out var callback) || callback.Scheme != "https" ||
+                callback.UserInfo.Length != 0 || callback.Query.Length != 0 || callback.Fragment.Length != 0 ||
+                callback.AbsolutePath != "/api/v1/integrations/tripit/callback")
+                errors.Add("Travel:TripIt:CallbackUrl must be HTTPS and end in /api/v1/integrations/tripit/callback.");
+            if (!TripItProtection.ValidKey(options.TripIt.TokenProtectionKey))
+                errors.Add("Travel:TripIt:TokenProtectionKey must be a protected base64-encoded 32-byte key.");
+            if (options.TripIt.RevocationUrl is not null && (!Uri.TryCreate(options.TripIt.RevocationUrl, UriKind.Absolute, out var revoke) ||
+                revoke.Scheme != "https" || revoke.Host != "api.tripit.com" || revoke.UserInfo.Length != 0 || revoke.Query.Length != 0 ||
+                revoke.Fragment.Length != 0 || !revoke.AbsolutePath.StartsWith("/oauth/", StringComparison.Ordinal)))
+                errors.Add("Travel:TripIt:RevocationUrl must be an explicit HTTPS api.tripit.com OAuth endpoint without query or fragment.");
+        }
         if (string.IsNullOrWhiteSpace(options.BootstrapSecret) || options.BootstrapSecret.Length < 32)
             errors.Add("Travel:BootstrapSecret must contain at least 32 characters.");
         if (options.DataProvider is not ("cosmos" or "worker"))

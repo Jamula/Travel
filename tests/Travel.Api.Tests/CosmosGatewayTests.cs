@@ -12,6 +12,32 @@ namespace Travel.Api.Tests;
 public sealed class CosmosGatewayTests
 {
     [TestMethod]
+    public async Task TripIt_state_and_private_drafts_are_separate_and_owner_scoped()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        const string trip = "11111111-1111-4111-8111-111111111111";
+        const string owner = "22222222-2222-4222-8222-222222222222";
+        const string now = "2026-12-21T00:00:00Z";
+        var state = "synthetic-state";
+        await gateway.Query(TripItStatement("SaveState"), [state, trip, owner, "access", "encrypted-token", "encrypted-secret", now, now], default);
+        Assert.AreEqual("encrypted-token", (await gateway.Query(TripItStatement("State"), [state], default)).First!.Value.Text("token"));
+        await gateway.Query(TripItStatement("SaveDraft"), ["draft", trip, owner, "100", """{"source":{"type":"TripItApi"}}""", now, now], default);
+        Assert.AreEqual(1, (await gateway.Query(TripItStatement("Draft"), [trip, owner, "100"], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(TripItStatement("Draft"), [trip, "other-owner", "100"], default)).Rows.Count);
+        await gateway.Query(TripItStatement("SaveState"), ["pending", trip, owner, "request", "encrypted-token", "encrypted-secret", now, now], default);
+        await gateway.Query(TripItStatement("DeleteRequests"), [trip, owner, 1, now], default);
+        Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), ["pending"], default)).Rows.Count);
+        await gateway.Query(TripItStatement("DeleteState"), [state], default);
+        Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), [state], default)).Rows.Count);
+        await gateway.Query(TripItStatement("DeleteDraft"), [trip, owner, "100"], default);
+        Assert.AreEqual(0, (await gateway.Query(TripItStatement("Draft"), [trip, owner, "100"], default)).Rows.Count);
+    }
+
+    private static string TripItStatement(string name) => (string)typeof(TripItClient).Assembly.GetType("Travel.Api.Data.TripItSql")!
+        .GetField(name, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
+
+    [TestMethod]
     public async Task Health_and_unsupported_commands_fail_closed_without_leaking_arguments()
     {
         var store = new FakeCosmosStore();
