@@ -44,6 +44,39 @@ else if (trip is not null)
         @Itinerary
     </section>
     <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" />
+    @if (trip.Role is "owner" or "editor" && itineraryDetails is not null)
+    {
+        <section aria-labelledby="itinerary-editor-heading">
+            <h2 id="itinerary-editor-heading">Itinerary editor</h2>
+            <p>Use safe itinerary details only. Do not enter booking references, confirmation codes or other private information. Manual entries are unverified.</p>
+            <button type="button" class="secondary" @onclick="RefreshItinerary" disabled="@busy">Refresh itinerary</button>
+            <form @onsubmit="SaveItinerary" @onsubmit:preventDefault>
+                <label for="itinerary-title">Itinerary title</label><input id="itinerary-title" @bind="itineraryTitle" maxlength="160" required />
+                <label for="itinerary-kind">Itinerary kind</label><input id="itinerary-kind" @bind="itineraryKind" maxlength="40" required />
+                <label for="itinerary-status">Itinerary status</label>
+                <select id="itinerary-status" @bind="itineraryStatus">
+                    <option value="unverified">Unverified</option><option value="optional">Optional</option><option value="conflicted">Conflicted</option>
+                    @if (selectedItinerary?.SourceStatus == "confirmed" || selectedItinerary?.Status == "confirmed") { <option value="confirmed">Confirmed</option> }
+                </select>
+                <label for="itinerary-timing">Itinerary timing</label><select id="itinerary-timing" @bind="itineraryDateOnly"><option value="true">Date only</option><option value="false">Timed (explicit offset)</option></select>
+                @if (itineraryDateOnly)
+                {
+                    <label for="itinerary-date">Local date</label><input id="itinerary-date" type="date" @bind="itineraryDate" required />
+                }
+                else
+                {
+                    <label for="itinerary-start">Starts at (with offset)</label><input id="itinerary-start" @bind="itineraryStart" placeholder="2027-04-02T09:30:00+08:00" required />
+                    <label for="itinerary-end">Ends at (with offset, optional)</label><input id="itinerary-end" @bind="itineraryEnd" placeholder="2027-04-02T10:30:00+08:00" />
+                }
+                <label for="itinerary-zone">IANA time zone</label><input id="itinerary-zone" @bind="itineraryZone" placeholder="Asia/Singapore" maxlength="100" required="@(!itineraryDateOnly)" />
+                <label for="itinerary-position">Itinerary position</label><input id="itinerary-position" type="number" min="0" max="2147483647" @bind="itineraryPosition" />
+                @if (selectedItinerary is not null) { <p>Editing revision @selectedItinerary.Revision. Source: @selectedItinerary.SourceStatus.</p> }
+                @if (itineraryError is not null) { <p role="alert">@itineraryError</p> }
+                <button type="submit" disabled="@busy">@(selectedItinerary is null ? "Add itinerary entry" : "Save itinerary entry")</button>
+                @if (selectedItinerary is not null) { <button type="button" class="secondary" @onclick="CancelItinerary">Cancel itinerary edit</button> }
+            </form>
+        </section>
+    }
     <section aria-labelledby="messages-heading">
         <h2 id="messages-heading">Trip messages and suggestions</h2>
         @if (messages is not null)
@@ -93,6 +126,18 @@ else if (trip is not null)
     private bool loading = true;
     private int status;
     private string? message, notice, user, body, title, editing;
+    private string? itineraryError, itineraryTitle, itineraryLocalDate, itineraryStart, itineraryEnd, itineraryZone;
+    private DateOnly? itineraryDate
+    {
+        get => DateOnly.TryParseExact(itineraryLocalDate ?? "", "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var date) ? date : null;
+        set => itineraryLocalDate = value?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+    }
+    private string itineraryKind = "activity", itineraryStatus = "unverified";
+    private bool itineraryDateOnly = true;
+    private int? itineraryPosition;
+    private ItineraryEntry? selectedItinerary;
+    private ItineraryEntry[]? itineraryDetails;
     private string kind = "message";
     private long editRevision;
     private bool busy;
@@ -107,7 +152,16 @@ else if (trip is not null)
     private CollaborationConflicts? conflicts;
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
-        @if (itinerary is not null)
+        @if (itineraryDetails is not null)
+        {
+            @if (itineraryDetails.Length == 0) { <p>No itinerary entries are available.</p> }
+            else { <ul>@foreach (var entry in itineraryDetails) { <li>@entry.Day — @entry.Title (@entry.Status)
+                @if (entry.SourceStatus is not null) { <span> — Source: @entry.SourceStatus</span> }
+                @if (entry.TimeZone is not null) { <span> — @entry.TimeZone</span> }
+                @if (trip?.Role is "owner" or "editor") { <button type="button" class="secondary" aria-label="@($"Edit itinerary entry: {entry.Title}")" @onclick="() => SelectItinerary(entry)">Edit</button> }
+            </li> }</ul> }
+        }
+        else if (itinerary is not null)
         {
             @if (itinerary.Entries.Length == 0) { <p>No itinerary entries are available.</p> }
             else { <ul>@foreach (var entry in itinerary.Entries) { <li>@entry.Day — @entry.Title (@entry.Status)</li> }</ul> }
@@ -121,6 +175,8 @@ else if (trip is not null)
         message = null;
         notice = null;
         itinerary = null;
+        itineraryDetails = null;
+        ResetItinerary();
         messages = null;
         history = null;
         conflicts = null;
@@ -210,8 +266,13 @@ else if (trip is not null)
     private async Task Refresh()
     {
         offline = await Api.OfflineStateAsync(Id);
-        var itineraryResult = await Api.ItineraryAsync(Id);
-        if (itineraryResult.IsSuccess) itinerary = itineraryResult.Value;
+        var itineraryResult = await Api.ItineraryDetailsAsync(Id);
+        if (itineraryResult.IsSuccess && itineraryResult.Value is not null)
+        {
+            itineraryDetails = itineraryResult.Value.Itinerary;
+            itinerary = TravelApi.SafeItinerary(Id, itineraryResult.Value);
+        }
+        else if (itineraryResult.Status == 0) itinerary = (await Api.ItineraryAsync(Id)).Value;
         messages = (await Api.MessagesAsync(Id)).Value;
         history = (await Api.HistoryAsync(Id)).Value;
         conflicts = (await Api.ConflictsAsync(Id)).Value;
@@ -219,7 +280,7 @@ else if (trip is not null)
     private async Task OptIn()
     {
         busy = true;
-        if (user is not null && await Api.OptInAsync(user, Id)) { offline = await Api.OfflineStateAsync(Id); itinerary = (await Api.ItineraryAsync(Id)).Value; notice = "Itinerary saved for offline use."; }
+        if (user is not null && await Api.OptInAsync(user, Id)) { offline = await Api.OfflineStateAsync(Id); notice = "Itinerary saved for offline use."; }
         else notice = "Offline storage is unavailable or the itinerary could not be loaded.";
         busy = false;
     }
@@ -228,7 +289,56 @@ else if (trip is not null)
         await Api.ForgetTripAsync(Id);
         offline = await Api.OfflineStateAsync(Id);
         itinerary = null;
+        itineraryDetails = null;
+        await Refresh();
         notice = "Offline data and queued changes were removed.";
+    }
+    private void SelectItinerary(ItineraryEntry entry)
+    {
+        selectedItinerary = entry; itineraryTitle = entry.Title; itineraryKind = entry.Kind; itineraryStatus = entry.Status;
+        itineraryDateOnly = entry.DateOnly; itineraryLocalDate = entry.LocalDate; itineraryStart = entry.StartsAtUtc; itineraryEnd = entry.EndsAtUtc;
+        itineraryZone = entry.TimeZone; itineraryPosition = entry.Position; itineraryError = null;
+    }
+    private void ResetItinerary()
+    {
+        selectedItinerary = null; itineraryTitle = null; itineraryKind = "activity"; itineraryStatus = "unverified";
+        itineraryDateOnly = true; itineraryLocalDate = null; itineraryStart = null; itineraryEnd = null; itineraryZone = null; itineraryPosition = null; itineraryError = null;
+    }
+    private void CancelItinerary() => ResetItinerary();
+    private async Task RefreshItinerary()
+    {
+        await Refresh();
+        ResetItinerary();
+        notice = "Itinerary refreshed. Select an entry to edit its latest revision.";
+    }
+    private async Task SaveItinerary()
+    {
+        if (trip?.Role is not ("owner" or "editor") || string.IsNullOrWhiteSpace(itineraryTitle)) return;
+        var fields = new Dictionary<string, object?> { ["title"] = itineraryTitle, ["kind"] = itineraryKind };
+        var current = selectedItinerary;
+        if (current is null || current.Status != itineraryStatus) fields["status"] = itineraryStatus;
+        if (current is null || current.DateOnly != itineraryDateOnly) fields["dateOnly"] = itineraryDateOnly;
+        if (itineraryDateOnly)
+        {
+            if (current is null || current.LocalDate != itineraryLocalDate) fields["localDate"] = itineraryLocalDate;
+        }
+        else
+        {
+            if (current is null || current.StartsAtUtc != itineraryStart) fields["startsAtUtc"] = itineraryStart;
+            if (current is null || current.EndsAtUtc != (string.IsNullOrWhiteSpace(itineraryEnd) ? null : itineraryEnd)) fields["endsAtUtc"] = string.IsNullOrWhiteSpace(itineraryEnd) ? null : itineraryEnd;
+        }
+        var zone = string.IsNullOrWhiteSpace(itineraryZone) ? null : itineraryZone;
+        if (current is null && zone is not null || current is not null && current.TimeZone != zone) fields["timeZone"] = zone;
+        if (current is null && itineraryPosition is not null || current is not null && current.Position != itineraryPosition) fields["position"] = itineraryPosition;
+        if (current is not null) fields["revision"] = current.Revision;
+        fields["idempotencyKey"] = Guid.NewGuid().ToString("D");
+        busy = true; itineraryError = null;
+        var result = current is null ? await Api.CreateItineraryAsync(Id, fields) : await Api.EditItineraryAsync(Id, current.Id, fields);
+        if (result.Status == 0) itineraryError = "Itinerary changes require a connection; nothing was queued.";
+        else if (result.Status == 409) itineraryError = "The itinerary revision changed. Refresh and explicitly retry with the current revision.";
+        else if (!result.IsSuccess) itineraryError = result.Error;
+        else { notice = current is null ? "Itinerary entry added." : "Itinerary entry saved."; ResetItinerary(); await Refresh(); if (offline?.Enabled == true && user is not null) await Api.OptInAsync(user, Id); }
+        busy = false;
     }
     private async Task Send()
     {

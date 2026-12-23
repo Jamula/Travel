@@ -392,6 +392,38 @@ public sealed class TravelApiTests
         Assert.AreEqual(4, calls.Count);
     }
 
+    [TestMethod]
+    public async Task Itinerary_details_are_separate_from_the_offline_safe_projection_and_mutations_are_authenticated()
+    {
+        var requests = new List<(string Path, string Method, string? Csrf, string? Body)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = request.Content is null ? null : request.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            requests.Add((path, request.Method.Method, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null, body));
+            var response = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}"""
+                : request.Method == HttpMethod.Get ? """{"itinerary":[{"id":"entry","key":"key","title":"Synthetic","kind":"activity","status":"unverified","sourceStatus":"unverified","sourceId":"source","dateOnly":true,"day":"2027-04-02","localDate":"2027-04-02","position":2,"revision":3}]}"""
+                : """{"id":"entry","key":"key","title":"Synthetic","kind":"activity","status":"unverified","sourceStatus":"unverified","dateOnly":true,"day":"2027-04-02","position":2,"revision":3}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response, Encoding.UTF8, "application/json") };
+        });
+        var js = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var details = await api.ItineraryDetailsAsync("trip");
+        Assert.AreEqual("source", details.Value!.Itinerary[0].SourceId);
+        Assert.AreEqual(3, details.Value.Itinerary[0].Revision);
+        var offline = await api.ItineraryAsync("trip");
+        Assert.AreEqual("Synthetic", offline.Value!.Entries[0].Title);
+        Assert.AreEqual("2027-04-02", offline.Value.Entries[0].Day);
+        Assert.IsFalse(JsonSerializer.Serialize(offline.Value.Entries).Contains("source", StringComparison.Ordinal));
+        Assert.IsTrue((await api.CreateItineraryAsync("trip", new { title = "Synthetic", localDate = "2027-04-02" })).IsSuccess);
+        Assert.IsTrue((await api.EditItineraryAsync("trip", "entry", new { title = "Synthetic", revision = 3 })).IsSuccess);
+        CollectionAssert.AreEqual(new[] { "GET", "GET", "GET", "POST", "PATCH" }, requests.Select(item => item.Method).ToArray());
+        Assert.AreEqual("/api/v1/trips/trip/itinerary/entry", requests[4].Path);
+        Assert.AreEqual("synthetic-csrf", requests[3].Csrf);
+        Assert.AreEqual("synthetic-csrf", requests[4].Csrf);
+        StringAssert.Contains(requests[4].Body!, "\"revision\":3");
+    }
+
     private sealed class PrivateRuntime : IJSRuntime
     {
         public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];

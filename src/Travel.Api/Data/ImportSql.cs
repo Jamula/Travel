@@ -11,10 +11,46 @@ internal static class ImportSql
     internal const string Itinerary = """
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
           i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
-          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
+          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          COALESCE(r.revision,1) AS revision
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        LEFT JOIN m02_itinerary_revisions r ON r.trip_id=i.trip_id AND r.entry_id=i.id
         WHERE i.trip_id=? ORDER BY i.position,i.key
+        """;
+
+    internal const string ItineraryEntry = """
+        SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
+          i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
+          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          COALESCE(r.revision,1) AS revision
+        FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        LEFT JOIN m02_itinerary_revisions r ON r.trip_id=i.trip_id AND r.entry_id=i.id
+        WHERE i.trip_id=? AND (i.id=? OR i.key=?) LIMIT 1
+        """;
+
+    internal const string ItineraryCommand = """
+        SELECT id,entry_id,operation,fingerprint FROM m02_itinerary_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?
+        """;
+
+    internal const string ItineraryCreate = """
+        INSERT INTO m02_itinerary_commands(id,trip_id,actor_id,idempotency_key,fingerprint,entry_id,entry_key,operation,source_id,payload,created_at)
+        SELECT ?,?,?,?,?,?,?,'create',?,?,?
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+          AND NOT EXISTS(SELECT 1 FROM itinerary_entries WHERE trip_id=? AND (id=? OR key=?))
+          AND NOT EXISTS(SELECT 1 FROM m02_itinerary_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?)
+        RETURNING id,entry_id,operation,fingerprint
+        """;
+
+    internal const string ItineraryEdit = """
+        INSERT INTO m02_itinerary_commands(id,trip_id,actor_id,idempotency_key,fingerprint,entry_id,entry_key,operation,revision,payload,created_at)
+        SELECT ?,?,?,?,?,?,?,'edit',?,?,?
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+          AND EXISTS(SELECT 1 FROM itinerary_entries i LEFT JOIN m02_itinerary_revisions r ON r.entry_id=i.id
+            WHERE i.trip_id=? AND i.id=? AND COALESCE(r.revision,1)=?)
+          AND NOT EXISTS(SELECT 1 FROM m02_itinerary_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?)
+        RETURNING id,entry_id,operation,fingerprint
         """;
 
     internal const string Reservations = """
