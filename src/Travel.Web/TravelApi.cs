@@ -61,7 +61,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public async Task<ApiResult<TripReadiness>> ReadinessAsync(string trip)
     {
         var result = await GetAsync<TripReadiness>($"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness");
-        await ClearDeniedAsync(trip, result.Status);
+        if (result.Status == 401) await ClearPrivateAsync();
         return result;
     }
     public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) =>
