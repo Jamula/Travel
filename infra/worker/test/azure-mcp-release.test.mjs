@@ -144,9 +144,13 @@ test("Azure standalone verification rejects another session's bearer token but r
   await assert.rejects(verify({ ...credentials, fetchImpl: failed.fetchImpl, sleep: noDelay, log: quiet }),
     /Release session MCP binding: expected HTTP 200, got 401/);
   const calls = failed.requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization);
-  assert.deepEqual(calls.slice(0, 3).map(item => Boolean(item.options.headers.Cookie)), [false, false, true]);
-  assert.deepEqual(calls.slice(0, 3).map(item => item.body.method), ["tools/list", "tools/call", "tools/list"]);
-  assert.equal(calls.length, 54);
+  assert.equal(calls.length, 18);
+  assert.ok(calls.every(item => item.options.headers.Cookie && item.body.method === "tools/list"));
+  const success = mock();
+  await verify({ ...credentials, fetchImpl: success.fetchImpl, sleep: noDelay, log: quiet });
+  const verified = success.requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization);
+  assert.deepEqual(verified.map(item => Boolean(item.options.headers.Cookie)), [true, false, false]);
+  assert.deepEqual(verified.map(item => item.body.method), ["tools/list", "tools/list", "tools/call"]);
 });
 
 test("Azure preflight acquires and probes a fresh private MCP token before upload", async t => {
