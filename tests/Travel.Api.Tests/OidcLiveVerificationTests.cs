@@ -102,8 +102,7 @@ public sealed class OidcLiveVerificationTests
         var afterRemoval = await host.SignIn("microsoft", Subject);
         Assert.AreEqual(member.UserId, afterRemoval.UserId);
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", "/api/v1/trips/" + owner.Trip, afterRemoval)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/members", owner,
-            new { userId = member.UserId, role = "viewer" })).StatusCode);
+        await host.Add(owner, member, "viewer");
         await host.Role(await host.SignIn("microsoft", Subject), owner.Trip, "viewer");
 
         foreach (var provider in providers)
@@ -168,7 +167,7 @@ public sealed class OidcLiveVerificationTests
         var owner = await host.Bootstrap();
         var member = await host.Invite(owner, "viewer");
         var another = await host.Invite(owner, "viewer");
-        var sameUser = await host.Invite(owner, "viewer", member.UserId);
+        var sameUser = await host.Invite(owner, "viewer", member.UserId, member);
         Assert.AreEqual(member.UserId, sameUser.UserId);
         Assert.AreNotEqual(member.Token, sameUser.Token);
         var originalSession = await Host.Body(await host.Send("GET", "/api/v1/auth/session", member));
@@ -283,14 +282,23 @@ public sealed class OidcLiveVerificationTests
             return SessionFrom(await Body(result), result);
         }
 
-        public async Task<Session> Invite(Session owner, string role, string? targetUserId = null)
+        public async Task<Session> Invite(Session owner, string role, string? targetUserId = null, Session? target = null)
         {
             var invite = await Send("POST", "/api/v1/auth/invites", owner, new { tripId = owner.Trip, role, targetUserId });
             Assert.AreEqual(HttpStatusCode.Created, invite.StatusCode, await invite.Content.ReadAsStringAsync());
-            var result = await Send("POST", "/api/v1/auth/accept-invite", body: new { token = (await Body(invite)).GetProperty("token").GetString(),
+            var result = await Send("POST", "/api/v1/auth/accept-invite", target, new { token = (await Body(invite)).GetProperty("token").GetString(),
                 displayName = targetUserId is null ? "Member" : null });
             Assert.AreEqual(HttpStatusCode.OK, result.StatusCode, await result.Content.ReadAsStringAsync());
             return SessionFrom(await Body(result), result);
+        }
+
+        public async Task Add(Session owner, Session target, string role)
+        {
+            var pending = await Send("POST", $"/api/v1/trips/{owner.Trip}/members", owner, new { userId = target.UserId, role });
+            Assert.AreEqual(HttpStatusCode.Accepted, pending.StatusCode);
+            var invitation = (await Body(pending)).GetProperty("token").GetString();
+            var accepted = await Send("POST", "/api/v1/auth/accept-invite", target, new { token = invitation, consent = true });
+            Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
         }
 
         public async Task<string> CreateTrip(Session owner)
