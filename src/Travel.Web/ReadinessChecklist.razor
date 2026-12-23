@@ -5,38 +5,38 @@
 <section aria-labelledby="readiness-heading">
     <h2 id="readiness-heading">Travel readiness checklist</h2>
     <p>Review entry requirements and travel documents. Suggestions and links are not confirmation; absent evidence is unverified.</p>
-    @if (loading)
+    @if (readinessLoading && documentsLoading)
     {
         <p role="status">Loading travel readiness and documents…</p>
     }
-    else
-    {
+    else if (readinessLoading) { <p role="status">Loading travel readiness…</p> }
+    else if (documentsLoading) { <p role="status">Loading travel documents…</p> }
         @if (readinessError is not null) { <p role="alert">@readinessError</p> }
         @if (documentsError is not null && documentsError != readinessError) { <p role="alert">@documentsError</p> }
         @if (readiness is not null)
         {
             <ul>
                 <li>
-                    <strong>Entry requirements:</strong> <span>@ReadinessEvidence.Label(readiness.EntryEligibility)</span>
+                    <strong>Entry requirements:</strong> <span>@ReadinessEvidence.Label(ReadinessEvidence.EntryEligibility(readiness))</span>
                     @if (!string.IsNullOrWhiteSpace(readiness.EntryRequirement)) { <p>@readiness.EntryRequirement</p> }
                     else { <p>No entry requirement has been recorded.</p> }
                     @if (readiness.EntryStatus is "optional" or "conflicted") { <p>Recorded status: @ReadinessEvidence.Label(readiness.EntryStatus).</p> }
-                    @if (ReadinessEvidence.OfficialUrl(readiness.SourceUrl) is { } source)
+                    @if (ReadinessEvidence.SafeSourceUrl(readiness.SourceUrl) is { } source)
                     {
-                        <p><a href="@source" target="_blank" rel="noopener noreferrer">Official entry guidance</a></p>
+                        <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(readiness.SourceType) ? "Official entry guidance" : "Entry guidance")</a></p>
                         @if (!string.IsNullOrWhiteSpace(readiness.SourceReference)) { <p>Source: @readiness.SourceReference</p> }
                     }
-                    else { <p>No official source link has been recorded.</p> }
+                    else { <p>No source link has been recorded.</p> }
                     @if (readiness.SourceId is not null)
                     {
-                        <p>Source freshness: @ReadinessEvidence.Label(readiness.SourceStatus).</p>
+                        <p>Source freshness: @ReadinessEvidence.Label(ReadinessEvidence.Freshness(readiness.SourceStatus, readiness.SourceExpiresAt)).</p>
                         @if (readiness.CheckedAt is { } verification)
                         {
                             <p>Last checked: <time datetime="@verification">@verification</time>.</p>
                         }
                         else { <p>No verification date recorded.</p> }
                     }
-                    else { <p>No official source or verification date has been recorded.</p> }
+                    else { <p>No source or verification date has been recorded.</p> }
                 </li>
             </ul>
         }
@@ -63,21 +63,20 @@
                             <span aria-hidden="true"> — </span><span>@ReadinessEvidence.Label(ReadinessEvidence.DocumentStatus(document))</span>
                             @if (!string.IsNullOrWhiteSpace(document.MediaType)) { <span> (@document.MediaType)</span> }
                             @if (!string.IsNullOrWhiteSpace(document.SourceReference)) { <p>Source: @document.SourceReference</p> }
-                            <p>Source freshness: @ReadinessEvidence.Label(document.SourceStatus).</p>
+                            <p>Source freshness: @ReadinessEvidence.Label(ReadinessEvidence.Freshness(document.SourceStatus, document.SourceExpiresAt)).</p>
                             @if (document.SourceCheckedAt is { } verification)
                             {
                                 <p>Source last checked: <time datetime="@verification">@verification</time>.</p>
                             }
-                            @if (ReadinessEvidence.OfficialUrl(document.SourceUrl) is { } official)
+                            @if (ReadinessEvidence.SafeSourceUrl(document.SourceUrl) is { } source)
                             {
-                                <p><a href="@official" target="_blank" rel="noopener noreferrer">Official document source</a></p>
+                                <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(document.SourceType) ? "Official document source" : "Document source")</a></p>
                             }
                         </li>
                     }
                 </ul>
             }
         }
-    }
 </section>
 
 @code {
@@ -87,7 +86,7 @@
     private TripReadiness? readiness;
     private TravelDocument[]? documents;
     private string? readinessError, documentsError;
-    private bool loading = true;
+    private bool readinessLoading = true, documentsLoading = true;
     private int generation;
     private DotNetObjectReference<ReadinessChecklist>? reference;
 
@@ -115,7 +114,8 @@
         var current = ++generation;
         if (initial)
         {
-            loading = true;
+            readinessLoading = true;
+            documentsLoading = true;
             readiness = null;
             documents = null;
             readinessError = null;
@@ -123,14 +123,28 @@
         }
         var readinessRequest = Api.ReadinessAsync(trip);
         var documentsRequest = Api.DocumentsAsync(trip);
-        var result = await readinessRequest;
-        var documentResult = await documentsRequest;
+        await Task.WhenAll(LoadReadiness(readinessRequest, trip, current), LoadDocuments(documentsRequest, trip, current));
+    }
+
+    private async Task LoadReadiness(Task<ApiResult<TripReadiness>> request, string trip, int current)
+    {
+        var result = await request;
         if (current != generation || trip != TripId) return;
         readiness = result.IsSuccess ? result.Value : null;
         readinessError = result.IsSuccess && readiness is not null ? null : ReadError(result.Status, result.Error);
-        documents = documentResult.IsSuccess ? documentResult.Value : null;
-        documentsError = documentResult.IsSuccess && documents is not null ? null : ReadError(documentResult.Status, documentResult.Error);
-        loading = false;
+        readinessLoading = false;
+        StateHasChanged();
+        await Watch();
+    }
+
+    private async Task LoadDocuments(Task<ApiResult<TravelDocument[]>> request, string trip, int current)
+    {
+        var result = await request;
+        if (current != generation || trip != TripId) return;
+        documents = result.IsSuccess ? result.Value : null;
+        documentsError = result.IsSuccess && documents is not null ? null : ReadError(result.Status, result.Error);
+        documentsLoading = false;
+        StateHasChanged();
         await Watch();
     }
 

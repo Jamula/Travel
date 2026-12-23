@@ -93,10 +93,12 @@ public sealed class TravelApiTests
         Assert.AreEqual("unverified", ReadinessEvidence.DocumentStatus(document));
         Assert.AreEqual("2026-12-21T00:00:00Z", document.SourceCheckedAt);
         Assert.IsTrue(document.ContentAvailable);
-        Assert.AreEqual("https://www.ica.gov.sg/", ReadinessEvidence.OfficialUrl(document.SourceUrl));
-        Assert.IsNull(ReadinessEvidence.OfficialUrl("javascript:alert(1)"));
-        Assert.IsNull(ReadinessEvidence.OfficialUrl("http://www.ica.gov.sg/"));
-        Assert.IsNull(ReadinessEvidence.OfficialUrl("https://user@www.ica.gov.sg/"));
+        Assert.AreEqual("https://www.ica.gov.sg/", ReadinessEvidence.SafeSourceUrl(document.SourceUrl));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("javascript:alert(1)"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("http://www.ica.gov.sg/"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://user@www.ica.gov.sg/"));
+        Assert.IsFalse(ReadinessEvidence.Official("synthetic-confirmation"));
+        Assert.IsTrue(ReadinessEvidence.Official("synthetic-official-link"));
         Assert.AreEqual("confirmed", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "confirmed" }));
         Assert.AreEqual("stale", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "stale" }));
         Assert.AreEqual("conflicted", ReadinessEvidence.DocumentStatus(document with { Status = "conflicted" }));

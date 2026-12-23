@@ -129,6 +129,7 @@ if (globalThis.navigator?.serviceWorker && (location.protocol === "https:" || lo
   globalThis.navigator.serviceWorker.register("service-worker.js", { updateViaCache: "none" }).catch(() => {});
 }
 globalThis.addEventListener("online", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}); });
+globalThis.addEventListener("online", revalidateReadiness);
 globalThis.addEventListener("focus", () => { if (!document.hidden) revalidateReadiness(); });
 globalThis.document?.addEventListener("visibilitychange", () => { if (!document.hidden) revalidateReadiness(); });
 Blazor.start();

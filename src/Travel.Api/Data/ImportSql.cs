@@ -51,7 +51,7 @@ internal static class ImportSql
     internal const string Documents = """
         SELECT COALESCE(m.id,d.trip_id||':'||d.key) AS id,d.key,d.object_key,COALESCE(m.title,d.key) AS title,
           COALESCE(m.media_type,'application/octet-stream') AS media_type,COALESCE(m.status,'unverified') AS status,
-          m.source_id,m.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,s.url AS source_url,
+          m.source_id,m.source_reference,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,s.url AS source_url,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM documents d LEFT JOIN travel_documents m ON m.trip_id=d.trip_id AND m.key=d.key
         LEFT JOIN sources s ON s.trip_id=m.trip_id AND s.id=m.source_id
@@ -61,7 +61,7 @@ internal static class ImportSql
     internal const string Document = """
         SELECT COALESCE(m.id,d.trip_id||':'||d.key) AS id,d.key,d.object_key,COALESCE(m.title,d.key) AS title,
           COALESCE(m.media_type,'application/octet-stream') AS media_type,COALESCE(m.status,'unverified') AS status,
-          m.source_id,m.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,s.url AS source_url,
+          m.source_id,m.source_reference,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,s.url AS source_url,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM documents d LEFT JOIN travel_documents m ON m.trip_id=d.trip_id AND m.key=d.key
         LEFT JOIN sources s ON s.trip_id=m.trip_id AND s.id=m.source_id
@@ -79,7 +79,7 @@ internal static class ImportSql
 
     internal const string Readiness = """
         SELECT r.trip_id,r.display_time_zone,r.dietary_requirement,r.suitable_options,r.entry_requirement,r.entry_status,r.source_id,
-          r.source_reference,r.source_url,r.checked_at,s.status AS source_status,s.checked_at AS source_checked_at,s.url AS linked_source_url,
+          r.source_reference,r.source_url,r.checked_at,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,s.url AS linked_source_url,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM travel_readiness r LEFT JOIN sources s ON s.trip_id=r.trip_id AND s.id=r.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE r.trip_id=?

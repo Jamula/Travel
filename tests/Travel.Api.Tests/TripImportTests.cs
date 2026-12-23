@@ -157,6 +157,7 @@ public sealed class TripImportTests
         Assert.AreEqual("https://www.ica.gov.sg/enter-transit-depart/entering-singapore", readiness.Get("sourceUrl"));
         Assert.IsFalse(string.IsNullOrWhiteSpace(readiness.Get("checkedAt")));
         Assert.AreEqual("suggested", readiness.Get("sourceStatus"));
+        Assert.AreEqual("synthetic-official-link", readiness.Get("sourceType"));
         var transfer = readiness.GetProperty("transferBuffers")[0];
         Assert.AreEqual("insufficient", transfer.Get("bufferStatus"));
         Assert.AreEqual(30, transfer.GetProperty("bufferMinutes").GetInt32());
@@ -215,6 +216,7 @@ public sealed class TripImportTests
         Assert.AreEqual("sg-test-itinerary", document.Get("key"));
         Assert.AreEqual("unverified", document.Get("status"));
         Assert.AreEqual("confirmed", document.Get("sourceStatus"));
+        Assert.AreEqual("synthetic-confirmation", document.Get("sourceType"));
         Assert.AreEqual("2026-12-21T00:00:00Z", document.Get("sourceCheckedAt"));
         Assert.AreEqual(JsonValueKind.Null, document.GetProperty("sourceExpiresAt").ValueKind);
         Assert.IsFalse(document.GetProperty("contentAvailable").GetBoolean());

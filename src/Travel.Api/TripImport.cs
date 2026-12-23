@@ -251,7 +251,7 @@ public static class TripImport
     {
         id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
         sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus = NestedSource(row, clock),
-        sourceUrl = row.OptionalText("source_url"), sourceCheckedAt = row.OptionalText("source_checked_at"),
+        sourceUrl = row.OptionalText("source_url"), sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
         sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
         contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
     };
@@ -278,7 +278,7 @@ public static class TripImport
             suitableOptions = options ?? [], entryRequirement = Field("entry_requirement"), entryStatus = status,
             entryEligibility = status == "confirmed" && source == "confirmed" ? "confirmed" : "unverified",
             sourceId = Field("source_id"), sourceReference = Field("source_reference"),
-            sourceUrl = Field("source_url") ?? Field("linked_source_url"), sourceStatus = source, checkedAt,
+            sourceUrl = Field("source_url") ?? Field("linked_source_url"), sourceStatus = source, sourceType = Field("source_type"), checkedAt,
             sourceExpiresAt = readiness is { } row ? SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds") : null,
             transferBuffers = legs.Select(LegView).ToArray()
         };
