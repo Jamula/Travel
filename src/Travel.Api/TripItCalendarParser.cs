@@ -219,12 +219,38 @@ public static class TripItCalendarParser
             if (name == "RDATE" && value.Contains('/'))
             {
                 var period = value.Split('/', 2);
-                if (period.Length != 2 || !DateTime.IsMatch(period[0]) || !DateTime.IsMatch(period[1]) && !Duration.IsMatch(period[1]))
+                if (period.Length != 2 || !TryCalendarDateTime(period[0], out var start)) throw Invalid("invalid_recurrence_date");
+                if (DateTime.IsMatch(period[1]))
+                {
+                    if (!TryCalendarDateTime(period[1], out var end) || IsUtc(period[0]) != IsUtc(period[1]) || end <= start)
+                        throw Invalid("invalid_recurrence_date");
+                }
+                else if (ParseDuration(period[1]) is not { } duration)
                     throw Invalid("invalid_recurrence_date");
+                else
+                {
+                    try { _ = start.Add(duration.Span); }
+                    catch (ArgumentOutOfRangeException) { throw Invalid("invalid_recurrence_date"); }
+                }
             }
-            else if (!Date.IsMatch(value) && !DateTime.IsMatch(value)) throw Invalid("invalid_recurrence_date");
+            else if (!TryCalendarDate(value, out _) && !TryCalendarDateTime(value, out _)) throw Invalid("invalid_recurrence_date");
         }
         return values;
+    }
+
+    private static bool IsUtc(string value) => value.EndsWith('Z') || value.EndsWith('z');
+
+    private static bool TryCalendarDate(string value, out System.DateTime date)
+    {
+        date = default;
+        return Date.IsMatch(value) && System.DateTime.TryParseExact(value, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+    }
+
+    private static bool TryCalendarDateTime(string value, out System.DateTime date)
+    {
+        date = default;
+        return DateTime.IsMatch(value) && System.DateTime.TryParseExact(value.ToUpperInvariant().TrimEnd('Z'), "yyyyMMdd'T'HHmmss",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
     }
 
     private static bool ValidRule(string value)
@@ -235,16 +261,38 @@ public static class TripItCalendarParser
         var values = parts.ToDictionary(p => p[0].ToUpperInvariant(), p => p[1].ToUpperInvariant(), StringComparer.Ordinal);
         if (!values.TryGetValue("FREQ", out var frequency) || frequency is not ("SECONDLY" or "MINUTELY" or "HOURLY" or "DAILY" or "WEEKLY" or "MONTHLY" or "YEARLY"))
             return false;
+        if (values.Keys.Any(name => name is not ("FREQ" or "UNTIL" or "COUNT" or "INTERVAL" or "BYSECOND" or "BYMINUTE" or "BYHOUR" or "BYDAY" or
+            "BYMONTHDAY" or "BYYEARDAY" or "BYWEEKNO" or "BYMONTH" or "BYSETPOS" or "WKST")) || values.ContainsKey("COUNT") && values.ContainsKey("UNTIL"))
+            return false;
         foreach (var name in new[] { "COUNT", "INTERVAL" })
             if (values.TryGetValue(name, out var field) && (!int.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out var result) || result <= 0))
                 return false;
-        if (values.TryGetValue("BYMONTH", out var months) && months.Split(',').Any(m => !int.TryParse(m, out var n) || n is < 1 or > 12)) return false;
-        if (values.TryGetValue("BYMONTHDAY", out var monthDays) && monthDays.Split(',').Any(m => !int.TryParse(m, out var n) || n is < -31 or > 31 || n == 0)) return false;
-        if (values.TryGetValue("BYDAY", out var days) && days.Split(',').Any(day => !Regex.IsMatch(day, @"^([+-]?[1-9][0-9]?)?(SU|MO|TU|WE|TH|FR|SA)$",
-            RegexOptions.CultureInvariant))) return false;
-        if (values.TryGetValue("UNTIL", out var until) && !Date.IsMatch(until) && !DateTime.IsMatch(until)) return false;
+        if (values.TryGetValue("BYSECOND", out var seconds) && !RuleNumbers(seconds, 0, 60, false) ||
+            values.TryGetValue("BYMINUTE", out var minutes) && !RuleNumbers(minutes, 0, 59, false) ||
+            values.TryGetValue("BYHOUR", out var hours) && !RuleNumbers(hours, 0, 23, false) ||
+            values.TryGetValue("BYMONTH", out var months) && !RuleNumbers(months, 1, 12, false) ||
+            values.TryGetValue("BYMONTHDAY", out var monthDays) && !RuleNumbers(monthDays, -31, 31, true) ||
+            values.TryGetValue("BYYEARDAY", out var yearDays) && !RuleNumbers(yearDays, -366, 366, true) ||
+            values.TryGetValue("BYWEEKNO", out var weekNumbers) && !RuleNumbers(weekNumbers, -53, 53, true) ||
+            values.TryGetValue("BYSETPOS", out var positions) && !RuleNumbers(positions, -366, 366, true)) return false;
+        if (values.TryGetValue("BYDAY", out var days) && days.Split(',').Any(day =>
+        {
+            if (!Regex.IsMatch(day, @"^([+-]?(0?[1-9]|[1-4][0-9]|5[0-3]))?(SU|MO|TU|WE|TH|FR|SA)$", RegexOptions.CultureInvariant)) return true;
+            if (day.Length == 2) return false;
+            return frequency is not ("MONTHLY" or "YEARLY") || frequency == "YEARLY" && values.ContainsKey("BYWEEKNO") ||
+                !RuleNumbers(day[..^2], -53, 53, true);
+        })) return false;
+        if (values.TryGetValue("WKST", out var weekStart) && weekStart is not ("SU" or "MO" or "TU" or "WE" or "TH" or "FR" or "SA")) return false;
+        if (values.ContainsKey("BYMONTHDAY") && frequency == "WEEKLY" || values.ContainsKey("BYYEARDAY") && frequency is ("DAILY" or "WEEKLY" or "MONTHLY") ||
+            values.ContainsKey("BYWEEKNO") && frequency != "YEARLY" || values.ContainsKey("BYSETPOS") && !values.Keys.Any(name => name.StartsWith("BY", StringComparison.Ordinal) && name != "BYSETPOS"))
+            return false;
+        if (values.TryGetValue("UNTIL", out var until) && !TryCalendarDate(until, out _) && !TryCalendarDateTime(until, out _)) return false;
         return true;
     }
+
+    private static bool RuleNumbers(string value, int minimum, int maximum, bool signed) => value.Split(',').All(item =>
+        int.TryParse(item, signed ? NumberStyles.AllowLeadingSign : NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
+        number >= minimum && number <= maximum && (!signed || number != 0));
 
     private static ImportItemKind Kind(string? type, string? summary)
     {
@@ -300,13 +348,12 @@ public static class TripItCalendarParser
         var zone = property.Parameters.GetValueOrDefault("TZID");
         if (Date.IsMatch(value))
         {
-            if (zone is not null || type == "DATE-TIME" || !System.DateTime.TryParseExact(value, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+            if (zone is not null || type == "DATE-TIME" || !TryCalendarDate(value, out var day))
                 throw Invalid("invalid_event_time");
             return new(day, null, null, true, false);
         }
-        if (!DateTime.IsMatch(value) || type == "DATE" || !System.DateTime.TryParseExact(value.TrimEnd('Z', 'z'), "yyyyMMdd'T'HHmmss",
-            CultureInfo.InvariantCulture, DateTimeStyles.None, out var local)) throw Invalid("invalid_event_time");
-        var utc = value.EndsWith('Z') || value.EndsWith('z');
+        if (type == "DATE" || !TryCalendarDateTime(value, out var local)) throw Invalid("invalid_event_time");
+        var utc = IsUtc(value);
         if (utc && zone is not null) throw Invalid("conflicting_event_timezone");
         if (utc) return new(local, new DateTimeOffset(local, TimeSpan.Zero), "UTC", false, false);
         if (zone is null) return new(local, null, null, false, true);
@@ -315,8 +362,7 @@ public static class TripItCalendarParser
             var found = TimeZoneInfo.FindSystemTimeZoneById(zone);
             if (found.IsAmbiguousTime(local)) warnings.Add("ambiguous-local-time");
             if (found.IsInvalidTime(local)) warnings.Add("nonexistent-local-time");
-            var offset = found.IsAmbiguousTime(local) ? found.GetAmbiguousTimeOffsets(local).Max() :
-                found.IsInvalidTime(local) ? found.GetUtcOffset(local.AddDays(-1)) : found.GetUtcOffset(local);
+            var offset = SystemOffset(found, local);
             return new(local, new DateTimeOffset(local, offset).ToUniversalTime(), zone, false, false);
         }
         catch (TimeZoneNotFoundException) { }
@@ -330,62 +376,88 @@ public static class TripItCalendarParser
 
     private static ParsedTime AddDuration(ParsedTime from, string value, CustomZone[] zones)
     {
+        if (ParseDuration(value) is not { } duration || from.Local is not { } local || from.AllDay && duration.Timed) throw Invalid("invalid_event_duration");
+        var span = duration.Span;
+        var days = duration.Days;
+        var elapsed = span - TimeSpan.FromDays(days);
+        try
+        {
+            if (from.Floating || from.AllDay) return new(local.Add(span), null, from.Zone, from.AllDay, from.Floating);
+            if (from.Utc is not { } start) return new(local.Add(span), null, from.Zone, false, false);
+            if (from.Zone is null or "UTC")
+            {
+                var utc = start.Add(span);
+                return new(utc.UtcDateTime, utc, from.Zone, false, false);
+            }
+            try
+            {
+                var zone = TimeZoneInfo.FindSystemTimeZoneById(from.Zone);
+                var utc = days == 0 ? start.Add(elapsed) :
+                    new DateTimeOffset(local.AddDays(days), SystemOffset(zone, local.AddDays(days))).ToUniversalTime().Add(elapsed);
+                return new(TimeZoneInfo.ConvertTime(utc, zone).DateTime, utc, from.Zone, false, false);
+            }
+            catch (TimeZoneNotFoundException) { }
+            catch (InvalidTimeZoneException) { }
+            var custom = zones.FirstOrDefault(zone => zone.Id.Equals(from.Zone, StringComparison.OrdinalIgnoreCase));
+            if (custom is not null)
+            {
+                var utc = days == 0 ? start.Add(elapsed) :
+                    new DateTimeOffset(local.AddDays(days), custom.Offset(local.AddDays(days)) ?? throw Invalid("invalid_event_duration"))
+                        .ToUniversalTime().Add(elapsed);
+                return new(custom.Local(utc) ?? throw Invalid("invalid_event_duration"), utc, from.Zone, false, false);
+            }
+            return new(local.Add(span), start.Add(span), from.Zone, false, false);
+        }
+        catch (ArgumentOutOfRangeException) { throw Invalid("invalid_event_duration"); }
+    }
+
+    private sealed record ParsedDuration(TimeSpan Span, int Days, bool Timed);
+
+    private static ParsedDuration? ParseDuration(string value)
+    {
         var match = Duration.Match(value);
-        if (!match.Success || match.Groups.Values.Skip(1).All(g => !g.Success)) throw Invalid("invalid_event_duration");
-        if (value.Contains('T', StringComparison.OrdinalIgnoreCase) && !match.Groups[3].Success && !match.Groups[4].Success && !match.Groups[5].Success)
-            throw Invalid("invalid_event_duration");
-        int Number(int i) => match.Groups[i].Success ? int.TryParse(match.Groups[i].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var result)
-            && result <= 365000 ? result : throw Invalid("invalid_event_duration") : 0;
-        var days = checked(Number(1) * 7 + Number(2));
+        if (!match.Success || match.Groups.Values.Skip(1).All(g => !g.Success)) return null;
+        var timed = match.Groups[3].Success || match.Groups[4].Success || match.Groups[5].Success;
+        if (value.Contains('T', StringComparison.OrdinalIgnoreCase) && !timed) return null;
+        int? Number(int i) => match.Groups[i].Success ? int.TryParse(match.Groups[i].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var result)
+            && result <= 365000 ? result : null : 0;
+        var weeks = Number(1);
+        var days = Number(2);
         var hours = Number(3);
         var minutes = Number(4);
         var seconds = Number(5);
-        if (from.AllDay && (match.Groups[3].Success || match.Groups[4].Success || match.Groups[5].Success)) throw Invalid("invalid_event_duration");
-        if (days == 0 && hours == 0 && minutes == 0 && seconds == 0) throw Invalid("invalid_event_duration");
-        if (days > 365000 || hours > 365000 || minutes > 365000 || seconds > 365000) throw Invalid("invalid_event_duration");
-        var span = new TimeSpan(days, hours, minutes, seconds);
-        if (from.Local is null) throw Invalid("invalid_event_duration");
-        System.DateTime local;
-        try { local = from.Local.Value.Add(span); }
-        catch (ArgumentOutOfRangeException) { throw Invalid("invalid_event_duration"); }
-        if (from.Floating || from.AllDay) return new(local, null, from.Zone, from.AllDay, from.Floating);
-        if (from.Utc is null) return new(local, null, from.Zone, false, false);
-        if (days == 0 || from.Zone is null or "UTC") return new(local, from.Utc.Value.Add(span), from.Zone, false, false);
-        try
-        {
-            var zone = TimeZoneInfo.FindSystemTimeZoneById(from.Zone);
-            var date = from.Local.Value.AddDays(days);
-            var offset = zone.IsAmbiguousTime(date) ? zone.GetAmbiguousTimeOffsets(date).Max() :
-                zone.IsInvalidTime(date) ? zone.GetUtcOffset(date.AddDays(-1)) : zone.GetUtcOffset(date);
-            var utc = new DateTimeOffset(date, offset).ToUniversalTime().Add(new TimeSpan(hours, minutes, seconds));
-            return new(local, utc, from.Zone, false, false);
-        }
-        catch (TimeZoneNotFoundException) { }
-        catch (InvalidTimeZoneException) { }
-        var custom = zones.FirstOrDefault(zone => zone.Id.Equals(from.Zone, StringComparison.OrdinalIgnoreCase));
-        if (custom?.Offset(from.Local.Value.AddDays(days)) is { } customOffset)
-        {
-            var utc = new DateTimeOffset(from.Local.Value.AddDays(days), customOffset).ToUniversalTime().Add(new TimeSpan(hours, minutes, seconds));
-            return new(local, utc, from.Zone, false, false);
-        }
-        return new(local, from.Utc.Value.Add(span), from.Zone, false, false);
+        if (weeks is not { } w || days is not { } d || hours is not { } h || minutes is not { } m || seconds is not { } s || w * 7 + d > 365000 ||
+            w == 0 && d == 0 && h == 0 && m == 0 && s == 0) return null;
+        return new(new TimeSpan(w * 7 + d, h, m, s), w * 7 + d, timed);
+    }
+
+    private static TimeSpan SystemOffset(TimeZoneInfo zone, System.DateTime date)
+    {
+        if (zone.IsAmbiguousTime(date)) return zone.GetAmbiguousTimeOffsets(date).Max();
+        if (zone.IsInvalidTime(date)) return zone.GetUtcOffset(date.AddDays(date == System.DateTime.MinValue ? 1 : -1));
+        return zone.GetUtcOffset(date);
     }
 
     private static IEnumerable<string> Unfold(string content)
     {
-        var raw = content.Split('\n');
         var lines = new List<string>();
-        foreach (var entry in raw)
+        StringBuilder? current = null;
+        foreach (var entry in content.Split('\n'))
         {
             var line = entry.TrimEnd('\r');
             if (line.Length == 0) continue;
             if (line[0] is ' ' or '\t')
             {
-                if (lines.Count == 0) throw Invalid("malformed_calendar");
-                lines[^1] += line[1..];
+                if (current is null) throw Invalid("malformed_calendar");
+                current.Append(line.AsSpan(1));
             }
-            else lines.Add(line);
+            else
+            {
+                if (current is not null) lines.Add(current.ToString());
+                current = new StringBuilder(line);
+            }
         }
+        if (current is not null) lines.Add(current.ToString());
         return lines;
     }
 
@@ -399,7 +471,7 @@ public static class TripItCalendarParser
             if (line[index] == ':' && !quoted) { colon = index; break; }
         }
         if (colon < 1 || quoted) throw Invalid("malformed_calendar");
-        var parts = line[..colon].Split(';');
+        var parts = ParameterParts(line[..colon]).ToArray();
         var name = PropertyName.Match(parts[0]);
         if (!name.Success) throw Invalid("malformed_calendar");
         var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -411,6 +483,23 @@ public static class TripItCalendarParser
             if (param.Length == 0 || !parameters.TryAdd(pair[0].ToUpperInvariant(), param)) throw Invalid("malformed_calendar");
         }
         return new(name.Groups[1].Value.ToUpperInvariant(), parameters, line[(colon + 1)..]);
+    }
+
+    private static IEnumerable<string> ParameterParts(string value)
+    {
+        var quoted = false;
+        var start = 0;
+        for (var index = 0; index < value.Length; index++)
+        {
+            if (value[index] == '"') quoted = !quoted;
+            else if (value[index] == ';' && !quoted)
+            {
+                yield return value[start..index];
+                start = index + 1;
+            }
+        }
+        if (quoted) throw Invalid("malformed_calendar");
+        yield return value[start..];
     }
 
     private static Property? Single(Component component, string name)
@@ -466,7 +555,7 @@ public static class TripItCalendarParser
         {
             if (Start.Year <= year) yield return Start;
             foreach (var date in Dates)
-                if (System.DateTime.TryParseExact(date.TrimEnd('Z', 'z'), "yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+                if (TryCalendarDateTime(date, out var parsed))
                     yield return parsed;
             if (Rule is null) yield break;
             var pairs = Rule.Split(';').Select(p => p.Split('=', 2)).Where(p => p.Length == 2)
@@ -474,8 +563,16 @@ public static class TripItCalendarParser
             if (!pairs.TryGetValue("FREQ", out var frequency) || !frequency.Equals("YEARLY", StringComparison.OrdinalIgnoreCase)) yield break;
             var months = pairs.GetValueOrDefault("BYMONTH") ?? Start.Month.ToString(CultureInfo.InvariantCulture);
             if (pairs.TryGetValue("INTERVAL", out var interval) && int.TryParse(interval, out var step) && step > 0 && (year - Start.Year) % step != 0) yield break;
-            if (pairs.TryGetValue("UNTIL", out var until) && System.DateTime.TryParseExact(until.TrimEnd('Z', 'z'), ["yyyyMMdd'T'HHmmss", "yyyyMMdd"],
-                CultureInfo.InvariantCulture, DateTimeStyles.None, out var limit) && new System.DateTime(year, 1, 1) > limit) yield break;
+            var until = pairs.GetValueOrDefault("UNTIL");
+            var dateOnly = until is not null && TryCalendarDate(until, out _);
+            System.DateTime? limit = null;
+            if (until is not null)
+            {
+                if (TryCalendarDate(until, out var finalDate)) limit = finalDate;
+                else if (TryCalendarDateTime(until, out var finalTime)) limit = finalTime;
+                else yield break;
+            }
+            if (limit is { } boundary && new System.DateTime(year, 1, 1).Date > boundary.Date) yield break;
             foreach (var month in months.Split(',').Select(value => int.TryParse(value, out var number) ? number : 0).Where(value => value is >= 1 and <= 12))
             {
                 var days = Enumerable.Range(1, System.DateTime.DaysInMonth(year, month)).Select(day => new System.DateTime(year, month, day, Start.Hour, Start.Minute, Start.Second)).ToArray();
@@ -484,6 +581,7 @@ public static class TripItCalendarParser
                     var values = monthDays.Split(',').Select(value => int.TryParse(value, out var number) ? number : 0).Where(value => value != 0).ToArray();
                     days = days.Where(day => values.Contains(day.Day) || values.Contains(day.Day - System.DateTime.DaysInMonth(year, month) - 1)).ToArray();
                 }
+                else if (!pairs.ContainsKey("BYDAY")) days = days.Where(day => day.Day == Start.Day).ToArray();
                 if (pairs.TryGetValue("BYDAY", out var weekdays))
                 {
                     var filters = weekdays.Split(',').Select(value =>
@@ -504,8 +602,7 @@ public static class TripItCalendarParser
                     days = days.Where((_, index) => values.Contains(index + 1) || values.Contains(index - days.Length)).ToArray();
                 }
                 foreach (var day in days)
-                    if (day >= Start && (pairs.TryGetValue("UNTIL", out var ending) == false || !System.DateTime.TryParseExact(ending.TrimEnd('Z', 'z'),
-                        ["yyyyMMdd'T'HHmmss", "yyyyMMdd"], CultureInfo.InvariantCulture, DateTimeStyles.None, out var boundary) || day <= boundary))
+                    if (day >= Start && (limit is not { } ending || (dateOnly ? day.Date <= ending.Date : day <= ending)))
                         yield return day;
             }
         }
@@ -523,34 +620,48 @@ public static class TripItCalendarParser
                 var start = Single(child, "DTSTART");
                 var from = Single(child, "TZOFFSETFROM");
                 var to = Single(child, "TZOFFSETTO");
-                if (start is null || from is null || to is null || !System.DateTime.TryParseExact(start.Value, "yyyyMMdd'T'HHmmss",
-                    CultureInfo.InvariantCulture, DateTimeStyles.None, out var local) || Offset(from.Value) is not { } old || Offset(to.Value) is not { } next)
+                if (start is null || from is null || to is null || IsUtc(start.Value) || !TryCalendarDateTime(start.Value, out var local) ||
+                    Offset(from.Value) is not { } old || Offset(to.Value) is not { } next)
                     throw Invalid("invalid_event_time");
                 var rule = Single(child, "RRULE")?.Value;
+                if (rule is not null && !ValidRule(rule)) throw Invalid("invalid_recurrence_rule");
                 var dates = child.Properties.Where(p => p.Name == "RDATE").SelectMany(p => p.Value.Split(',')).ToArray();
+                if (dates.Any(date => !TryCalendarDateTime(date, out _))) throw Invalid("invalid_recurrence_date");
                 transitions.Add(new(local, old, next, rule, dates));
             }
             if (transitions.Count == 0) throw Invalid("invalid_event_time");
             return new(id, transitions);
         }
 
+        private IEnumerable<(Transition Transition, System.DateTime Local)> Observances(int year) =>
+            Transitions.SelectMany(t => t.Occurrences(Math.Max(1, year - 1)).Concat(t.Occurrences(year)).Concat(t.Occurrences(Math.Min(9999, year + 1)))
+                .Distinct().Select(date => (Transition: t, Local: date)));
+
         public TimeSpan? Offset(System.DateTime local)
         {
-            var applicable = Transitions.SelectMany(t => t.Occurrences(Math.Max(1, local.Year - 1)).Concat(t.Occurrences(local.Year)).Concat(t.Occurrences(Math.Min(9999, local.Year + 1)))
-                .Distinct().Select(date => (Transition: t, Local: date, Threshold: date.Add(t.To > t.From ? t.To - t.From : TimeSpan.Zero))))
-                .Where(value => value.Threshold <= local).OrderByDescending(value => value.Threshold).FirstOrDefault();
+            var applicable = Observances(local.Year).Select(value => (value.Transition, Threshold: value.Local.Ticks +
+                (value.Transition.To > value.Transition.From ? (value.Transition.To - value.Transition.From).Ticks : 0)))
+                .Where(value => value.Threshold <= local.Ticks).OrderByDescending(value => value.Threshold).FirstOrDefault();
             if (applicable.Transition is not null) return applicable.Transition.To;
             return Transitions.OrderBy(t => t.Start).FirstOrDefault()?.From;
         }
 
+        public System.DateTime? Local(DateTimeOffset utc)
+        {
+            var applicable = Observances(utc.UtcDateTime.Year).Select(value => (value.Transition, Threshold: value.Local.Ticks - value.Transition.From.Ticks))
+                .Where(value => value.Threshold <= utc.UtcDateTime.Ticks).OrderByDescending(value => value.Threshold).FirstOrDefault();
+            var offset = applicable.Transition?.To ?? Transitions.OrderBy(t => t.Start).FirstOrDefault()?.From ?? throw Invalid("invalid_event_duration");
+            var ticks = utc.UtcDateTime.Ticks + offset.Ticks;
+            return ticks >= System.DateTime.MinValue.Ticks && ticks <= System.DateTime.MaxValue.Ticks ? new System.DateTime(ticks) : null;
+        }
+
         private static TimeSpan? Offset(string value)
         {
-            if (value.Length is not (5 or 7) || value[0] is not ('+' or '-') || !int.TryParse(value.AsSpan(1, 2), out var hours) ||
-                !int.TryParse(value.AsSpan(3, 2), out var minutes) || hours > 14 || hours == 14 && minutes > 0 || minutes > 59) return null;
-            var seconds = value.Length == 7 && int.TryParse(value.AsSpan(5, 2), out var parsed) && parsed < 60 ? parsed : 0;
-            if (value.Length == 7 && (value[5] < '0' || value[5] > '9' || value[6] < '0' || value[6] > '9')) return null;
-            if (hours == 14 && seconds != 0) return null;
-            var offset = new TimeSpan(hours, minutes, seconds);
+            if (value.Length is not (5 or 7) || value[0] is not ('+' or '-') || value.AsSpan(1).ContainsAnyExceptInRange('0', '9') ||
+                !int.TryParse(value.AsSpan(1, 2), out var hours) || !int.TryParse(value.AsSpan(3, 2), out var minutes) ||
+                hours > 14 || hours == 14 && minutes > 0 || minutes > 59 ||
+                value.Length == 7 && (value[5] != '0' || value[6] != '0')) return null;
+            var offset = new TimeSpan(hours, minutes, 0);
             return value[0] == '-' ? -offset : offset;
         }
     }
