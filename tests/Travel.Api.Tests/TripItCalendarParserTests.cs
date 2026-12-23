@@ -263,6 +263,15 @@ public sealed class TripItCalendarParserTests
             """), Checked);
         Assert.AreEqual("2027-03-14T08:30:00Z", TripImport.UtcText(dst.Items[0].Time!.EndsAtUtc!.Value));
         Assert.AreEqual("2027-03-14T04:30:00", dst.Items[0].Time!.LocalEnd);
+        var elapsed = TripItCalendarParser.Parse(Calendar("""
+            BEGIN:VEVENT
+            UID:elapsed
+            DTSTART;TZID=America/New_York:20270313T120000
+            DURATION:PT24H
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2027-03-14T17:00:00Z", TripImport.UtcText(elapsed.Items[0].Time!.EndsAtUtc!.Value));
+        Assert.AreEqual("2027-03-14T13:00:00", elapsed.Items[0].Time!.LocalEnd);
     }
 
     [TestMethod]
@@ -354,6 +363,11 @@ public sealed class TripItCalendarParserTests
         Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(bad), Checked));
         var badOffset = zone.Replace("-0400", "-040021") + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20280701T090000\nEND:VEVENT";
         Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(badOffset), Checked));
+        var badOffsetDigits = zone.Replace("-0400", "-040099") + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20280701T090000\nEND:VEVENT";
+        Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(badOffsetDigits), Checked));
+        var single = zone.Replace("COUNT=1", "COUNT=1").Replace("BEGIN:STANDARD\nDTSTART:20271107T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nEND:STANDARD\n", "");
+        var future = TripItCalendarParser.Parse(Calendar(single + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20300701T090000\nEND:VEVENT"), Checked);
+        Assert.AreEqual("2030-07-01T13:00:00Z", TripImport.UtcText(future.Items[0].Time!.StartsAtUtc!.Value));
         var gap = zone.Replace("COUNT=1", "COUNT=3") + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20270314T023000\nEND:VEVENT";
         var gapDraft = TripItCalendarParser.Parse(Calendar(gap), Checked);
         CollectionAssert.Contains(gapDraft.Warnings.ToArray(), "nonexistent-local-time");

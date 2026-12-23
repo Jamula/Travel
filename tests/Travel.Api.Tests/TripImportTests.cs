@@ -853,6 +853,9 @@ public sealed class TripImportTests
         Assert.AreEqual(key, envelopeBody.GetProperty("knownDuplicates")[0].GetString());
         var notChecked = await Body(await factory.Send("POST", path, owner, Content(calendar)));
         Assert.AreEqual(JsonValueKind.Null, notChecked.GetProperty("knownDuplicates").ValueKind);
+        var nullKey = await factory.Send("POST", path, owner, new { content = calendar, knownKeys = new string?[] { null } });
+        Assert.AreEqual(HttpStatusCode.BadRequest, nullKey.StatusCode);
+        StringAssert.Contains(await nullKey.Content.ReadAsStringAsync(), "invalid_known_keys");
         Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, (await factory.Send("POST", path, owner, Content(new string(' ', TripItCalendarParser.MaximumBytes + 1)))).StatusCode);
     }
 
