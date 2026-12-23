@@ -38,7 +38,7 @@ function mock(failure) {
       if (failure === "trips-unavailable") return response(503);
       const trips = [{ id: tripId, role: "viewer" }];
       if (failure === "no-trips") trips.length = 0;
-      if (failure === "extra-trip") trips.push({ id: "other-synthetic-trip", role: "viewer" });
+      if (failure === "extra-trip" || failure === "multiple-trips") trips.push({ id: "other-synthetic-trip", role: "viewer" });
       if (failure === "wrong-configured-trip") trips[0].id = "other-synthetic-trip";
       if (failure === "wrong-role") trips[0].role = "owner";
       if (failure === "missing-role") delete trips[0].role;
@@ -104,12 +104,13 @@ test("Azure full verification defaults on and only exact false allows a foundati
 test("Azure rejects a global owner or a release account with access outside its sole viewer trip", async () => {
   for (const failure of ["global-owner", "missing-owner"]) {
     const { requests, fetchImpl } = mock(failure);
-    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account: must not have global-owner privilege/);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /release account must not have global-owner privilege/);
     assert.equal(requests.some(({ path }) => path === "/api/v1/trips"), false);
   }
   for (const failure of ["no-trips", "extra-trip", "wrong-configured-trip", "wrong-role", "missing-role", "invalid-trips"]) {
     const { requests, fetchImpl } = mock(failure);
-    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account: must have viewer access to only the configured synthetic trip/);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }),
+      /(?:access only to the configured dedicated synthetic trip|requires viewer access|expected a trips list)/);
     assert.equal(requests.some(({ path }) => path === "/api/v1/health"), false);
   }
   const { fetchImpl } = mock("trips-unavailable");
@@ -157,7 +158,7 @@ test("Azure preflight validates release-account scope before minting and reports
   for (const failure of ["global-owner", "extra-trip"]) {
     const { requests, fetchImpl } = mock(failure);
     await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "unused",
-      fetchImpl, sleep: noDelay, log: quiet }), /Release account:/);
+      fetchImpl, sleep: noDelay, log: quiet }), /(?:release account|Release account)/);
     assert.equal(requests.some(({ path }) => path === "/api/v1/mcp/authorizations"), false);
   }
   const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
@@ -170,6 +171,20 @@ test("Azure preflight validates release-account scope before minting and reports
   const { fetchImpl } = mock();
   await assert.rejects(verify({ ...credentials, mcpToken: undefined, fetchImpl, sleep: noDelay, log: quiet }),
     /requires RELEASE_MCP_TOKEN/);
+});
+
+test("Azure preflight rejects a global owner or cross-trip account before minting a token", async t => {
+  const dir = join(process.cwd(), ".azure-release-account-test-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [failure, message] of [["global-owner", /global-owner privilege/], ["multiple-trips", /access only/]]) {
+    const tokenFile = join(dir, failure);
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
+      fetchImpl, sleep: noDelay, log: quiet }), message);
+    assert.ok(requests.every(({ path }) => path !== "/api/v1/mcp/authorizations"));
+    assert.throws(() => readFileSync(tokenFile), { code: "ENOENT" });
+  }
 });
 
 test("Azure preflight does not overwrite an existing token file or retry a local write failure", async t => {
