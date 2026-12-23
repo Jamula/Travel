@@ -266,6 +266,7 @@ public sealed class GoogleOidcTests
             Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Correlation.", StringComparison.Ordinal)));
             Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Nonce.", StringComparison.Ordinal)));
             Assert.IsFalse(cookies.Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)));
+            Assert.IsFalse(cookies.Any(cookie => cookie.StartsWith(Http.CsrfCookie + "=", StringComparison.Ordinal)));
             request.Headers.Add("Cookie", string.Join("; ", cookies));
             request.Headers.Add("Origin", Authority);
             request.Headers.Add("Sec-Fetch-Site", "cross-site");
@@ -311,8 +312,14 @@ public sealed class GoogleOidcTests
             cookies.Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
         public static Session Cookies(HttpResponseMessage response) =>
             new("", Cookie(response, Http.CsrfCookie), Cookie(response, Http.SessionCookie), "");
-        private static string Cookie(HttpResponseMessage response, string name) => response.Headers.GetValues("Set-Cookie")
-            .Single(value => value.StartsWith(name + "=", StringComparison.Ordinal)).Split(';')[0].Split('=', 2)[1];
+        private static string Cookie(HttpResponseMessage response, string name)
+        {
+            var cookie = response.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(name + "=", StringComparison.Ordinal)).Split(';');
+            Assert.IsTrue(cookie.Skip(1).Any(value => value.Trim().Equals("samesite=strict", StringComparison.OrdinalIgnoreCase)), name);
+            if (name == Http.SessionCookie)
+                Assert.IsTrue(cookie.Skip(1).Any(value => value.Trim().Equals("httponly", StringComparison.OrdinalIgnoreCase)));
+            return cookie[0].Split('=', 2)[1];
+        }
         public static Session SessionFrom(System.Text.Json.JsonElement body, HttpResponseMessage response) =>
             Cookies(response) with { UserId = body.GetProperty("userId").GetString()!, Trip = body.TryGetProperty("tripId", out var trip) ? trip.GetString() ?? "" : "" };
         public static async Task<System.Text.Json.JsonElement> Json(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
