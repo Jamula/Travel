@@ -20,6 +20,7 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
+    Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
     async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
     {
@@ -54,6 +55,13 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             return Decode(result.Resource, result.ETag);
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+    }
+
+    public async Task<bool> Exists(string id, CancellationToken token)
+    {
+        var query = new QueryDefinition("SELECT VALUE c.id FROM c WHERE c.id = @id").WithParameter("@id", id);
+        using var iterator = container.GetItemQueryIterator<string>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
+        return iterator.HasMoreResults && (await iterator.ReadNextAsync(token)).Count > 0;
     }
 
     public async Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
@@ -361,6 +369,24 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
             exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             Observability.DataResult(activity, "document_get", "failure");
+            throw new DataUnavailableException();
+        }
+    }
+
+    public async Task<bool> DocumentExists(string key, CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("document_exists");
+        activity?.SetTag("data.system", "cosmos");
+        try
+        {
+            if (string.IsNullOrWhiteSpace(key)) throw new DataUnavailableException();
+            var exists = await store.Exists(CosmosRow.Id("blob", key), cancellationToken);
+            Observability.DataResult(activity, "document_exists", exists ? "ok" : "not_found");
+            return exists;
+        }
+        catch (Exception exception) when (exception is CosmosException or HttpRequestException || exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            Observability.DataResult(activity, "document_exists", "failure");
             throw new DataUnavailableException();
         }
     }

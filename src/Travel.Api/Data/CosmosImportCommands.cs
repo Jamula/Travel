@@ -42,6 +42,14 @@ internal static class CosmosImportCommands
             "import-conflicts" => "conflicts", "transportation" => "transportation", _ => ""
         };
         var list = Items(import, section);
+        if (section == "documents")
+        {
+            var known = list.Select(item => Text(item, "key")).ToHashSet(StringComparer.Ordinal);
+            var uploaded = (await c.List("document", trip)).Where(item => !known.Contains(item.Text("key"))).Select(item =>
+                CosmosRow.Map(("id", trip + ":" + item.Text("key")), ("key", item.Text("key")), ("title", item.Text("key")),
+                    ("media_type", "application/octet-stream"), ("status", "unverified"), ("object_key", item.Text("object_key")))).ToArray();
+            list = list.Concat(uploaded).ToArray();
+        }
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
             list = list.Concat(section == "sources" ? CosmosTemplateItinerary.Sources(state) : CosmosTemplateItinerary.Items(state, "entries")).ToArray();
@@ -88,7 +96,7 @@ internal static class CosmosImportCommands
                 if (section == "documents") values["source_url"] = matched is null ? null : Text(matched, "url");
                 values["source_stale"] = current?.GetValueOrDefault("stale");
                 values["source_max_age_seconds"] = current?.GetValueOrDefault("max_age_seconds");
-                if (section == "documents") values["object_key"] = trip + "." + Text(item, "key");
+                if (section == "documents" && values.GetValueOrDefault("object_key") is null) values["object_key"] = trip + "." + Text(item, "key");
                 return values;
             }).ToArray();
         }

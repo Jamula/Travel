@@ -156,6 +156,11 @@ public sealed class CosmosGatewayTests
         await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
         var source = TokenService.NewId();
         const string official = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        await gateway.PutDocument(trip + ".manual", System.Text.Encoding.UTF8.GetBytes("synthetic"), default);
+        await gateway.Query(Sql.SaveDocument, [trip, "manual", trip + ".manual", owner, now], default);
+        var raw = (await gateway.Query(SqlText("ImportSql", "Documents", "Travel.Api.Data"), [trip], default)).First!.Value;
+        Assert.AreEqual("manual", raw.Text("key"));
+        Assert.AreEqual("unverified", raw.Text("status"));
         var payload = JsonSerializer.Serialize(new
         {
             sources = new[] { new { id = source, key = "source", reference = "synthetic-reference", type = "synthetic", status = "confirmed", checkedAt = now, url = official } },
@@ -193,6 +198,13 @@ public sealed class CosmosGatewayTests
         var document = (await gateway.Query(SqlText("ImportSql", "Document", "Travel.Api.Data"), [trip, "document"], default)).First!.Value;
         Assert.AreEqual(official, document.Text("source_url"));
         Assert.AreEqual(1L, document.Number("source_stale"));
+        var listed = (await gateway.Query(SqlText("ImportSql", "Documents", "Travel.Api.Data"), [trip], default)).Rows;
+        Assert.AreEqual(2, listed.Count);
+        Assert.AreEqual("unverified", listed.Single(row => row.Text("key") == "manual").Text("status"));
+        Assert.AreEqual("manual", listed.Single(row => row.Text("key") == "manual").Text("title"));
+        Assert.IsTrue(await gateway.DocumentExists(trip + ".manual", default));
+        Assert.IsFalse(await gateway.DocumentExists(trip + ".missing", default));
+        Assert.IsFalse(await gateway.DocumentExists(trip + ".document", default));
         entry = (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).First!.Value;
         Assert.AreEqual(1L, entry.Number("source_stale"));
         var suggestion = (await gateway.Query(SqlText("McpSql", "Suggestions"), [trip, null, null], default)).First!.Value;
@@ -486,6 +498,11 @@ public sealed class CosmosGatewayTests
             if (!Available) throw new DataUnavailableException();
             Reads++;
             return Task.FromResult(items.GetValueOrDefault(id));
+        }
+        public Task<bool> Exists(string id, CancellationToken token)
+        {
+            if (!Available) throw new DataUnavailableException();
+            return Task.FromResult(items.ContainsKey(id));
         }
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
         {

@@ -14,6 +14,7 @@ public interface IWorkerGateway
 {
     Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken);
     Task<bool> Health(CancellationToken cancellationToken);
+    Task<bool> DocumentExists(string key, CancellationToken cancellationToken);
     Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken);
     Task PutDocument(string key, byte[] content, CancellationToken cancellationToken);
 }
@@ -92,6 +93,25 @@ public sealed class WorkerGateway(HttpClient client) : IWorkerGateway
         }
     }
 
+    public async Task<bool> DocumentExists(string key, CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("document_exists");
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Head, $"/documents/{Uri.EscapeDataString(key)}");
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (response.StatusCode == HttpStatusCode.NotFound) { Observability.DataResult(activity, "document_exists", "not_found"); return false; }
+            if (!response.IsSuccessStatusCode) throw new DataUnavailableException();
+            Observability.DataResult(activity, "document_exists", "ok");
+            return true;
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        {
+            Observability.DataResult(activity, "document_exists", "failure");
+            throw new DataUnavailableException();
+        }
+    }
+
     public async Task PutDocument(string key, byte[] content, CancellationToken cancellationToken)
     {
         using var activity = Observability.Data("document_put");
@@ -117,6 +137,7 @@ public sealed class UnavailableGateway : IWorkerGateway
 {
     public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken) => throw new DataUnavailableException();
     public Task<bool> Health(CancellationToken cancellationToken) => Task.FromResult(false);
+    public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => throw new DataUnavailableException();
     public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) => throw new DataUnavailableException();
     public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken) => throw new DataUnavailableException();
 }

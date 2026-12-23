@@ -488,6 +488,7 @@ public sealed class TravelHttpTests
         public Task<bool> Health(CancellationToken cancellationToken) => Task.FromResult(Available);
         public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) =>
             Task.FromResult(documents.GetValueOrDefault(key));
+        public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Task.FromResult(documents.ContainsKey(key));
         public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken)
         {
             documents[key] = content;

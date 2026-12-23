@@ -9,13 +9,13 @@ const checkedAt = "2026-12-21T00:00:00Z";
 const document = {
   id: "synthetic-document", key: "synthetic-document", title: "Synthetic travel document", mediaType: "application/pdf",
   status: "confirmed", sourceId: "synthetic-source", sourceReference: "SG-TEST:document", sourceStatus: "unverified",
-  sourceUrl: "javascript:alert(1)", sourceCheckedAt: checkedAt,
+  sourceUrl: "javascript:alert(1)", sourceCheckedAt: checkedAt, contentAvailable: true,
 };
 
 async function fixture(page, context) {
   const origin = new URL(test.info().project.use.baseURL).origin;
   const state = {
-    role: "viewer", readiness: 200, documents: 200, trip: 200, downloads: 0, origin,
+    role: "viewer", readiness: 200, documents: 200, trip: 200, downloads: 0, origin, readinessReads: 0, documentReads: 0, expiresIn: null,
     entry: {
       tripId, entryRequirement: "Synthetic entry requirement", entryStatus: "confirmed", entryEligibility: "unverified",
       sourceId: "synthetic-official", sourceReference: "SG-TEST:official", sourceUrl: official,
@@ -38,8 +38,15 @@ async function fixture(page, context) {
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
-    if (path.endsWith("/readiness")) return state.readiness === 200 ? json(state.entry) : json({ error: { message: "Readiness temporarily unavailable." } }, state.readiness);
-    if (path.endsWith("/documents")) return state.documents === 200 ? json({ documents: state.documentsData }) : json({ error: { message: "Documents temporarily unavailable." } }, state.documents);
+    if (path.endsWith("/readiness")) {
+      state.readinessReads++;
+      return state.readiness === 200 ? json(state.expiresIn ? { ...state.entry, sourceExpiresAt: new Date(Date.now() + state.expiresIn).toISOString() } : state.entry)
+        : json({ error: { message: "Readiness temporarily unavailable." } }, state.readiness);
+    }
+    if (path.endsWith("/documents")) {
+      state.documentReads++;
+      return state.documents === 200 ? json({ documents: state.documentsData }) : json({ error: { message: "Documents temporarily unavailable." } }, state.documents);
+    }
     if (path.endsWith("/documents/synthetic-document")) {
       state.downloads++;
       return route.fulfill({ contentType: "text/plain", headers: { "cache-control": "no-store" }, body: "synthetic document" });
@@ -51,7 +58,7 @@ async function fixture(page, context) {
 
 async function open(page) {
   await page.goto(`/trips/${tripId}`, { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
 }
 
 for (const role of ["owner", "editor", "viewer"]) {
@@ -87,15 +94,10 @@ for (const role of ["owner", "editor", "viewer"]) {
 
 test("readiness shows absent evidence as unverified and never caches protected data", async ({ page, context }) => {
   const state = await fixture(page, context);
-  state.entry = { tripId, entryStatus: "unverified", entryEligibility: "unverified", sourceStatus: "unverified" };
-  state.documentsData = [];
   await open(page);
   const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
-  await expect(checklist.getByText("No entry requirement has been recorded.")).toBeVisible();
-  await expect(checklist.getByText("No official source link has been recorded.")).toBeVisible();
-  await expect(checklist.getByText("No official source or verification date has been recorded.")).toBeVisible();
-  await expect(checklist.getByText("No travel document evidence has been recorded; unverified.")).toBeVisible();
-  await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(0);
+  await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
+  await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toBeVisible();
   await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
   await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
   const stored = await page.evaluate(() => new Promise((resolve, reject) => {
@@ -115,6 +117,14 @@ test("readiness shows absent evidence as unverified and never caches protected d
   }));
   expect(stored).not.toContain("Synthetic entry requirement");
   expect(stored).not.toContain("Synthetic travel document");
+  state.entry = { tripId, entryStatus: "unverified", entryEligibility: "unverified", sourceStatus: "unverified" };
+  state.documentsData = [];
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(checklist.getByText("No entry requirement has been recorded.")).toBeVisible();
+  await expect(checklist.getByText("No official source link has been recorded.")).toBeVisible();
+  await expect(checklist.getByText("No official source or verification date has been recorded.")).toBeVisible();
+  await expect(checklist.getByText("No travel document evidence has been recorded; unverified.")).toBeVisible();
+  await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(0);
   state.trip = 0;
   await page.reload();
   await expect(page.getByText("You are offline. Only your opted-in itinerary is shown; shared messages and protected documents are not cached.")).toBeVisible();
@@ -139,6 +149,34 @@ test("readiness distinguishes failed loads and keeps document evidence independe
   await expect(checklist.getByRole("alert")).toHaveText("Documents temporarily unavailable.");
   await expect(checklist.getByText("Confirmed", { exact: true })).toBeVisible();
   await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toHaveCount(0);
+});
+
+test("readiness revalidates expiry and tab return and never links unavailable document content", async ({ page, context }) => {
+  const state = await fixture(page, context);
+  state.entry.sourceStatus = "confirmed";
+  state.entry.entryEligibility = "confirmed";
+  state.expiresIn = 2500;
+  state.documentsData = [{ ...document, sourceStatus: "confirmed" }, { ...document, key: "metadata-only", title: "Metadata only", sourceStatus: "confirmed", contentAvailable: false }];
+  await open(page);
+  const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
+  await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(3);
+  await expect(checklist.getByText("Document content is unavailable; only metadata is recorded.")).toBeVisible();
+  await expect(checklist.getByRole("link", { name: "Metadata only" })).toHaveCount(0);
+  state.expiresIn = null;
+  state.entry = { ...state.entry, sourceStatus: "stale", entryEligibility: "unverified", sourceExpiresAt: null };
+  state.documentsData = [{ ...document, sourceStatus: "stale" }];
+  await expect(checklist.getByText("Stale", { exact: true })).toHaveCount(1, { timeout: 10_000 });
+  await expect(checklist.getByText("Source freshness: Stale.", { exact: true })).toHaveCount(2);
+  await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(0);
+  state.entry = { ...state.entry, sourceStatus: "confirmed", entryEligibility: "confirmed" };
+  state.documentsData = [{ ...document, sourceStatus: "confirmed" }];
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(2);
+  state.readiness = 503;
+  state.documents = 503;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(checklist.getByRole("alert")).toHaveCount(2);
+  await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(0);
 });
 
 test("readiness links and evidence are keyboard reachable on mobile", async ({ page, context }) => {

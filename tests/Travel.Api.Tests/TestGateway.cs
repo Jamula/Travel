@@ -63,6 +63,7 @@ public sealed class TestGateway : IWorkerGateway, IDisposable
     }
 
     public Task<bool> Health(CancellationToken cancellationToken) => Task.FromResult(Available);
+    public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Task.FromResult(documents.ContainsKey(key));
     public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) =>
         Task.FromResult(documents.TryGetValue(key, out var result) ? result : null);
     public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken)

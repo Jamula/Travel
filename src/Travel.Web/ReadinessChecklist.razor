@@ -1,4 +1,6 @@
 @inject TravelApi Api
+@inject IJSRuntime JS
+@implements IAsyncDisposable
 
 <section aria-labelledby="readiness-heading">
     <h2 id="readiness-heading">Travel readiness checklist</h2>
@@ -49,7 +51,15 @@
                     @foreach (var document in documents)
                     {
                         <li>
-                            <a href="@Api.DocumentUrl(TripId, document.Key)" target="_blank" rel="noopener noreferrer">@document.Title</a>
+                            @if (document.ContentAvailable == true)
+                            {
+                                <a href="@Api.DocumentUrl(TripId, document.Key)" target="_blank" rel="noopener noreferrer">@document.Title</a>
+                            }
+                            else
+                            {
+                                <span>@document.Title</span>
+                                <p>Document content is unavailable; only metadata is recorded.</p>
+                            }
                             <span aria-hidden="true"> — </span><span>@ReadinessEvidence.Label(ReadinessEvidence.DocumentStatus(document))</span>
                             @if (!string.IsNullOrWhiteSpace(document.MediaType)) { <span> (@document.MediaType)</span> }
                             @if (!string.IsNullOrWhiteSpace(document.SourceReference)) { <p>Source: @document.SourceReference</p> }
@@ -71,32 +81,70 @@
 </section>
 
 @code {
-    [Parameter, EditorRequired] public string TripId { get; set; } = "";
+    [Parameter, EditorRequired] public TripSummary Trip { get; set; } = default!;
+    private string TripId => Trip.Id;
+    private TripSummary? loadedTrip;
     private TripReadiness? readiness;
     private TravelDocument[]? documents;
     private string? readinessError, documentsError;
     private bool loading = true;
     private int generation;
+    private DotNetObjectReference<ReadinessChecklist>? reference;
 
     protected override async Task OnParametersSetAsync()
     {
+        if (ReferenceEquals(loadedTrip, Trip)) return;
+        loadedTrip = Trip;
+        await Refresh(true);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            reference = DotNetObjectReference.Create(this);
+            await Watch();
+        }
+    }
+
+    [JSInvokable] public Task Revalidate() => InvokeAsync(async () => { await Refresh(false); StateHasChanged(); });
+
+    private async Task Refresh(bool initial)
+    {
         var trip = TripId;
         var current = ++generation;
-        loading = true;
-        readiness = null;
-        documents = null;
-        readinessError = null;
-        documentsError = null;
+        if (initial)
+        {
+            loading = true;
+            readiness = null;
+            documents = null;
+            readinessError = null;
+            documentsError = null;
+        }
         var readinessRequest = Api.ReadinessAsync(trip);
         var documentsRequest = Api.DocumentsAsync(trip);
         var result = await readinessRequest;
         var documentResult = await documentsRequest;
         if (current != generation || trip != TripId) return;
-        readiness = result.Value;
+        readiness = result.IsSuccess ? result.Value : null;
         readinessError = result.IsSuccess && readiness is not null ? null : ReadError(result.Status, result.Error);
-        documents = documentResult.Value;
+        documents = documentResult.IsSuccess ? documentResult.Value : null;
         documentsError = documentResult.IsSuccess && documents is not null ? null : ReadError(documentResult.Status, documentResult.Error);
         loading = false;
+        await Watch();
+    }
+
+    private async Task Watch()
+    {
+        if (reference is null) return;
+        var now = DateTimeOffset.UtcNow;
+        var times = new List<DateTimeOffset>();
+        if (DateTimeOffset.TryParse(readiness?.SourceExpiresAt, out var entry)) times.Add(entry);
+        if (documents is not null)
+            foreach (var document in documents)
+                if (DateTimeOffset.TryParse(document.SourceExpiresAt, out var expiry)) times.Add(expiry);
+        var next = times.Where(time => time > now).Select(time => (time - now).TotalMilliseconds).DefaultIfEmpty(60_000).Min();
+        try { await JS.InvokeVoidAsync("Travel.watchReadiness", reference, Math.Clamp(Math.Ceiling(next), 1, 60_000)); } catch (JSException) { }
     }
 
     private static string ReadError(int status, string? error) => status switch
@@ -107,4 +155,14 @@
         _ => status >= 200 && status < 300 ? "Readiness and protected documents could not be loaded. Refresh to retry." :
             error ?? "Readiness and protected documents could not be loaded. Refresh to retry."
     };
+
+    public async ValueTask DisposeAsync()
+    {
+        ++generation;
+        if (reference is not null)
+        {
+            try { await JS.InvokeVoidAsync("Travel.stopReadiness", reference); } catch (JSException) { }
+            reference.Dispose();
+        }
+    }
 }

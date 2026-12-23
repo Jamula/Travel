@@ -276,10 +276,10 @@ public sealed record TripSummary(string Id, string? Slug, string? Title, long? R
     public string? Name => Title ?? Slug;
 }
 public sealed record TripReadiness(string TripId, string? EntryRequirement, string? EntryStatus, string? EntryEligibility,
-    string? SourceId, string? SourceReference, string? SourceUrl, string? SourceStatus, string? CheckedAt);
+    string? SourceId, string? SourceReference, string? SourceUrl, string? SourceStatus, string? CheckedAt, string? SourceExpiresAt = null);
 public sealed record TravelDocuments(TravelDocument[] Documents);
 public sealed record TravelDocument(string Id, string Key, string Title, string? MediaType, string? Status, string? SourceId,
-    string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null);
+    string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null);
 
 public static class ReadinessEvidence
 {

@@ -125,6 +125,7 @@ public sealed class TravelReminderSchedulerTests
             return Task.FromResult(true);
         }
         public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) => Task.FromResult<byte[]?>(null);
+        public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 }

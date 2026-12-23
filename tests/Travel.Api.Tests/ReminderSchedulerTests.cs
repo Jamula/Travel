@@ -346,6 +346,7 @@ public sealed class ReminderSchedulerTests
         }
         public Task<bool> Health(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) => Task.FromResult<byte[]?>(null);
+        public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
@@ -400,6 +401,7 @@ public sealed class ReminderSchedulerTests
         public int Lists { get; private set; }
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
         public Task<CosmosItem?> Get(string id, CancellationToken token) => Task.FromResult(items.GetValueOrDefault(id));
+        public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(items.ContainsKey(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<CosmosItem>>(ReadList(type, tripId));
         public Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)

@@ -77,7 +77,7 @@ public sealed class TravelApiTests
             var body = path.EndsWith("/readiness") ? """
                 {"tripId":"trip id","entryStatus":"confirmed","entryEligibility":"unverified","sourceId":"source","sourceStatus":"suggested","sourceUrl":"https://www.ica.gov.sg/","checkedAt":"2026-12-21T00:00:00Z"}
                 """ : """
-                {"documents":[{"id":"document","key":"key with space","title":"Synthetic document","status":"confirmed","sourceStatus":"unverified","sourceUrl":"https://www.ica.gov.sg/","sourceCheckedAt":"2026-12-21T00:00:00Z"}]}
+                {"documents":[{"id":"document","key":"key with space","title":"Synthetic document","status":"confirmed","sourceStatus":"unverified","sourceUrl":"https://www.ica.gov.sg/","sourceCheckedAt":"2026-12-21T00:00:00Z","contentAvailable":true}]}
                 """;
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
         });
@@ -92,6 +92,7 @@ public sealed class TravelApiTests
         var document = documents.Value!.Single();
         Assert.AreEqual("unverified", ReadinessEvidence.DocumentStatus(document));
         Assert.AreEqual("2026-12-21T00:00:00Z", document.SourceCheckedAt);
+        Assert.IsTrue(document.ContentAvailable);
         Assert.AreEqual("https://www.ica.gov.sg/", ReadinessEvidence.OfficialUrl(document.SourceUrl));
         Assert.IsNull(ReadinessEvidence.OfficialUrl("javascript:alert(1)"));
         Assert.IsNull(ReadinessEvidence.OfficialUrl("http://www.ica.gov.sg/"));
