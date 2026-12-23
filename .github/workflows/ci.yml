@@ -84,18 +84,16 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            if [[ ! "$GITHUB_REF" =~ ^refs/pull/([0-9]+)/merge$ ]]; then echo "A pull request merge ref is required" >&2; exit 1; fi
-            PR_NUMBER="${BASH_REMATCH[1]}"
-            EVENT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+            if [[ ! "$GITHUB_REF_NAME" =~ ^([0-9]+)/merge$ ]]; then echo "A pull request merge ref is required" >&2; exit 1; fi
+            PULL_ID="${BASH_REMATCH[1]}"
+            EVENT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PULL_ID}" --jq '.head.sha')"
             if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character pull request head is required" >&2; exit 1; fi
             EVENT_SHA="${EVENT_SHA,,}"
-            git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-            test "$(git rev-parse FETCH_HEAD)" = "$EVENT_SHA"
           else
             if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character event SHA is required" >&2; exit 1; fi
             EVENT_SHA="${EVENT_SHA,,}"
-            git fetch --no-tags origin "$EVENT_SHA"
           fi
+          git fetch --no-tags origin "$EVENT_SHA"
           git checkout --detach "$EVENT_SHA"
           test "$(git rev-parse HEAD)" = "$EVENT_SHA"
           echo "Verified exact coverage commit $EVENT_SHA"
