@@ -37,8 +37,7 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
 
     public async Task<TripItToken> RequestToken(CancellationToken token)
     {
-        var response = await Send(HttpMethod.Post, "/oauth/request_token", null, null, token);
-        return ParseToken(response);
+        return await Send(HttpMethod.Post, "/oauth/request_token", null, null, ParseToken, token);
     }
 
     public string AuthorizationUrl(string token, string callback) =>
@@ -46,14 +45,13 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
 
     public async Task<TripItToken> AccessToken(TripItToken request, CancellationToken token)
     {
-        var response = await Send(HttpMethod.Post, "/oauth/access_token", null, request, token);
-        return ParseToken(response);
+        return await Send(HttpMethod.Post, "/oauth/access_token", null, request, ParseToken, token);
     }
 
     public async Task Revoke(TripItToken credential, CancellationToken token)
     {
         if (options.Value.TripIt.RevocationUrl is not { } url) return;
-        await Send(HttpMethod.Post, new Uri(url), null, credential, token);
+        await Send(HttpMethod.Post, new Uri(url), null, credential, value => value, token);
     }
 
     public Task<JsonElement> ListTrips(TripItToken credential, int page, bool past, CancellationToken token) =>
@@ -63,7 +61,7 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
     public Task<JsonElement> GetTrip(string id, TripItToken credential, CancellationToken token)
     {
         ValidateId(id);
-        return Get("trip", id, true, credential, token);
+        return Get("trip", id, false, credential, token);
     }
 
     public Task<JsonElement> ListObjects(string tripId, int page, TripItToken credential, CancellationToken token)
@@ -83,7 +81,7 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
     private async Task<JsonElement> Get(string type, string id, bool include, TripItToken credential, CancellationToken token)
     {
         var path = $"/v1/get/{type}/id/{id}/format/json" + (include ? "/include_objects/true" : "");
-        return Json(await Send(HttpMethod.Get, path, null, credential, token));
+        return await Send(HttpMethod.Get, path, null, credential, Json, token);
     }
 
     private async Task<JsonElement> List(string type, Dictionary<string, string> filters, TripItToken credential, CancellationToken token)
@@ -95,13 +93,14 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
             filters.TryGetValue("traveler", out var traveler) && traveler is not ("true" or "false" or "all"))
             throw new TripItException(HttpStatusCode.BadRequest, "invalid_request", "The TripIt list filters are invalid.");
         var path = $"/v1/list/{type}/" + string.Join('/', filters.Select(pair => $"{pair.Key}/{TripItOAuth.Encode(pair.Value)}")) + "/format/json";
-        return Json(await Send(HttpMethod.Get, path, null, credential, token));
+        return await Send(HttpMethod.Get, path, null, credential, Json, token);
     }
 
-    private Task<string> Send(HttpMethod method, string path, IReadOnlyDictionary<string, string>? form, TripItToken? credential, CancellationToken token) =>
-        Send(method, new Uri(ApiOrigin + path), form, credential, token);
+    private Task<T> Send<T>(HttpMethod method, string path, IReadOnlyDictionary<string, string>? form, TripItToken? credential,
+        Func<string, T> parse, CancellationToken token) => Send(method, new Uri(ApiOrigin + path), form, credential, parse, token);
 
-    private async Task<string> Send(HttpMethod method, Uri uri, IReadOnlyDictionary<string, string>? form, TripItToken? credential, CancellationToken token)
+    private async Task<T> Send<T>(HttpMethod method, Uri uri, IReadOnlyDictionary<string, string>? form, TripItToken? credential,
+        Func<string, T> parse, CancellationToken token)
     {
         var configuration = options.Value.TripIt;
         if (!configuration.Enabled || string.IsNullOrWhiteSpace(configuration.ConsumerKey) || string.IsNullOrWhiteSpace(configuration.ConsumerSecret))
@@ -111,6 +110,8 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
         activity?.SetTag("operation", "tripit." + operation);
         var timer = System.Diagnostics.Stopwatch.StartNew();
         var outcome = "failure";
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(client.Timeout);
         try
         {
             using var request = new HttpRequestMessage(method, uri);
@@ -119,7 +120,7 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
             request.Headers.Authorization = new("OAuth", TripItOAuth.Header(method, uri, configuration.ConsumerKey, configuration.ConsumerSecret,
                 credential, clock.GetUtcNow(), TokenService.NewToken(), form));
             if (form is not null) request.Content = new FormUrlEncodedContent(form);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             if (!response.IsSuccessStatusCode)
             {
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
@@ -130,7 +131,7 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
                 }
                 throw response.StatusCode switch
                 {
-                    HttpStatusCode.Unauthorized => new TripItException(response.StatusCode, "tripit_authorization_denied", "TripIt authorization was denied or expired."),
+                    HttpStatusCode.Unauthorized => new TripItException(HttpStatusCode.Forbidden, "tripit_authorization_denied", "TripIt authorization was denied or expired."),
                     HttpStatusCode.Forbidden => new TripItException(response.StatusCode, "tripit_access_denied", "TripIt denied access to this resource."),
                     HttpStatusCode.NotFound => new TripItException(response.StatusCode, "tripit_not_found", "TripIt did not find this resource or denied access."),
                     HttpStatusCode.BadRequest => new TripItException(response.StatusCode, "tripit_invalid_response", "TripIt rejected the operation."),
@@ -138,15 +139,14 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
                     _ => new TripItException(HttpStatusCode.BadGateway, "tripit_unavailable", "TripIt is unavailable. Retry later.")
                 };
             }
-            var content = await response.Content.ReadAsStringAsync(token);
-            if (content.Length > 2_000_000) throw InvalidResponse();
+            var content = await ReadBody(response.Content, deadline.Token);
+            var result = parse(content);
             outcome = "ok";
-            return content;
+            return result;
         }
         catch (TripItException exception)
         {
-            outcome = exception.Status == HttpStatusCode.TooManyRequests ? "throttled" : exception.Status == HttpStatusCode.Unauthorized ||
-                exception.Status == HttpStatusCode.Forbidden ? "denied" : "failure";
+            outcome = exception.Status == HttpStatusCode.TooManyRequests ? "throttled" : exception.Status == HttpStatusCode.Forbidden ? "denied" : "failure";
             throw;
         }
         catch (HttpRequestException) { throw new TripItException(HttpStatusCode.BadGateway, "tripit_unavailable", "TripIt could not be reached."); }
@@ -157,6 +157,25 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
             activity?.SetTag("outcome", outcome);
             TripItTelemetry.Record(operation, outcome, timer.Elapsed);
         }
+    }
+
+    private static async Task<string> ReadBody(HttpContent content, CancellationToken token)
+    {
+        const int maximum = 2_000_000;
+        if (content.Headers.ContentLength > maximum) throw InvalidResponse();
+        await using var stream = await content.ReadAsStreamAsync(token);
+        using var memory = new MemoryStream();
+        var buffer = new byte[16384];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, maximum + 1 - (int)memory.Length)), token);
+            if (read == 0) break;
+            memory.Write(buffer, 0, read);
+            if (memory.Length > maximum) throw InvalidResponse();
+        }
+        memory.Position = 0;
+        using var reader = new StreamReader(memory, Encoding.UTF8, true, 1024, true);
+        return await reader.ReadToEndAsync(token);
     }
 
     private static TripItToken ParseToken(string value)

@@ -195,6 +195,7 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
         var result = await data.Query(M03Sql.Member, [TokenService.NewId(), operation == "add" ? "member_add" : operation == "change" ? "member_change" : "member_remove",
             Actor(context), tripId, userId, role, Now, tripId, Actor(context), userId, operation, tripId, userId, operation, tripId, userId,
             operation, role, tripId, userId, tripId], token);
+        if (result.First is not null && operation != "add" && role != "owner") await TripItService.CleanupOwnership(data, tripId, userId!, token);
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role, removed = operation == "remove" });
     }
 

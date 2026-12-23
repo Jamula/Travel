@@ -63,10 +63,13 @@ internal static class CosmosCommands
         (M07Sql.Entries, new("entries", true, 3)), (M07Sql.Entry, new("entry", true, 2)),
         (M07Sql.AddEntry, new("add-entry", false, 9)), (M07Sql.Itinerary, new("archive-itinerary", true, 1)),
         (M07Sql.Reservations, new("archive-reservations", true, 1)),
-        (TripItSql.State, new("tripit-state", true, 1)), (TripItSql.SaveState, new("tripit-save-state", false, 8)),
+        (TripItSql.State, new("tripit-state", true, 1)), (TripItSql.Generation, new("tripit-generation", true, 2)),
+        (TripItSql.SaveState, new("tripit-save-state", false, 15)), (TripItSql.Complete, new("tripit-complete", false, 19)),
+        (TripItSql.Revoke, new("tripit-revoke", false, 5)),
         (TripItSql.DeleteState, new("tripit-delete-state", false, 1)), (TripItSql.DeleteRequests, new("tripit-delete-requests", false, 4)),
+        (TripItSql.DeleteOwnerState, new("tripit-delete-owner-state", false, 2)), (TripItSql.DeleteOwnerDrafts, new("tripit-delete-owner-drafts", false, 2)),
         (TripItSql.Draft, new("tripit-draft", true, 3)),
-        (TripItSql.SaveDraft, new("tripit-save-draft", false, 7)), (TripItSql.DeleteDraft, new("tripit-delete-draft", false, 3))
+        (TripItSql.SaveDraft, new("tripit-save-draft", false, 8)), (TripItSql.DeleteDraft, new("tripit-delete-draft", false, 3))
     ];
 
     public static bool IsSupported(string sql) => Commands.Any(command => command.Sql == sql);
@@ -175,6 +178,8 @@ internal static class CosmosCommands
                     c.New("user", [userId], CosmosRow.Map(("id", userId), ("display_name", a[5]), ("is_owner", 0), ("created_at", a[6])));
                 redeem.Values["consumed_at"] = a[6]; redeem.Values["consumed_by"] = userId; c.Put(redeem);
                 var oldMember = await c.Member(redeem.Text("trip_id"), userId);
+                if (oldMember?.Text("role") == "owner" && redeem.Text("role") != "owner")
+                    await CosmosTripIt.LoseOwnership(c, redeem.Text("trip_id")!, userId);
                 if (oldMember is not null) { oldMember.Values["role"] = redeem.Text("role"); c.Put(oldMember); }
                 else c.New("member", [redeem.Text("trip_id")!, userId], CosmosRow.Map(("trip_id", redeem.Text("trip_id")),
                     ("user_id", userId), ("role", redeem.Text("role")), ("created_at", a[6])), redeem.Text("trip_id"));
@@ -226,6 +231,8 @@ internal static class CosmosCommands
                     n == "change-member" && S(a[10]) != "owner" && targetMember.Text("role") == "owner" && await c.Owners(S(a[13])!) <= 1 ||
                     n == "remove-member" && targetMember.Text("role") == "owner" && await c.Owners(S(a[11])!) <= 1 ||
                     !await c.Command(S(a[0])!)) return [];
+                if (targetMember.Text("role") == "owner" && (n == "remove-member" || S(a[4]) != "owner"))
+                    await CosmosTripIt.LoseOwnership(c, S(a[2])!, S(a[3])!);
                 if (n == "change-member") { targetMember.Values["role"] = a[4]; c.Put(targetMember); }
                 else c.Delete(targetMember);
                 c.Audit(S(a[1])!, S(a[2]), n == "change-member" ? "member.role" : "member.remove", S(a[n == "change-member" ? 5 : 4])!);
