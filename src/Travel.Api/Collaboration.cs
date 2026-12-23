@@ -182,7 +182,7 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
     {
         if (!ProviderPattern.IsMatch(provider)) return Http.Error(Http.Invalid);
         var actor = Actor(context);
-        var row = (await data.Query(M04Sql.IdentityUnlink, [TokenService.NewId(), actor, provider, Now, actor, provider], token)).First;
+        var row = (await data.Query(M04Sql.IdentityUnlink, [TokenService.NewId(), actor, provider, Now], token)).First;
         return row is not { } unlinked || !unlinked.Boolean("linked") ? Http.Error(Http.NotFound) : Http.Json(new { provider, linked = false });
     }
 
@@ -298,8 +298,13 @@ internal static class M04Sql
         ON CONFLICT DO NOTHING RETURNING id
         """;
     public const string IdentityUnlink = """
+        WITH request AS (SELECT ? AS id, ? AS user_id, ? AS provider, ? AS created_at)
         INSERT INTO oidc_continuations(id,kind,user_id,provider,created_at,linked)
-        SELECT ?,'unlink',?,?,?,EXISTS (SELECT 1 FROM external_identity_links WHERE user_id=? AND provider=?)
+        SELECT id,'unlink',user_id,provider,created_at,EXISTS (SELECT 1 FROM external_identity_links WHERE user_id=request.user_id AND provider=request.provider)
+        FROM request WHERE EXISTS (SELECT 1 FROM external_identity_links WHERE user_id=request.user_id AND provider=request.provider)
+          OR EXISTS (SELECT 1 FROM oidc_continuations WHERE kind='link' AND user_id=request.user_id AND provider=request.provider
+            AND consumed_at IS NULL AND expires_at>request.created_at
+            AND generation=COALESCE((SELECT generation FROM oidc_generations WHERE user_id=request.user_id AND provider=request.provider),'initial'))
         RETURNING linked
         """;
     public const string ContinuationCreate = """
