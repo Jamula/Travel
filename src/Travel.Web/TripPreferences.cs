@@ -22,7 +22,7 @@ public static class TripPreferences
                 if (!IsJsonInput(text)) return text;
             }
         }
-        return value.GetRawText();
+        return JsonSerializer.Serialize(value);
     }
 
     public static bool TryParse(string? input, JsonElement? original, out JsonElement? preference, out string? error)
