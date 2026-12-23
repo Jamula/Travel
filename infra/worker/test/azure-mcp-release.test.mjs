@@ -165,11 +165,11 @@ test("Azure preflight validates release-account scope before minting and reports
     RELEASE_MCP_TOKEN_FILE: "unused", RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "" };
   const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID \(preflight mints a fresh MCP token\)/);
+  assert.equal(result.stderr.trim(), "Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID");
   assert.doesNotMatch(result.stderr, /RELEASE_MCP_TOKEN/);
   const { fetchImpl } = mock();
   await assert.rejects(verify({ ...credentials, mcpToken: undefined, fetchImpl, sleep: noDelay, log: quiet }),
-    /missing required configuration: RELEASE_MCP_TOKEN/);
+    /requires RELEASE_MCP_TOKEN/);
 });
 
 test("Azure preflight does not overwrite an existing token file or retry a local write failure", async t => {
