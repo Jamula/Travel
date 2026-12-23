@@ -66,6 +66,7 @@ public static class Api
             service.Submit(context, token)).WithMetadata(new OperationName("feedback.submit")).RequireRateLimiting("public-feedback");
         api.MapTripImport();
         api.MapPdfImport();
+        api.MapTripItCalendarPreview();
         api.MapMultiTrip();
         api.MapCollaboration();
         api.MapOidc();

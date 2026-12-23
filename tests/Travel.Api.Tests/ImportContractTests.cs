@@ -186,6 +186,7 @@ public sealed class ImportContractTests
         Assert.AreEqual("TripItCalendar", document.RootElement.GetProperty("source").GetProperty("type").GetString());
         Assert.AreEqual("Flight", serializedItem.GetProperty("kind").GetString());
         Assert.AreEqual("Suggested", serializedItem.GetProperty("title").GetProperty("status").GetString());
+        Assert.AreEqual("Suggested", serializedItem.GetProperty("title").GetProperty("confidence").GetString());
         Assert.AreEqual("Cancelled", serializedItem.GetProperty("status").GetProperty("status").GetString());
         var restored = JsonSerializer.Deserialize<ImportDraft>(json, options);
         Assert.IsNotNull(restored);
@@ -203,5 +204,9 @@ public sealed class ImportContractTests
         Assert.AreEqual(checkedAt, restored.Source.CheckedAt);
         Assert.AreEqual(2, new ImportField<int>(2, ImportFieldStatus.Suggested).Value);
         Assert.IsNull(new ImportField<int?>(null, ImportFieldStatus.Unverified).Value);
+        var scored = new ImportField<string>("synthetic", ImportFieldStatus.Unverified, 0.75, ["page 2"]);
+        Assert.AreEqual(0.75, scored.ConfidenceScore);
+        Assert.AreEqual("page 2", Assert.ContainsSingle(scored.Evidence!));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new ImportField<string>(null, ImportFieldStatus.Unverified, 1.1));
     }
 }
