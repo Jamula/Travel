@@ -412,11 +412,12 @@ const mock = (failure = "", mintedToken) => {
         assert.equal(options.headers["X-Travel-CSRF"], undefined);
         assert.equal(options.headers.Origin, undefined);
       }
-      if (failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32000 } });
-      if (failure === "wrong-rpc-id") return response(200, { jsonrpc: "2.0", id: body.id + 1, result: {} });
-      if (body.method === "tools/list") return failure === "missing-handler" ? response(404) : response(200,
-        { jsonrpc: "2.0", id: body.id, result: { tools: failure === "missing-tool" ? [] :
-          failure === "missing-feedback-tool" ? [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] } });
+      const bearerOnly = !options.headers.Cookie;
+      if (bearerOnly && failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32000 } });
+      if (bearerOnly && failure === "wrong-rpc-id") return response(200, { jsonrpc: "2.0", id: body.id + 1, result: {} });
+      if (body.method === "tools/list") return bearerOnly && failure === "missing-handler" ? response(404) : response(200,
+        { jsonrpc: "2.0", id: body.id, result: { tools: bearerOnly && failure === "missing-tool" ? [] :
+          bearerOnly && failure === "missing-feedback-tool" ? [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] } });
       return response(200, { jsonrpc: "2.0", id: body.id, result: failure === "trip" ? { isError: true } :
         { isError: false, structuredContent: { tripId } } });
     }
