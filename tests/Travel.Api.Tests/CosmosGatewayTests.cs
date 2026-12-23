@@ -156,16 +156,24 @@ public sealed class CosmosGatewayTests
         var expiry = "2027-01-01T00:00:00Z";
         await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
         var source = TokenService.NewId();
+        const string official = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        await gateway.PutDocument(trip + ".manual", System.Text.Encoding.UTF8.GetBytes("synthetic"), default);
+        await gateway.Query(Sql.SaveDocument, [trip, "manual", trip + ".manual", owner, now], default);
+        var raw = (await gateway.Query(SqlText("ImportSql", "Documents", "Travel.Api.Data"), [trip], default)).First!.Value;
+        Assert.AreEqual("manual", raw.Text("key"));
+        Assert.AreEqual("unverified", raw.Text("status"));
         var payload = JsonSerializer.Serialize(new
         {
-            sources = new[] { new { id = source, key = "source", reference = "synthetic-reference", type = "synthetic", status = "confirmed", checkedAt = now, url = (string?)null } },
+            sources = new[] { new { id = source, key = "source", reference = "synthetic-reference", type = "synthetic", status = "confirmed", checkedAt = now, url = official } },
             reservations = Array.Empty<object>(),
             itinerary = new[] { new { id = TokenService.NewId(), key = "entry", title = "Synthetic entry", kind = "activity", status = "confirmed", sourceId = source,
                 sourceReference = "synthetic-reference", reservationId = (string?)null, localDate = "2027-04-02", startsAtUtc = (string?)null, endsAtUtc = (string?)null,
                 timeZone = (string?)null, dateOnly = true, position = 1 } },
-            documents = Array.Empty<object>(), conflicts = Array.Empty<object>(), transportation = Array.Empty<object>(),
+            documents = new[] { new { id = TokenService.NewId(), key = "document", title = "Synthetic document", mediaType = "application/pdf", status = "confirmed",
+                sourceId = source, sourceReference = "synthetic-reference" } },
+            conflicts = Array.Empty<object>(), transportation = Array.Empty<object>(),
             readiness = new { displayTimeZone = "UTC", dietaryRequirement = "synthetic", suitableOptions = new[] { "synthetic option" },
-                entryRequirement = "synthetic", entryStatus = "unverified", sourceId = (string?)null, sourceReference = (string?)null, sourceUrl = (string?)null, checkedAt = (string?)null }
+                entryRequirement = "synthetic", entryStatus = "unverified", sourceId = source, sourceReference = "synthetic-reference", sourceUrl = official, checkedAt = now }
         });
         var import = SqlText("ImportSql", "Import", "Travel.Api.Data");
         Assert.AreEqual(1L, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, payload], default)).First!.Value.Number("runs"));
@@ -182,6 +190,22 @@ public sealed class CosmosGatewayTests
         var stale = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [trip, "source"], default)).First!.Value;
         Assert.AreEqual(1L, stale.Number("freshness_stale"));
         Assert.AreEqual(60L, stale.Number("freshness_max_age_seconds"));
+        var readiness = (await gateway.Query(SqlText("ImportSql", "Readiness", "Travel.Api.Data"), [trip], default)).First!.Value;
+        Assert.AreEqual("confirmed", readiness.Text("source_status"));
+        Assert.AreEqual(1L, readiness.Number("source_stale"));
+        Assert.AreEqual(60L, readiness.Number("source_max_age_seconds"));
+        Assert.AreEqual(now, readiness.Text("source_checked_at"));
+        Assert.AreEqual(official, readiness.Text("linked_source_url"));
+        var document = (await gateway.Query(SqlText("ImportSql", "Document", "Travel.Api.Data"), [trip, "document"], default)).First!.Value;
+        Assert.AreEqual(official, document.Text("source_url"));
+        Assert.AreEqual(1L, document.Number("source_stale"));
+        var listed = (await gateway.Query(SqlText("ImportSql", "Documents", "Travel.Api.Data"), [trip], default)).Rows;
+        Assert.AreEqual(2, listed.Count);
+        Assert.AreEqual("unverified", listed.Single(row => row.Text("key") == "manual").Text("status"));
+        Assert.AreEqual("manual", listed.Single(row => row.Text("key") == "manual").Text("title"));
+        Assert.IsTrue(await gateway.DocumentExists(trip + ".manual", default));
+        Assert.IsFalse(await gateway.DocumentExists(trip + ".missing", default));
+        Assert.IsFalse(await gateway.DocumentExists(trip + ".document", default));
         entry = (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).First!.Value;
         Assert.AreEqual(1L, entry.Number("source_stale"));
         var suggestion = (await gateway.Query(SqlText("McpSql", "Suggestions"), [trip, null, null], default)).First!.Value;
@@ -207,8 +231,10 @@ public sealed class CosmosGatewayTests
         freshness = (await gateway.Query(SqlText("M07Sql", "Source"), [trip, "source"], default)).First!.Value;
         Assert.AreEqual(0L, freshness.Number("stale"));
         Assert.AreEqual(verifiedAt, freshness.Text("updated_at"));
-        var readiness = (await gateway.Query(SqlText("ImportSql", "Readiness", "Travel.Api.Data"), [trip], default)).First!.Value;
+        readiness = (await gateway.Query(SqlText("ImportSql", "Readiness", "Travel.Api.Data"), [trip], default)).First!.Value;
         Assert.AreEqual("[\"synthetic option\"]", readiness.Text("suitable_options"));
+        Assert.AreEqual(verifiedAt, readiness.Text("source_checked_at"));
+        Assert.AreEqual(0L, readiness.Number("source_stale"));
         Assert.IsFalse(store.Snapshot().Any(item => item.Data.GetRawText().Contains("synthetic-reference", StringComparison.Ordinal) && item.Type == "command"));
         var grant = TokenService.NewId();
         var hash = TokenService.Hash("grant-token");
@@ -655,6 +681,11 @@ public sealed class CosmosGatewayTests
                 return Task.FromResult<CosmosItem?>(stale);
             }
             return Task.FromResult(items.GetValueOrDefault(id));
+        }
+        public Task<bool> Exists(string id, CancellationToken token)
+        {
+            if (!Available) throw new DataUnavailableException();
+            return Task.FromResult(items.ContainsKey(id));
         }
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
         {
