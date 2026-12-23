@@ -22,7 +22,8 @@ public sealed class CosmosIndexingTests
             "/type,/reminderState,/reminderDueAt,/reminderId",
             "/type,/reminderState,/reminderClaimedAt,/reminderId",
             "/type,/tripId,/reminderState,/reminderDueAt,/reminderId",
-            "/type,/tripId,/reminderState,/reminderClaimedAt,/reminderId"
+            "/type,/tripId,/reminderState,/reminderClaimedAt,/reminderId",
+            "/type,/tripId,/collaborationActor,/collaborationCreatedAt,/collaborationId"
         }, indexes);
         Assert.IsTrue(policy.CompositeIndexes.SelectMany(index => index).All(path => path.Order == CompositePathSortOrder.Ascending));
         Assert.IsFalse(CosmosIndexing.Apply(new ContainerProperties("data", "/partitionKey") { IndexingPolicy = policy }));
@@ -45,12 +46,12 @@ public sealed class CosmosIndexingTests
         properties.IndexingPolicy.CompositeIndexes.Add(unrelated);
 
         Assert.IsTrue(CosmosIndexing.Apply(properties));
-        Assert.HasCount(5, properties.IndexingPolicy.CompositeIndexes);
+        Assert.HasCount(6, properties.IndexingPolicy.CompositeIndexes);
         Assert.IsTrue(properties.IndexingPolicy.CompositeIndexes.Contains(unrelated));
         Assert.IsTrue(properties.IndexingPolicy.ExcludedPaths.Any(path => path.Path == "/_etag/?"));
         Assert.IsTrue(properties.IndexingPolicy.ExcludedPaths.Any(path => path.Path == "/data/?"));
         Assert.IsFalse(CosmosIndexing.Apply(properties));
-        Assert.HasCount(5, properties.IndexingPolicy.CompositeIndexes);
+        Assert.HasCount(6, properties.IndexingPolicy.CompositeIndexes);
     }
 
     [TestMethod]
@@ -64,7 +65,7 @@ public sealed class CosmosIndexingTests
         Assert.IsTrue(CosmosIndexing.Apply(properties));
         Assert.IsTrue(properties.IndexingPolicy.Automatic);
         Assert.AreEqual(IndexingMode.Consistent, properties.IndexingPolicy.IndexingMode);
-        Assert.HasCount(4, properties.IndexingPolicy.CompositeIndexes);
+        Assert.HasCount(5, properties.IndexingPolicy.CompositeIndexes);
         Assert.IsTrue(properties.IndexingPolicy.CompositeIndexes[3].All(path => path.Order == CompositePathSortOrder.Ascending));
         Assert.IsFalse(CosmosIndexing.Apply(properties));
     }

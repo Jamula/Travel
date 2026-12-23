@@ -80,6 +80,13 @@ var cosmosIndexingPolicy = {
       { path: '/reminderClaimedAt', order: 'ascending' }
       { path: '/reminderId', order: 'ascending' }
     ]
+    [
+      { path: '/type', order: 'ascending' }
+      { path: '/tripId', order: 'ascending' }
+      { path: '/collaborationActor', order: 'ascending' }
+      { path: '/collaborationCreatedAt', order: 'ascending' }
+      { path: '/collaborationId', order: 'ascending' }
+    ]
   ]
 }
 

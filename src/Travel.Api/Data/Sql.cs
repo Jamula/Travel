@@ -31,6 +31,7 @@ public static class Sql
         INSERT INTO auth_commands(id,kind,user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,created_at,session_expires_at)
         SELECT ?, 'redeem', COALESCE(i.target_user_id,?), i.trip_id, i.token_hash, ?, ?, ?, ?, ?, ?
         FROM invites i WHERE i.token_hash=? AND i.consumed_at IS NULL AND i.expires_at>?
+          AND (i.target_user_id IS NULL OR i.target_user_id=?)
           AND (i.target_user_id IS NULL OR i.role='owner' OR NOT EXISTS (
             SELECT 1 FROM trip_members m WHERE m.trip_id=i.trip_id AND m.user_id=i.target_user_id AND m.role='owner'
             AND (SELECT COUNT(*) FROM trip_members WHERE trip_id=i.trip_id AND role='owner')=1))

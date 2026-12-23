@@ -27,7 +27,7 @@ public sealed class CosmosEmulatorIndexingTests
             await CosmosIndexing.EnsureContainerAsync(client, name, desired, token.Token);
             await CosmosIndexing.EnsureContainerAsync(client, name, desired, token.Token);
             var current = await database.GetContainer("data").ReadContainerAsync(cancellationToken: token.Token);
-            Assert.HasCount(4, current.Resource.IndexingPolicy.CompositeIndexes);
+            Assert.HasCount(5, current.Resource.IndexingPolicy.CompositeIndexes);
 
             var store = new CosmosStore(current.Container);
             var due = "2026-12-21T12:00:00Z";
@@ -42,6 +42,26 @@ public sealed class CosmosEmulatorIndexingTests
             CollectionAssert.AreEqual(new[] { "c" }, (await store.Reminders(CosmosReminderQuery.Interrupted, claimed, null, 10, token.Token)).Select(item => item.Id).ToArray());
             CollectionAssert.AreEqual(new[] { "c" }, (await store.Reminders(CosmosReminderQuery.Interrupted, claimed, "first", 10, token.Token)).Select(item => item.Id).ToArray());
             Assert.HasCount(0, await store.Reminders(CosmosReminderQuery.Interrupted, claimed, "second", 10, token.Token));
+
+            var legacy = new Dictionary<string, string>
+            {
+                ["id"] = "cmd-a", ["partitionKey"] = CosmosStore.Partition, ["type"] = "collaboration", ["tripId"] = "first",
+                ["data"] = JsonSerializer.Serialize(new { id = "cmd-a", trip_id = "first", actor_id = "editor", created_at = due })
+            };
+            await current.Container.CreateItemAsync(legacy, new PartitionKey(CosmosStore.Partition), cancellationToken: token.Token);
+            Assert.IsTrue(await store.Commit([
+                new(Collaboration("cmd-b", "collaboration", "first", "editor", "command-b", due)),
+                new(Collaboration("cmd-c", "collaboration", "second", "editor", "command-c", due)),
+                new(Collaboration("conflict-a", "conflict", "second", "different", "cmd-a", due))
+            ], token.Token));
+            CollectionAssert.AreEqual(new[] { "cmd-a", "cmd-b" }, (await store.Collaboration(CosmosCollaborationQuery.Commands, "first", "editor", null, 40, token.Token))
+                .Select(item => item.Id).ToArray());
+            Assert.HasCount(1, await store.Collaboration(CosmosCollaborationQuery.Remaining, "first", "editor", null, 1, token.Token));
+            Assert.HasCount(0, await store.Collaboration(CosmosCollaborationQuery.Remaining, "first", "missing", null, 1, token.Token));
+            CollectionAssert.AreEqual(new[] { "conflict-a" }, (await store.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, ["cmd-a", "cmd-b"], 40, token.Token))
+                .Select(item => item.Id).ToArray());
+            var repaired = await current.Container.ReadItemAsync<Dictionary<string, string>>("cmd-a", new PartitionKey(CosmosStore.Partition), cancellationToken: token.Token);
+            Assert.AreEqual("editor", repaired.Resource["collaborationActor"]);
         }
         finally
         {
@@ -51,4 +71,7 @@ public sealed class CosmosEmulatorIndexingTests
 
     private static CosmosItem Reminder(string id, string trip, string state, string due, string? claimed) =>
         new(id, "reminder", trip, JsonSerializer.SerializeToElement(new { id, trip_id = trip, state, due_at = due, claimed_at = claimed }));
+
+    private static CosmosItem Collaboration(string id, string type, string trip, string actor, string command, string now) =>
+        new(id, type, trip, JsonSerializer.SerializeToElement(new { id, trip_id = trip, actor_id = actor, command_id = command, created_at = now }));
 }
