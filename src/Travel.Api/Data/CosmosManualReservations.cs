@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Travel.Api.Data;
 
 internal static class CosmosManualReservations
@@ -24,6 +26,8 @@ internal static class CosmosManualReservations
             var manualKey = row.Text("key")!;
             if (merged.TryGetValue(manualKey, out var importedRow))
             {
+                foreach (var field in new[] { "title", "category", "status", "starts_at_utc", "ends_at_utc", "time_zone" })
+                    importedRow["original_" + field] = importedRow.GetValueOrDefault(field);
                 foreach (var field in new[] { "title", "category", "status", "starts_at_utc", "ends_at_utc", "time_zone", "revision" })
                     importedRow[field] = values.GetValueOrDefault(field);
             }
@@ -31,6 +35,13 @@ internal static class CosmosManualReservations
         }
         return merged.Values.Where(row => key is null || S(row.GetValueOrDefault("key")) == key)
             .OrderBy(row => S(row.GetValueOrDefault("key")), StringComparer.Ordinal).Cast<object?>().ToArray();
+    }
+
+    internal static async Task<IReadOnlyList<object?>> Archive(string trip, CosmosContext c)
+    {
+        var names = new[] { "id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone" };
+        var rows = await Read("manual-reservations", [trip], c);
+        return rows.Cast<Dictionary<string, object?>>().Select(row => (object?)names.ToDictionary(name => name, name => row.GetValueOrDefault(name))).ToArray();
     }
 
     internal static async Task<IReadOnlyList<object?>> Write(object?[] a, CosmosContext c)
@@ -47,19 +58,23 @@ internal static class CosmosManualReservations
         var revision = current is null ? 0 : CosmosRow.OptionalNumber(current.GetValueOrDefault("revision")) ?? 1;
         if (revision != N(a[13])) return [];
         if (kind == "edit" && a[8] is not null && S(current!.GetValueOrDefault("source_key")) != ManualReservations.SourceKey &&
-            S(a[8]) != S(current!.GetValueOrDefault("status"))) return [];
+            S(a[8]) != S(current!.GetValueOrDefault("status")) &&
+            (S(current!.GetValueOrDefault("status")) != "confirmed" || S(a[8]) != "unverified")) return [];
         var manual = (await c.List("manual-reservation", trip)).FirstOrDefault(row => row.Text("key") == key);
         if (manual is null)
         {
-            var values = CosmosRow.Map(("id", a[4]), ("key", key), ("trip_id", trip), ("reference", ""), ("status", "unverified"),
+            var values = CosmosRow.Map(("id", a[4]), ("key", key), ("trip_id", trip), ("status", "unverified"),
                 ("source_id", ManualReservations.SourceId(trip)), ("source_reference", ManualReservations.SourceReference),
                 ("source_key", ManualReservations.SourceKey), ("source_status", "unverified"), ("source_checked_at", null),
                 ("source_url", null), ("source_stale", null), ("source_max_age_seconds", null));
             manual = c.New("manual-reservation", [trip, key], values, trip);
         }
+        if (kind == "create" && await c.Read("manual-reservation-source", trip) is null)
+            c.New("manual-reservation-source", [trip], CosmosRow.Map(("id", ManualReservations.SourceId(trip)), ("key", ManualReservations.SourceKey),
+                ("reference", ManualReservations.SourceReference), ("type", "manual"), ("status", "unverified"), ("checked_at", null), ("url", null)), trip);
         if (current is not null)
         {
-            foreach (var field in new[] { "reference", "status", "source_id", "source_reference", "source_key", "source_status", "source_checked_at", "source_url", "source_stale", "source_max_age_seconds" })
+            foreach (var field in new[] { "status", "source_id", "source_reference", "source_key", "source_status", "source_checked_at", "source_url", "source_stale", "source_max_age_seconds" })
                 manual.Values[field] = current.GetValueOrDefault(field);
         }
         foreach (var field in new[] { "title", "category", "status", "starts_at_utc", "ends_at_utc", "time_zone" })
@@ -67,8 +82,14 @@ internal static class CosmosManualReservations
             var index = field switch { "title" => 6, "category" => 7, "status" => 8, "starts_at_utc" => 9, "ends_at_utc" => 10, _ => 11 };
             if (field != "status" || a[index] is not null) manual.Values[field] = a[index];
         }
+        if (kind == "edit" && S(current?.GetValueOrDefault("status")) == "confirmed") manual.Values["status"] = "unverified";
         manual.Values["revision"] = revision + 1;
         c.Put(manual);
+        if (kind == "edit")
+            c.New("manual-reservation-history", [trip, key, (revision + 1).ToString(CultureInfo.InvariantCulture)],
+                CosmosRow.Map(("trip_id", trip), ("reservation_id", a[4]), ("revision", revision + 1), ("actor_id", actor),
+                    ("title", a[6]), ("category", a[7]), ("status", manual.Values["status"]), ("starts_at_utc", a[9]),
+                    ("ends_at_utc", a[10]), ("time_zone", a[11]), ("created_at", a[14])), trip);
         c.Audit(actor, trip, kind == "create" ? "reservation.create" : "reservation.edit", S(a[14])!, revision + 1);
         return [CosmosRow.Map(("id", a[0]))];
     }

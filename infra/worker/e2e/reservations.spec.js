@@ -1,8 +1,10 @@
 import { test, expect } from "@playwright/test";
 
 const id = "00000000-0000-0000-0000-000000000108";
-const row = { id: "reservation", key: "manual", title: "Synthetic hotel", category: "hotel", status: "unverified", sourceId: "source",
+const row = { id: "reservation", key: "manual-synthetic", title: "Synthetic hotel", category: "hotel", status: "unverified", sourceId: "source",
   sourceReference: "manual:reservation", sourceStatus: "unverified", sourceCheckedAt: null, sourceStale: false, revision: 1, editableStatus: true, confirmed: false };
+const imported = { ...row, id: "imported", key: "hotel", title: "Synthetic imported edit", sourceReference: "synthetic:hotel",
+  sourceStatus: "confirmed", editableStatus: false, revision: 2, original: { title: "Synthetic imported original", category: "hotel", status: "confirmed" } };
 
 async function setup(page, role) {
   const state = { revision: 1 };
@@ -14,10 +16,10 @@ async function setup(page, role) {
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic", csrfToken: "synthetic-csrf" });
     if (path === `/api/v1/trips/${id}`) return json({ id, title: "Synthetic trip", role });
     if (path === `/api/v1/trips/${id}/reservations`) {
-      if (request.method() === "GET") return json({ reservations: [{ ...row, revision: state.revision }], conflicts: [] });
+      if (request.method() === "GET") return json({ reservations: [{ ...row, revision: state.revision }, imported], conflicts: [] });
       if (request.method() === "POST") return json({ ...row, revision: ++state.revision }, 201);
     }
-    if (path === `/api/v1/trips/${id}/reservations/manual` && request.method() === "PATCH") {
+    if (path === `/api/v1/trips/${id}/reservations/manual-synthetic` && request.method() === "PATCH") {
       if (request.postDataJSON().revision !== state.revision) return json({ error: { message: "Conflict" } }, 409);
       return json({ ...row, revision: ++state.revision });
     }
@@ -37,6 +39,8 @@ test("viewer sees unverified provenance but no reservation mutation", async ({ p
   await expect(page.getByText("Synthetic hotel", { exact: true })).toBeVisible();
   await expect(page.getByText("Source: manual:reservation", { exact: false })).toBeVisible();
   await expect(page.getByText("Freshness not recorded", { exact: false })).toBeVisible();
+  await page.getByText("Original imported metadata for Synthetic imported edit", { exact: true }).click();
+  await expect(page.getByText("Synthetic imported original — hotel — confirmed", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit Synthetic hotel" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Add reservation" })).toHaveCount(0);
 });
@@ -56,6 +60,7 @@ test("editor can add and edit metadata and receives a visible conflict", async (
   await page.getByRole("button", { name: "Save reservation" }).click();
   await expect(page.getByText("Conflict: refresh to see the latest revision before editing again. No change was overwritten.")).toBeVisible();
   await page.getByRole("button", { name: "Refresh reservations" }).click();
+  await expect(page.getByText("Conflict: refresh to see the latest revision before editing again. No change was overwritten.")).toHaveCount(0);
   await page.getByRole("button", { name: "Edit Synthetic hotel" }).click();
   await expect(page.getByText("Editing Synthetic hotel (revision 3).")).toBeVisible();
   await page.getByRole("button", { name: "Save reservation" }).click();

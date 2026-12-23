@@ -20,6 +20,13 @@
                         <p class="muted">Source: @item.SourceReference · @(item.SourceStale ? "Stale" : item.SourceStatus) · @(item.SourceCheckedAt is null ? "Freshness not recorded" : "Checked " + item.SourceCheckedAt)</p>
                         @if (item.SourceUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
                         { <a href="@url" target="_blank" rel="noopener noreferrer">Open source (new tab)</a> }
+                        @if (item.Original is { } original)
+                        {
+                            <details><summary>Original imported metadata for @item.Title</summary>
+                                <p>@original.Title — @original.Category — @original.Status</p>
+                                @if (original.StartsAtUtc is not null) { <p>@original.StartsAtUtc @(original.EndsAtUtc is null ? "" : "to " + original.EndsAtUtc) (@original.TimeZone)</p> }
+                            </details>
+                        }
                         @if (CanEdit) { <button type="button" @onclick="() => Select(item)">Edit @item.Title</button> }
                     </li>
                 }
@@ -65,13 +72,19 @@
     private ManualReservationList? data;
     private ManualReservation? selected;
     private string? error, notice, title, category, start, end, zone;
+    private string? loadedTrip, loadedRole;
     private string status = "unverified";
 
-    protected override async Task OnParametersSetAsync() => await Refresh();
+    protected override async Task OnParametersSetAsync()
+    {
+        if (loadedTrip == Trip && loadedRole == Role) return;
+        loadedTrip = Trip; loadedRole = Role;
+        await Refresh();
+    }
 
     private async Task Refresh()
     {
-        loading = true; error = null; selected = null;
+        loading = true; error = null; notice = null; Clear();
         var result = await Api.ReservationsAsync(Trip);
         data = result.Value; error = result.IsSuccess ? null : result.Error; loading = false;
     }
@@ -91,7 +104,12 @@
         var request = new ManualReservationEdit(title, category, Status: selected is null || selected.EditableStatus ? status : null,
             StartsAtUtc: Blank(start), EndsAtUtc: Blank(end), TimeZone: Blank(zone), Revision: selected?.Revision);
         var result = selected is null ? await Api.AddReservationAsync(Trip, request) : await Api.EditReservationAsync(Trip, selected.Key, request);
-        if (result.IsSuccess) { notice = selected is null ? "Reservation metadata added; it is not a booking." : "Reservation metadata saved; the external booking was not changed."; Clear(); await Refresh(); }
+        if (result.IsSuccess)
+        {
+            var created = selected is null;
+            Clear(); await Refresh();
+            notice = created ? "Reservation metadata added; it is not a booking." : "Reservation metadata saved; the external booking was not changed.";
+        }
         else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision before editing again. No change was overwritten.";
         else notice = result.Error;
         busy = false;
