@@ -62,7 +62,11 @@ internal static class CosmosCommands
         (M07Sql.Source, new("freshness-source", true, 2)), (M07Sql.Freshness, new("freshness", false, 8)),
         (M07Sql.Entries, new("entries", true, 3)), (M07Sql.Entry, new("entry", true, 2)),
         (M07Sql.AddEntry, new("add-entry", false, 9)), (M07Sql.Itinerary, new("archive-itinerary", true, 1)),
-        (M07Sql.Reservations, new("archive-reservations", true, 1))
+        (M07Sql.Reservations, new("archive-reservations", true, 1)),
+        (TripItSql.State, new("tripit-state", true, 1)), (TripItSql.SaveState, new("tripit-save-state", false, 8)),
+        (TripItSql.DeleteState, new("tripit-delete-state", false, 1)), (TripItSql.DeleteRequests, new("tripit-delete-requests", false, 4)),
+        (TripItSql.Draft, new("tripit-draft", true, 3)),
+        (TripItSql.SaveDraft, new("tripit-save-draft", false, 7)), (TripItSql.DeleteDraft, new("tripit-delete-draft", false, 3))
     ];
 
     public static bool IsSupported(string sql) => Commands.Any(command => command.Sql == sql);

@@ -24,6 +24,7 @@ public static class Api
         services.AddScoped<FeedbackService>();
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
         services.AddIntegrations();
+        services.AddTripIt();
         services.AddReliability();
         services.AddPdfImport();
         services.AddTravelOidc(options.Oidc, environment);
@@ -69,6 +70,7 @@ public static class Api
         api.MapCollaboration();
         api.MapOidc();
         api.MapIntegrations();
+        api.MapTripIt();
         api.MapReliability();
         api.MapFallback(() => Http.Error(Http.NotFound)).WithMetadata(new OperationName("unmatched"));
         api.MapPost("/auth/bootstrap", (BootstrapRequest body, HttpContext context, AccessService service, CancellationToken token) =>

@@ -8,6 +8,8 @@ internal static class CosmosFeatureCommands
     {
         switch (n)
         {
+            case "tripit-state" or "tripit-draft":
+                return await CosmosTripIt.Read(n, a, c);
             case "templates":
                 return (await c.List("template")).Where(row => row.Text("owner_id") == S(a[0])).OrderBy(row => row.Text("name"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)Project(row, "id", "name", "created_at", "updated_at")).ToArray();
@@ -58,6 +60,8 @@ internal static class CosmosFeatureCommands
     {
         switch (n)
         {
+            case "tripit-save-state" or "tripit-delete-state" or "tripit-delete-requests" or "tripit-save-draft" or "tripit-delete-draft":
+                return await CosmosTripIt.Write(n, a, c);
             case "m03-create" or "clone":
                 var clone = n == "clone";
                 var template = clone ? await c.Read("template", S(a[3])!) : null;
