@@ -310,7 +310,8 @@ public sealed class GoogleOidcTests
             var query = QueryHelpers.ParseQuery(callback.Headers.Location!.Query);
             Assert.AreEqual("continue", query["oidc"].ToString());
             Assert.AreEqual("google", query["provider"].ToString());
-            var flow = query["flow"].ToString();
+            Assert.IsTrue(query.TryGetValue("flow", out var flowValue), "The continuation must identify its own flow.");
+            var flow = flowValue.ToString();
             Assert.IsFalse(string.IsNullOrWhiteSpace(flow));
             var cookie = callback.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(CookieName(flow) + "=", StringComparison.Ordinal));
             var attributes = cookie.Split(';').Select(value => value.Trim()).ToArray();
