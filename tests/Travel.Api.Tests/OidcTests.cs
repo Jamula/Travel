@@ -411,6 +411,17 @@ public sealed class OidcTests
     }
 
     [TestMethod]
+    public async Task Unknown_provider_unlinks_do_not_allocate_generation_markers()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        for (var index = 0; index < 3; index++)
+            Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("DELETE", "/api/v1/auth/external-identities/unknown-" + index, owner)).StatusCode);
+        Assert.AreEqual(0, await host.GenerationCount());
+        Assert.AreEqual(0, await host.UnlinkCommands());
+    }
+
+    [TestMethod]
     public async Task Named_providers_coexist_and_same_subject_at_different_providers_remains_isolated()
     {
         await using var host = await Host.Start(true, named: true);
@@ -597,6 +608,8 @@ public sealed class OidcTests
         public DelegatingHandler BasicHandler() => (DelegatingHandler)app.Services.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>().Get(OidcRegistration.SchemeName("oidc")).BackchannelHttpHandler!;
         public async Task<long> UnlinkCommands() => (await app.Services.GetRequiredService<IWorkerGateway>()
             .Query("SELECT COUNT(*) AS count FROM oidc_continuations WHERE kind='unlink'", [], default)).First!.Value.Number("count");
+        public async Task<long> GenerationCount() => (await app.Services.GetRequiredService<IWorkerGateway>()
+            .Query("SELECT COUNT(*) AS count FROM oidc_generations", [], default)).First!.Value.Number("count");
         public string ExpiredCookie(string provider, string subject, string user, string session, string flow)
         {
             var protector = app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("Travel.Oidc.Link.v1").ToTimeLimitedDataProtector();
