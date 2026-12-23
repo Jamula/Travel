@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicGate, publicOrigin, releaseBaseline } from "./monitoring.mjs";
 
@@ -345,6 +349,72 @@ test("a discovered production baseline mismatch fails the workflow, and an inval
   assert.equal(invalid.expectedRevision, null);
 });
 
+test("report CLI writes dashboard, summary and evidence before failing for a discovered baseline mismatch or skipped checks", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const evidenceFile = join(directory, "evidence.json");
+  const reportFile = join(directory, "report.md");
+  const reportJson = join(directory, "report.json");
+  const summary = join(directory, "summary.md");
+  const output = join(directory, "output.txt");
+  const preload = `
+    globalThis.fetch = async (url) => {
+      const path = new URL(url).pathname;
+      const json = value => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (path.endsWith("/monitoring.yml/runs")) return json({ workflow_runs: [] });
+      if (path.endsWith("/azure-deploy.yml/runs")) return json({ workflow_runs: [{ id: 321, run_attempt: 1, head_branch: "main", head_sha: process.env.MOCK_BASELINE, conclusion: "success" }] });
+      if (path.endsWith("/321/jobs")) return json({ jobs: [{ name: "production", conclusion: "success", completed_at: "2026-12-22T20:00:00Z", steps: [
+        { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "success" }
+      ] }] });
+      if (path.endsWith("/321/artifacts")) return json({ artifacts: [{ name: "azure-production-known-good-321-1", expired: false, workflow_run: { id: 321 } }] });
+      if (path.endsWith("/issues")) return json([]);
+      throw new Error("Unexpected GitHub fixture path: " + path);
+    };
+  `;
+  const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
+  const cli = (checks, tests, baseline) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
+    env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_SHA: revision, GITHUB_REF_NAME: "main", EVIDENCE_FILE: evidenceFile, REPORT_FILE: reportFile, REPORT_JSON: reportJson,
+      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline },
+    encoding: "utf8",
+  });
+  const run = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+  assert.equal(run.checks["build-match"].status, "passed");
+  assert.equal(run.checks["expected-revision"].status, "skipped");
+  await writeFile(evidenceFile, JSON.stringify(run));
+  const mismatch = cli("success", "success", otherRevision);
+  assert.equal(mismatch.status, 1, mismatch.stderr);
+  const failed = JSON.parse(await readFile(evidenceFile, "utf8"));
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.checks["expected-revision"].status, "failed");
+  assert.equal(failed.gates.public, "failed");
+  const markdown = await readFile(reportFile, "utf8");
+  assert.equal(await readFile(summary, "utf8"), markdown);
+  assert.match(markdown, /public revision differs from latest verified production revision/);
+  assert.equal(JSON.parse(await readFile(reportJson, "utf8")).evidence.status, "failed");
+  assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
+
+  await writeFile(evidenceFile, JSON.stringify(run));
+  await writeFile(summary, "");
+  await writeFile(output, "");
+  const matching = cli("success", "success", revision);
+  assert.equal(matching.status, 0, matching.stderr);
+  assert.equal(JSON.parse(await readFile(evidenceFile, "utf8")).status, "passed");
+  assert.match(await readFile(summary, "utf8"), /matches the latest verified production revision/);
+
+  await rm(evidenceFile);
+  await writeFile(summary, "");
+  await writeFile(output, "");
+  const skipped = cli("skipped", "failure", revision);
+  assert.equal(skipped.status, 1, skipped.stderr);
+  const fallback = JSON.parse(await readFile(evidenceFile, "utf8"));
+  assert.equal(fallback.status, "failed");
+  assert.equal(fallback.gates.public, "not-verified");
+  assert.match(fallback.checks.workflow.reason, /monitoring tests failed; public checks did not run/);
+  assert.match(await readFile(summary, "utf8"), /monitoring tests failed; public checks did not run/);
+  assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
+});
+
 test("native owner alert is created, retained for repeated failures and closed on recovery", async () => {
   let issue = null;
   const mutations = [];
@@ -411,7 +481,7 @@ test("missing public probes never imply observed and a failed tests fallback sta
   const partial = await collectEvidence({ ...options, origin: "https://evil.test", fetchImpl: fixture().fetchImpl });
   assert.equal(partial.gates.public, "failed");
   const workflow = await readFile(new URL("../workflows/monitoring.yml", import.meta.url), "utf8");
-  assert.match(workflow, /steps\.report\.outcome == 'success'/);
+  assert.match(workflow, /steps\.report\.outputs\.evidence_ready == 'true'/);
   assert.match(workflow, /id: report[\s\S]*?if: always\(\)/);
 });
 
