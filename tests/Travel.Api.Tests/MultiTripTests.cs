@@ -19,6 +19,44 @@ public sealed class MultiTripTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task Session_memberships_expose_only_the_current_users_trip_ids_and_roles(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = await host.Create(owner, "private-synthetic-trip");
+        var viewer = await host.User("Viewer", "viewer", owner, trip);
+        var editor = await host.User("Editor", "editor", owner, trip);
+        var other = await host.Create(owner, "another-private-trip");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{other}/members", owner,
+            new { userId = viewer.UserId, role = "viewer" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", "/api/v1/auth/session/trips")).StatusCode);
+        var response = await host.Send("GET", "/api/v1/auth/session/trips", viewer);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        var body = await host.Body(response);
+        CollectionAssert.AreEquivalent(new[] { "trips" }, body.EnumerateObject().Select(property => property.Name).ToArray());
+        var rows = body.GetProperty("trips").EnumerateArray().ToArray();
+        CollectionAssert.AreEquivalent(new[] { trip, other }, rows.Select(row => row.GetProperty("id").GetString()).ToArray());
+        foreach (var row in rows)
+        {
+            CollectionAssert.AreEquivalent(new[] { "id", "role" }, row.EnumerateObject().Select(property => property.Name).ToArray());
+            Assert.AreEqual("viewer", row.GetProperty("role").GetString());
+        }
+        Assert.IsFalse(body.GetRawText().Contains("private-synthetic-trip", StringComparison.Ordinal));
+        var editorRows = (await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", editor)))
+            .GetProperty("trips").EnumerateArray().ToArray();
+        Assert.AreEqual(1, editorRows.Length);
+        Assert.AreEqual(trip, editorRows[0].GetProperty("id").GetString());
+        Assert.AreEqual("editor", editorRows[0].GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{trip}/members/{viewer.UserId}", owner)).StatusCode);
+        var remaining = (await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", viewer)))
+            .GetProperty("trips").EnumerateArray().ToArray();
+        Assert.AreEqual(1, remaining.Length);
+        Assert.AreEqual(other, remaining[0].GetProperty("id").GetString());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Dashboard_is_private_and_inclusive_at_fixed_boundaries(bool cosmos)
     {
         await using var host = await Host.Start(cosmos);
