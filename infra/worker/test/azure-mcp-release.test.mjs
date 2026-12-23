@@ -29,7 +29,17 @@ function mock(failure) {
     if (path === "/api/v1/auth/session") {
       if (!options.headers?.Cookie) return response(401);
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
-      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret" });
+      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret",
+        isOwner: failure === "global-owner" ? true : failure === "unknown-owner" ? undefined : false });
+    }
+    if (path === "/api/v1/trips") {
+      assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
+      const trips = failure === "missing-trips" ? undefined : failure === "no-trips" ? [] : failure === "extra-trip" ?
+        [{ id: tripId, role: "viewer" }, { id: "another-trip", role: "viewer" }] : failure === "wrong-listed-trip" ?
+          [{ id: "another-trip", role: "viewer" }] : failure === "owner-role" ? [{ id: tripId, role: "owner" }] :
+          failure === "editor-role" ? [{ id: tripId, role: "editor" }] : failure === "missing-role" ? [{ id: tripId }] :
+            [{ id: tripId.toUpperCase(), role: "viewer" }];
+      return response(failure === "trips-unavailable" ? 503 : 200, { trips });
     }
     if (path === "/api/v1/auth/bootstrap") return response(403);
     if (path === "/api/v1/mcp/authorizations") {
@@ -83,10 +93,26 @@ test("Azure full verification defaults on and only exact false allows a foundati
   const { requests, fetchImpl } = mock();
   await verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/", "/build.json", "/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/health", "/api/mcp", "/api/mcp"]);
   for (const key of ["session", "csrf", "tripId", "mcpToken"]) {
     await assert.rejects(verify({ ...credentials, [key]: undefined, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_/);
   }
+});
+
+test("Azure release identity must be non-owner and a viewer of only the dedicated trip", async () => {
+  for (const failure of ["global-owner", "unknown-owner", "trips-unavailable", "missing-trips", "no-trips", "extra-trip",
+    "wrong-listed-trip", "owner-role", "editor-role", "missing-role"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account/);
+    assert.equal(requests.some(request => request.path === "/api/v1/health"), false);
+    assert.equal(requests.some(request => request.path === "/api/v1/mcp/authorizations"), false);
+    assert.equal(requests.filter(request => request.path === "/api/v1/trips").length,
+      failure === "global-owner" || failure === "unknown-owner" ? 0 : 18);
+  }
+  const { requests, fetchImpl } = mock("extra-trip");
+  await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: "unused",
+    fetchImpl, sleep: noDelay, log: quiet }), /Release account/);
+  assert.equal(requests.some(request => request.path === "/api/v1/mcp/authorizations"), false);
 });
 
 test("Azure MCP verification fails closed when the bearer endpoint or trip-scoped token is unusable", async () => {
@@ -114,7 +140,7 @@ test("Azure preflight acquires and probes a fresh private MCP token before uploa
   await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
     preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/mcp/authorizations", "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/mcp/authorizations", "/api/v1/health", "/api/mcp", "/api/mcp"]);
   assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
   if (process.platform !== "win32") assert.equal((await import("node:fs")).statSync(tokenFile).mode & 0o777, 0o600);
   for (const failure of ["grant", "wrong-grant-trip", "wrong-grant-scope", "malformed-grant-token"]) {

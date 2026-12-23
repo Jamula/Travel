@@ -70,11 +70,20 @@ export async function verify({
     status(await call("/api/mcp", { method: "POST", headers: mcpHeaders,
       body: JSON.stringify(mcp(1, "tools/list")) }), 401, "Anonymous MCP");
   };
-  const authenticated = async token => {
+  const releaseAccount = async () => {
     const sessionResult = await call("/api/v1/auth/session", { headers: auth });
     status(sessionResult, 200, "Authenticated session");
     expected(typeof sessionResult.body?.userId === "string" && typeof sessionResult.body?.sessionId === "string" &&
       sessionResult.body.csrfToken === csrf, "Authenticated session: expected matching session and CSRF");
+    expected(sessionResult.body.isOwner === false, "Release account: global owner privileges are forbidden");
+    const trips = await call("/api/v1/trips", { headers: auth });
+    status(trips, 200, "Release account trips");
+    expected(Array.isArray(trips.body?.trips) && trips.body.trips.length === 1 &&
+      typeof trips.body.trips[0]?.id === "string" && trips.body.trips[0].id.toLowerCase() === tripId.toLowerCase() &&
+      trips.body.trips[0].role === "viewer", "Release account: expected viewer access to only the configured dedicated trip");
+  };
+  const authenticated = async (token, accountVerified = false) => {
+    if (!accountVerified) await releaseAccount();
     const readiness = await call("/api/v1/health", { headers: auth });
     status(readiness, 200, "Persistence readiness");
     expected(readiness.body?.status === "ok", "Persistence readiness: expected status ok");
@@ -111,10 +120,7 @@ export async function verify({
     if (!requireApi) return;
     await anonymous();
     if (mintToken && preflight) {
-      const current = await call("/api/v1/auth/session", { headers: auth });
-      status(current, 200, "Authenticated session");
-      expected(typeof current.body?.userId === "string" && typeof current.body?.sessionId === "string" &&
-        current.body.csrfToken === csrf, "Authenticated session: expected matching session and CSRF");
+      await releaseAccount();
       const grant = await call("/api/v1/mcp/authorizations", { method: "POST",
         headers: { ...auth, "Content-Type": "application/json", Origin: root, "X-Travel-CSRF": csrf },
         body: JSON.stringify({ tripId, scope: "read" }) });
@@ -122,7 +128,7 @@ export async function verify({
       const token = grant.body?.token;
       expected(typeof token === "string" && token.length === 43 && tokenPattern.test(token) &&
         grant.body.tripId === tripId && grant.body.scope === "read", "Fresh release MCP token: expected a trip-scoped read token");
-      await authenticated(token);
+      await authenticated(token, true);
       return token;
     }
     await authenticated(mcpToken);
