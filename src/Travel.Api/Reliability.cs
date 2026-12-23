@@ -324,7 +324,15 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             TravelNotificationStatus.Rejected => "rejected", TravelNotificationStatus.Timeout => "timeout", _ => "provider_failure"
         };
         var finished = (await data.Query(M07Sql.Finish, [failure is null ? "accepted" : "failed", failure, Now, trip, id, attempt], token)).First;
-        if (finished is null) throw new DataUnavailableException();
+        if (finished is null)
+        {
+            var latest = (await data.Query(M07Sql.Reminder, [trip, id], token)).First;
+            if (latest is not { } current || current.Number("attempts") < attempt ||
+                current.Number("attempts") == attempt && current.Text("state") is not ("accepted" or "failed"))
+                throw new DataUnavailableException();
+            Record(RemindersCount, "delivery", "superseded");
+            return current;
+        }
         Record(RemindersCount, "delivery", failure ?? "accepted");
         if (failure is not null) Record(RemindersCount, "failure", failure);
         return finished.Value;
