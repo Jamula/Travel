@@ -79,7 +79,7 @@ public sealed class UnavailableTravelNotificationDelivery : ITravelNotificationD
         Task.FromResult(new TravelNotificationResult(TravelNotificationStatus.Unavailable));
 }
 
-public sealed record ReminderRequest(string? Key, string? Kind, string? Message, string? DueAt)
+public sealed record ReminderRequest(string? Key, string? Kind, string? Message, string? DueAt, string? SourceKey = null)
 {
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }
@@ -95,6 +95,9 @@ public sealed record ArchiveEntryRequest(string? Title, string? Body)
 {
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }
+
+internal sealed record SourceFreshness(string? Key, string Status, bool Confirmed, bool Stale, string? CheckedAt, string? LastVerifiedAt, int? MaxAgeSeconds, OfficialLink OfficialLink);
+internal sealed record OfficialLink(string? Url, string Status, bool Confirmed, string Provenance);
 
 public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, ITravelNotificationDelivery notifications)
 {
@@ -112,7 +115,9 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
     {
         if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
         var rows = await data.Query(M07Sql.Reminders, [tripId], token);
-        return Http.Json(new { reminders = rows.Rows.Select(ReminderView).ToArray() });
+        var reminders = new List<object>();
+        foreach (var row in rows.Rows) reminders.Add(await ReminderView(row, token));
+        return Http.Json(new { reminders });
     }
 
     public async Task<IResult> Reminder(string tripId, string reminderId, HttpContext context, CancellationToken token)
@@ -120,7 +125,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
         if (!Id(reminderId)) return Http.Error(Http.NotFound);
         var row = (await data.Query(M07Sql.Reminder, [tripId, reminderId], token)).First;
-        return row is { } value ? Http.Json(ReminderView(value)) : Http.Error(Http.NotFound);
+        return row is { } value ? Http.Json(await ReminderView(value, token)) : Http.Error(Http.NotFound);
     }
 
     public async Task<IResult> Schedule(string tripId, ReminderRequest body, HttpContext context, CancellationToken token)
@@ -129,20 +134,23 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (role is null) return Http.Error(Http.NotFound);
         if (role != "owner") return Denied("reminder.schedule");
         if (body.Extra is { Count: > 0 } || body.Key is null || !Key.IsMatch(body.Key) || body.Kind is null || !Kind.IsMatch(body.Kind) ||
-            !Text(body.Message, 500) || !Timestamp(body.DueAt, out var due)) return Http.Error(Http.Invalid);
+            !Text(body.Message, 500) || !Timestamp(body.DueAt, out var due) || body.SourceKey is not null && !Key.IsMatch(body.SourceKey)) return Http.Error(Http.Invalid);
         var existing = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
-        if (existing is { } prior) return Match(prior, body, due) ? Http.Json(ReminderView(prior)) : Http.Error(Http.Conflict);
+        if (existing is { } prior) return await Match(prior, body, due, token) ? Http.Json(await ReminderView(prior, token)) : Http.Error(Http.Conflict);
+        if (body.SourceKey is not null && (await data.Query(M07Sql.Source, [tripId, body.SourceKey], token)).First is null) return Http.Error(Http.NotFound);
         var id = TokenService.NewId();
         var now = Now;
-        var row = (await data.Query(M07Sql.Schedule, [id, tripId, body.Key, body.Kind, body.Message!.Trim(), Stamp(due), DeliveryKey(id), now, now,
-            tripId, Actor(context), tripId, body.Key], token)).First;
+        var args = new object?[] { id, tripId, body.Key, body.Kind, body.Message!.Trim(), Stamp(due), DeliveryKey(id), now, now,
+            tripId, Actor(context), tripId, body.Key };
+        var row = (await data.Query(body.SourceKey is null ? M07Sql.Schedule : M07Sql.ScheduleWithSource,
+            body.SourceKey is null ? args : [.. args, body.SourceKey], token)).First;
         if (row is { } created)
         {
             Record(RemindersCount, "schedule", "ok");
-            return Http.Json(ReminderView(created), 201);
+            return Http.Json(await ReminderView(created, token), 201);
         }
         var winner = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
-        if (winner is { } raced) return Match(raced, body, due) ? Http.Json(ReminderView(raced)) : Http.Error(Http.Conflict);
+        if (winner is { } raced) return await Match(raced, body, due, token) ? Http.Json(await ReminderView(raced, token)) : Http.Error(Http.Conflict);
         return Http.Error(await Access(tripId, context, token) is null ? Http.NotFound : Http.Conflict);
     }
 
@@ -152,7 +160,9 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (role is null) return Http.Error(Http.NotFound);
         if (role != "owner") return Denied("reminder.dispatch");
         var result = await DispatchDueAsync(tripId, DispatchLimit, token);
-        return Http.Json(new { reminders = result.Select(ReminderView).ToArray() });
+        var reminders = new List<object>();
+        foreach (var row in result) reminders.Add(await ReminderView(row, token));
+        return Http.Json(new { reminders });
     }
 
     /// <summary>For scheduling; call without an HTTP principal. It never polls or retries failed delivery automatically.</summary>
@@ -186,7 +196,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             body?.Attempt is { } previous && previous != current.Value.Number("attempts"))
         {
             Record(RemindersCount, "retry", "duplicate");
-            return Http.Json(ReminderView(current.Value));
+            return Http.Json(await ReminderView(current.Value, token));
         }
         if (current.Value.Text("state") != "failed" || TripImport.ToUtc(current.Value.Text("due_at")) > clock.GetUtcNow()) return Http.Error(Http.Conflict);
         var now = Now;
@@ -197,12 +207,12 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             if (latest is { } raced && raced.Text("state") is "accepted" or "submitting" || latest is { } other && body?.Attempt is { } attempt && attempt != other.Number("attempts"))
             {
                 Record(RemindersCount, "retry", "duplicate");
-                return Http.Json(ReminderView(latest.Value));
+                return Http.Json(await ReminderView(latest.Value, token));
             }
             return Http.Error(Http.Conflict);
         }
         Record(RemindersCount, "retry", "attempted");
-        return Http.Json(ReminderView(await Deliver(claimed.Value, token)));
+        return Http.Json(await ReminderView(await Deliver(claimed.Value, token), token));
     }
 
     public async Task<IResult> Sources(string tripId, HttpContext context, CancellationToken token)
@@ -210,7 +220,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
         var rows = await data.Query(M07Sql.Sources, [tripId], token);
         Record(FreshnessCount, "read", "ok");
-        return Http.Json(new { sources = rows.Rows.Select(SourceView).ToArray() });
+        return Http.Json(new { sources = rows.Rows.Select(row => SourceView(row)).ToArray() });
     }
 
     public async Task<IResult> Source(string tripId, string key, HttpContext context, CancellationToken token)
@@ -364,7 +374,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             sourceReference = SafeField(row.Text("source_reference")), startsAtUtc = row.OptionalText("starts_at_utc"), endsAtUtc = row.OptionalText("ends_at_utc"),
             timeZone = row.OptionalText("time_zone")
         }).ToArray();
-        var sources = (await data.Query(M07Sql.Sources, [tripId], token)).Rows.Select(SourceView).ToArray();
+        var sources = (await data.Query(M07Sql.Sources, [tripId], token)).Rows.Select(row => SourceView(row, false)).ToArray();
         return new(value.Text("id"), value.Text("slug"), SafeField(value.Text("title")) ?? "[redacted]", value.OptionalText("start_date"), value.OptionalText("end_date"),
             value.Text("archived_at"), memories, lessons, itinerary, reservations, sources);
     }
@@ -375,33 +385,79 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
     private async Task<object[]> EntryRows(string tripId, string kind, CancellationToken token) =>
         (await data.Query(M07Sql.Entries, [tripId, kind, kind], token)).Rows.Select(EntryView).ToArray();
 
-    private object SourceView(JsonElement row)
+    private object SourceView(JsonElement row, bool includeLink = true)
     {
         var verifiedAt = row.OptionalText("checked_at");
         var age = OptionalNumber(row, "max_age_seconds");
         var (label, stale) = SourceState(row.Text("status"), verifiedAt, row, "stale", "max_age_seconds", clock);
-        return new { id = row.Text("id"), key = row.Text("key"), reference = SafeField(row.Text("reference")), type = row.Text("type"), status = label,
+        var common = new { id = row.Text("id"), key = row.Text("key"), reference = SafeField(row.Text("reference")), type = row.Text("type"), status = label,
             freshness = label, confirmed = label == "confirmed", stale, lastVerifiedAt = verifiedAt, checkedAt = verifiedAt, maxAgeSeconds = age };
+        if (!includeLink) return common;
+        var url = SafeUrl(row.OptionalText("url"));
+        return new { common.id, common.key, common.reference, common.type, common.status, common.freshness, common.confirmed, common.stale,
+            common.lastVerifiedAt, common.checkedAt, common.maxAgeSeconds, url, officialLink = OfficialLinkFor(url, label) };
     }
 
     internal static (string Status, bool Stale) SourceState(string status, string? verifiedAt, JsonElement row, string staleField, string ageField, TimeProvider clock)
     {
         var stale = row.TryGetProperty(staleField, out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
         var age = OptionalNumber(row, ageField);
-        if (verifiedAt is not null && age is { } seconds && clock.GetUtcNow() - TripImport.ToUtc(verifiedAt) >= TimeSpan.FromSeconds(seconds)) stale = true;
-        return (stale ? "stale" : status == "confirmed" && verifiedAt is not null ? "confirmed" : status is "conflicted" or "suggested" ? status : "unverified", stale);
+        var valid = Timestamp(verifiedAt, out var verified);
+        if (valid && verified > clock.GetUtcNow()) valid = false;
+        if (valid && age is { } seconds && clock.GetUtcNow() - verified >= TimeSpan.FromSeconds(seconds)) stale = true;
+        return (stale ? "stale" : status == "confirmed" && valid ? "confirmed" : status is "conflicted" or "suggested" ? status : "unverified", stale);
+    }
+
+    internal static async Task<SourceFreshness> SourceFreshnessAsync(IWorkerGateway data, string tripId, string? key, TimeProvider clock, CancellationToken token)
+    {
+        if (key is null) return Freshness(null, key, clock);
+        return Freshness((await data.Query(M07Sql.Source, [tripId, key], token)).First, key, clock);
+    }
+
+    private static SourceFreshness Freshness(JsonElement? row, string? key, TimeProvider clock)
+    {
+        if (row is not { } value) return new(key, "unverified", false, false, null, null, null, OfficialLinkFor(null, "unverified"));
+        var verified = value.OptionalText("checked_at");
+        var (status, stale) = SourceState(value.Text("status"), verified, value, "stale", "max_age_seconds", clock);
+        return new(value.Text("key"), status, status == "confirmed", stale, verified, verified, OptionalNumber(value, "max_age_seconds"),
+            OfficialLinkFor(SafeUrl(value.OptionalText("url")), status));
+    }
+
+    internal static string? SafeUrl(string? value)
+    {
+        if (value is null || value.Length > 2048 || value.Any(char.IsWhiteSpace) || !Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || uri.HostNameType != UriHostNameType.Dns || uri.UserInfo.Length != 0 || !uri.IsDefaultPort ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0) return null;
+        return uri.AbsoluteUri;
+    }
+
+    internal static OfficialLink OfficialLinkFor(string? url, string status)
+    {
+        if (url is null || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            !uri.Host.Equals("www.ica.gov.sg", StringComparison.OrdinalIgnoreCase) ||
+            !uri.AbsolutePath.Equals("/enter-transit-depart/entering-singapore", StringComparison.Ordinal))
+            return new(url, "unverified", false, "unverified");
+        var label = status is "confirmed" or "stale" ? status : "unverified";
+        return new(url, label, label == "confirmed", "official-domain");
     }
 
     private static int? OptionalNumber(JsonElement row, string field) =>
         row.TryGetProperty(field, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetInt32() : null;
 
-    private static object ReminderView(JsonElement row) => new
+    private async Task<object> ReminderView(JsonElement row, CancellationToken token)
     {
-        id = row.Text("id"), tripId = row.Text("trip_id"), key = row.Text("key"), kind = row.Text("kind"), message = row.Text("message"),
-        dueAt = row.Text("due_at"), idempotencyKey = row.Text("idempotency_key"), state = row.Text("state"), attempts = row.Number("attempts"),
-        lastAttemptAt = row.OptionalText("last_attempt_at"), failure = row.OptionalText("last_failure"), retryable = row.Text("state") == "failed",
-        createdAt = row.Text("created_at"), updatedAt = row.Text("updated_at")
-    };
+        var trip = row.Text("trip_id");
+        var sourceKey = await ReminderSourceKey(row, token);
+        var freshness = await SourceFreshnessAsync(data, trip, sourceKey, clock, token);
+        return new
+        {
+            id = row.Text("id"), tripId = trip, key = row.Text("key"), kind = row.Text("kind"), message = row.Text("message"),
+            dueAt = row.Text("due_at"), idempotencyKey = row.Text("idempotency_key"), state = row.Text("state"), attempts = row.Number("attempts"),
+            lastAttemptAt = row.OptionalText("last_attempt_at"), failure = row.OptionalText("last_failure"), retryable = row.Text("state") == "failed",
+            createdAt = row.Text("created_at"), updatedAt = row.Text("updated_at"), sourceKey, sourceStatus = freshness.Status, sourceFreshness = freshness,
+            officialLink = freshness.OfficialLink
+        };
+    }
 
     private static object EntryView(JsonElement row) => new
     {
@@ -409,8 +465,12 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         createdAt = row.Text("created_at"), updatedAt = row.Text("updated_at")
     };
     private static string DeliveryKey(string id) => "travel-reminder:" + id;
-    private static bool Match(JsonElement row, ReminderRequest request, DateTimeOffset due) =>
-        row.Text("kind") == request.Kind && row.Text("message") == request.Message!.Trim() && TripImport.ToUtc(row.Text("due_at")) == due;
+    private async Task<string?> ReminderSourceKey(JsonElement row, CancellationToken token) =>
+        row.TryGetProperty("source_key", out _) ? row.OptionalText("source_key") :
+        (await data.Query(M07Sql.ReminderSource, [row.Text("trip_id"), row.Text("id")], token)).First?.OptionalText("source_key");
+    private async Task<bool> Match(JsonElement row, ReminderRequest request, DateTimeOffset due, CancellationToken token) =>
+        row.Text("kind") == request.Kind && row.Text("message") == request.Message!.Trim() && TripImport.ToUtc(row.Text("due_at")) == due &&
+        await ReminderSourceKey(row, token) == request.SourceKey;
     private static bool Timestamp(string? value, out DateTimeOffset due)
     {
         due = default;

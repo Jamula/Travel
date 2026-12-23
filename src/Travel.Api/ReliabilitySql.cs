@@ -19,6 +19,15 @@ internal static class M07Sql
         SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
           AND NOT EXISTS(SELECT 1 FROM m07_reminders WHERE trip_id=? AND key=?) RETURNING *
         """;
+    internal const string ScheduleWithSource = """
+        INSERT INTO m07_reminder_source_commands(id,trip_id,key,kind,message,due_at,idempotency_key,created_at,updated_at,source_key)
+        SELECT ?,?,?,?,?,?,?,?,?,s.key FROM sources s WHERE s.trip_id=?
+          AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=s.trip_id AND user_id=? AND role='owner')
+          AND NOT EXISTS(SELECT 1 FROM m07_reminders WHERE trip_id=? AND key=?) AND s.key=?
+        RETURNING id,trip_id,key,kind,message,due_at,idempotency_key,created_at,updated_at,source_key,'pending' AS state,
+          0 AS attempts,NULL AS claimed_at,NULL AS last_attempt_at,NULL AS last_failure
+        """;
+    internal const string ReminderSource = "SELECT source_key FROM m07_reminder_sources WHERE trip_id=? AND reminder_id=?";
     internal const string Retry = """
         UPDATE m07_reminders SET state='submitting',attempts=attempts+1,claimed_at=?,last_attempt_at=?,updated_at=?
         WHERE id=? AND trip_id=? AND state='failed' AND due_at<=? AND (? IS NULL OR attempts=?) AND
@@ -46,12 +55,12 @@ internal static class M07Sql
         RETURNING id
         """;
     internal const string Sources = """
-        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,f.stale,f.max_age_seconds,f.updated_at
+        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,s.url,f.stale,f.max_age_seconds,f.updated_at
         FROM sources s LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE s.trip_id=? ORDER BY s.key
         """;
     internal const string Source = """
-        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,f.stale,f.max_age_seconds,f.updated_at
+        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,s.url,f.stale,f.max_age_seconds,f.updated_at
         FROM sources s LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE s.trip_id=? AND s.key=?
         """;

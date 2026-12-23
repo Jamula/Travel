@@ -38,6 +38,9 @@ internal static class CosmosFeatureCommands
                 var reminder = n == "reminder" ? await c.Read("reminder", S(a[0])!, S(a[1])!) :
                     (await c.List("reminder", S(a[0]))).FirstOrDefault(row => row.Text("key") == S(a[1]));
                 return reminder is null ? [] : [ReminderOutput(reminder)];
+            case "reminder-source":
+                var linked = await c.Read("reminder", S(a[0])!, S(a[1])!);
+                return linked?.Text("source_key") is { } linkedKey ? [CosmosRow.Map(("source_key", linkedKey))] : [];
             case "reminders" or "due":
                 var reminders = n == "due" ? await c.Reminders(CosmosReminderQuery.Due, S(a[0])!, S(a[1]), (int)N(a[3])) :
                     (await c.List("reminder", S(a[0]))).OrderBy(row => row.Text("due_at"), StringComparer.Ordinal)
@@ -170,12 +173,16 @@ internal static class CosmosFeatureCommands
                     CosmosRow.Map(("source", a[3]), ("checked_at", a[4]), ("automatic_sync", 0)), S(a[0]));
                 else { prior.Values["source"] = a[3]; prior.Values["checked_at"] = a[4]; prior.Values["automatic_sync"] = 0; c.Put(prior); }
                 return [Project(prior, "source", "checked_at", "automatic_sync")];
-            case "schedule":
-                if (!await c.Owner(S(a[9]), S(a[10])) || (await c.List("reminder", S(a[1]))).Any(row => row.Text("key") == S(a[2])) ||
-                    (await c.List("reminder")).Any(row => row.Text("idempotency_key") == S(a[6]))) return [];
+            case "schedule" or "schedule-source":
+                var source = n == "schedule-source" ? (await CosmosImportCommands.Read("source", [a[1], a[13]], c)).FirstOrDefault() : null;
+                if (n == "schedule-source" && source is null || !await c.Owner(S(a[9]), S(a[10])) ||
+                    (await c.List("reminder", S(a[1]))).Any(row => row.Text("key") == S(a[2])) ||
+                    (await c.List("reminder")).Any(row => row.Text("idempotency_key") == S(a[6])) ||
+                    S(a[2]) != S(a[12]) || S(a[1]) != S(a[11])) return [];
                 var scheduled = c.New("reminder", [S(a[1])!, S(a[0])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("key", a[2]), ("kind", a[3]),
                     ("message", a[4]), ("due_at", a[5]), ("idempotency_key", a[6]), ("created_at", a[7]), ("updated_at", a[8]), ("state", "pending"),
-                    ("attempts", 0), ("claimed_at", null), ("last_attempt_at", null), ("last_failure", null), ("attempt_history", new Dictionary<string, object?>())), S(a[1]));
+                    ("attempts", 0), ("claimed_at", null), ("last_attempt_at", null), ("last_failure", null), ("attempt_history", new Dictionary<string, object?>()),
+                    ("source_key", n == "schedule-source" ? a[13] : null)), S(a[1]));
                 return [ReminderOutput(scheduled)];
             case "retry" or "claim" or "finish" or "interrupted":
                 return await Reminder(n, a, c);
@@ -231,7 +238,7 @@ internal static class CosmosFeatureCommands
     }
 
     private static Dictionary<string, object?> ReminderOutput(CosmosRow row) => Project(row, "id", "trip_id", "key", "kind", "message", "due_at",
-        "idempotency_key", "state", "attempts", "claimed_at", "last_attempt_at", "last_failure", "created_at", "updated_at");
+        "idempotency_key", "state", "attempts", "claimed_at", "last_attempt_at", "last_failure", "created_at", "updated_at", "source_key");
     internal static string? S(object? value) => CosmosCommands.S(value);
     internal static long N(object? value) => CosmosCommands.N(value);
     internal static int Compare(string? left, string? right) => left is null ? -1 : right is null ? 1 : string.CompareOrdinal(left, right);

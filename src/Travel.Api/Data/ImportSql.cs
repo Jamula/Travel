@@ -74,7 +74,8 @@ internal static class ImportSql
         """;
 
     internal const string Readiness = """
-        SELECT trip_id,display_time_zone,dietary_requirement,suitable_options,entry_requirement,entry_status,source_id,
-          source_reference,source_url,checked_at FROM travel_readiness WHERE trip_id=?
+        SELECT r.trip_id,r.display_time_zone,r.dietary_requirement,r.suitable_options,r.entry_requirement,r.entry_status,r.source_id,
+          r.source_reference,r.source_url,r.checked_at,s.key AS source_key FROM travel_readiness r
+        LEFT JOIN sources s ON s.trip_id=r.trip_id AND s.id=r.source_id WHERE r.trip_id=?
         """;
 }

@@ -131,14 +131,17 @@ public static class TripImport
             var readiness = (await data.Query(ImportSql.Readiness, [tripId], token)).First;
             if (readiness is not { } row) return Http.Error(Http.NotFound);
             var legs = await data.Query(ImportSql.Transportation, [tripId], token);
+            var freshness = await ReliabilityService.SourceFreshnessAsync(data, tripId, row.OptionalText("source_key"), Clock(context), token);
+            var status = row.Text("entry_status") == "confirmed" && freshness.Status != "confirmed" ? "unverified" : row.Text("entry_status");
             return Http.Json(new
             {
                 tripId, displayTimeZone = row.Text("display_time_zone"), dietaryRequirement = row.Text("dietary_requirement"),
                 suitableOptions = JsonSerializer.Deserialize<string[]>(row.Text("suitable_options"), JsonOptions),
-                entryRequirement = row.Text("entry_requirement"), entryStatus = row.Text("entry_status"),
-                entryEligibility = row.Text("entry_status") == "confirmed" ? "confirmed" : "unverified",
+                entryRequirement = row.Text("entry_requirement"), entryStatus = status, entryEligibility = status == "confirmed" ? "confirmed" : "unverified",
                 sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"),
-                sourceUrl = row.OptionalText("source_url"), checkedAt = row.OptionalText("checked_at"),
+                sourceUrl = row.OptionalText("source_key") is null ? ReliabilityService.SafeUrl(row.OptionalText("source_url")) : freshness.OfficialLink.Url,
+                checkedAt = row.OptionalText("source_key") is null ? row.OptionalText("checked_at") : freshness.CheckedAt,
+                sourceStatus = freshness.Status, sourceFreshness = freshness, officialLink = freshness.OfficialLink,
                 transferBuffers = legs.Rows.Select(LegView).ToArray()
             });
         }
@@ -227,9 +230,11 @@ public static class TripImport
         var status = row.Text("status");
         var verified = row.OptionalText("checked_at");
         var freshness = ReliabilityService.SourceState(status, verified, row, "freshness_stale", "freshness_max_age_seconds", clock);
+        var url = ReliabilityService.SafeUrl(row.OptionalText("url"));
         return new { id = row.Text("id"), key = row.Text("key"), reference = row.Text("reference"), type = row.Text("type"),
-            status = freshness.Status, checkedAt = verified, url = row.OptionalText("url"), freshness = freshness.Status,
-            confirmed = freshness.Status == "confirmed", stale = freshness.Stale, lastVerifiedAt = verified };
+            status = freshness.Status, checkedAt = verified, url, freshness = freshness.Status,
+            confirmed = freshness.Status == "confirmed", stale = freshness.Stale, lastVerifiedAt = verified,
+            officialLink = ReliabilityService.OfficialLinkFor(url, freshness.Status) };
     }
 
     private static string NestedSource(JsonElement row, TimeProvider clock) =>
