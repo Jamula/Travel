@@ -75,7 +75,7 @@ public sealed class TravelApiTests
         var handler = new StubHandler((request, _) =>
         {
             requests.Add((request.RequestUri!.AbsolutePath, request.Method.Method));
-            var body = """{"tripId":"trip","dietaryRequirement":"vegetarian","suitableOptions":["Synthetic option"],"dietaryStatus":"suggested","dietaryEligibility":"unverified","dietarySourceReference":"SG-TEST:dietary","dietaryCheckedAt":"2026-12-21T00:00:00Z","transferStatus":"unverified","transferBuffers":[{"id":"leg","key":"transfer","title":"Synthetic transfer","sourceReference":"SG-TEST:hotel","bufferMinutes":30,"requiredBufferMinutes":90,"bufferStatus":"unverified","evidenceStatus":"conflicted","verificationStatus":"unverified","bookingConfirmed":false}]}""";
+            var body = """{"tripId":"trip","dietaryRequirement":"vegetarian","suitableOptions":["Synthetic option"],"dietaryStatus":"suggested","dietaryEligibility":"unverified","dietarySourceReference":"SG-TEST:dietary","dietaryCheckedAt":"2026-12-21T00:00:00Z","dietaryExpiresAt":"2026-12-21T00:01:00Z","transferStatus":"unverified","transferBuffers":[{"id":"leg","key":"transfer","title":"Synthetic transfer","sourceReference":"SG-TEST:hotel","bufferMinutes":30,"requiredBufferMinutes":90,"bufferStatus":"unverified","evidenceStatus":"conflicted","verificationStatus":"unverified","bookingConfirmed":false,"stale":true,"expiresAt":"2026-12-21T00:01:00Z"}]}""";
             return new HttpResponseMessage(response) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
         });
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
@@ -84,9 +84,12 @@ public sealed class TravelApiTests
         Assert.AreEqual("suggested", data.Value!.DietaryStatus);
         Assert.AreEqual("unverified", data.Value.DietaryEligibility);
         Assert.AreEqual("SG-TEST:dietary", data.Value.DietarySourceReference);
+        Assert.AreEqual("2026-12-21T00:01:00Z", data.Value.DietaryExpiresAt);
         var transfer = data.Value.TransferBuffers!.Single();
         Assert.AreEqual("conflicted", transfer.EvidenceStatus);
         Assert.IsFalse(transfer.BookingConfirmed);
+        Assert.IsTrue(transfer.Stale);
+        Assert.AreEqual("2026-12-21T00:01:00Z", transfer.ExpiresAt);
         CollectionAssert.AreEqual(new[] { ("/api/v1/trips/id%20with%20space/readiness", "GET") }, requests);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue" or "Travel.forgetTrip" or "Travel.clearPrivate"));
         response = HttpStatusCode.NotFound;

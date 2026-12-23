@@ -290,8 +290,8 @@ public sealed record OfflineState(bool Enabled, int Pending, bool Conflict);
 public sealed record QueuedMutation(string Key, string Operation, JsonElement Payload, bool Conflict);
 public sealed record TripReadiness(string TripId, string? DisplayTimeZone, string? DietaryRequirement, string[]? SuitableOptions,
     string? DietaryStatus, string? DietaryEvidenceStatus, string? DietaryEligibility, string? DietarySourceId, string? DietarySourceReference,
-    string? DietarySourceUrl, string? DietaryCheckedAt, string? TransferStatus, TransferBuffer[]? TransferBuffers);
+    string? DietarySourceUrl, string? DietaryCheckedAt, string? TransferStatus, TransferBuffer[]? TransferBuffers, string? DietaryExpiresAt = null);
 public sealed record TransferBuffer(string Id, string Key, string Title, string? SourceId, string? SourceReference, string? SourceUrl,
     string? ReservationId, string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone,
     long? BufferMinutes, long? RequiredBufferMinutes, string? BufferStatus, string? Status, string? EvidenceStatus, string? VerificationStatus,
-    bool Stale, string? CheckedAt, bool BookingConfirmed);
+    bool Stale, string? CheckedAt, bool BookingConfirmed, string? ExpiresAt = null);

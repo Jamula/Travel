@@ -137,16 +137,15 @@ public static class TripImport
                 .Where(option => !string.IsNullOrWhiteSpace(option)).ToArray();
             var dietaryEvidence = Evidence(dietary, "status", "checked_at", "freshness_stale", "freshness_max_age_seconds", Clock(context));
             var requirement = readiness is null ? null : row.OptionalText("dietary_requirement");
-            var dietaryStatus = dietaryEvidence == "conflicted" ? "unverified" :
-                dietaryEvidence == "stale" ? "unverified" :
-                dietaryEvidence is "confirmed" or "suggested" && !string.IsNullOrWhiteSpace(requirement) && options.Length > 0 ? dietaryEvidence : "unverified";
+            var dietaryStatus = dietaryEvidence.Status is "confirmed" or "suggested" && !string.IsNullOrWhiteSpace(requirement) && options.Length > 0 ? dietaryEvidence.Status : "unverified";
             var transfers = legs.Rows.Select(leg => LegView(leg, Clock(context))).ToArray();
             return Http.Json(new
             {
                 tripId, displayTimeZone = readiness is null ? null : row.OptionalText("display_time_zone"), dietaryRequirement = requirement,
-                suitableOptions = dietaryStatus == "unverified" ? [] : options, dietaryStatus, dietaryEvidenceStatus = dietaryEvidence,
+                suitableOptions = dietaryStatus == "unverified" ? [] : options, dietaryStatus, dietaryEvidenceStatus = dietaryEvidence.Status,
                 dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
                 dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"),
+                dietaryExpiresAt = dietaryEvidence.ExpiresAt,
                 entryRequirement = readiness is null ? null : row.OptionalText("entry_requirement"), entryStatus = readiness is null ? "unverified" : row.Text("entry_status"),
                 entryEligibility = readiness is not null && row.Text("entry_status") == "confirmed" ? "confirmed" : "unverified",
                 sourceId = readiness is null ? null : row.OptionalText("source_id"), sourceReference = readiness is null ? null : row.OptionalText("source_reference"),
@@ -283,9 +282,9 @@ public static class TripImport
     private static LegViewData LegView(JsonElement row, TimeProvider clock)
     {
         var source = Evidence(row, "source_status", "source_checked_at", "source_stale", "source_max_age_seconds", clock);
-        var conflict = row.OptionalText("status") == "conflicted" || source == "conflicted" || row.OptionalText("reservation_status") == "conflicted" ||
+        var conflict = row.OptionalText("status") == "conflicted" || source.Status == "conflicted" || row.OptionalText("reservation_status") == "conflicted" ||
             row.TryGetProperty("reservation_conflict", out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() != 0;
-        var evidence = conflict || source == "conflicted" ? "conflicted" : source;
+        var evidence = conflict ? "conflicted" : source.Status;
         var status = row.OptionalText("status") ?? "unverified";
         var reference = row.OptionalText("source_reference");
         var sourced = reference is not null && reference == row.OptionalText("source_matched_reference");
@@ -300,18 +299,28 @@ public static class TripImport
         return new(row.Text("id"), row.Text("key"), row.Text("title"), row.OptionalText("source_id"), reference, row.OptionalText("reservation_id"),
             row.OptionalText("origin"), row.OptionalText("destination"), row.OptionalText("starts_at_utc"), row.OptionalText("ends_at_utc"),
             row.OptionalText("time_zone"), buffer, required, verification == "unverified" ? "unverified" : buffer >= required ? "sufficient" : "insufficient",
-            status == "conflicted" || conflict || status == "confirmed" && !verified ? "unverified" : status, evidence, verification, evidence == "stale", row.OptionalText("source_checked_at"),
-            SafeUrl(row.OptionalText("source_url")), status == "confirmed" && verified && !conflict);
+            status == "conflicted" || conflict || status == "confirmed" && !verified ? "unverified" : status, evidence, verification, source.Stale, row.OptionalText("source_checked_at"),
+            SafeUrl(row.OptionalText("source_url")), status == "confirmed" && verified && !conflict, source.ExpiresAt);
     }
 
-    private static string Evidence(JsonElement? row, string status, string checkedAt, string stale, string age, TimeProvider clock)
+    private static (string Status, bool Stale, string? ExpiresAt) Evidence(JsonElement? row, string status, string checkedAt, string stale, string age, TimeProvider clock)
     {
-        if (row is not { } value || !value.TryGetProperty(status, out var raw) || raw.ValueKind != JsonValueKind.String) return "unverified";
+        if (row is not { } value) return ("unverified", false, null);
+        var raw = value.TryGetProperty(status, out var field) && field.ValueKind == JsonValueKind.String ? field.GetString() : null;
         var verified = value.OptionalText(checkedAt);
-        if (raw.GetString() == "conflicted") return "conflicted";
-        if (string.IsNullOrWhiteSpace(verified) || !Timestamp(verified)) return "unverified";
-        return ReliabilityService.SourceState(raw.GetString()!, verified, value, stale, age, clock).Status;
+        var valid = !string.IsNullOrWhiteSpace(verified) && Timestamp(verified);
+        var maxAge = value.TryGetProperty(age, out var maximum) && maximum.ValueKind == JsonValueKind.Number ? maximum.GetInt64() : (long?)null;
+        var expiry = valid && maxAge is >= 0 && maxAge <= 31536000 ? ToUtc(verified!).AddSeconds(maxAge.Value) : (DateTimeOffset?)null;
+        var explicitStale = value.TryGetProperty(stale, out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
+        var isStale = explicitStale || expiry is { } end && clock.GetUtcNow() >= end;
+        if (raw == "conflicted") return ("conflicted", isStale, expiry is { } conflictExpiry ? ExpiryText(conflictExpiry) : null);
+        if (!valid) return ("unverified", isStale, null);
+        var label = isStale ? "stale" : ReliabilityService.SourceState(raw ?? "unverified", verified, value, stale, age, clock).Status;
+        return (label, isStale, expiry is { } sourceExpiry ? ExpiryText(sourceExpiry) : null);
     }
+
+    private static string ExpiryText(DateTimeOffset value) => value.Ticks % TimeSpan.TicksPerSecond == 0 ? UtcText(value) :
+        value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
 
     private static string? SafeUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
         uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
@@ -438,7 +447,7 @@ public static class TripImport
         string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate);
     private sealed record LegViewData(string Id, string Key, string Title, string? SourceId, string? SourceReference, string? ReservationId,
         string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long? BufferMinutes, long? RequiredBufferMinutes,
-        string BufferStatus, string Status, string EvidenceStatus, string VerificationStatus, bool Stale, string? CheckedAt, string? SourceUrl, bool BookingConfirmed);
+        string BufferStatus, string Status, string EvidenceStatus, string VerificationStatus, bool Stale, string? CheckedAt, string? SourceUrl, bool BookingConfirmed, string? ExpiresAt);
 }
 
 public sealed record ImportRequest(string? Fixture, string? Scenario = null, string? FixtureId = null)

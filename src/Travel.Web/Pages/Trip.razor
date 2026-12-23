@@ -77,7 +77,11 @@ else if (trip is not null)
         @if (history is not null) { <ul>@foreach (var item in history.History) { <li>@item.CreatedAt — @item.Action @(item.Revision is { } revision ? $"(revision {revision})" : "")</li> }</ul> }
         @if (conflicts is not null) { <ul>@foreach (var item in conflicts.Conflicts) { <li>Conflict: @item.Operation, expected @item.ExpectedRevision, current @item.CurrentRevision</li> }</ul> }
     </details>
-    <DietaryTransferReadiness @key="Id" TripId="@Id" />
+    <DietaryTransferReadiness @key="Id" TripId="@Id" RefreshGeneration="@readinessGeneration" Unavailable="@readinessUnavailable" RetryTrip="ReloadTrip" />
+}
+@if (!loading && trip is null && status == 0)
+{
+    <DietaryTransferReadiness @key="Id" TripId="@Id" Unavailable="true" RetryTrip="ReloadTrip" />
 }
 @if (notice is not null) { <p role="status">@notice</p> }
 <p><a href="/trips">Back to trips</a></p>
@@ -91,6 +95,8 @@ else if (trip is not null)
     private string kind = "message";
     private long editRevision;
     private bool busy;
+    private bool readinessUnavailable;
+    private int readinessGeneration;
     private OfflineState? offline;
     private OfflineItinerary? itinerary;
     private CollaborationMessages? messages;
@@ -144,8 +150,23 @@ else if (trip is not null)
     }
     [JSInvokable] public async Task Reconnect()
     {
-        if (user is null || Id.Length == 0) return;
-        await Replay();
+        if (Id.Length == 0) return;
+        readinessUnavailable = false;
+        readinessGeneration++;
+        if (user is not null) await Replay();
+        await OnParametersSetAsync();
+        StateHasChanged();
+    }
+    [JSInvokable] public void Disconnected()
+    {
+        readinessUnavailable = true;
+        readinessGeneration++;
+        StateHasChanged();
+    }
+    private async Task ReloadTrip()
+    {
+        readinessUnavailable = false;
+        readinessGeneration++;
         await OnParametersSetAsync();
         StateHasChanged();
     }

@@ -18,17 +18,22 @@ const readiness = {
 };
 
 async function setup(page, role, initial = readiness, baseURL) {
-  const state = { readiness: initial, status: 200, offline: false, calls: [] };
+  const state = { readiness: initial, status: 200, offline: false, allOffline: false, expiryDelay: 0, itinerary: [], calls: [] };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: baseURL } } }));
   await page.route("**/api/v1/**", route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     state.calls.push([path, request.method()]);
     const json = (value, status = 200) => route.fulfill({ status, json: value });
+    if (state.allOffline) return route.abort("internetdisconnected");
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic-user", csrfToken: "synthetic-csrf" });
     if (path === `/api/v1/trips/${trip}`) return json({ id: trip, title: "Synthetic readiness trip", role });
-    if (path === `/api/v1/trips/${trip}/readiness`) return state.offline ? route.abort("internetdisconnected") : json(state.readiness, state.status);
-    if (path.endsWith("/itinerary")) return json({ itinerary: [] });
+    if (path === `/api/v1/trips/${trip}/readiness`) {
+      if (state.offline) return route.abort("internetdisconnected");
+      const expiry = state.expiryDelay ? new Date(Date.now() + state.expiryDelay).toISOString() : undefined;
+      return json(expiry ? { ...state.readiness, dietaryExpiresAt: expiry, transferBuffers: state.readiness.transferBuffers?.map(item => ({ ...item, expiresAt: expiry })) } : state.readiness, state.status);
+    }
+    if (path.endsWith("/itinerary")) return json({ itinerary: state.itinerary });
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
@@ -47,6 +52,7 @@ for (const role of ["owner", "editor", "viewer"]) {
     await expect(section.getByText("Transfer or linked reservation sources conflict; this buffer is unverified.")).toBeVisible();
     await expect(section.getByText("Booking: unverified.", { exact: false })).toBeVisible();
     await expect(section.getByText("Available buffer: 30 minutes; required buffer: 90 minutes.")).toBeVisible();
+    await expect(section.getByRole("alert")).toHaveText("Warning: recorded buffer is 60 minutes below the requirement. This warning does not verify the buffer.");
     await expect(section.getByRole("link", { name: "View source" })).toHaveAttribute("href", "https://example.test/dietary");
     await expect(section.locator("a[href^='javascript:']")).toHaveCount(0);
     await expect(section.getByRole("button")).toHaveCount(0);
@@ -54,18 +60,21 @@ for (const role of ["owner", "editor", "viewer"]) {
   });
 }
 
-test("missing evidence is explicit and failed requests can retry", async ({ page, baseURL }) => {
-  const state = await setup(page, "viewer", { ...readiness, suitableOptions: [], dietaryStatus: "unverified", dietaryEvidenceStatus: "unverified", transferBuffers: [] }, baseURL);
+test("populated evidence is discarded offline; missing and failed evidence can retry", async ({ page, baseURL }) => {
+  const state = await setup(page, "viewer", readiness, baseURL);
   await page.goto(`/trips/${trip}`);
   const section = page.getByRole("region", { name: "Dietary and transfer options" });
-  await expect(section.getByText("No suitable dietary options are verified for this trip.")).toBeVisible();
-  await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  await expect(section.getByText("Synthetic transfer", { exact: true })).toBeVisible();
+  state.readiness = { ...readiness, suitableOptions: [], dietaryStatus: "unverified", dietaryEvidenceStatus: "unverified", transferBuffers: [] };
   state.offline = true;
   await page.reload();
   await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
   await expect(section.getByText("Synthetic vegetarian option")).toHaveCount(0);
+  await expect(section.getByText("Synthetic transfer", { exact: true })).toHaveCount(0);
   state.offline = false;
   await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
+  await expect(section.getByText("No suitable dietary options are verified for this trip.")).toBeVisible();
   await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
   state.status = 503;
   await page.reload();
@@ -73,4 +82,50 @@ test("missing evidence is explicit and failed requests can retry", async ({ page
   state.status = 200;
   await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
   await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
+});
+
+test("all API requests offline still show readiness and retry the trip after a reload", async ({ page, baseURL }) => {
+  const state = await setup(page, "viewer", readiness, baseURL);
+  state.itinerary = [{ title: "Synthetic itinerary sentinel", kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
+  await page.goto(`/trips/${trip}`);
+  const section = page.getByRole("region", { name: "Dietary and transfer options" });
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
+  const cached = await page.evaluate(trip => window.Travel.itinerary(trip), trip);
+  expect(JSON.stringify(cached)).not.toContain("Synthetic vegetarian option");
+  state.allOffline = true;
+  await page.reload();
+  await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toBeVisible();
+  await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
+  await expect(section.getByText("Synthetic vegetarian option")).toHaveCount(0);
+  await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
+  await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
+  state.allOffline = false;
+  await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  expect(state.calls.filter(([path]) => path === `/api/v1/trips/${trip}` && path !== "/api/v1/auth/session").length).toBeGreaterThanOrEqual(3);
+});
+
+test("same-trip expiry and disconnect invalidate displayed readiness and reconnect revalidates", async ({ page, baseURL }) => {
+  const confirmed = { ...readiness, dietaryStatus: "confirmed", dietaryEvidenceStatus: "confirmed",
+    transferStatus: "confirmed", transferBuffers: [{ ...readiness.transferBuffers[0], status: "confirmed", evidenceStatus: "confirmed", verificationStatus: "confirmed", bufferStatus: "insufficient", bookingConfirmed: true }] };
+  const state = await setup(page, "viewer", confirmed, baseURL);
+  state.expiryDelay = 8_000;
+  await page.goto(`/trips/${trip}`);
+  const section = page.getByRole("region", { name: "Dietary and transfer options" });
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  await expect(section.getByText("Booking: confirmed.", { exact: false })).toBeVisible();
+  state.expiryDelay = 0;
+  state.readiness = { ...readiness, suitableOptions: [], dietaryStatus: "unverified", dietaryEvidenceStatus: "stale", transferBuffers: [] };
+  await expect(section.getByText("Synthetic vegetarian option")).toHaveCount(0);
+  await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
+  await expect.poll(() => state.calls.filter(([path]) => path.endsWith("/readiness")).length).toBeGreaterThanOrEqual(2);
+  state.readiness = confirmed;
+  await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+  await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
+  await expect(section.getByText("Synthetic vegetarian option")).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  await expect(section.getByText("Booking: confirmed.", { exact: false })).toBeVisible();
 });

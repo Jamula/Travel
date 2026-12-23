@@ -114,4 +114,5 @@ if (globalThis.navigator?.serviceWorker && (location.protocol === "https:" || lo
   globalThis.navigator.serviceWorker.register("service-worker.js", { updateViaCache: "none" }).catch(() => {});
 }
 globalThis.addEventListener("online", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}); });
+globalThis.addEventListener("offline", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Disconnected").catch(() => {}); });
 Blazor.start();
