@@ -150,9 +150,7 @@ public static class TripImport
         }
         if (kind == "reservations")
         {
-            var reservations = (await data.Query(ImportSql.Reservations, [tripId], token)).Rows.Select(row => ReservationView(row, Clock(context))).ToArray();
-            var conflicts = (await data.Query(ImportSql.Conflicts, [tripId], token)).Rows.Select(ConflictView).ToArray();
-            return Http.Json(new { reservations, conflicts });
+            return await ManualReservations.List(tripId, context, data, token);
         }
         if (kind == "sources")
             return Http.Json(new { sources = (await data.Query(ImportSql.Sources, [tripId], token)).Rows.Select(row => SourceView(row, Clock(context))).ToArray() });

@@ -32,11 +32,18 @@ internal static class CosmosImportCommands
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
             list = list.Concat(section == "sources" ? CosmosTemplateItinerary.Sources(state) : CosmosTemplateItinerary.Items(state, "entries")).ToArray();
+        var manualSource = section == "sources" ? await c.Read("manual-reservation-source", trip) : null;
+        if (manualSource is not null) list = list.Append(manualSource.Values).ToArray();
         var freshness = import?.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>;
         if (state?.Values.GetValueOrDefault("freshness") is Dictionary<string, object?> templateFreshness)
         {
             freshness = freshness is null ? new() : new(freshness);
             foreach (var pair in templateFreshness) freshness[pair.Key] = pair.Value;
+        }
+        if (manualSource?.Values.GetValueOrDefault("freshness") is Dictionary<string, object?> manualFreshness)
+        {
+            freshness = freshness is null ? new() : new(freshness);
+            foreach (var pair in manualFreshness) freshness[pair.Key] = pair.Value;
         }
         if (n is "sources" or "source" or "freshness-sources" or "freshness-source")
         {
@@ -165,6 +172,12 @@ internal static class CosmosImportCommands
         {
             state = await c.Read("template-itinerary", tripId);
             selected = CosmosTemplateItinerary.Sources(state).FirstOrDefault(item => Text(item, "key") == sourceKey);
+        }
+        if (selected is null)
+        {
+            state = await c.Read("manual-reservation-source", tripId);
+            if (state is not null && state.Text("key") == sourceKey) selected = state.Values;
+            else state = null;
         }
         if (selected is null) return [];
         var target = state ?? importRow!;

@@ -1,0 +1,56 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Web;
+
+namespace Travel.Web.Tests;
+
+[TestClass]
+public sealed class ManualReservationClientTests
+{
+    [TestMethod]
+    public void Source_links_reject_credentials_queries_and_fragments()
+    {
+        Assert.AreEqual("https://example.test/source", ManualReservation.SafeSourceUrl("https://example.test/source"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://user:secret@example.test/source"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source?token=private"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source#access_token=private"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/password=private"));
+    }
+
+    [TestMethod]
+    public async Task Reservation_routes_preserve_revisions_safe_payload_and_source_status()
+    {
+        var requests = new List<(string Path, string Method, string? Body, string? Csrf)>();
+        var handler = new Handler(async (request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = request.Content is null ? null : await request.Content.ReadAsStringAsync();
+            var csrf = request.Headers.TryGetValues("X-Travel-CSRF", out var values) ? values.Single() : null;
+            requests.Add((path, request.Method.Method, body, csrf));
+            var output = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" :
+                request.Method == HttpMethod.Get ? """{"reservations":[{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","sourceCheckedAt":null,"sourceStale":false,"revision":2,"editableStatus":true,"confirmed":false}],"conflicts":[]}""" : "{}";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(output, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var list = await api.ReservationsAsync("trip");
+        Assert.AreEqual("unverified", list.Value!.Reservations[0].SourceStatus);
+        Assert.IsFalse(list.Value.Reservations[0].Confirmed);
+        await api.AddReservationAsync("trip", new("Synthetic", "hotel"));
+        await api.EditReservationAsync("trip", "key", new("Synthetic edit", "hotel", Status: "optional", Revision: 2));
+        CollectionAssert.AreEqual(new[] { "GET", "GET", "POST", "PATCH" }, requests.Select(request => request.Method).ToArray());
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/reservations", "/api/v1/auth/session", "/api/v1/trips/trip/reservations",
+            "/api/v1/trips/trip/reservations/key" }, requests.Select(request => request.Path).ToArray());
+        using var edit = JsonDocument.Parse(requests[3].Body!);
+        Assert.AreEqual(2, edit.RootElement.GetProperty("revision").GetInt32());
+        Assert.AreEqual("optional", edit.RootElement.GetProperty("status").GetString());
+        Assert.IsFalse(edit.RootElement.TryGetProperty("reference", out _));
+        Assert.AreEqual("synthetic-csrf", requests[3].Csrf);
+    }
+
+    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request, cancellationToken);
+    }
+}
