@@ -150,16 +150,26 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
 
     public async Task<ApiResult<OfflineItinerary>> ItineraryAsync(string trip)
     {
-        var result = await GetAsync<ItineraryResult>($"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary");
+        var result = await ItineraryDetailsAsync(trip);
         if (result.Status == 0)
         {
             var cached = await PrivateAsync<OfflineItinerary?>("itinerary", trip);
             return cached is null ? new(result.Status, null, result.Error) : new(200, cached, null);
         }
-        await ClearDeniedAsync(trip, result.Status);
-        return new(result.Status, result.Value is null ? null : new OfflineItinerary(trip, result.Value.Itinerary.Select(item =>
-            new OfflineEntry(item.Title, item.Kind, item.Status, item.Day, item.Position)).ToArray()), result.Error);
+        return new(result.Status, result.Value is null ? null : SafeItinerary(trip, result.Value), result.Error);
     }
+    public async Task<ApiResult<ItineraryResult>> ItineraryDetailsAsync(string trip)
+    {
+        var result = await GetAsync<ItineraryResult>($"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary");
+        await ClearDeniedAsync(trip, result.Status);
+        return result;
+    }
+    public static OfflineItinerary SafeItinerary(string trip, ItineraryResult result) => new(trip, result.Itinerary.Select(item =>
+        new OfflineEntry(item.Title, item.Kind, item.Status, item.Day, item.Position)).ToArray());
+    public Task<ApiResult<ItineraryEntry>> CreateItineraryAsync(string trip, object body) =>
+        SendAsync<ItineraryEntry>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary", body);
+    public Task<ApiResult<ItineraryEntry>> EditItineraryAsync(string trip, string entry, object body) =>
+        SendAsync<ItineraryEntry>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary/{Uri.EscapeDataString(entry)}", body);
     public async Task<bool> OptInAsync(string user, string trip)
     {
         var result = await ItineraryAsync(trip);
@@ -376,7 +386,10 @@ public sealed record OidcStart(string Url);
 public sealed record OidcCompletion(string Outcome);
 public sealed record McpGrant(string? Id, string? Token, string? TripId, string? Scope, string? ExpiresAt);
 public sealed record McpRevocation(string? Id, bool Revoked);
-public sealed record ItineraryResult(OfflineEntry[] Itinerary);
+public sealed record ItineraryResult(ItineraryEntry[] Itinerary);
+public sealed record ItineraryEntry(string Id, string Key, string Title, string Kind, string Status, string? SourceId, string? SourceReference,
+    string? ReservationId, string? SourceStatus, bool DateOnly, string? Day, string? LocalDate, string? StartsAtUtc, string? EndsAtUtc,
+    string? TimeZone, int Position, long Revision);
 public sealed record OfflineEntry(string Title, string? Kind, string? Status, string? Day, int Position);
 public sealed record OfflineItinerary(string Trip, OfflineEntry[] Entries);
 public sealed record OfflineState(bool Enabled, int Pending, bool Conflict);

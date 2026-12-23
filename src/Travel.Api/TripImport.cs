@@ -34,6 +34,18 @@ public static class TripImport
             .WithMetadata(new OperationName("trip.import"));
         api.MapGet("/trips/{tripId}/itinerary", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
             Read(tripId, context, data, token, "itinerary")).WithMetadata(new OperationName("trip.itinerary"));
+        api.MapPost("/trips/{tripId}/itinerary", (string tripId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Create(tripId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.create"));
+        api.MapPost("/trips/{tripId}/itinerary/entries", (string tripId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Create(tripId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.create"));
+        api.MapGet("/trips/{tripId}/itinerary/{entryId}", (string tripId, string entryId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Read(tripId, entryId, context, data, token)).WithMetadata(new OperationName("trip.itinerary.read"));
+        api.MapPatch("/trips/{tripId}/itinerary/{entryId}", (string tripId, string entryId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Edit(tripId, entryId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.edit"));
+        api.MapPut("/trips/{tripId}/itinerary/{entryId}", (string tripId, string entryId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Edit(tripId, entryId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.edit"));
+        api.MapPatch("/trips/{tripId}/itinerary/entries/{entryId}", (string tripId, string entryId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Edit(tripId, entryId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.edit"));
         api.MapGet("/trips/{tripId}/reservations", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
             Read(tripId, context, data, token, "reservations")).WithMetadata(new OperationName("trip.reservations"));
         api.MapGet("/trips/{tripId}/sources", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
@@ -240,7 +252,7 @@ public static class TripImport
         timeZone = row.OptionalText("time_zone")
     };
 
-    private static ItineraryViewData ItineraryView(JsonElement row, TimeProvider clock)
+    internal static ItineraryViewData ItineraryView(JsonElement row, TimeProvider clock)
     {
         var dateOnly = row.Boolean("date_only");
         var starts = row.OptionalText("starts_at_utc");
@@ -248,7 +260,7 @@ public static class TripImport
         var day = dateOnly ? row.Text("local_date") : LocalDate(ToUtc(starts!), zone!);
         return new(row.Text("id"), row.Text("key"), row.Text("title"), row.Text("kind"), row.Text("status"), row.Text("source_id"),
             row.Text("source_reference"), row.OptionalText("reservation_id"), NestedSource(row, clock), dateOnly, day, starts,
-            row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
+            row.OptionalText("ends_at_utc"), zone, row.Number("position"), day, row.Number("revision") == 0 ? 1 : row.Number("revision"));
     }
 
     private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token) => new
@@ -468,11 +480,11 @@ public static class TripImport
         string EntryStatus, string? SourceId, string? SourceReference, string? SourceUrl, string? CheckedAt);
     private sealed record FixtureData(SourceData[] Sources, ReservationData[] Reservations, EntryData[] Itinerary, DocumentData[] Documents,
         ConflictData[] Conflicts, LegData[] Transportation, ReadinessData Readiness);
-    private sealed record ItineraryViewData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
-        string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate);
     private sealed record LegViewData(string Id, string Key, string Title, string? SourceId, string? SourceReference, string? ReservationId,
         string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long? BufferMinutes, long? RequiredBufferMinutes,
         string BufferStatus, string Status, string EvidenceStatus, string VerificationStatus, bool Stale, string? CheckedAt, string? SourceUrl, bool BookingConfirmed, string? ExpiresAt);
+    internal sealed record ItineraryViewData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
+        string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate, long Revision);
 }
 
 public sealed record ImportRequest(string? Fixture, string? Scenario = null, string? FixtureId = null)
