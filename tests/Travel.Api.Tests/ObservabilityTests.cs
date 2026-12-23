@@ -1,7 +1,12 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Net;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Azure.Cosmos;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using OpenTelemetry;
@@ -54,9 +59,11 @@ public sealed class ObservabilityTests
 
         await Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels();
         await Managed_boundary_preserves_an_existing_host_parent_and_ignores_invalid_headers();
+        await Managed_boundary_distinguishes_unhandled_errors_and_cancellation();
         Activity_and_log_sanitizers_allow_only_fixed_values_and_clear_status_descriptions();
         Data_boundary_rejects_unapproved_operation_and_outcome_values();
         Export_destination_requires_explicit_remote_approval_and_rejects_sensitive_url_components();
+        await Cosmos_sdk_emits_sanitized_operation_spans();
     }
 
     private static async Task Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels()
@@ -70,6 +77,7 @@ public sealed class ObservabilityTests
             .AddReader(new BaseExportingMetricReader(new CaptureMetrics(metricValues))).Build();
         using var loggerFactory = LoggerFactory.Create(logging => logging.AddOpenTelemetry(options =>
         {
+            options.IncludeFormattedMessage = true;
             options.AddProcessor(new SafeLogProcessor());
             options.AddProcessor(new CaptureLogs(logs));
         }));
@@ -133,6 +141,7 @@ public sealed class ObservabilityTests
         Assert.IsTrue(logs.Any(log => log.Contains("Operation=trip.read", StringComparison.Ordinal) &&
             log.Contains("Outcome=ok", StringComparison.Ordinal) && log.Contains("Status=200", StringComparison.Ordinal)));
         Assert.IsTrue(logs.Any(log => log.Contains("Outcome=failure", StringComparison.Ordinal)));
+        Assert.IsTrue(logs.All(log => log.EndsWith("|formatted=", StringComparison.Ordinal)));
         Assert.IsTrue(metricValues.Any(metric => metric.Name == "travel.data.count" && metric.Tags.Contains("operation=health", StringComparison.Ordinal)));
         Assert.IsTrue(metricValues.Any(metric => metric.Name == "travel.data.duration" && metric.Tags.Contains("outcome=not_found", StringComparison.Ordinal)));
         var serialized = string.Join("\n", spans.Select(SpanText).Concat(logs).Concat(metricValues.Select(metric => $"{metric.Name}|{metric.Tags}")));
@@ -186,6 +195,56 @@ public sealed class ObservabilityTests
         Assert.AreEqual(host.SpanId, managed.ParentSpanId);
     }
 
+    private static async Task Managed_boundary_distinguishes_unhandled_errors_and_cancellation()
+    {
+        var spans = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == Observability.Source,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => spans.Enqueue(activity)
+        };
+        ActivitySource.AddActivityListener(listener);
+        var context = new DefaultHttpContext();
+        var failure = new InvalidOperationException(Private);
+        Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            Observability.AzureRequest(context, () => Task.FromException(failure))));
+        var span = spans.Last();
+        Assert.AreEqual("failure", span.GetTagItem("outcome"));
+        Assert.AreEqual(ActivityStatusCode.Error, span.Status);
+        Assert.IsNull(span.StatusDescription);
+        Assert.IsNull(span.GetTagItem("http.response.status_code"));
+        Assert.IsFalse(SpanText(span).Contains(Private, StringComparison.Ordinal));
+
+        context.Response.StatusCode = 503;
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => Observability.AzureRequest(context, () => Task.FromException(failure)));
+        span = spans.Last();
+        Assert.AreEqual("failure", span.GetTagItem("outcome"));
+        Assert.AreEqual(503, span.GetTagItem("http.response.status_code"));
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        context = new DefaultHttpContext { RequestAborted = cancellation.Token };
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() =>
+            Observability.AzureRequest(context, () => Task.FromCanceled(cancellation.Token)));
+        span = spans.Last();
+        Assert.AreEqual("cancelled", span.GetTagItem("outcome"));
+        Assert.AreEqual(ActivityStatusCode.Unset, span.Status);
+        Assert.IsNull(span.GetTagItem("http.response.status_code"));
+
+        context = new DefaultHttpContext();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() =>
+            Observability.AzureRequest(context, () => Task.FromCanceled(cancellation.Token)));
+        span = spans.Last();
+        Assert.AreEqual("cancelled", span.GetTagItem("outcome"));
+
+        context.Response.StatusCode = 503;
+        await Observability.AzureRequest(context, () => Task.CompletedTask);
+        span = spans.Last();
+        Assert.AreEqual("unavailable", span.GetTagItem("outcome"));
+        Assert.AreEqual(503, span.GetTagItem("http.response.status_code"));
+    }
+
     private static void Activity_and_log_sanitizers_allow_only_fixed_values_and_clear_status_descriptions()
     {
         using var source = new ActivitySource("synthetic");
@@ -229,6 +288,7 @@ public sealed class ObservabilityTests
         var categories = new ConcurrentQueue<string>();
         using (var factory = LoggerFactory.Create(logging => logging.AddOpenTelemetry(options =>
         {
+            options.IncludeFormattedMessage = true;
             options.AddProcessor(new SafeLogProcessor());
             options.AddProcessor(new CaptureLogs(logs, categories));
         })))
@@ -238,7 +298,9 @@ public sealed class ObservabilityTests
             factory.CreateLogger("Travel.Api." + Private).LogInformation("Raw {Token}", Private);
             factory.CreateLogger("Travel.ApiOther").LogInformation("Raw {Token}", Private);
         }
-        Assert.IsTrue(logs.Any(log => log == "request|"));
+        Assert.IsTrue(logs.Any(log => log == "request||formatted="));
+        Assert.IsTrue(logs.Any(log => log == "||formatted="));
+        Assert.IsTrue(logs.All(log => log.EndsWith("|formatted=", StringComparison.Ordinal)));
         Assert.IsFalse(logs.Any(log => log.Contains(Private, StringComparison.Ordinal)));
         Assert.IsTrue(categories.Contains("Travel.Api"));
         Assert.IsFalse(categories.Any(category => category.Contains(Private, StringComparison.Ordinal)));
@@ -277,10 +339,61 @@ public sealed class ObservabilityTests
         Assert.IsNull(Observability.ResolveEndpoint(null, "https://remote.test"));
         Assert.IsNull(Observability.ResolveEndpoint(null, "http://remote.test:4317"));
         Assert.AreEqual("http://localhost:4317/", Observability.ResolveEndpoint(null, "http://localhost:4317")!.AbsoluteUri);
+        Assert.AreEqual("http://travel-otel.internal/", Observability.ResolveEndpoint(Observability.WorkerOtelEndpoint, null)!.AbsoluteUri);
+        Assert.AreEqual("http://travel-otel.internal/", Observability.ResolveEndpoint(null, Observability.WorkerOtelEndpoint)!.AbsoluteUri);
         Assert.AreEqual("https://approved.test/otel", Observability.ResolveEndpoint("https://approved.test/otel", "http://localhost:4317")!.AbsoluteUri);
-        foreach (var invalid in new[] { "http://remote.test", "https://name:secret@approved.test", "https://approved.test/?token=private",
-                     "https://approved.test/#private", "relative", "ftp://approved.test" })
+        foreach (var invalid in new[] { "http://remote.test", "http://travel-otel.internal:4317", "http://travel-otel.internal/private",
+                     "http://travel-otel.internal/?token=private", "http://travel-otel.internal/#private", "http://travel-otel.internal.evil.test",
+                     "https://name:secret@approved.test", "https://approved.test/?token=private", "https://approved.test/#private", "relative", "ftp://approved.test" })
             Assert.ThrowsExactly<InvalidOperationException>(() => Observability.ResolveEndpoint(invalid, null));
+    }
+
+    private static async Task Cosmos_sdk_emits_sanitized_operation_spans()
+    {
+        var spans = new ConcurrentQueue<Activity>();
+        var observed = new ConcurrentQueue<string>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name.Contains("Cosmos", StringComparison.OrdinalIgnoreCase),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => observed.Enqueue($"{activity.Source.Name}:{activity.OperationName}")
+        };
+        ActivitySource.AddActivityListener(listener);
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Travel:CosmosEndpoint"] = "https://localhost:8081/",
+            ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only"
+        });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        using var services = builder.Services.BuildServiceProvider();
+        var configured = services.GetRequiredService<CosmosClient>().ClientOptions.CosmosClientTelemetryOptions;
+        Assert.IsFalse(configured.DisableDistributedTracing);
+        Assert.IsTrue(configured.DisableSendingMetricsToService);
+        Assert.IsTrue(AppContext.TryGetSwitch("Azure.Experimental.EnableActivitySource", out var enabled) && enabled);
+
+        using var provider = Sdk.CreateTracerProviderBuilder().AddSource(Observability.CosmosOperationSource)
+            .AddProcessor(new SafeActivityProcessor()).AddProcessor(new CaptureSpans(spans)).Build();
+        using var client = new CosmosClient("https://localhost:8081/", Convert.ToBase64String(new byte[64]), new CosmosClientOptions
+        {
+            ConnectionMode = ConnectionMode.Gateway,
+            LimitToEndpoint = true,
+            HttpClientFactory = () => new HttpClient(new CosmosHandler()),
+            CosmosClientTelemetryOptions = configured
+        });
+        using var parent = new Activity("synthetic-edge").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var key = "synthetic-private-document-" + Private;
+        var exception = await Assert.ThrowsExactlyAsync<CosmosException>(() =>
+            client.GetContainer("travel", "data").ReadItemAsync<Dictionary<string, string>>(key, new PartitionKey("travel"), cancellationToken: default));
+        Assert.AreEqual(HttpStatusCode.NotFound, exception.StatusCode);
+        var span = spans.SingleOrDefault(activity => activity.Source.Name == Observability.CosmosOperationSource);
+        Assert.IsNotNull(span, string.Join("|", observed));
+        Assert.AreEqual("cosmos.operation", span.DisplayName);
+        Assert.AreEqual("cosmos", span.GetTagItem("data.system"));
+        Assert.AreEqual(parent.TraceId, span.TraceId);
+        Assert.IsFalse(SpanText(span).Contains(Private, StringComparison.Ordinal), SpanText(span));
+        Assert.IsFalse(SpanText(span).Contains(key, StringComparison.Ordinal), SpanText(span));
+        Assert.IsFalse(span.Events.Any());
     }
 
     private static string SpanText(Activity activity) => $"{activity.DisplayName}|{activity.StatusDescription}|{activity.TraceStateString}|" +
@@ -295,8 +408,28 @@ public sealed class ObservabilityTests
     {
         public override void OnEnd(LogRecord log)
         {
-            logs.Enqueue($"{log.Body}|{string.Join("|", (log.Attributes ?? []).Select(item => $"{item.Key}={item.Value}"))}");
+            logs.Enqueue($"{log.Body}|{string.Join("|", (log.Attributes ?? []).Select(item => $"{item.Key}={item.Value}"))}|formatted={log.FormattedMessage}");
             if (log.CategoryName is not null) categories?.Enqueue(log.CategoryName);
+        }
+    }
+
+    private sealed class CosmosHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = path == "/" ? """{"id":"synthetic","writableLocations":[{"name":"local","databaseAccountEndpoint":"https://localhost:8081/"}],"readableLocations":[{"name":"local","databaseAccountEndpoint":"https://localhost:8081/"}],"enableMultipleWriteLocations":false,"userConsistencyPolicy":{"defaultConsistencyLevel":"Session"}}""" :
+                path is "/dbs/travel/colls/data" or "/dbs/travel/colls/data/" ?
+                    """{"id":"data","_rid":"AAAAAAAAAAA=","partitionKey":{"paths":["/partitionKey"],"kind":"Hash","version":2}}""" :
+                    """{"code":"NotFound","message":"synthetic-private-sentinel"}""";
+            var response = new HttpResponseMessage(path == "/" || path is "/dbs/travel/colls/data" or "/dbs/travel/colls/data/" ?
+                HttpStatusCode.OK : HttpStatusCode.NotFound)
+            {
+                Content = new StringContent(body)
+            };
+            response.Headers.Add("x-ms-activity-id", Guid.NewGuid().ToString());
+            response.Headers.Add("x-ms-substatus", "0");
+            return Task.FromResult(response);
         }
     }
 
