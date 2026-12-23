@@ -99,6 +99,7 @@ async function collaboration(page) {
         state.mutationStarted = true;
         await new Promise(resolve => { state.releaseMutation = resolve; });
         state.mutationReleased = true;
+        if (state.pendingMutationStatus === 0) return offline();
         if (state.pendingMutationStatus !== 200) return denied(state.pendingMutationStatus);
       }
       if (!state.network) return offline();
@@ -118,6 +119,7 @@ async function collaboration(page) {
         state.mutationStarted = true;
         await new Promise(resolve => { state.releaseMutation = resolve; });
         state.mutationReleased = true;
+        if (state.pendingMutationStatus === 0) return offline();
         if (state.pendingMutationStatus !== 200) return denied(state.pendingMutationStatus);
       }
       if (!state.network) return offline();
@@ -350,6 +352,56 @@ test("navigation during an asynchronous denied cleanup cannot clear the next tri
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
   await assertSecondTrip(page);
 });
+
+test("navigation while an opt-in offline-state lookup is pending cannot apply the previous trip state", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await page.evaluate(trip => {
+    const original = window.Travel.queue;
+    window.Travel.queue = async (user, id) => {
+      if (id === trip && window.Travel.offlineState) {
+        window.syntheticOfflineStarted = true;
+        await new Promise(resolve => { window.syntheticReleaseOffline = resolve; });
+      }
+      return original.call(window.Travel, user, id);
+    };
+  }, tripId);
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect.poll(() => page.evaluate(() => window.syntheticOfflineStarted)).toBe(true);
+  await navigateTrip(page);
+  await page.evaluate(() => window.syntheticReleaseOffline());
+  await expect(page.getByRole("button", { name: "Save approved itinerary for offline use" })).toBeVisible();
+  await expect(page.getByText("Itinerary saved for offline use.")).toHaveCount(0);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  await expect(page.getByText("Second trip memory body", { exact: true })).toBeVisible();
+});
+
+for (const action of ["message", "title"]) {
+  test(`opting out while a ${action} request is pending prevents a later network failure from re-enqueueing`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    await optIn(page);
+    await page.evaluate(({ user, trip }) => window.Travel.enqueue(user, trip, "first-trip-queued", "message", { kind: "message", body: "First trip queued" }), { user, trip: tripId });
+    state.holdMutation = true;
+    state.pendingMutationStatus = 0;
+    await startMutation(page, action);
+    await expect.poll(() => state.mutationStarted).toBe(true);
+    await page.getByRole("button", { name: "Remove offline data and queued changes" }).click();
+    await expect(page.getByText("Offline data and queued changes were removed.")).toBeVisible();
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+    const failure = page.waitForEvent("requestfailed", request => request.url().endsWith(action === "message" ? "/messages" : "/collaboration") &&
+      request.method() === (action === "message" ? "POST" : "PATCH"));
+    state.releaseMutation();
+    await failure;
+    await expect(page.getByText("Offline data was removed; this change was not queued.")).toBeVisible();
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+    expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId })).toHaveLength(0);
+    expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+    expect(state.attempts).toHaveLength(1);
+  });
+}
 
 for (const status of [401, 404]) {
   test(`loaded archive state clears when a later collaboration read returns ${status}`, async ({ page }) => {

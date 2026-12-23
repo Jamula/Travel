@@ -1,4 +1,5 @@
 @page "/trips/{Id}"
+@using System.Collections.Concurrent
 @inject TravelApi Api
 @inject IJSRuntime JS
 @implements IAsyncDisposable
@@ -114,6 +115,7 @@ else if (trip is not null)
     private string? archiveError;
     private int refreshVersion, navigationVersion;
     private string? activeTrip;
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> offlineGates = new(StringComparer.Ordinal);
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
         @if (itinerary is not null)
@@ -273,15 +275,24 @@ else if (trip is not null)
         refreshVersion++;
     }
     private bool Current(string tripId, int navigation) => Id == tripId && navigation == navigationVersion;
+    private SemaphoreSlim OfflineGate(string tripId) => offlineGates.GetOrAdd(tripId, _ => new SemaphoreSlim(1, 1));
     private async Task<bool> AccessDenied(string tripId, int result, int navigation)
     {
         if (result is not (401 or 404)) return false;
+        var gate = OfflineGate(tripId);
         if (result == 401)
         {
             if (!Current(tripId, navigation)) return true;
-            await Api.ClearPrivateAsync();
+            await gate.WaitAsync();
+            try { await Api.ClearPrivateAsync(); }
+            finally { gate.Release(); }
         }
-        else await Api.ForgetTripAsync(tripId);
+        else
+        {
+            await gate.WaitAsync();
+            try { await Api.ForgetTripAsync(tripId); }
+            finally { gate.Release(); }
+        }
         if (!Current(tripId, navigation)) return true;
         ClearTrip(result);
         title = null;
@@ -298,12 +309,17 @@ else if (trip is not null)
         var navigation = navigationVersion;
         var currentUser = user;
         busy = true;
-        var saved = currentUser is not null && await Api.OptInAsync(currentUser, tripId);
+        bool saved;
+        var gate = OfflineGate(tripId);
+        await gate.WaitAsync();
+        try { saved = currentUser is not null && await Api.OptInAsync(currentUser, tripId); }
+        finally { gate.Release(); }
         if (!Current(tripId, navigation)) return;
         if (saved)
         {
-            offline = await Api.OfflineStateAsync(tripId);
+            var currentOffline = await Api.OfflineStateAsync(tripId);
             if (!Current(tripId, navigation)) return;
+            offline = currentOffline;
             var current = await Api.ItineraryAsync(tripId);
             if (!Current(tripId, navigation)) return;
             itinerary = current.Value;
@@ -316,13 +332,30 @@ else if (trip is not null)
     {
         var tripId = Id;
         var navigation = navigationVersion;
-        await Api.ForgetTripAsync(tripId);
-        if (!Current(tripId, navigation)) return;
-        var current = await Api.OfflineStateAsync(tripId);
+        OfflineState current;
+        var gate = OfflineGate(tripId);
+        await gate.WaitAsync();
+        try
+        {
+            await Api.ForgetTripAsync(tripId);
+            current = await Api.OfflineStateAsync(tripId);
+        }
+        finally { gate.Release(); }
         if (!Current(tripId, navigation)) return;
         offline = current;
         itinerary = null;
         notice = "Offline data and queued changes were removed.";
+    }
+    private async Task<(bool Queued, bool Consented)> QueueForTrip(string tripId, Func<Task<bool>> queue)
+    {
+        var gate = OfflineGate(tripId);
+        await gate.WaitAsync();
+        try
+        {
+            var consent = await Api.OfflineStateAsync(tripId);
+            return consent.Enabled ? (await queue(), true) : (false, false);
+        }
+        finally { gate.Release(); }
     }
     private async Task Send()
     {
@@ -341,9 +374,10 @@ else if (trip is not null)
         if (await AccessDenied(tripId, result.Status, navigation)) { if (Current(tripId, navigation)) busy = false; return; }
         if (result.Status == 0 && optedIn && currentUser is not null)
         {
-            var queued = messageId is null ? await Api.QueueMessageAsync(currentUser, tripId, messageKind, messageBody, key) : await Api.QueueMessageEditAsync(currentUser, tripId, messageId, messageBody, revision, key);
+            var queued = await QueueForTrip(tripId, () => messageId is null ? Api.QueueMessageAsync(currentUser, tripId, messageKind, messageBody, key) : Api.QueueMessageEditAsync(currentUser, tripId, messageId, messageBody, revision, key));
             if (!Current(tripId, navigation)) return;
-            notice = queued ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
+            notice = queued.Queued ? "Queued while offline; it will replay when connected." : queued.Consented
+                ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
         }
         else if (!Current(tripId, navigation)) return;
         else if (result.IsSuccess) { body = null; editing = null; notice = "Shared change saved."; await Refresh(); }
@@ -369,9 +403,10 @@ else if (trip is not null)
         if (await AccessDenied(tripId, result.Status, navigation)) { if (Current(tripId, navigation)) busy = false; return; }
         if (result.Status == 0 && optedIn && currentUser is not null)
         {
-            var queued = await Api.QueueTripEditAsync(currentUser, tripId, input, revision, key);
+            var queued = await QueueForTrip(tripId, () => Api.QueueTripEditAsync(currentUser, tripId, input, revision, key));
             if (!Current(tripId, navigation)) return;
-            notice = queued ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
+            notice = queued.Queued ? "Queued while offline; it will replay when connected." : queued.Consented
+                ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
         }
         else if (!Current(tripId, navigation)) return;
         else if (result.IsSuccess && result.Value is { } updated && trip is { } current)
