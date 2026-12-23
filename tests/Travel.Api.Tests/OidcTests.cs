@@ -311,6 +311,38 @@ public sealed class OidcTests
     }
 
     [TestMethod]
+    public async Task Cross_site_link_requires_same_origin_completion_bound_to_the_initiating_session()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var another = await host.User(owner, await host.Create(owner));
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString());
+        var callback = await host.Callback(start, query["state"].ToString());
+        Assert.AreEqual(Origin + "/login?oidc=continue&provider=oidc", callback.Headers.Location?.AbsoluteUri);
+        Assert.IsFalse(callback.Headers.Location!.AbsoluteUri.Contains("synthetic-subject", StringComparison.Ordinal));
+        var pending = callback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc") + "=", StringComparison.Ordinal));
+        Assert.IsTrue(pending.Contains("samesite=strict", StringComparison.OrdinalIgnoreCase));
+        Assert.IsTrue(pending.Contains("httponly", StringComparison.OrdinalIgnoreCase));
+        Assert.IsTrue(pending.Contains("secure", StringComparison.OrdinalIgnoreCase));
+        Assert.IsFalse(callback.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)));
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member: another, cookie: pending)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Complete(cookie: pending)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, OidcService.LinkCookie("oidc") + "=invalid")).StatusCode);
+        var completed = await host.Complete(member, pending);
+        Assert.AreEqual(HttpStatusCode.OK, completed.StatusCode);
+        Assert.AreEqual("linked", (await Host.Body(completed)).GetProperty("outcome").GetString());
+        Assert.IsTrue(completed.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc") + "=;", StringComparison.Ordinal)));
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{member.Trip}", another)).StatusCode);
+        Assert.AreEqual(1, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+    }
+
+    [TestMethod]
     public async Task Named_providers_coexist_and_same_subject_at_different_providers_remains_isolated()
     {
         await using var host = await Host.Start(true, named: true);
@@ -432,6 +464,9 @@ public sealed class OidcTests
         meta.TokenEndpointMethod = "get";
         Assert.IsTrue(validator.Validate(null, options).Succeeded);
         meta.ClientAuthenticationMethod = "query";
+        meta.TokenEndpoint = null;
+        Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("explicit TokenEndpoint", StringComparison.Ordinal)));
+        meta.TokenEndpoint = "https://graph.facebook.com/v27.0/oauth/access_token";
         options.Oidc.Providers["meta"].JwksUri = null;
         Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("together", StringComparison.Ordinal)));
     }
@@ -575,6 +610,20 @@ public sealed class OidcTests
             var fields = new Dictionary<string, string> { ["state"] = state };
             if (denied) fields["error"] = "access_denied"; else fields["code"] = "synthetic-code";
             request.Content = new FormUrlEncodedContent(fields);
+            return await client.SendAsync(request);
+        }
+        public async Task<HttpResponseMessage> Complete(Session? member = null, string? cookie = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/oidc/complete");
+            var cookies = new List<string>();
+            if (member is not null)
+            {
+                cookies.AddRange([$"{Http.SessionCookie}={member.Token}", $"{Http.CsrfCookie}={member.Csrf}"]);
+                request.Headers.Add(Http.CsrfHeader, member.Csrf);
+            }
+            if (cookie is not null) cookies.Add(cookie.Split(';')[0]);
+            if (cookies.Count > 0) request.Headers.Add("Cookie", string.Join("; ", cookies));
+            request.Headers.Add("Origin", Origin);
             return await client.SendAsync(request);
         }
         public static Session Cookies(HttpResponseMessage response)
