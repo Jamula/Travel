@@ -61,7 +61,9 @@ public sealed class CosmosStore(Container container) : ICosmosStore
     {
         var query = new QueryDefinition("SELECT VALUE c.id FROM c WHERE c.id = @id").WithParameter("@id", id);
         using var iterator = container.GetItemQueryIterator<string>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
-        return iterator.HasMoreResults && (await iterator.ReadNextAsync(token)).Count > 0;
+        while (iterator.HasMoreResults)
+            if ((await iterator.ReadNextAsync(token)).Count > 0) return true;
+        return false;
     }
 
     public async Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
