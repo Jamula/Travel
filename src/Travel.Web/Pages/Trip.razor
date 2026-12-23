@@ -31,6 +31,112 @@ else if (trip is not null)
 {
     @if (trip.Slug is not null) { <p>@trip.Slug</p> }
     @if (trip.Role is not null) { <p>Your trip role: @trip.Role</p> }
+    @if (trip.Role == "owner")
+    {
+        <section aria-labelledby="import-heading">
+            <h2 id="import-heading">Import trip data</h2>
+            <p>Preview a synthetic fixture or TripIt calendar before making any changes. Review suggestions and conflicts, then explicitly confirm and commit.</p>
+            @if (importDraft is null || importDraft.State == "committed" || importErrorStatus is 404 or 409)
+            {
+                <label for="import-source">Import source</label>
+                <select id="import-source" @bind="importSource"><option value="synthetic">Synthetic SG-TEST fixture</option><option value="icalendar">TripIt calendar (.ics)</option></select>
+                @if (importSource == "icalendar")
+                {
+                    <label for="import-calendar">Calendar content</label>
+                    <textarea id="import-calendar" @bind="importCalendar" maxlength="262144"></textarea>
+                }
+                <button type="button" @onclick="PreviewImport" disabled="@importBusy">@(importDraft is null ? "Preview import" : "Start a new preview")</button>
+            }
+            @if (importBusy) { <p role="status">Working on the import…</p> }
+            @if (importError is not null) { <p role="alert">@importError</p> }
+            @if (importNotice is not null) { <p role="status">@importNotice</p> }
+            @if (importDraft is not null)
+            {
+                <p>Draft: @importDraft.DraftId · State: @importDraft.State · Revision: @importDraft.Revision</p>
+                @if (importDraft.ProposedTarget is { } target) { <p>Proposed target trip: <strong>@target</strong></p> }
+                <p>Sources: @importDraft.Counts.Sources · Reservations: @importDraft.Counts.Reservations · Itinerary: @importDraft.Counts.Itinerary · Documents: @importDraft.Counts.Documents · Conflicts: @importDraft.Counts.Conflicts · Duplicates: @importDraft.Counts.Duplicates</p>
+                <h3>Sources</h3>
+                @if (importDraft.Sources.Length == 0) { <p>No import sources were returned.</p> }
+                else
+                {
+                    <ul>
+                        @foreach (var source in importDraft.Sources)
+                        {
+                            <li>
+                                <strong>@(source.Reference ?? source.Key ?? source.Id)</strong>
+                                @if (source.Type is not null) { <span> · @source.Type</span> }
+                                @if (source.Status is not null) { <span> · @source.Status</span> }
+                                @if (source.Key is not null && source.Reference is not null) { <span> · Key: @source.Key</span> }
+                                <div>Checked: @(string.IsNullOrWhiteSpace(source.CheckedAt) ? "Not available" : source.CheckedAt) · Confidence: @ImportValue(source.Confidence, "Not available")</div>
+                                <div>Unknowns: @ImportValue(source.Unknowns, "None reported")</div>
+                            </li>
+                        }
+                    </ul>
+                }
+                <h3>Reservations and suggestions</h3>
+                <p>Suggestions are not confirmed reservations. Review them before committing.</p>
+                @if (importDraft.Changes.Length == 0) { <p>No changes were proposed.</p> }
+                else
+                {
+                    <ul>
+                        @foreach (var change in importDraft.Changes)
+                        {
+                            <li>
+                                <strong>@(change.Title ?? change.Key ?? change.Kind ?? "Change")</strong> · @ChangeLabel(change)
+                                @if (change.Key is not null && change.Title is not null) { <span> · Key: @change.Key</span> }
+                                @if (change.Action is not null) { <span> · Action: @change.Action</span> }
+                                @if (change.SourceReference is not null || change.SourceId is not null) { <span> · Source: @(change.SourceReference ?? change.SourceId)</span> }
+                                @if (change.DuplicateKeys.Length > 0) { <div>Duplicate keys: @string.Join(", ", change.DuplicateKeys)</div> }
+                            </li>
+                        }
+                    </ul>
+                }
+                <h3>Conflicts</h3>
+                @if (importDraft.Conflicts.Length == 0) { <p>No conflicts were found.</p> }
+                else
+                {
+                    <p>Choose how to resolve every conflict before confirmation. No choice is made automatically.</p>
+                    <form>
+                        @foreach (var item in importDraft.Conflicts.Select((conflict, index) => (conflict, index)))
+                        {
+                            var conflict = item.conflict;
+                            <div>
+                                <label for="@($"import-conflict-{item.index}")">Resolve conflict @(item.index + 1): @(conflict.TargetType ?? "target") @(conflict.TargetId)</label>
+                                <p id="@($"import-conflict-detail-{item.index}")">
+                                    @(conflict.Detail ?? "Review the existing target and imported source.")
+                                    @if (conflict.SourceId is not null) { <span> · Source: @conflict.SourceId</span> }
+                                    @if (conflict.OtherSourceId is not null) { <span> · Other source: @conflict.OtherSourceId</span> }
+                                </p>
+                                <select id="@($"import-conflict-{item.index}")" aria-describedby="@($"import-conflict-detail-{item.index}")"
+                                        value="@ImportChoice(conflict.Id)" @onchange="args => ChooseConflict(conflict.Id, args.Value?.ToString())"
+                                        disabled="@(importBusy || importDraft.State != "draft")">
+                                    <option value="" selected="@(ImportChoice(conflict.Id) == "")">Choose a resolution</option>
+                                    <option value="keep-existing" selected="@(ImportChoice(conflict.Id) == "keep-existing")">Keep existing</option>
+                                    <option value="accept-import" selected="@(ImportChoice(conflict.Id) == "accept-import")">Accept import</option>
+                                </select>
+                            </div>
+                        }
+                    </form>
+                }
+                @if (importDraft.State == "draft")
+                {
+                    <button type="button" @onclick="ConfirmImport" disabled="@(importBusy || !AllImportConflictsResolved)">Confirm import</button>
+                }
+                else if (importDraft.State == "confirmed")
+                {
+                    <p>Import confirmed. Nothing has been committed yet.</p>
+                    <button type="button" @onclick="CommitImport" disabled="@importBusy">Commit import</button>
+                }
+                else if (importDraft.State == "committed")
+                {
+                    @if (importDraft.ImportId is not null) { <p>Import ID: @importDraft.ImportId</p> }
+                    @if (importDraft.Imported is true) { <p>Import committed.</p> }
+                    else if (importDraft.Imported is false) { <p>This import was already committed; no changes were applied again.</p> }
+                    @if (ImportValue(importDraft.Duplicates, "") is { Length: > 0 } duplicates) { <p>Duplicate keys: @duplicates</p> }
+                }
+            }
+        </section>
+    }
     <section aria-labelledby="offline-heading">
         <h2 id="offline-heading">Offline access</h2>
         <p>Private data is not cached by default. Opt in to save only itinerary titles, dates and status on this device and queue your changes while offline. Protected documents and shared messages are never cached.</p>
@@ -96,6 +202,12 @@ else if (trip is not null)
     private CollaborationMessages? messages;
     private CollaborationHistory? history;
     private CollaborationConflicts? conflicts;
+    private ImportDraft? importDraft;
+    private readonly Dictionary<string, string> importSelections = new();
+    private string? importTripId, importError, importNotice;
+    private string importSource = "synthetic", importCalendar = "";
+    private int importErrorStatus;
+    private bool importBusy;
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
         @if (itinerary is not null)
@@ -115,11 +227,14 @@ else if (trip is not null)
         messages = null;
         history = null;
         conflicts = null;
+        if (importTripId != Id) ResetImport();
+        importTripId = Id;
         var session = await Api.SessionAsync();
         user = session.Value?.UserId;
         if (session.Status == 401)
         {
             status = 401;
+            ResetImport();
             offline = new(false, 0, false);
             loading = false;
             return;
@@ -130,6 +245,7 @@ else if (trip is not null)
         trip = result.Value;
         message = result.Error;
         title = trip?.Title;
+        if (trip?.Role != "owner") ResetImport();
         if (trip is not null) await Refresh();
         if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(Id)).Value;
         loading = false;
@@ -221,6 +337,104 @@ else if (trip is not null)
     }
     private void SelectMessage(CollaborationMessageView item) { editing = item.Id; editRevision = item.Revision; kind = item.Kind; body = item.Body; }
     private void CancelEdit() { editing = null; body = null; kind = "message"; }
+    private bool AllImportConflictsResolved => importDraft is not null && importDraft.Conflicts.All(conflict => ImportChoice(conflict.Id) is "keep-existing" or "accept-import");
+    private string ImportChoice(string conflict) => importSelections.GetValueOrDefault(conflict, "");
+    private void ChooseConflict(string conflict, string? choice)
+    {
+        if (importDraft?.State != "draft") return;
+        if (choice is "keep-existing" or "accept-import") importSelections[conflict] = choice;
+        else importSelections.Remove(conflict);
+    }
+    private void ResetImport()
+    {
+        importDraft = null;
+        importSelections.Clear();
+        importError = null;
+        importNotice = null;
+        importErrorStatus = 0;
+    }
+    private async Task PreviewImport()
+    {
+        if (trip?.Role != "owner" || importBusy) return;
+        ResetImport();
+        importBusy = true;
+        try
+        {
+            if (importSource == "icalendar" && string.IsNullOrWhiteSpace(importCalendar))
+            { importError = "Paste calendar content before previewing."; return; }
+            await ApplyImport(importSource == "icalendar" ? await Api.PreviewCalendarImportAsync(Id, importCalendar) : await Api.PreviewImportAsync(Id));
+        }
+        finally { importBusy = false; }
+    }
+    private async Task ConfirmImport()
+    {
+        if (trip?.Role != "owner" || importBusy || importDraft?.State != "draft" || !AllImportConflictsResolved) return;
+        importBusy = true;
+        var selections = importDraft.Conflicts.Select(conflict => new ImportSelection(conflict.Id, ImportChoice(conflict.Id))).ToArray();
+        try { await ApplyImport(await Api.ConfirmImportAsync(Id, importDraft.DraftId, importDraft.Revision, selections)); }
+        finally { importBusy = false; }
+    }
+    private async Task CommitImport()
+    {
+        if (trip?.Role != "owner" || importBusy || importDraft?.State != "confirmed") return;
+        importBusy = true;
+        try { await ApplyImport(await Api.CommitImportAsync(Id, importDraft.DraftId, importDraft.Revision)); }
+        finally { importBusy = false; }
+    }
+    private Task ApplyImport(ApiResult<ImportDraft> result)
+    {
+        importErrorStatus = result.Status;
+        importError = result.Status switch
+        {
+            409 => "The import draft changed. Start a new preview before confirming or committing; no changes were applied by this request.",
+            401 => "Sign in again to manage imports.",
+            403 => "Only a trip owner can preview, confirm or commit an import.",
+            404 => "The import draft is no longer available. Start a new preview.",
+            _ => result.Error
+        };
+        importNotice = null;
+        if (result.IsSuccess && result.Value is { } draft)
+        {
+            importDraft = draft;
+            importNotice = draft.State switch
+            {
+                "draft" => "Preview ready for owner review.",
+                "confirmed" => "Import confirmed. Commit is a separate action.",
+                "committed" => "Import commit completed.",
+                _ => null
+            };
+        }
+        else if (result.IsSuccess) importError = "The import service did not return a draft. Please try again.";
+        return Task.CompletedTask;
+    }
+    private static string ChangeLabel(ImportChange change)
+    {
+        if (string.Equals(change.Kind, "reservation", StringComparison.OrdinalIgnoreCase) || string.Equals(change.Kind, "reservations", StringComparison.OrdinalIgnoreCase))
+            return string.Equals(change.Status, "confirmed", StringComparison.OrdinalIgnoreCase) ? "Confirmed reservation" :
+                change.Status is null ? "Reservation suggestion — not confirmed" : $"Reservation suggestion — not confirmed ({change.Status})";
+        return string.Join(" · ", new[] { change.Kind, change.Status }.Where(value => !string.IsNullOrWhiteSpace(value)));
+    }
+    private static string ImportValue(System.Text.Json.JsonElement? value, string fallback)
+    {
+        if (value is not { } element) return fallback;
+        return element.ValueKind switch
+        {
+            System.Text.Json.JsonValueKind.String => element.GetString() is { Length: > 0 } text ? text : fallback,
+            System.Text.Json.JsonValueKind.Number => element.GetRawText(),
+            System.Text.Json.JsonValueKind.True => "Yes",
+            System.Text.Json.JsonValueKind.False => "No",
+            System.Text.Json.JsonValueKind.Array => element.EnumerateArray().Select(item => item.ValueKind == System.Text.Json.JsonValueKind.String ? item.GetString() :
+                item.ValueKind == System.Text.Json.JsonValueKind.Object ? ImportObjectLabel(item) : null)
+                .Where(item => !string.IsNullOrWhiteSpace(item)).ToArray() is { Length: > 0 } items ? string.Join(", ", items) : fallback,
+            _ => fallback
+        };
+    }
+    private static string? ImportObjectLabel(System.Text.Json.JsonElement item)
+    {
+        foreach (var property in new[] { "key", "duplicateKey", "sourceKey", "id" })
+            if (item.TryGetProperty(property, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.String && value.GetString() is { Length: > 0 } label) return label;
+        return null;
+    }
     public async ValueTask DisposeAsync()
     {
         if (reference is not null) { try { await JS.InvokeVoidAsync("Travel.stopReconnect"); } catch (JSException) { } reference.Dispose(); }

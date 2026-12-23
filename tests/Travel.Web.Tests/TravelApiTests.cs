@@ -1,9 +1,15 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Web;
+using Travel.Web.Pages;
 
 namespace Travel.Web.Tests;
 
@@ -319,6 +325,281 @@ public sealed class TravelApiTests
         Assert.AreEqual(409, await api.ReplayAsync("user", "trip"));
         Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
         Assert.AreEqual(4, calls.Count);
+    }
+
+    [TestMethod]
+    public async Task Import_client_sends_explicit_preview_confirmation_and_commit_payloads()
+    {
+        var requests = new List<(string Path, string Method, string? Csrf, JsonElement? Body)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var method = request.Method.Method;
+            var csrf = request.Headers.TryGetValues("X-Travel-CSRF", out var value) ? value.Single() : null;
+            var body = request.Content is null ? (JsonElement?)null : JsonDocument.Parse(request.Content.ReadAsStringAsync().GetAwaiter().GetResult()).RootElement.Clone();
+            requests.Add((path, method, csrf, body));
+            var response = path == "/api/v1/auth/session" ? """{"userId":"owner","csrfToken":"synthetic-csrf"}""" :
+                path.EndsWith("/preview") ? ImportDraftResponse("draft", 1) :
+                path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2) : ImportDraftResponse("committed", 2, false);
+            return JsonResponse(response);
+        });
+        var js = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var preview = await api.PreviewImportAsync("trip id");
+        Assert.AreEqual("draft", preview.Value!.DraftId);
+        Assert.AreEqual("trip", preview.Value.TripId);
+        Assert.AreEqual("trip-target", preview.Value.ProposedTarget);
+        Assert.AreEqual(1L, preview.Value.Revision);
+        Assert.AreEqual("draft", preview.Value.State);
+        Assert.AreEqual("checked", preview.Value.Sources.Single().Status);
+        Assert.AreEqual("2026-12-01T12:00:00Z", preview.Value.Sources.Single().CheckedAt);
+        Assert.AreEqual(0.9, preview.Value.Sources.Single().Confidence!.Value.GetDouble());
+        Assert.AreEqual("missing-seat", preview.Value.Sources.Single().Unknowns!.Value[0].GetString());
+        Assert.AreEqual("duplicate-key", preview.Value.Changes[0].DuplicateKeys.Single());
+        Assert.AreEqual("first", preview.Value.Conflicts[0].Id);
+        Assert.AreEqual(2, preview.Value.Counts.Conflicts);
+
+        var confirmed = await api.ConfirmImportAsync("trip id", "draft id", 1, [new("first", "keep-existing"), new("second", "accept-import")]);
+        Assert.AreEqual("confirmed", confirmed.Value!.State);
+        Assert.AreEqual(2L, confirmed.Value.Revision);
+        var committed = await api.CommitImportAsync("trip id", "draft id", 2);
+        Assert.AreEqual("committed", committed.Value!.State);
+        Assert.AreEqual("import", committed.Value.ImportId);
+        Assert.IsFalse(committed.Value.Imported);
+        Assert.AreEqual("duplicate-key", committed.Value.Duplicates!.Value[0].GetString());
+
+        CollectionAssert.AreEqual(new[] { "/api/v1/auth/session", "/api/v1/trips/trip%20id/imports/preview", "/api/v1/trips/trip%20id/imports/draft%20id/confirm", "/api/v1/trips/trip%20id/imports/draft%20id/commit" },
+            requests.Select(request => request.Path).ToArray());
+        CollectionAssert.AreEqual(new[] { "GET", "POST", "POST", "POST" }, requests.Select(request => request.Method).ToArray());
+        CollectionAssert.AreEqual(new[] { (string?)null, "synthetic-csrf", "synthetic-csrf", "synthetic-csrf" }, requests.Select(request => request.Csrf).ToArray());
+        Assert.AreEqual("""{"fixture":"SG-TEST"}""", requests[1].Body!.Value.GetRawText());
+        Assert.AreEqual("""{"revision":1,"selections":[{"conflictId":"first","choice":"keep-existing"},{"conflictId":"second","choice":"accept-import"}]}""", requests[2].Body!.Value.GetRawText());
+        Assert.AreEqual("""{"revision":2}""", requests[3].Body!.Value.GetRawText());
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+        await api.PreviewCalendarImportAsync("trip id", "synthetic calendar");
+        Assert.AreEqual("""{"source":"icalendar","content":"synthetic calendar"}""", requests[4].Body!.Value.GetRawText());
+    }
+
+    [TestMethod]
+    public async Task Import_page_hides_and_rejects_actions_for_editor_and_viewer()
+    {
+        foreach (var role in new[] { "editor", "viewer" })
+        {
+            var requests = new List<string>();
+            await using var host = new ImportPageHost(role, requests);
+            var html = await host.RenderAsync();
+            Assert.DoesNotContain("Import trip data", html);
+            Assert.DoesNotContain("Preview import", html);
+            Assert.DoesNotContain("Confirm import", html);
+            Assert.DoesNotContain("Commit import", html);
+            await host.InvokeAsync("PreviewImport");
+            await host.InvokeAsync("ConfirmImport");
+            await host.InvokeAsync("CommitImport");
+            Assert.IsFalse(requests.Any(path => path.Contains("/imports")));
+        }
+    }
+
+    [TestMethod]
+    public async Task Import_page_requires_explicit_conflict_choices_confirmation_and_commit()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests);
+        var html = await host.RenderAsync();
+        Assert.Contains("Import trip data", html);
+        Assert.Contains("Preview import", html);
+        Assert.DoesNotContain("Confirm import", html);
+        Assert.DoesNotContain("Commit import", html);
+        Assert.IsFalse(requests.Any(path => path.Contains("/imports")));
+
+        await host.InvokeAsync("PreviewImport");
+        html = await host.RenderAsync();
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/imports/preview" }, requests.Where(path => path.Contains("/imports")).ToArray());
+        Assert.Contains("trip-target", html);
+        Assert.Contains("source-reference", html);
+        Assert.Contains("2026-12-01T12:00:00Z", html);
+        Assert.Contains("0.9", html);
+        Assert.Contains("missing-seat", html);
+        Assert.Contains("Confirmed reservation", html);
+        Assert.Contains("Reservation suggestion", html);
+        Assert.Contains("duplicate-key", html);
+        Assert.Contains("Resolve conflict 1", html);
+        Assert.Contains("Resolve conflict 2", html);
+        Assert.Contains("Choose a resolution", html);
+        Assert.DoesNotContain("Commit import", html);
+        Assert.IsFalse(host.Property<bool>("AllImportConflictsResolved"));
+        await host.InvokeAsync("ConfirmImport");
+        Assert.IsFalse(requests.Any(path => path.EndsWith("/confirm")));
+
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        Assert.IsFalse(host.Property<bool>("AllImportConflictsResolved"));
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        Assert.IsTrue(host.Property<bool>("AllImportConflictsResolved"));
+        await host.InvokeAsync("ChooseConflict", "second", "");
+        Assert.IsFalse(host.Property<bool>("AllImportConflictsResolved"));
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        html = await host.RenderAsync();
+        Assert.Contains("Confirm import", html);
+        Assert.DoesNotContain("Commit import", html);
+        Assert.Contains("value=\"keep-existing\" selected", html);
+        Assert.Contains("value=\"accept-import\" selected", html);
+
+        await host.InvokeAsync("ConfirmImport");
+        html = await host.RenderAsync();
+        Assert.Contains("Import confirmed. Nothing has been committed yet.", html);
+        Assert.Contains("Commit import", html);
+        Assert.DoesNotContain("Confirm import", html);
+        Assert.IsFalse(requests.Any(path => path.EndsWith("/commit")));
+        await host.InvokeAsync("CommitImport");
+        html = await host.RenderAsync();
+        Assert.Contains("This import was already committed; no changes were applied again.", html);
+        Assert.Contains("Duplicate keys: duplicate-key", html);
+        Assert.DoesNotContain("Commit import", html);
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/imports/preview", "/api/v1/trips/trip/imports/draft/confirm", "/api/v1/trips/trip/imports/draft/commit" },
+            requests.Where(path => path.Contains("/imports")).ToArray());
+    }
+
+    [TestMethod]
+    public async Task Import_page_reports_stale_revision_without_committing_or_losing_review()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests, 409);
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ConfirmImport");
+        var html = await host.RenderAsync();
+        Assert.Contains("The import draft changed.", html);
+        Assert.Contains("Start a new preview", html);
+        Assert.Contains("keep-existing", html);
+        Assert.Contains("accept-import", html);
+        Assert.DoesNotContain("Commit import", html);
+        await host.InvokeAsync("CommitImport");
+        Assert.IsFalse(requests.Any(path => path.EndsWith("/commit")));
+    }
+
+    [TestMethod]
+    public async Task Import_page_reports_a_first_commit_separately_from_an_existing_import()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests, imported: true);
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ConfirmImport");
+        await host.InvokeAsync("CommitImport");
+        var html = await host.RenderAsync();
+        Assert.Contains("Import committed.", html);
+        Assert.DoesNotContain("This import was already committed", html);
+    }
+
+    [TestMethod]
+    public async Task Import_page_routes_calendar_content_without_committing()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests);
+        Assert.Contains("TripIt calendar (.ics)", await host.RenderAsync());
+        host.Set("importSource", "icalendar");
+        await host.InvokeAsync("PreviewImport");
+        Assert.Contains("Paste calendar content", await host.RenderAsync());
+        Assert.IsFalse(requests.Any(path => path.EndsWith("/preview")));
+        host.Set("importCalendar", "synthetic calendar");
+        await host.InvokeAsync("PreviewImport");
+        Assert.AreEqual(1, requests.Count(path => path.EndsWith("/preview")));
+        Assert.IsFalse(requests.Any(path => path.EndsWith("/commit")));
+    }
+
+    private static HttpResponseMessage JsonResponse(string body, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private static string ImportDraftResponse(string state, long revision, bool? imported = null) => JsonSerializer.Serialize(new
+    {
+        draftId = "draft", tripId = "trip", targetTripId = "trip-target", revision, state,
+        sources = new[] { new { id = "source", key = "source-key", reference = "source-reference", type = "fixture", status = "checked", checkedAt = "2026-12-01T12:00:00Z", confidence = 0.9, unknowns = new[] { "missing-seat" } } },
+        changes = new[]
+        {
+            new { kind = "reservation", key = "first", title = "Confirmed stay", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = new[] { "duplicate-key" } },
+            new { kind = "reservation", key = "second", title = "Suggested stay", status = "suggested", sourceId = "source", sourceReference = "source-reference", action = "review", duplicateKeys = Array.Empty<string>() }
+        },
+        conflicts = new[]
+        {
+            new { id = "first", targetType = "reservation", targetId = "target-one", sourceId = "source", otherSourceId = "other", detail = "Different time" },
+            new { id = "second", targetType = "reservation", targetId = "target-two", sourceId = "source", otherSourceId = "other", detail = "Different place" }
+        },
+        counts = new { sources = 1, reservations = 2, itinerary = 0, documents = 0, conflicts = 2, duplicates = 1 },
+        importId = state == "committed" ? "import" : null, imported,
+        duplicates = state == "committed" && imported is false ? new[] { "duplicate-key" } : Array.Empty<string>()
+    });
+
+    private sealed class ImportPageHost : IAsyncDisposable
+    {
+        private readonly ServiceProvider services;
+        private readonly HtmlRenderer renderer;
+        private readonly ImportActivator activator = new();
+        private Microsoft.AspNetCore.Components.Web.HtmlRendering.HtmlRootComponent? root;
+
+        public ImportPageHost(string role, List<string> requests, int confirmationStatus = 200, bool imported = false)
+        {
+            var handler = new StubHandler((request, _) =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                requests.Add(path);
+                var response = path == "/api/v1/auth/session" ? """{"userId":"owner","csrfToken":"synthetic-csrf"}""" :
+                    path == "/api/v1/trips/trip" ? JsonSerializer.Serialize(new { id = "trip", title = "Synthetic", role, revision = 1 }) :
+                    path.EndsWith("/itinerary") ? """{"itinerary":[]}""" :
+                    path.EndsWith("/messages") ? """{"messages":[],"suggestions":[]}""" :
+                    path.EndsWith("/history") ? """{"history":[]}""" :
+                    path.EndsWith("/conflicts") ? """{"conflicts":[]}""" :
+                    path.EndsWith("/preview") ? ImportDraftResponse("draft", 1) :
+                    path.EndsWith("/confirm") && confirmationStatus != 200 ? """{"error":{"message":"stale draft"}}""" :
+                    path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2) : ImportDraftResponse("committed", 2, imported);
+                return JsonResponse(response, path.EndsWith("/confirm") ? (HttpStatusCode)confirmationStatus : HttpStatusCode.OK);
+            });
+            var collection = new ServiceCollection();
+            collection.AddLogging();
+            collection.AddSingleton<IJSRuntime>(new PrivateRuntime());
+            collection.AddSingleton<IComponentActivator>(activator);
+            collection.AddSingleton(new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, new PrivateRuntime()));
+            services = collection.BuildServiceProvider();
+            renderer = new HtmlRenderer(services, services.GetRequiredService<ILoggerFactory>());
+        }
+
+        public async Task<string> RenderAsync()
+        {
+            return await renderer.Dispatcher.InvokeAsync(async () =>
+            {
+                root ??= await renderer.RenderComponentAsync<Trip>(ParameterView.FromDictionary(new Dictionary<string, object?> { ["Id"] = "trip" }));
+                return root.Value.ToHtmlString();
+            });
+        }
+
+        public Task InvokeAsync(string method, params object?[] arguments) => renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var result = typeof(Trip).GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instance, arguments);
+            if (result is Task task) await task;
+            typeof(Trip).GetMethod("StateHasChanged", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instance, null);
+        });
+
+        public T Property<T>(string name) => (T)typeof(Trip).GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(activator.Instance)!;
+        public void Set(string name, string value) => typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(activator.Instance, value);
+
+        public async ValueTask DisposeAsync()
+        {
+            await renderer.DisposeAsync();
+            await services.DisposeAsync();
+        }
+    }
+
+    private sealed class ImportActivator : IComponentActivator
+    {
+        public Trip? Instance { get; private set; }
+        public IComponent CreateInstance(Type componentType)
+        {
+            var component = (IComponent)Activator.CreateInstance(componentType)!;
+            if (component is Trip trip) Instance = trip;
+            return component;
+        }
     }
 
     private sealed class PrivateRuntime : IJSRuntime
