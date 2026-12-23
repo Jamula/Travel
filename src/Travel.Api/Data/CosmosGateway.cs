@@ -21,6 +21,13 @@ public interface ICosmosStore
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
+    async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > 98) throw new ArgumentOutOfRangeException(nameof(limit));
+        return (await List("oidc-continuation", null, token)).Where(item =>
+            item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
+            item.Data.GetProperty("expires_at").GetString() is { } expiry && string.CompareOrdinal(expiry, now) < 0).Take(limit).ToArray();
+    }
     async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
     {
         if (query is not (CosmosReminderQuery.Due or CosmosReminderQuery.Interrupted)) throw new ArgumentOutOfRangeException(nameof(query));
@@ -67,6 +74,25 @@ public sealed class CosmosStore(Container container) : ICosmosStore
         {
             var page = await iterator.ReadNextAsync(token);
             foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+        }
+        return result;
+    }
+
+    public async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > 98) throw new ArgumentOutOfRangeException(nameof(limit));
+        var query = new QueryDefinition($"SELECT TOP {limit} * FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcExpiresAt < @now")
+            .WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider).WithParameter("@now", now);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = limit });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults && result.Count < limit)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page)
+            {
+                result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+                if (result.Count == limit) break;
+            }
         }
         return result;
     }
@@ -155,6 +181,12 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             foreach (var field in ReminderIndex.Fields)
                 if (item.Data.TryGetProperty(field.Value, out var indexed) && indexed.ValueKind == JsonValueKind.String)
                     value[field.Key] = indexed.GetString()!;
+        if (item.Type == "oidc-continuation")
+        {
+            if (item.Data.TryGetProperty("user_id", out var user) && user.ValueKind == JsonValueKind.String) value["oidcUserId"] = user.GetString()!;
+            if (item.Data.TryGetProperty("provider", out var provider) && provider.ValueKind == JsonValueKind.String) value["oidcProvider"] = provider.GetString()!;
+            if (item.Data.TryGetProperty("expires_at", out var expiry) && expiry.ValueKind == JsonValueKind.String) value["oidcExpiresAt"] = expiry.GetString()!;
+        }
         return value;
     }
 
@@ -484,6 +516,14 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     {
         var result = new List<CosmosRow>();
         foreach (var item in await store.Reminders(query, threshold, trip, limit, token))
+            if (Cache(item) is { } row) result.Add(row);
+        return result;
+    }
+
+    public async Task<IReadOnlyList<CosmosRow>> ExpiredContinuations(string user, string provider, string now, int limit)
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.ExpiredOidcContinuations(user, provider, now, limit, token))
             if (Cache(item) is { } row) result.Add(row);
         return result;
     }
