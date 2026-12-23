@@ -2,9 +2,11 @@ import { test, expect } from "@playwright/test";
 
 const id = "00000000-0000-0000-0000-000000000108";
 const row = { id: "reservation", key: "manual-synthetic", title: "Synthetic hotel", category: "hotel", status: "unverified", sourceId: "source",
-  sourceReference: "manual:reservation", sourceStatus: "unverified", sourceCheckedAt: null, sourceStale: false, revision: 1, editableStatus: true, confirmed: false };
+  sourceReference: "manual:reservation", sourceStatus: "unverified", sourceCheckedAt: null, sourceStale: false, revision: 1, editableStatus: true, confirmed: false,
+  sourceUrl: "https://example.test/source" };
 const imported = { ...row, id: "imported", key: "hotel", title: "Synthetic imported edit", sourceReference: "synthetic:hotel",
-  sourceStatus: "confirmed", editableStatus: false, revision: 2, original: { title: "Synthetic imported original", category: "hotel", status: "confirmed" } };
+  sourceStatus: "confirmed", editableStatus: false, revision: 2, sourceUrl: "https://user:secret@example.test/path?token=private",
+  original: { title: "Synthetic imported original", category: "hotel", status: "confirmed" } };
 
 async function setup(page, role) {
   const state = { revision: 1 };
@@ -39,6 +41,8 @@ test("viewer sees unverified provenance but no reservation mutation", async ({ p
   await expect(page.getByText("Synthetic hotel", { exact: true })).toBeVisible();
   await expect(page.getByText("Source: manual:reservation", { exact: false })).toBeVisible();
   await expect(page.getByText("Freshness not recorded", { exact: false }).first()).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open source (new tab)" })).toHaveCount(1);
+  await expect(page.getByRole("link", { name: "Open source (new tab)" })).toHaveAttribute("href", "https://example.test/source");
   await page.getByText("Original imported metadata for Synthetic imported edit", { exact: true }).click();
   await expect(page.getByText("Synthetic imported original — hotel — confirmed", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit Synthetic hotel" })).toHaveCount(0);

@@ -10,6 +10,16 @@ namespace Travel.Web.Tests;
 public sealed class ManualReservationClientTests
 {
     [TestMethod]
+    public void Source_links_reject_credentials_queries_and_fragments()
+    {
+        Assert.AreEqual("https://example.test/source", ManualReservation.SafeSourceUrl("https://example.test/source"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://user:secret@example.test/source"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source?token=private"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source#access_token=private"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/password=private"));
+    }
+
+    [TestMethod]
     public async Task Reservation_routes_preserve_revisions_safe_payload_and_source_status()
     {
         var requests = new List<(string Path, string Method, string? Body, string? Csrf)>();
