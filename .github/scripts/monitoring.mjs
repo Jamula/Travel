@@ -16,6 +16,9 @@ const trackingIssue = 109;
 const failedConclusions = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
 const statusNames = new Set(["passed", "failed", "skipped", "not-configured", "unavailable"]);
 const publicCheckNames = new Set(["public", "pwa", "static-build", "api-live", "anonymous-auth", "anonymous-mcp", "build-match", "expected-revision"]);
+const requiredPublicChecks = ["pwa", "static-build", "api-live", "anonymous-auth", "anonymous-mcp", "build-match"];
+const historyRuns = 10;
+const historyAttempts = 3;
 const gateText = {
   public: "Public liveness and build identity",
   authenticated: "Owner-approved synthetic authenticated readiness",
@@ -29,6 +32,10 @@ const timestamp = value => typeof value === "string" && !Number.isNaN(Date.parse
 const positive = value => /^\d+$/.test(String(value ?? "")) && Number(value) > 0 && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 const result = (status, reason) => ({ status, reason });
 const publicFailed = checks => Object.entries(checks ?? {}).some(([key, check]) => publicCheckNames.has(key) && check.status === "failed");
+export const publicGate = checks => publicFailed(checks) ? "failed" :
+  requiredPublicChecks.every(key => checks?.[key]?.status === "passed") ? "observed" : "not-verified";
+const botAuthored = item => item?.user?.login === "github-actions[bot]" && (!item.user.type || item.user.type === "Bot");
+const marked = (item, marker) => botAuthored(item) && typeof item.body === "string" && item.body.includes(marker);
 
 export function publicOrigin(value = defaultOrigin) {
   let url;
@@ -191,7 +198,7 @@ export async function collectEvidence({
   else evidence.checks.synthetic = result("skipped", "not requested");
   evidence.status = Object.values(evidence.checks).some(check => check.status === "failed") ? "failed" : "passed";
   evidence.gates = {
-    public: publicFailed(evidence.checks) ? "failed" : "observed",
+    public: publicGate(evidence.checks),
     authenticated: enabled ? (evidence.checks.authenticated.status === "passed" ? "live-verified" : "failed") : "owner-blocked",
     otel: "not-verified",
     recovery: "not-verified",
@@ -254,10 +261,20 @@ export async function history(github, { branch = "main", currentId, attempt = 1 
     github.pages(`/actions/workflows/monitoring.yml/runs?branch=${encodeURIComponent(branch)}&event=workflow_dispatch`, "workflow_runs"),
   ]);
   const runs = uniqueRuns([...scheduled, ...manual].map(workflowRun).filter(run => run.id !== currentId && run.conclusion));
+  const recent = [...new Map(runs.map(run => [run.id, run])).values()].slice(0, historyRuns);
   const previousAttempts = [];
-  if (currentId && attempt > 1) {
-    for (let prior = attempt - 1; prior >= Math.max(1, attempt - 3); prior--) {
-      const data = await github.request(`/actions/runs/${currentId}/attempts/${prior}`, { allowNotFound: true });
+  if (currentId && attempt > 1) recent.push({ id: currentId, attempt });
+  const attempts = recent.flatMap(run => {
+    const last = run.attempt ?? 1;
+    const earlier = [];
+    for (let prior = last - 1; prior >= Math.max(1, last - historyAttempts); prior--) earlier.push([run.id, prior]);
+    return earlier;
+  });
+  for (let index = 0; index < attempts.length; index += 8) {
+    const batch = attempts.slice(index, index + 8);
+    const previous = await Promise.all(batch.map(([id, prior]) =>
+      github.request(`/actions/runs/${id}/attempts/${prior}`, { allowNotFound: true })));
+    for (const data of previous) {
       if (data?.conclusion) previousAttempts.push(workflowRun(data));
     }
   }
@@ -270,16 +287,30 @@ export async function history(github, { branch = "main", currentId, attempt = 1 
 
 export async function releaseBaseline(github) {
   const runs = await github.pages("/actions/workflows/azure-deploy.yml/runs?event=workflow_dispatch&status=success", "workflow_runs", 3);
-  for (const candidate of runs) {
-    const run = workflowRun(candidate);
-    if (!run.id || !run.revision || !(run.branch === "main" || /^v[0-9A-Za-z._-]+$/.test(run.branch ?? ""))) continue;
-    const jobs = await github.pages(`/actions/runs/${run.id}/jobs`, "jobs", 2);
-    const production = jobs.find(job => job.name === "production" && job.conclusion === "success" &&
-      job.steps?.some(step => step.name === "Verify production Azure surface" && step.conclusion === "success") &&
-      job.steps?.some(step => step.name === "Save verified production artifact for recovery" && step.conclusion === "success"));
-    if (production) return run;
+  const candidates = uniqueRuns(runs.map(workflowRun)).filter(run => run.id && run.attempt && run.revision &&
+    (run.conclusion === "success" || !run.conclusion) && (run.branch === "main" || /^v[0-9A-Za-z._-]+$/.test(run.branch ?? "")));
+  const qualifying = [];
+  for (let index = 0; index < candidates.length; index += 8) {
+    const batch = candidates.slice(index, index + 8);
+    const jobs = await Promise.all(batch.map(run => github.pages(`/actions/runs/${run.id}/jobs`, "jobs", 2)));
+    const verified = batch.flatMap((run, index) => {
+      const production = jobs[index].find(job => job.name === "production" && job.conclusion === "success" &&
+        (!job.run_attempt || positive(job.run_attempt) === run.attempt) && timestamp(job.completed_at) &&
+        job.steps?.some(step => step.name === "Verify production Azure surface" && step.conclusion === "success") &&
+        job.steps?.some(step => step.name === "Save verified production artifact for recovery" && step.conclusion === "success"));
+      return production ? [{ run, completedAt: timestamp(production.completed_at) }] : [];
+    });
+    const artifacts = await Promise.all(verified.map(({ run }) => github.pages(`/actions/runs/${run.id}/artifacts`, "artifacts", 2)));
+    for (const [index, { run, completedAt }] of verified.entries()) {
+      const name = `azure-production-known-good-${run.id}-${run.attempt}`;
+      const found = artifacts[index].some(artifact => artifact.name === name && artifact.expired === false &&
+        (!artifact.workflow_run?.id || positive(artifact.workflow_run.id) === run.id) &&
+        (!artifact.expires_at || (timestamp(artifact.expires_at) && Date.parse(artifact.expires_at) > Date.now())));
+      if (found) qualifying.push({ ...run, completedAt });
+    }
   }
-  return null;
+  qualifying.sort((a, b) => b.completedAt.localeCompare(a.completedAt) || b.id - a.id);
+  return qualifying[0] ?? null;
 }
 
 export function applyBaseline(evidence, baseline) {
@@ -295,8 +326,7 @@ export function applyBaseline(evidence, baseline) {
 
 async function findAlert(github, openOnly = false) {
   const issues = await github.pages("/issues?state=all&sort=created&direction=desc", "issues", 10);
-  const matching = issues.filter(issue => !issue.pull_request && issue.title === alertTitle &&
-    typeof issue.body === "string" && issue.body.includes(alertMarker));
+  const matching = issues.filter(issue => !issue.pull_request && issue.title === alertTitle && marked(issue, alertMarker));
   return matching.find(issue => issue.state === "open") ?? (openOnly ? null : matching.find(issue => issue.state === "closed") ?? null);
 }
 
@@ -328,6 +358,7 @@ export function dashboard(evidence, { repository, baseline = null, lastSuccess =
     `| Public API revision | ${known.apiBuild ?? "unavailable"} |`,
     `| Expected production revision | ${known.expectedRevision ?? baseline?.revision ?? "unverified; public revisions must still match"} |`,
     `| Latest verified production baseline | ${baseline ? `[run ${baseline.id}](${actionUrl(repository, baseline.id, baseline.attempt)}) (${baseline.revision})` : "unverified; no saved baseline found"} |`,
+    `| Production job completion | ${baseline?.completedAt ?? "unavailable"} |`,
     `| Last successful check | ${latestSuccess ? `[run ${latestSuccess.id}, attempt ${latestSuccess.attempt ?? 1}](${actionUrl(repository, latestSuccess.id, latestSuccess.attempt)}) (${latestSuccess.at ?? "unavailable"})` : "none observed in available GitHub history"} |`,
     `| Current workflow run | ${current ? `[run ${current.id}, attempt ${current.attempt}](${actionUrl(repository, current.id, current.attempt)})` : "unavailable"} |`,
     `| Native owner alert | ${alert ? `[issue #${alert.number}](https://github.com/${repository}/issues/${alert.number}) (open when checked${known.status === "passed" ? "; recovery closes it if notification succeeds" : ""})` : `none open when checked${known.status === "failed" ? "; failure notification follows if available" : ""}`} |`,
@@ -340,7 +371,7 @@ export function dashboard(evidence, { repository, baseline = null, lastSuccess =
   for (const [key, value] of Object.entries(known.checks ?? {}))
     lines.push(`| ${safeText(key)} | ${statusNames.has(value.status) ? value.status : "unavailable"} | ${safeText(value.reason)} |`);
   if (!Object.keys(known.checks ?? {}).length) lines.push("| checks | unavailable | workflow evidence could not be collected |");
-  lines.push("", "## Failures (latest five, GitHub history)", "");
+  lines.push("", "## Failures (latest five, GitHub history)", "", "History includes up to three prior attempts for the 10 most recent distinct runs and the current run when available.", "");
   if (allFailures.length) for (const failure of allFailures)
     lines.push(`- [Run ${failure.id}, attempt ${failure.attempt ?? 1}](${actionUrl(repository, failure.id, failure.attempt)}): ${safeText(failure.conclusion)} (${failure.at ?? "unavailable"}).`);
   else lines.push("- None observed in available GitHub history.");
@@ -411,9 +442,9 @@ export async function notifyTrackingIssue(github, evidence, owner = "cyrusjamula
   const recovery = evidence.attempt > 1 && evidence.status === "passed" && evidence.checks?.synthetic?.status === "passed";
   if (!failure && !recovery) return { action: "none" };
   const comments = await github.pages(`/issues/${trackingIssue}/comments`, "comments", 10);
-  if (failure && comments.some(comment => typeof comment.body === "string" && comment.body.includes(failureMarker))) return { action: "none" };
-  if (recovery && (!comments.some(comment => typeof comment.body === "string" && comment.body.includes(failureMarker)) ||
-    comments.some(comment => typeof comment.body === "string" && comment.body.includes(recoveryMarker)))) return { action: "none" };
+  if (failure && comments.some(comment => marked(comment, failureMarker))) return { action: "none" };
+  if (recovery && (!comments.some(comment => marked(comment, failureMarker)) ||
+    comments.some(comment => marked(comment, recoveryMarker)))) return { action: "none" };
   const url = actionUrl(github.repository, evidence.runId, evidence.attempt);
   const body = failure ?
     `${failureMarker}\n@${owner}: owner-approved synthetic monitoring failure on [run ${evidence.runId}, attempt ${evidence.attempt}](${url}). The real checks are reported separately. Rerun this same workflow run to verify recovery. No credentials or trip data are included.` :
@@ -463,8 +494,12 @@ async function main() {
     ]);
     applyBaseline(evidence, baseline);
     if (evidence && (warnings.length || env.CHECKS_OUTCOME !== "success" || env.TESTS_OUTCOME !== "success")) evidence.status = "failed";
+    if (evidence && !stored) {
+      evidence.checks.workflow = result("failed", env.TESTS_OUTCOME === "failure" ?
+        "monitoring tests failed; public checks did not run" : "public checks did not produce evidence");
+    }
     if (evidence) {
-      evidence.gates.public = publicFailed(evidence.checks) ? "failed" : "observed";
+      evidence.gates.public = publicGate(evidence.checks);
       evidence.gates.recovery = baseline ? "baseline-verified; owner recovery unverified" : "not-verified";
     }
     const content = dashboard(evidence, { repository: github.repository, baseline, lastSuccess: past?.lastSuccess, failures: past?.failures, alert, warnings });
@@ -473,7 +508,7 @@ async function main() {
     await writeFile(env.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
     if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, content);
     if (evidence) await writeFile(env.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
-    if (warnings.length || !stored || evidence.status !== "passed" || env.TESTS_OUTCOME !== "success" || env.CHECKS_OUTCOME !== "success") process.exitCode = 1;
+    if (warnings.length) process.exitCode = 1;
     return;
   }
   if (mode === "notify") {

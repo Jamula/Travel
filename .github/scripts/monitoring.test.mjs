@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicOrigin, releaseBaseline } from "./monitoring.mjs";
+import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicGate, publicOrigin, releaseBaseline } from "./monitoring.mjs";
 
 const repository = "Jamula/Travel";
 const origin = "https://travel.jamula.net";
@@ -14,6 +14,8 @@ const bearer = "t".repeat(43);
 const grant = "d6e38115-6ef3-4cbd-abd3-89be7d0c63ba";
 const now = "2026-12-22T20:00:00Z";
 const options = { origin, workflowRevision: revision, runId: 123, runAttempt: 1, event: "schedule", now };
+const bot = { login: "github-actions[bot]", type: "Bot" };
+const untrusted = { login: "untrusted-user", type: "User" };
 
 function response(status, body) {
   return new Response(body === undefined ? undefined : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -156,7 +158,7 @@ test("synthetic failure is explicitly owner-approved and #109 receives idempoten
     if (init.method === "GET") return response(200, comments);
     const data = JSON.parse(init.body);
     calls.push(data);
-    comments.push(data);
+    comments.push({ ...data, user: bot });
     return response(201, {});
   });
   const { fetchImpl } = fixture();
@@ -181,6 +183,28 @@ test("synthetic failure is explicitly owner-approved and #109 receives idempoten
   assert.doesNotMatch(JSON.stringify(calls), new RegExp(`${session}|${csrf}|${bearer}|${tripId}|sentinel|private`));
 });
 
+test("tracking issue ignores spoofed bot markers and requires a trusted failure before recovery", async () => {
+  const comments = [];
+  const calls = [];
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, comments);
+    const data = JSON.parse(init.body);
+    calls.push(data);
+    comments.push({ ...data, user: bot });
+    return response(201, {});
+  });
+  const { fetchImpl } = fixture();
+  const failed = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl });
+  const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl });
+  comments.push({ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: untrusted });
+  comments.push({ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: { login: "github-actions[bot]", type: "User" } });
+  assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "none" });
+  assert.deepEqual(await notifyTrackingIssue(github, failed), { action: "failure-commented", number: 109 });
+  comments.push({ body: "<!-- travel-monitoring-synthetic-run:123:recovery -->", user: untrusted });
+  assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "recovery-commented", number: 109 });
+  assert.equal(calls.length, 2);
+});
+
 test("dashboard reports exact evidence, previous attempts, external gates and safe failure categories", async () => {
   const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
   const report = dashboard(evidence, { repository, baseline: { id: 321, attempt: 1, revision: otherRevision },
@@ -197,6 +221,7 @@ test("dashboard reports exact evidence, previous attempts, external gates and sa
   assert.match(report, /Owner approvals/);
   assert.match(report, /Local tests are not live evidence/);
   assert.match(report, /14 days/);
+  assert.match(report, /10 most recent distinct runs/);
   assert.doesNotMatch(report, /sentinel|private trip data/);
 });
 
@@ -224,22 +249,88 @@ test("GitHub history retains distinct rerun attempts and reports prior failure/s
   assert.equal(seen.filter(path => path.endsWith("/attempts/1")).length, 1);
 });
 
-test("release baseline requires a real production verification and saved recovery artifact", async () => {
-  const github = githubMock(async path => {
-    if (path.endsWith("/runs")) return response(200, { workflow_runs: [
-      { id: 1, head_branch: "main", head_sha: revision },
-      { id: 2, head_branch: "feature", head_sha: revision },
-      { id: 3, head_branch: "v1", head_sha: revision },
-    ] });
-    if (path.endsWith("/1/jobs")) return response(200, { jobs: [{ name: "production", conclusion: "success", steps: [
-      { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "skipped" },
-    ] }] });
-    if (path.endsWith("/3/jobs")) return response(200, { jobs: [{ name: "production", conclusion: "success", steps: [
-      { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "success" },
-    ] }] });
+test("history fetches only bounded previous attempts for recent historical reruns and current reruns", async () => {
+  const requests = [];
+  const github = githubMock(async (path, init, params) => {
+    requests.push(path);
+    if (path.endsWith("/runs")) return response(200, { workflow_runs: params.get("event") === "schedule" ? [
+      ...Array.from({ length: 11 }, (_, index) => ({ id: 200 - index, run_attempt: 4, conclusion: "success", head_sha: revision, updated_at: `2026-12-${22 - index}T20:00:00Z` })),
+      { id: 300, run_attempt: 2, conclusion: null, head_sha: revision },
+    ] : [] });
+    const match = path.match(/\/(\d+)\/attempts\/(\d+)$/);
+    if (match) return response(200, { id: Number(match[1]), run_attempt: Number(match[2]), conclusion: match[1] === "197" || match[2] !== "2" ? "success" : "failure", head_sha: revision, updated_at: now });
     throw new Error("Unexpected GitHub path");
   });
-  assert.equal((await releaseBaseline(github)).id, 3);
+  const result = await history(github, { currentId: 300, attempt: 4 });
+  for (const id of [200, 199, 198, 197, 196, 195, 194, 193, 192, 191, 300])
+    for (const attempt of [1, 2, 3]) assert.equal(requests.includes(`/repos/Jamula/Travel/actions/runs/${id}/attempts/${attempt}`), true);
+  assert.equal(requests.some(path => path.includes("/190/")), false);
+  assert.equal(requests.filter(path => path.includes("/attempts/")).length, 33);
+  assert.equal(result.failures.length, 5);
+  assert.equal(result.failures.every(run => run.conclusion === "failure" && run.attempt === 2), true);
+});
+
+test("release baseline requires a real production verification and saved recovery artifact", async () => {
+  const artifacts = [];
+  const github = githubMock(async path => {
+    if (path.endsWith("/runs")) return response(200, { workflow_runs: [
+      { id: 1, run_attempt: 1, head_branch: "main", head_sha: revision },
+      { id: 2, run_attempt: 1, head_branch: "feature", head_sha: revision },
+      { id: 3, run_attempt: 2, head_branch: "v1", head_sha: revision },
+    ] });
+    if (path.endsWith("/1/jobs")) return response(200, { jobs: [{ name: "production", conclusion: "success", completed_at: now, steps: [
+      { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "skipped" },
+    ] }] });
+    if (path.endsWith("/3/jobs")) return response(200, { jobs: [{ name: "production", conclusion: "success", run_attempt: 2, completed_at: now, steps: [
+      { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "success" },
+    ] }] });
+    if (path.endsWith("/3/artifacts")) {
+      artifacts.push(path);
+      return response(200, { artifacts: [{ name: "azure-production-known-good-3-2", expired: false, workflow_run: { id: 3 } }] });
+    }
+    throw new Error("Unexpected GitHub path");
+  });
+  const baseline = await releaseBaseline(github);
+  assert.equal(baseline.id, 3);
+  assert.equal(baseline.completedAt, "2026-12-22T20:00:00.000Z");
+  assert.equal(artifacts.length, 1);
+});
+
+test("release baseline selects job completion order and rejects absent, expired, wrong-attempt and expired-date artifacts", async () => {
+  const artifactRequests = [];
+  const github = githubMock(async path => {
+    if (path.endsWith("/runs")) return response(200, { workflow_runs: [
+      { id: 90, run_attempt: 1, head_branch: "main", head_sha: revision, created_at: "2026-12-22T22:00:00Z" },
+      { id: 10, run_attempt: 3, head_branch: "main", head_sha: otherRevision, created_at: "2026-12-20T22:00:00Z" },
+      { id: 80, run_attempt: 1, head_branch: "main", head_sha: revision },
+      { id: 70, run_attempt: 2, head_branch: "main", head_sha: revision },
+      { id: 60, run_attempt: 1, head_branch: "main", head_sha: revision },
+      { id: 50, run_attempt: 1, head_branch: "main", head_sha: revision },
+    ] });
+    const job = path.match(/\/(\d+)\/jobs$/);
+    if (job) {
+      const id = Number(job[1]);
+      return response(200, { jobs: [{ name: "production", conclusion: "success", completed_at: id === 10 ? "2026-12-22T21:00:00Z" : `2026-12-22T${id === 90 ? "20" : "23"}:00:00Z`, steps: [
+        { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "success" },
+      ] }] });
+    }
+    const artifact = path.match(/\/(\d+)\/artifacts$/);
+    if (artifact) {
+      artifactRequests.push(Number(artifact[1]));
+      const id = Number(artifact[1]);
+      const artifacts = id === 80 ? [] : id === 70 ? [{ name: "azure-production-known-good-70-2", expired: true }] :
+        id === 60 ? [{ name: "azure-production-known-good-60-2", expired: false }] :
+        id === 50 ? [{ name: "azure-production-known-good-50-1", expired: false, expires_at: "2020-01-01T00:00:00Z" }] :
+        [{ name: `azure-production-known-good-${id}-${id === 10 ? 3 : 1}`, expired: false, expires_at: "2099-01-01T00:00:00Z", workflow_run: { id } }];
+      return response(200, { artifacts });
+    }
+    throw new Error("Unexpected GitHub path");
+  });
+  const baseline = await releaseBaseline(github);
+  assert.equal(baseline.id, 10);
+  assert.equal(baseline.attempt, 3);
+  assert.equal(baseline.revision, otherRevision);
+  assert.deepEqual(artifactRequests.sort((a, b) => a - b), [10, 50, 60, 70, 80, 90]);
 });
 
 test("a discovered production baseline mismatch fails the workflow, and an invalid explicit override is not ignored", async () => {
@@ -262,7 +353,7 @@ test("native owner alert is created, retained for repeated failures and closed o
     const body = JSON.parse(init.body);
     mutations.push({ path, body });
     if (path.endsWith("/issues") && init.method === "POST") {
-      issue = { number: 333, state: "open", title: body.title, body: body.body };
+      issue = { number: 333, state: "open", title: body.title, body: body.body, user: bot };
       return response(201, issue);
     }
     if (path.endsWith("/issues/333") && init.method === "PATCH") {
@@ -288,6 +379,40 @@ test("native owner alert is created, retained for repeated failures and closed o
   assert.deepEqual(await notify(github, evidence, { owner: "cyrusjamula" }), { action: "reopened", number: 333 });
   assert.equal(mutations.find(item => item.body.state === "open").body.assignees[0], "cyrusjamula");
   assert.match(mutations.filter(item => item.path.endsWith("/comments")).at(-1).body.body, /@cyrusjamula/);
+});
+
+test("native alert ignores spoofed issue markers and never mutates an untrusted issue", async () => {
+  const mutations = [];
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [
+      { number: 1, title: "M01 operational monitoring alert", state: "open", body: "<!-- travel-monitoring-alert:v1 -->", user: untrusted },
+      { number: 2, title: "M01 operational monitoring alert", state: "open", body: "<!-- travel-monitoring-alert:v1 -->", user: { login: "github-actions[bot]", type: "User" } },
+    ]);
+    mutations.push({ path, data: JSON.parse(init.body) });
+    return response(201, { number: 333 });
+  });
+  const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, evidence), { action: "created", number: 333 });
+  assert.equal(mutations.length, 1);
+  assert.equal(mutations[0].path, "/repos/Jamula/Travel/issues");
+});
+
+test("missing public probes never imply observed and a failed tests fallback stays explicit", async () => {
+  const empty = { status: "failed", checks: {}, gates: {}, observedAt: now, runId: 123, attempt: 1 };
+  assert.equal(publicGate({}), "not-verified");
+  assert.equal(publicGate({ pwa: { status: "passed" } }), "not-verified");
+  assert.equal(publicGate({ pwa: { status: "failed" } }), "failed");
+  assert.equal(publicGate({ "expected-revision": { status: "skipped" } }), "not-verified");
+  const positive = Object.fromEntries(["pwa", "static-build", "api-live", "anonymous-auth", "anonymous-mcp", "build-match"].map(key => [key, { status: "passed" }]));
+  assert.equal(publicGate(positive), "observed");
+  assert.equal(publicGate({ ...positive, "expected-revision": { status: "failed" } }), "failed");
+  assert.match(dashboard(empty, { repository }), /Public liveness and build identity \| not-verified/);
+  assert.match(dashboard(empty, { repository }), /workflow evidence could not be collected/);
+  const partial = await collectEvidence({ ...options, origin: "https://evil.test", fetchImpl: fixture().fetchImpl });
+  assert.equal(partial.gates.public, "failed");
+  const workflow = await readFile(new URL("../workflows/monitoring.yml", import.meta.url), "utf8");
+  assert.match(workflow, /steps\.report\.outcome == 'success'/);
+  assert.match(workflow, /id: report[\s\S]*?if: always\(\)/);
 });
 
 test("workflow keeps native Actions, evidence and alerts scoped to main live runs", async () => {
