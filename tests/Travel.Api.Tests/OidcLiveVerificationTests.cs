@@ -106,9 +106,9 @@ public sealed class OidcLiveVerificationTests
             new { userId = member.UserId, role = "viewer" })).StatusCode);
         await host.Role(await host.SignIn("microsoft", Subject), owner.Trip, "viewer");
 
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/microsoft", member)).StatusCode);
         foreach (var provider in providers)
         {
+            Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/" + provider, member)).StatusCode);
             await host.Unlinked(provider, Subject);
             await host.Unlinked(provider, "fixture-unlinked-subject");
         }
