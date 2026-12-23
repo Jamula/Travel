@@ -303,9 +303,16 @@ internal static class M04Sql
         RETURNING linked
         """;
     public const string ContinuationCreate = """
-        INSERT INTO oidc_continuations(id,kind,user_id,provider,session_id,subject_hash,link_id,expires_at,created_at)
-        SELECT ?,'link',?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?)
+        INSERT INTO oidc_continuations(id,kind,user_id,provider,session_id,expires_at,created_at,generation)
+        SELECT ?,'link',?,?,?,?,?,COALESCE((SELECT generation FROM oidc_generations WHERE user_id=? AND provider=?),'initial')
+        WHERE EXISTS (SELECT 1 FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?)
         ON CONFLICT(id) DO NOTHING RETURNING id
+        """;
+    public const string ContinuationBind = """
+        UPDATE oidc_continuations SET subject_hash=?,link_id=?,expires_at=?
+        WHERE kind='link' AND id=? AND user_id=? AND provider=? AND session_id=? AND subject_hash IS NULL AND consumed_at IS NULL AND expires_at>?
+          AND generation=COALESCE((SELECT generation FROM oidc_generations WHERE user_id=? AND provider=?),'initial')
+        RETURNING id
         """;
     public const string ContinuationComplete = """
         UPDATE oidc_continuations SET consumed_at=?,result=CASE
@@ -314,6 +321,7 @@ internal static class M04Sql
           ELSE 'linked' END
         WHERE kind='link' AND id=? AND user_id=? AND provider=? AND session_id=? AND subject_hash=? AND expires_at>? AND consumed_at IS NULL
           AND EXISTS (SELECT 1 FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?)
+          AND generation=COALESCE((SELECT generation FROM oidc_generations WHERE user_id=? AND provider=?),'initial')
         RETURNING id,result
         """;
     private const string Insert = """

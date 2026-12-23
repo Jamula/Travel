@@ -237,6 +237,11 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
             properties.Items[User] = principal.UserId;
             properties.Items[Session] = principal.SessionId;
             properties.Items[Flow] = TokenService.NewToken();
+            var now = clock.GetUtcNow();
+            var registered = (await data.Query(M04Sql.ContinuationCreate, [TokenService.Hash(properties.Items[Flow]!), principal.UserId, provider,
+                principal.SessionId, Http.Stamp(now.AddMinutes(15)), Http.Stamp(now), principal.UserId, provider, principal.SessionId,
+                principal.UserId, Http.Stamp(now)], context.RequestAborted)).First;
+            if (registered is null) return Http.Error(Http.Unauthorized);
         }
         try { await context.ChallengeAsync(OidcRegistration.SchemeName(provider), properties); }
         catch (InvalidOperationException exception) when (exception.InnerException is IOException) { return Http.Error(Http.Unavailable); }
@@ -267,9 +272,9 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
             { Redirect(context.HttpContext, "failed"); return; }
             var registeredAt = clock.GetUtcNow();
             var expiresAt = registeredAt.AddMinutes(5);
-            var registered = (await data.Query(M04Sql.ContinuationCreate, [TokenService.Hash(flow), user, provider, session,
-                TokenService.Hash(provider + ":" + subject), TokenService.NewId(), Http.Stamp(expiresAt), Http.Stamp(registeredAt), session, user, Http.Stamp(registeredAt)], token)).First;
-            if (registered is null) { Redirect(context.HttpContext, "failed"); return; }
+            var bound = (await data.Query(M04Sql.ContinuationBind, [TokenService.Hash(provider + ":" + subject), TokenService.NewId(),
+                Http.Stamp(expiresAt), TokenService.Hash(flow), user, provider, session, Http.Stamp(registeredAt), user, provider], token)).First;
+            if (bound is null) { Redirect(context.HttpContext, "failed"); return; }
             if (Http.Cookie(context.HttpContext, Http.SessionCookie) is not null)
             {
                 if (!await Http.Authenticate(context.HttpContext, data, clock) || Http.Principal(context.HttpContext) is not { } direct ||
@@ -326,7 +331,8 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         var now = Http.Stamp(clock.GetUtcNow());
         var hash = TokenService.Hash(provider + ":" + subject);
         var row = (await data.Query(M04Sql.ContinuationComplete, [now, provider, hash, principal.UserId, provider, hash, principal.UserId, provider,
-            TokenService.Hash(flow), principal.UserId, provider, principal.SessionId, hash, now, principal.SessionId, principal.UserId, now], token)).First;
+            TokenService.Hash(flow), principal.UserId, provider, principal.SessionId, hash, now, principal.SessionId, principal.UserId, now,
+            principal.UserId, provider], token)).First;
         return row?.OptionalText("result");
     }
 
