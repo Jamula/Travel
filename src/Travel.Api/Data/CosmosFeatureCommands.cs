@@ -41,6 +41,11 @@ internal static class CosmosFeatureCommands
             case "reminder-source":
                 var linked = await c.Read("reminder", S(a[0])!, S(a[1])!);
                 return linked?.Text("source_key") is { } linkedKey ? [CosmosRow.Map(("source_key", linkedKey))] : [];
+            case "reminder-sources":
+                var ids = JsonSerializer.Deserialize<string[]>(S(a[1])!) ?? [];
+                var selected = (await c.List("reminder", S(a[0]))).Where(row => row.Text("trip_id") == S(a[0]) &&
+                    ids.Contains(row.Text("id"), StringComparer.Ordinal) && row.Text("source_key") is not null);
+                return selected.Select(row => (object?)CosmosRow.Map(("reminder_id", row.Text("id")), ("source_key", row.Text("source_key")))).ToArray();
             case "reminders" or "due":
                 var reminders = n == "due" ? await c.Reminders(CosmosReminderQuery.Due, S(a[0])!, S(a[1]), (int)N(a[3])) :
                     (await c.List("reminder", S(a[0]))).OrderBy(row => row.Text("due_at"), StringComparer.Ordinal)

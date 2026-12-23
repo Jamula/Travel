@@ -115,9 +115,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
     {
         if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
         var rows = await data.Query(M07Sql.Reminders, [tripId], token);
-        var reminders = new List<object>();
-        foreach (var row in rows.Rows) reminders.Add(await ReminderView(row, token));
-        return Http.Json(new { reminders });
+        return Http.Json(new { reminders = await ReminderViews(rows.Rows, token) });
     }
 
     public async Task<IResult> Reminder(string tripId, string reminderId, HttpContext context, CancellationToken token)
@@ -160,9 +158,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (role is null) return Http.Error(Http.NotFound);
         if (role != "owner") return Denied("reminder.dispatch");
         var result = await DispatchDueAsync(tripId, DispatchLimit, token);
-        var reminders = new List<object>();
-        foreach (var row in result) reminders.Add(await ReminderView(row, token));
-        return Http.Json(new { reminders });
+        return Http.Json(new { reminders = await ReminderViews(result, token) });
     }
 
     /// <summary>For scheduling; call without an HTTP principal. It never polls or retries failed delivery automatically.</summary>
@@ -444,14 +440,61 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
     private static int? OptionalNumber(JsonElement row, string field) =>
         row.TryGetProperty(field, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetInt32() : null;
 
+    private async Task<object[]> ReminderViews(IReadOnlyList<JsonElement> rows, CancellationToken token)
+    {
+        if (rows.Count == 0) return [];
+        var keys = new Dictionary<(string Trip, string Reminder), string?>();
+        var missing = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var row in rows)
+        {
+            var trip = row.Text("trip_id");
+            var id = row.Text("id");
+            if (row.TryGetProperty("source_key", out _)) keys[(trip, id)] = row.OptionalText("source_key");
+            else
+            {
+                if (!missing.TryGetValue(trip, out var ids)) missing[trip] = ids = [];
+                ids.Add(id);
+            }
+        }
+        foreach (var (trip, ids) in missing)
+        {
+            var linked = await data.Query(M07Sql.ReminderSources, [trip, JsonSerializer.Serialize(ids.Distinct())], token);
+            foreach (var row in linked.Rows) keys[(trip, row.Text("reminder_id"))] = row.OptionalText("source_key");
+        }
+        var sources = new Dictionary<(string Trip, string Key), SourceFreshness>();
+        foreach (var group in rows.GroupBy(row => row.Text("trip_id"), StringComparer.Ordinal))
+        {
+            var trip = group.Key;
+            var linked = group.Select(row => keys.GetValueOrDefault((trip, row.Text("id")))).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            if (linked.Count == 0) continue;
+            var found = await data.Query(M07Sql.Sources, [trip], token);
+            foreach (var row in found.Rows)
+            {
+                var key = row.Text("key");
+                if (linked.Contains(key)) sources[(trip, key)] = Freshness(row, key, clock);
+            }
+        }
+        return rows.Select(row =>
+        {
+            var trip = row.Text("trip_id");
+            var key = keys.GetValueOrDefault((trip, row.Text("id")));
+            return ReminderView(row, key, key is null ? Freshness(null, null, clock) :
+                sources.GetValueOrDefault((trip, key)) ?? Freshness(null, key, clock));
+        }).ToArray();
+    }
+
     private async Task<object> ReminderView(JsonElement row, CancellationToken token)
     {
-        var trip = row.Text("trip_id");
         var sourceKey = await ReminderSourceKey(row, token);
-        var freshness = await SourceFreshnessAsync(data, trip, sourceKey, clock, token);
+        var freshness = await SourceFreshnessAsync(data, row.Text("trip_id"), sourceKey, clock, token);
+        return ReminderView(row, sourceKey, freshness);
+    }
+
+    private static object ReminderView(JsonElement row, string? sourceKey, SourceFreshness freshness)
+    {
         return new
         {
-            id = row.Text("id"), tripId = trip, key = row.Text("key"), kind = row.Text("kind"), message = row.Text("message"),
+            id = row.Text("id"), tripId = row.Text("trip_id"), key = row.Text("key"), kind = row.Text("kind"), message = row.Text("message"),
             dueAt = row.Text("due_at"), idempotencyKey = row.Text("idempotency_key"), state = row.Text("state"), attempts = row.Number("attempts"),
             lastAttemptAt = row.OptionalText("last_attempt_at"), failure = row.OptionalText("last_failure"), retryable = row.Text("state") == "failed",
             createdAt = row.Text("created_at"), updatedAt = row.Text("updated_at"), sourceKey, sourceStatus = freshness.Status, sourceFreshness = freshness,

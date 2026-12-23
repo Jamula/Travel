@@ -58,6 +58,7 @@ internal static class CosmosCommands
         (M07Sql.Reminders, new("reminders", true, 1)), (M07Sql.Schedule, new("schedule", false, 13)),
         (M07Sql.ScheduleWithSource, new("schedule-source", false, 14)),
         (M07Sql.ReminderSource, new("reminder-source", true, 2)),
+        (M07Sql.ReminderSources, new("reminder-sources", true, 2)),
         (M07Sql.Retry, new("retry", false, 10)), (M07Sql.Due, new("due", true, 4)),
         (M07Sql.ClaimDue, new("claim", false, 6)), (M07Sql.Finish, new("finish", false, 6)),
         (M07Sql.Interrupted, new("interrupted", false, 4)), (M07Sql.Sources, new("freshness-sources", true, 1)),
