@@ -114,7 +114,7 @@ else if (trip is not null)
     private ArchiveEntry[]? archiveMemories, archiveLessons;
     private string? archiveError;
     private int refreshVersion, navigationVersion;
-    private string? activeTrip;
+    private string? activeTrip, editingTrip;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> offlineGates = new(StringComparer.Ordinal);
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
@@ -127,7 +127,13 @@ else if (trip is not null)
 
     protected override async Task OnParametersSetAsync()
     {
-        if (activeTrip != Id) { activeTrip = Id; navigationVersion++; busy = false; }
+        if (activeTrip != Id)
+        {
+            activeTrip = Id;
+            navigationVersion++;
+            busy = false;
+            CancelEdit();
+        }
         loading = true;
         notice = null;
         ClearTrip(0);
@@ -276,18 +282,21 @@ else if (trip is not null)
     }
     private bool Current(string tripId, int navigation) => Id == tripId && navigation == navigationVersion;
     private SemaphoreSlim OfflineGate(string tripId) => offlineGates.GetOrAdd(tripId, _ => new SemaphoreSlim(1, 1));
-    private async Task<bool> AccessDenied(string tripId, int result, int navigation)
+    private async Task<bool> AccessDenied(string tripId, int result, int navigation, bool cleaned = false)
     {
         if (result is not (401 or 404)) return false;
         var gate = OfflineGate(tripId);
         if (result == 401)
         {
             if (!Current(tripId, navigation)) return true;
-            await gate.WaitAsync();
-            try { await Api.ClearPrivateAsync(); }
-            finally { gate.Release(); }
+            if (!cleaned)
+            {
+                await gate.WaitAsync();
+                try { await Api.ClearPrivateAsync(); }
+                finally { gate.Release(); }
+            }
         }
-        else
+        else if (!cleaned)
         {
             await gate.WaitAsync();
             try { await Api.ForgetTripAsync(tripId); }
@@ -298,6 +307,7 @@ else if (trip is not null)
         title = null;
         body = null;
         editing = null;
+        editingTrip = null;
         editRevision = 0;
         if (result == 401) user = null;
         offline = new(false, 0, false);
@@ -364,13 +374,30 @@ else if (trip is not null)
         var navigation = navigationVersion;
         var currentUser = user;
         var optedIn = offline?.Enabled == true;
-        var messageId = editing;
+        var messageId = editingTrip == tripId ? editing : null;
         var messageKind = kind;
         var messageBody = body;
         var revision = editRevision;
         busy = true;
         var key = Guid.NewGuid().ToString("D");
         var result = messageId is null ? await Api.MessageAsync(tripId, messageKind, messageBody, key) : await Api.EditMessageAsync(tripId, messageId, messageBody, revision, key);
+        if (messageId is not null && result.Status == 404)
+        {
+            var parent = await Api.TripAsync(tripId);
+            if (!Current(tripId, navigation)) return;
+            if (await AccessDenied(tripId, parent.Status, navigation, true)) { if (Current(tripId, navigation)) busy = false; return; }
+            if (parent.IsSuccess)
+            {
+                if (editing == messageId && editingTrip == tripId) CancelEdit();
+                notice = "This message is no longer available. Refresh before editing.";
+            }
+            else notice = result.Error;
+            var currentOffline = await Api.OfflineStateAsync(tripId);
+            if (!Current(tripId, navigation)) return;
+            offline = currentOffline;
+            busy = false;
+            return;
+        }
         if (await AccessDenied(tripId, result.Status, navigation)) { if (Current(tripId, navigation)) busy = false; return; }
         if (result.Status == 0 && optedIn && currentUser is not null)
         {
@@ -380,7 +407,13 @@ else if (trip is not null)
                 ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
         }
         else if (!Current(tripId, navigation)) return;
-        else if (result.IsSuccess) { body = null; editing = null; notice = "Shared change saved."; await Refresh(); }
+        else if (result.IsSuccess)
+        {
+            if (messageId is not null && editing == messageId && editingTrip == tripId) CancelEdit();
+            else if (messageId is null && editing is null) body = null;
+            notice = "Shared change saved.";
+            await Refresh();
+        }
         else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision. No change was overwritten.";
         else notice = result.Error;
         var current = await Api.OfflineStateAsync(tripId);
@@ -458,8 +491,8 @@ else if (trip is not null)
         offline = current;
         notice = "Conflicting changes discarded. Refresh before submitting a new edit.";
     }
-    private void SelectMessage(CollaborationMessageView item) { editing = item.Id; editRevision = item.Revision; kind = item.Kind; body = item.Body; }
-    private void CancelEdit() { editing = null; body = null; kind = "message"; }
+    private void SelectMessage(CollaborationMessageView item) { editing = item.Id; editingTrip = Id; editRevision = item.Revision; kind = item.Kind; body = item.Body; }
+    private void CancelEdit() { editing = null; editingTrip = null; editRevision = 0; body = null; kind = "message"; }
     public async ValueTask DisposeAsync()
     {
         if (reference is not null) { try { await JS.InvokeVoidAsync("Travel.stopReconnect"); } catch (JSException) { } reference.Dispose(); }
