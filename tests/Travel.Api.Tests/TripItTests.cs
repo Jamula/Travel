@@ -61,11 +61,13 @@ public sealed class TripItTests
         Assert.IsTrue(TokenService.IsToken(state));
         var callbackPath = callback.PathAndQuery;
         Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("GET", callbackPath, origin: "")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "", sendCorrelation: false)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "", correlation: TokenService.NewToken())).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", callbackPath + "&oauth_token=wrong", origin: "")).StatusCode);
         var complete = await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "");
         Assert.AreEqual(HttpStatusCode.OK, complete.StatusCode, await complete.Content.ReadAsStringAsync());
         Assert.IsTrue((await Body(complete)).GetProperty("authorized").GetBoolean());
-        Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "")).StatusCode);
         var status = await Body(await factory.Send("GET", path + "/status", owner));
         Assert.IsTrue(status.GetProperty("authorized").GetBoolean());
         var trips = await Body(await factory.Send("GET", path + "/trips", owner));
@@ -80,10 +82,10 @@ public sealed class TripItTests
         Assert.AreEqual("TripItApi", snapshot.GetProperty("source").Get("type"));
         Assert.AreEqual("100", snapshot.GetProperty("source").Get("reference"));
         Assert.AreEqual(12, snapshot.GetProperty("items").GetArrayLength());
-        Assert.AreEqual("Flight", snapshot.GetProperty("items")[1].Get("kind"));
-        Assert.AreEqual("Suggested", snapshot.GetProperty("items")[1].GetProperty("title").Get("status"));
-        Assert.AreEqual("Unverified", snapshot.GetProperty("items")[1].GetProperty("status").Get("status"));
-        Assert.AreEqual("2027-04-02T01:30:00Z", snapshot.GetProperty("items")[1].GetProperty("time").Get("startsAtUtc"));
+        Assert.AreEqual("Flight", Item(snapshot, "101").Get("kind"));
+        Assert.AreEqual("Suggested", Item(snapshot, "101").GetProperty("title").Get("status"));
+        Assert.AreEqual("Unverified", Item(snapshot, "101").GetProperty("status").Get("status"));
+        Assert.AreEqual("2027-04-02T01:30:00Z", Item(snapshot, "101").GetProperty("time").Get("startsAtUtc"));
         Assert.AreEqual("Lodging", Item(snapshot, "102").Get("kind"));
         Assert.AreEqual("GroundTransport", Item(snapshot, "103").Get("kind"));
         Assert.AreEqual("GroundTransport", Item(snapshot, "104").Get("kind"));
@@ -107,7 +109,7 @@ public sealed class TripItTests
         Assert.AreEqual(0, await factory.Count("sources"));
         Assert.AreEqual(0, await factory.Count("reservations"));
         var saved = await Body(await factory.Send("GET", path + "/drafts/100", owner));
-        Assert.AreEqual(snapshot.GetProperty("items")[1].Get("key"), saved.GetProperty("draft").GetProperty("items")[1].Get("key"));
+        Assert.AreEqual(Item(snapshot, "101").Get("key"), Item(saved.GetProperty("draft"), "101").Get("key"));
         var stored = (await factory.Gateway.Query("SELECT token,secret FROM tripit_state WHERE kind='access'", [], default)).First!.Value;
         Assert.AreNotEqual("access-token", stored.Text("token"));
         Assert.AreNotEqual("access-secret", stored.Text("secret"));
@@ -228,6 +230,115 @@ public sealed class TripItTests
     }
 
     [TestMethod]
+    public async Task Revocation_during_callback_does_not_recreate_access_and_cleanup_is_bounded()
+    {
+        var handler = new Handler { PauseAccess = true };
+        await using var factory = await Factory.Start(handler);
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        var start = await Body(await factory.Send("POST", path + "/authorization", owner));
+        var callback = new Uri(Query(new Uri(start.Get("authorizationUrl")).Query, "oauth_callback"));
+        var pending = factory.Send("GET", callback.PathAndQuery + "&oauth_token=request-token", origin: "");
+        await handler.AccessStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var revoke = await factory.Send("DELETE", path + "/authorization", owner);
+        Assert.AreEqual(HttpStatusCode.OK, revoke.StatusCode, await revoke.Content.ReadAsStringAsync());
+        handler.AccessRelease.SetResult();
+        var completed = await pending;
+        Assert.AreEqual(HttpStatusCode.Conflict, completed.StatusCode, await completed.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, await factory.Count("tripit_state"));
+        Assert.IsFalse((await Body(await factory.Send("GET", path + "/status", owner))).GetProperty("authorized").GetBoolean());
+        for (var index = 0; index < 60; index++)
+            await factory.Gateway.Query("INSERT INTO tripit_state(id,trip_id,owner_id,kind,token,secret,expires_at,created_at,generation) VALUES(?,?,?,?,?,?,?,?,?)",
+                ["pending-" + index, owner.Trip, (await Body(await factory.Send("GET", "/api/v1/auth/session", owner))).Get("userId"),
+                    "request", "synthetic", "synthetic", "2027-01-01T00:00:00Z", "2026-12-21T00:00:00Z", 0], default);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", path + "/authorization", owner)).StatusCode);
+        Assert.AreEqual(0, await factory.Count("tripit_state"));
+    }
+
+    [TestMethod]
+    public async Task Provider_validation_and_body_limits_are_measured_as_failures()
+    {
+        var handler = new Handler();
+        await using var factory = await Factory.Start(handler);
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        var start = await Body(await factory.Send("POST", path + "/authorization", owner));
+        var callback = new Uri(Query(new Uri(start.Get("authorizationUrl")).Query, "oauth_callback"));
+        await factory.Send("GET", callback.PathAndQuery + "&oauth_token=request-token", origin: "");
+        var values = new List<(string Name, string[] Tags)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meter) => { if (instrument.Meter.Name == Observability.Source && instrument.Name == "travel.tripit.count") meter.EnableMeasurementEvents(instrument); };
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) => values.Add((instrument.Name, tags.ToArray().Select(tag => tag.Key + "=" + tag.Value).ToArray())));
+        listener.Start();
+        handler.Error = true;
+        Assert.AreEqual(HttpStatusCode.BadGateway, (await factory.Send("GET", path + "/trips/100", owner)).StatusCode);
+        handler.Error = false; handler.Failure = HttpStatusCode.Unauthorized;
+        var denied = await factory.Send("GET", path + "/trips", owner);
+        Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.AreEqual("tripit_authorization_denied", (await Body(denied)).GetProperty("error").Get("code"));
+        handler.Failure = HttpStatusCode.OK; handler.Oversized = true;
+        Assert.AreEqual(HttpStatusCode.BadGateway, (await factory.Send("GET", path + "/trips/100", owner)).StatusCode);
+        handler.Oversized = false; handler.Invalid = true;
+        Assert.AreEqual(HttpStatusCode.BadGateway, (await factory.Send("GET", path + "/trips/100", owner)).StatusCode);
+        Assert.IsTrue(values.Count(value => value.Tags.Contains("outcome=failure")) >= 3);
+        Assert.IsTrue(values.Any(value => value.Tags.Contains("outcome=denied")));
+        Assert.IsFalse(values.Any(value => value.Tags.Contains("outcome=ok")));
+    }
+
+    [TestMethod]
+    public async Task Demoting_owner_clears_credentials_and_drafts()
+    {
+        var handler = new Handler();
+        await using var factory = await Factory.Start(handler);
+        var owner = await factory.Bootstrap();
+        var next = await factory.Member(owner, "owner");
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        var start = await Body(await factory.Send("POST", path + "/authorization", owner));
+        var callback = new Uri(Query(new Uri(start.Get("authorizationUrl")).Query, "oauth_callback"));
+        await factory.Send("GET", callback.PathAndQuery + "&oauth_token=request-token", origin: "");
+        await factory.Send("POST", path + "/drafts", owner, new { providerTripId = "100" });
+        var member = (await Body(await factory.Send("GET", "/api/v1/auth/session", owner))).Get("userId");
+        var changed = await factory.Send("PUT", $"/api/v1/trips/{owner.Trip}/members/{member}", next, new { role = "viewer" });
+        Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, await changed.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, await factory.Count("tripit_state"));
+        Assert.AreEqual(0, await factory.Count("tripit_drafts"));
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", path + "/status", owner)).StatusCode);
+        var restored = await factory.Send("PUT", $"/api/v1/trips/{owner.Trip}/members/{member}", next, new { role = "owner" });
+        Assert.AreEqual(HttpStatusCode.OK, restored.StatusCode);
+        Assert.IsFalse((await Body(await factory.Send("GET", path + "/status", owner))).GetProperty("authorized").GetBoolean());
+    }
+
+    [TestMethod]
+    public void Mapping_preserves_parent_ids_stable_segments_checkout_and_cancellation()
+    {
+        var value = JsonDocument.Parse("""
+            {"Trip":{"id":"100","display_name":"Synthetic"},"AirObject":{"id":"101","is_cancelled":true,"Segment":[
+              {"StartDateTime":{"date":"2027-04-02","time":"09:30","timezone":"Asia/Singapore","utc_offset":"+15:00"},"start_airport_code":"A","end_airport_code":"B"},
+              {"StartDateTime":{"date":"2027-04-03","time":"10:30","timezone":"UTC"},"start_airport_code":"B","end_airport_code":"C"}]},
+             "LodgingObject":{"id":"102","StartDateTime":{"date":"2027-04-02"},"EndDateTime":{"date":"2027-04-04"}}}
+            """).RootElement;
+        var draft = TripItDrafts.Map("100", value, DateTimeOffset.UtcNow);
+        var flight = draft.Items.Where(item => item.Kind == "Flight").ToArray();
+        Assert.AreEqual(2, flight.Length);
+        Assert.IsTrue(flight.All(item => item.Cancelled && item.Status.Status == "Cancelled" && item.Status.Value == "cancelled" &&
+            item.Reference.Value == "101" && item.ProviderObjectId == "101"));
+        Assert.AreEqual("2027-04-02T01:30:00Z", flight[0].Time!.StartsAtUtc);
+        var lodging = draft.Items.Single(item => item.Kind == "Lodging");
+        Assert.AreEqual("2027-04-02", lodging.Time!.LocalStart);
+        Assert.AreEqual("2027-04-04", lodging.Time.LocalEnd);
+        var reversed = JsonSerializer.SerializeToElement(new { Trip = value.GetProperty("Trip"), AirObject = new
+        { id = "101", is_cancelled = true, Segment = value.GetProperty("AirObject").GetProperty("Segment").EnumerateArray().Reverse().ToArray() } });
+        var reordered = TripItDrafts.Map("100", reversed, DateTimeOffset.UtcNow);
+        CollectionAssert.AreEquivalent(flight.Select(item => item.Key).ToArray(), reordered.Items.Where(item => item.Kind == "Flight").Select(item => item.Key).ToArray());
+        Assert.IsTrue(draft.Warnings.Contains("missing_segment_id:air"));
+        var added = JsonSerializer.SerializeToElement(new { Trip = value.GetProperty("Trip"), AirObject = new
+        { id = "101", is_cancelled = true, Segment = value.GetProperty("AirObject").GetProperty("Segment").EnumerateArray().Append(JsonSerializer.SerializeToElement(new
+        { StartDateTime = new { date = "2027-04-05" }, start_airport_code = "C", end_airport_code = "D" })).ToArray() } });
+        var expanded = TripItDrafts.Map("100", added, DateTimeOffset.UtcNow);
+        Assert.IsTrue(flight.All(item => expanded.Items.Any(next => next.Key == item.Key)));
+    }
+
+    [TestMethod]
     public void Normalized_keys_match_contract_and_provenance_is_stable()
     {
         Assert.AreEqual("D9A8014248C359A2387AFCD2D700F6804261AE58ECF1194FB63405103191658C", TripItDrafts.Key("100"));
@@ -279,18 +390,36 @@ public sealed class TripItTests
             return await Auth(redeemed);
         }
 
-        public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, string origin = Origin, string? secret = null)
+        private readonly Dictionary<string, string> correlations = new(StringComparer.Ordinal);
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, string origin = Origin,
+            string? secret = null, string? correlation = null, bool sendCorrelation = true)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
             if (body is not null) request.Content = JsonContent.Create(body);
             if (origin.Length != 0) request.Headers.Add("Origin", origin);
+            var cookies = new List<string>();
             if (session is not null)
             {
-                request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
+                cookies.Add($"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
                 request.Headers.Add(Http.CsrfHeader, session.Csrf);
             }
+            if (sendCorrelation && path.StartsWith(TripItRegistration.CallbackPath, StringComparison.Ordinal) && path.Contains("state=", StringComparison.Ordinal))
+            {
+                var state = Query(path.Split('?', 2)[1], "state");
+                var name = TripItRegistration.CookiePrefix + state;
+                if (correlation is not null) cookies.Add(name + "=" + correlation);
+                else if (correlations.TryGetValue(name, out var value)) cookies.Add(name + "=" + value);
+            }
+            if (cookies.Count > 0) request.Headers.Add("Cookie", string.Join("; ", cookies));
             if (secret is not null) request.Headers.Add(Http.BootstrapHeader, secret);
-            return await client.SendAsync(request);
+            var response = await client.SendAsync(request);
+            if (response.Headers.TryGetValues("Set-Cookie", out var values))
+                foreach (var header in values.Where(value => value.StartsWith(TripItRegistration.CookiePrefix, StringComparison.Ordinal)))
+                {
+                    var parts = header.Split(';')[0].Split('=', 2);
+                    correlations[parts[0]] = parts[1];
+                }
+            return response;
         }
 
         public async Task<int> Count(string table) => (int)(await Gateway.Query("SELECT COUNT(*) AS count FROM " + table, [], default)).First!.Value.Number("count");
@@ -312,7 +441,12 @@ public sealed class TripItTests
         public List<(string Method, string Path, string Header)> Calls { get; } = [];
         public HttpStatusCode Failure { get; set; } = HttpStatusCode.OK;
         public bool Error { get; set; }
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        public bool Invalid { get; set; }
+        public bool Oversized { get; set; }
+        public bool PauseAccess { get; set; }
+        public TaskCompletionSource AccessStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource AccessRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var path = request.RequestUri!.AbsolutePath;
             Calls.Add((request.Method.Method, path, request.Headers.Authorization?.ToString() ?? ""));
@@ -320,29 +454,33 @@ public sealed class TripItTests
             {
                 var error = new HttpResponseMessage(Failure) { Content = new StringContent("private-provider-sentinel") };
                 if (Failure == HttpStatusCode.TooManyRequests) error.Headers.RetryAfter = new(TimeSpan.FromSeconds(37));
-                return Task.FromResult(error);
+                return error;
             }
-            if (Error) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"Error":{"description":"private-provider-sentinel"}}""") });
-            if (path == "/oauth/request_token") return Task.FromResult(Text("oauth_token=request-token&oauth_token_secret=request-secret"));
-            if (path == "/oauth/access_token") return Task.FromResult(Text("oauth_token=access-token&oauth_token_secret=access-secret"));
-            if (path == "/oauth/revoke") return Task.FromResult(Text(""));
-            if (path.StartsWith("/v1/get/note/", StringComparison.Ordinal)) return Task.FromResult(Text("""{"NoteObject":{"id":"110","trip_id":"100","display_name":"Synthetic note"}}"""));
-            if (path.StartsWith("/v1/list/trip/", StringComparison.Ordinal)) return Task.FromResult(Text("""{"Trip":[{"id":"100","display_name":"Synthetic trip","start_date":"2027-04-02","end_date":"2027-04-04"}],"page_num":1,"max_page":2}"""));
+            if (Error) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"Error":{"description":"private-provider-sentinel"}}""") };
+            if (Oversized) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(new string('x', 2_000_001)) };
+            if (Invalid) return Text("{invalid");
+            if (path == "/oauth/request_token") return Text("oauth_token=request-token&oauth_token_secret=request-secret");
+            if (path == "/oauth/access_token")
+            {
+                if (PauseAccess) { AccessStarted.SetResult(); await AccessRelease.Task.WaitAsync(cancellationToken); }
+                return Text("oauth_token=access-token&oauth_token_secret=access-secret");
+            }
+            if (path == "/oauth/revoke") return Text("");
+            if (path.StartsWith("/v1/get/note/", StringComparison.Ordinal)) return Text("""{"NoteObject":{"id":"110","trip_id":"100","display_name":"Synthetic note"}}""");
+            if (path.StartsWith("/v1/list/trip/", StringComparison.Ordinal)) return Text("""{"Trip":[{"id":"100","display_name":"Synthetic trip","start_date":"2027-04-02","end_date":"2027-04-04"}],"page_num":1,"max_page":2}""");
             if (path.StartsWith("/v1/get/trip/", StringComparison.Ordinal))
-                return Task.FromResult(Text("""
+            {
+                if (request.RequestUri!.AbsolutePath.Contains("/include_objects/true", StringComparison.Ordinal)) return Text("""{"Error":{"description":"unexpected inline objects"}}""");
+                return Text("""
                     {"Trip":{"id":"100","display_name":"Synthetic trip","start_date":"2027-04-02","end_date":"2027-04-04","primary_location":"Synthetic location"},
-                     "AirObject":{"id":"101","trip_id":"100","display_name":"Synthetic flight","Segment":{"id":"111","StartDateTime":{"date":"2027-04-02","time":"09:30:00","timezone":"Asia/Singapore","utc_offset":"+08:00"},"start_airport_code":"SFO","end_airport_code":"SIN"}},
-                     "LodgingObject":{"id":"102","trip_id":"100","display_name":"Synthetic hotel","StartDateTime":{"date":"2027-04-02","time":"15:00","timezone":"Asia/Singapore","utc_offset":"+08:00"}},
-                     "CarObject":{"id":"103","trip_id":"100","display_name":"Synthetic car"},"ParkingObject":{"id":"104","display_name":"Synthetic parking"},
-                     "RailObject":{"id":"105","display_name":"Synthetic rail"},"TransportObject":{"id":"106","display_name":"Synthetic transfer"},
-                     "CruiseObject":{"id":"107","display_name":"Synthetic cruise"},"RestaurantObject":{"id":"108","display_name":"Synthetic restaurant"},
-                     "ActivityObject":{"id":"109","display_name":"Synthetic activity"},"NoteObject":{"id":"110","trip_id":"100","text":"private-provider-sentinel"}}
-                    """));
+                     "LodgingObject":{"id":"102","trip_id":"100","display_name":"Synthetic hotel","StartDateTime":{"date":"2027-04-02","time":"15:00","timezone":"Asia/Singapore","utc_offset":"+08:00"}}}
+                    """);
+            }
             if (path.StartsWith("/v1/list/object/", StringComparison.Ordinal))
-                return Task.FromResult(Text(path.Contains("/page_num/1/", StringComparison.Ordinal) ?
-                    """{"AirObject":{"id":"101","trip_id":"100","display_name":"Synthetic flight","Segment":{"id":"111","StartDateTime":{"date":"2027-04-02","time":"09:30:00","timezone":"Asia/Singapore","utc_offset":"+08:00"},"start_airport_code":"SFO","end_airport_code":"SIN"}},"max_page":2,"Warning":{"description":"private-provider-sentinel"}}""" :
-                    """{"AirObject":{"id":"112","trip_id":"100","display_name":"Synthetic cancelled","is_cancelled":true},"max_page":2}"""));
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                return Text(path.Contains("/page_num/1/", StringComparison.Ordinal) ?
+                    """{"AirObject":{"id":"101","trip_id":"100","display_name":"Synthetic flight","Segment":{"id":"111","StartDateTime":{"date":"2027-04-02","time":"09:30:00","timezone":"Asia/Singapore","utc_offset":"+08:00"},"start_airport_code":"SFO","end_airport_code":"SIN"}},"CarObject":{"id":"103","trip_id":"100","display_name":"Synthetic car"},"ParkingObject":{"id":"104","display_name":"Synthetic parking"},"RailObject":{"id":"105","display_name":"Synthetic rail"},"TransportObject":{"id":"106","display_name":"Synthetic transfer"},"CruiseObject":{"id":"107","display_name":"Synthetic cruise"},"RestaurantObject":{"id":"108","display_name":"Synthetic restaurant"},"ActivityObject":{"id":"109","display_name":"Synthetic activity"},"NoteObject":{"id":"110","trip_id":"100","text":"private-provider-sentinel"},"max_page":2,"Warning":{"description":"private-provider-sentinel"}}""" :
+                    """{"AirObject":{"id":"112","trip_id":"100","display_name":"Synthetic cancelled","is_cancelled":true},"max_page":2}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 
         private static HttpResponseMessage Text(string text) => new(HttpStatusCode.OK) { Content = new StringContent(text) };

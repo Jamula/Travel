@@ -8,7 +8,7 @@ internal static class CosmosFeatureCommands
     {
         switch (n)
         {
-            case "tripit-state" or "tripit-draft":
+            case "tripit-state" or "tripit-generation" or "tripit-draft":
                 return await CosmosTripIt.Read(n, a, c);
             case "templates":
                 return (await c.List("template")).Where(row => row.Text("owner_id") == S(a[0])).OrderBy(row => row.Text("name"), StringComparer.Ordinal)
@@ -60,7 +60,8 @@ internal static class CosmosFeatureCommands
     {
         switch (n)
         {
-            case "tripit-save-state" or "tripit-delete-state" or "tripit-delete-requests" or "tripit-save-draft" or "tripit-delete-draft":
+            case "tripit-save-state" or "tripit-complete" or "tripit-revoke" or "tripit-delete-state" or "tripit-delete-requests" or
+                "tripit-delete-owner-state" or "tripit-delete-owner-drafts" or "tripit-save-draft" or "tripit-delete-draft":
                 return await CosmosTripIt.Write(n, a, c);
             case "m03-create" or "clone":
                 var clone = n == "clone";
@@ -107,10 +108,13 @@ internal static class CosmosFeatureCommands
                     operation == "member_add" && member is not null || operation != "member_add" && member is null ||
                     operation != "member_add" && S(a[5]) != "owner" && member?.Text("role") == "owner" && await c.Owners(S(a[3])!) <= 1 ||
                     !await c.Command(S(a[0])!)) return [];
+                var lostOwnership = operation != "member_add" && member?.Text("role") == "owner" && S(a[5]) != "owner";
                 if (operation == "member_add")
                     c.New("member", [S(a[3])!, S(a[4])!], CosmosRow.Map(("trip_id", a[3]), ("user_id", a[4]), ("role", a[5]), ("created_at", a[6])), S(a[3]));
                 else if (operation == "member_change") { member!.Values["role"] = a[5]; c.Put(member); }
                 else c.Delete(member!);
+                if (lostOwnership)
+                    await CosmosTripIt.LoseOwnership(c, S(a[3])!, S(a[4])!);
                 c.Audit(S(a[2])!, S(a[3]), operation == "member_add" ? "member.add" : operation == "member_change" ? "member.role" : "member.remove", S(a[6])!);
                 return [CosmosRow.Map(("target_user_id", a[4]))];
             case "template-create" or "template-update" or "template-delete":

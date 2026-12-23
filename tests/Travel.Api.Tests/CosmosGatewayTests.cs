@@ -19,13 +19,14 @@ public sealed class CosmosGatewayTests
         const string trip = "11111111-1111-4111-8111-111111111111";
         const string owner = "22222222-2222-4222-8222-222222222222";
         const string now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("tripit-recovery"), now, "2027-01-01T00:00:00Z");
         var state = "synthetic-state";
-        await gateway.Query(TripItStatement("SaveState"), [state, trip, owner, "access", "encrypted-token", "encrypted-secret", now, now], default);
+        await gateway.Query(TripItStatement("SaveState"), [state, trip, owner, "access", "encrypted-token", "encrypted-secret", now, now, 0, null, trip, owner, trip, owner, 0], default);
         Assert.AreEqual("encrypted-token", (await gateway.Query(TripItStatement("State"), [state], default)).First!.Value.Text("token"));
-        await gateway.Query(TripItStatement("SaveDraft"), ["draft", trip, owner, "100", """{"source":{"type":"TripItApi"}}""", now, now], default);
+        await gateway.Query(TripItStatement("SaveDraft"), ["draft", trip, owner, "100", """{"source":{"type":"TripItApi"}}""", now, now, 0], default);
         Assert.AreEqual(1, (await gateway.Query(TripItStatement("Draft"), [trip, owner, "100"], default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("Draft"), [trip, "other-owner", "100"], default)).Rows.Count);
-        await gateway.Query(TripItStatement("SaveState"), ["pending", trip, owner, "request", "encrypted-token", "encrypted-secret", now, now], default);
+        await gateway.Query(TripItStatement("SaveState"), ["pending", trip, owner, "request", "encrypted-token", "encrypted-secret", now, now, 0, null, trip, owner, trip, owner, 0], default);
         await gateway.Query(TripItStatement("DeleteRequests"), [trip, owner, 1, now], default);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), ["pending"], default)).Rows.Count);
         await gateway.Query(TripItStatement("DeleteState"), [state], default);
@@ -36,6 +37,31 @@ public sealed class CosmosGatewayTests
 
     private static string TripItStatement(string name) => (string)typeof(TripItClient).Assembly.GetType("Travel.Api.Data.TripItSql")!
         .GetField(name, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
+
+    [TestMethod]
+    public async Task TripIt_callback_and_revocation_are_atomic_and_pending_cleanup_is_bounded()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string future = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("tripit-recovery"), now, future);
+        for (var index = 0; index < 120; index++)
+            await gateway.Query(TripItStatement("SaveState"), ["pending-" + index, trip, owner, "request", "encrypted-token", "encrypted-secret", future, now, 0, null, trip, owner, trip, owner, 0], default);
+        var cleanup = await gateway.Query(TripItStatement("DeleteRequests"), [trip, owner, 1, now], default);
+        Assert.AreEqual(25, cleanup.Rows.Count);
+        var revoke = await gateway.Query(TripItStatement("Revoke"), ["generation", "access", trip, owner, now], default);
+        Assert.AreEqual(1, revoke.Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(TripItStatement("Complete"), ["pending-0", "access", trip, owner, 0, "token", "secret", future, now,
+            "pending-0", trip, owner, 0, now, trip, owner, trip, owner, 0], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), ["access"], default)).Rows.Count);
+        await gateway.Query(TripItStatement("SaveState"), ["fresh", trip, owner, "request", "token", "secret", future, now, 1, "binding", trip, owner, trip, owner, 1], default);
+        Assert.AreEqual(1, (await gateway.Query(TripItStatement("Complete"), ["fresh", "access", trip, owner, 1, "token", "secret", future, now,
+            "fresh", trip, owner, 1, now, trip, owner, trip, owner, 1], default)).Rows.Count);
+        Assert.AreEqual("access", (await gateway.Query(TripItStatement("State"), ["access"], default)).First!.Value.Text("kind"));
+    }
 
     [TestMethod]
     public async Task Health_and_unsupported_commands_fail_closed_without_leaking_arguments()

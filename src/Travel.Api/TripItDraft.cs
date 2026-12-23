@@ -10,7 +10,7 @@ public sealed record TripItDraft(TripItSource Source, IReadOnlyList<TripItItem> 
 public sealed record TripItSource(string Type, string Reference, string CheckedAt);
 public sealed record TripItItem(string Key, string Kind, TripItField<string?> Title, TripItTime? Time, TripItField<string?> Status,
     TripItField<string?> Location, TripItField<string?> Description, TripItField<string?> Reference, string? RecurrenceId, bool Cancelled,
-    IReadOnlyList<string> UnknownFields, string? ProviderType = null);
+    IReadOnlyList<string> UnknownFields, string? ProviderType = null, string? ProviderObjectId = null, string? ProviderSegmentId = null);
 public sealed record TripItField<T>(T Value, string Status);
 public sealed record TripItTime(string? LocalDate, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, bool AllDay,
     bool Floating, string? LocalStart = null, string? LocalEnd = null);
@@ -104,27 +104,31 @@ public static class TripItDrafts
                     items.Add(new(Key(id), kind, Field(title, title is null ? "Unverified" : fieldStatus),
                         time.LocalDate is null && time.StartsAtUtc is null ? null : time, Field<string?>(cancelled ? "cancelled" : null, status),
                         Field(location, location is null ? "Unverified" : fieldStatus), Field(description, description is null ? "Unverified" : fieldStatus),
-                        Field<string?>(id, fieldStatus), null, cancelled, kind == "Unknown" ? ["provider_type:" + providerType] : [], providerType));
+                        Field<string?>(id, fieldStatus), null, cancelled, kind == "Unknown" ? ["provider_type:" + providerType] : [], providerType, id));
                 }
                 else
                 {
-                    for (var index = 0; index < segments.Count; index++)
+                    foreach (var segment in segments)
                     {
-                        var segment = segments[index];
-                        var segmentId = Text(segment, "id") ?? (segments.Count == 1 ? id : null);
-                        if (segmentId is null) { warnings.Add("missing_segment_id:" + providerType); segmentId = id + ":segment:" + (index + 1); }
+                        var segmentId = Text(segment, "id");
+                        if (segmentId is null)
+                        {
+                            warnings.Add("missing_segment_id:" + providerType);
+                            segmentId = SegmentIdentity(segment);
+                            if (segmentId == "unknown") warnings.Add("ambiguous_segment_identity:" + providerType);
+                        }
                         var time = Time(segment, providerType);
                         if (time.LocalDate is null && time.StartsAtUtc is null) warnings.Add("missing_segment_time:" + providerType);
                         var segmentLocation = Location(segment) ?? location;
-                        var segmentCancelled = Text(segment, "is_cancelled") == "true" || Text(segment, "is_canceled") == "true" ||
+                        var segmentCancelled = cancelled || Text(segment, "is_cancelled") == "true" || Text(segment, "is_canceled") == "true" ||
                             (segment.TryGetProperty("Status", out var flightStatus) && Text(flightStatus, "flight_status") == "400");
                         var segmentStatus = segmentCancelled ? "Cancelled" : status;
-                        var reference = segmentId == id ? id : segmentId;
+                        var reference = id + ":segment:" + segmentId;
                         items.Add(new(Key(reference), kind, Field(title, title is null ? "Unverified" : fieldStatus),
                             time.LocalDate is null && time.StartsAtUtc is null ? null : time, Field<string?>(segmentCancelled ? "cancelled" : null, segmentStatus),
                             Field(segmentLocation, segmentLocation is null ? "Unverified" : fieldStatus), Field(description, description is null ? "Unverified" : fieldStatus),
-                            Field<string?>(reference, fieldStatus), null, segmentCancelled,
-                            kind == "Unknown" ? ["provider_type:" + providerType] : [], providerType));
+                            Field<string?>(id, fieldStatus), null, segmentCancelled,
+                            kind == "Unknown" ? ["provider_type:" + providerType] : [], providerType, id, segmentId));
                     }
                 }
             }
@@ -190,6 +194,19 @@ public static class TripItDrafts
         return [];
     }
 
+    private static string SegmentIdentity(JsonElement value)
+    {
+        var start = Date(value, "StartDateTime", "StartDate", "DateTime");
+        var end = Date(value, "EndDateTime", "EndDate");
+        var fields = new[] { start.Date, start.Clock, start.Zone, start.Offset, end.Date, end.Clock, end.Zone, end.Offset,
+            Text(value, "start_airport_code"), Text(value, "end_airport_code"), Text(value, "start_city_name"), Text(value, "end_city_name"),
+            Text(value, "start_station_name"), Text(value, "end_station_name"), Text(value, "start_location"), Text(value, "end_location"),
+            Text(value, "marketing_airline_code"), Text(value, "marketing_airline"), Text(value, "marketing_flight_number"),
+            Text(value, "carrier"), Text(value, "number") };
+        if (fields.All(string.IsNullOrWhiteSpace)) return "unknown";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fields))));
+    }
+
     private static TripItTime Time(JsonElement value, string type)
     {
         var start = Date(value, "StartDateTime", "StartDate", "DateTime");
@@ -198,8 +215,8 @@ public static class TripItDrafts
         if (type == "parking") { start = Date(value, "StartDateTime", "DateTime"); end = Date(value, "EndDateTime"); }
         if (type == "activity" || type == "restaurant") { start = Date(value, "StartDateTime", "DateTime"); end = Date(value, "EndDateTime"); }
         var day = start.Date ?? DateText(value, "date") ?? DateText(value, "start_date");
-        var localStart = start.Date is null || start.Clock is null ? null : start.Date + "T" + start.Clock;
-        var localEnd = end.Date is null || end.Clock is null ? null : end.Date + "T" + end.Clock;
+        var localStart = start.Date is null ? null : start.Clock is null ? start.Date : start.Date + "T" + start.Clock;
+        var localEnd = end.Date is null ? null : end.Clock is null ? end.Date : end.Date + "T" + end.Clock;
         var starts = Utc(start);
         var ends = Utc(end);
         var zone = start.Zone ?? end.Zone;
@@ -221,8 +238,7 @@ public static class TripItDrafts
     {
         if (value.Date is null || value.Clock is null || !DateTime.TryParseExact(value.Date + "T" + value.Clock, ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"],
             CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)) return null;
-        if (Offset(value.Offset) is { } offset &&
-            offset > TimeSpan.FromHours(-24) && offset < TimeSpan.FromHours(24))
+        if (Offset(value.Offset) is { } offset && offset >= TimeSpan.FromHours(-14) && offset <= TimeSpan.FromHours(14))
             return new DateTimeOffset(date, offset).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
         if (value.Zone is null) return null;
         try
