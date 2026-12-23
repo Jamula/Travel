@@ -826,7 +826,8 @@ internal static class McpSql
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE (p.source IS NULL OR s.key=p.source) AND i.reservation_id IS NULL
-          AND length(trim(i.source_reference))>0 AND i.source_reference=s.reference
+          AND length(trim(i.source_reference,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))>0
+          AND i.source_reference=s.reference
         ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE -1 END FROM filters)
         """;
 }
