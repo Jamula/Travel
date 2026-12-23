@@ -1,0 +1,320 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Api;
+using Travel.Api.Data;
+
+namespace Travel.Api.Tests;
+
+[TestClass]
+public sealed class MicrosoftOidcTests
+{
+    private const string Authority = "https://login.microsoftonline.com/consumers/v2.0";
+    private const string Issuer = "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0";
+    private const string AuthorizationEndpoint = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
+    private const string TokenEndpoint = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+    private const string JwksUri = "https://login.microsoftonline.com/consumers/discovery/v2.0/keys";
+    private const string Client = "synthetic-microsoft-client";
+    private const string Secret = "synthetic-microsoft-secret";
+    private const string CallbackPath = "/api/v1/auth/oidc/callback/microsoft";
+    private const string Subject = "synthetic-microsoft-subject";
+
+    [TestMethod]
+    [DataRow("https://api.travel.test", "https://travel.test")]
+    [DataRow("https://preview-api.travel.test", "https://preview.travel.test")]
+    public async Task Microsoft_personal_registration_links_invited_viewer_and_preserves_roles(string api, string ui)
+    {
+        await using var host = await Host.Start(api, ui);
+        var owner = await host.Bootstrap();
+        var member = await host.InvitedViewer(owner);
+        var availability = await Host.Body(await host.Send("GET", "/api/v1/auth/oidc"));
+        Assert.IsTrue(availability.GetProperty("enabled").GetBoolean());
+        Assert.AreEqual("microsoft", availability.GetProperty("provider").GetString());
+        var provider = availability.GetProperty("providers")[0];
+        Assert.AreEqual("microsoft", provider.GetProperty("id").GetString());
+        Assert.AreEqual("Microsoft / Hotmail", provider.GetProperty("name").GetString());
+
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+        Assert.AreEqual(HttpStatusCode.OK, start.StatusCode);
+        var challenge = new Uri((await Host.Body(start)).GetProperty("url").GetString()!);
+        var query = QueryHelpers.ParseQuery(challenge.Query);
+        Assert.AreEqual(AuthorizationEndpoint, challenge.GetLeftPart(UriPartial.Path));
+        Assert.AreEqual(Client, query["client_id"].ToString());
+        Assert.AreEqual(api + CallbackPath, query["redirect_uri"].ToString());
+        Assert.AreEqual("code", query["response_type"].ToString());
+        Assert.AreEqual("form_post", query["response_mode"].ToString());
+        Assert.AreEqual("openid", query["scope"].ToString());
+        Assert.AreEqual("S256", query["code_challenge_method"].ToString());
+        Assert.AreEqual(43, query["code_challenge"].ToString().Length);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(query["nonce"].ToString()));
+        Assert.IsFalse(string.IsNullOrWhiteSpace(query["state"].ToString()));
+        Assert.IsFalse(challenge.Query.Contains(Secret, StringComparison.Ordinal));
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString());
+        var linked = await host.Callback(start, query["state"].ToString(), member);
+        Assert.AreEqual(ui + "/login?oidc=linked", linked.Headers.Location?.AbsoluteUri);
+        Assert.AreEqual(HttpMethod.Post, host.Tokens.Method);
+        Assert.AreEqual(TokenEndpoint, host.Tokens.Endpoint);
+        Assert.IsNull(host.Tokens.Authorization);
+        Assert.AreEqual("authorization_code", host.Tokens.Form!["grant_type"]);
+        Assert.AreEqual(Client, host.Tokens.Form["client_id"]);
+        Assert.AreEqual(Secret, host.Tokens.Form["client_secret"]);
+        Assert.AreEqual(api + CallbackPath, host.Tokens.Form["redirect_uri"]);
+        Assert.AreEqual(query["code_challenge"].ToString(), Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes(host.Tokens.Form["code_verifier"]))).TrimEnd('=').Replace('+', '-').Replace('/', '_'));
+
+        var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        Assert.AreEqual("microsoft", identities.GetProperty("identities")[0].GetProperty("provider").GetString());
+        Assert.IsFalse(identities.GetRawText().Contains(Subject, StringComparison.Ordinal));
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"/api/v1/trips/{member.Trip}/collaboration", member, new { title = "not allowed", revision = 1 })).StatusCode);
+
+        var signin = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
+        var signinQuery = QueryHelpers.ParseQuery(signin.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(signinQuery["nonce"].ToString());
+        var signed = await host.Callback(signin, signinQuery["state"].ToString());
+        Assert.AreEqual(ui + "/login?oidc=signed-in", signed.Headers.Location?.AbsoluteUri);
+        var session = Host.Cookies(signed);
+        var current = await Host.Body(await host.Send("GET", "/api/v1/auth/session", session));
+        Assert.AreEqual(member.UserId, current.GetProperty("userId").GetString());
+        Assert.AreNotEqual(member.Token, session.Token);
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", session))).GetProperty("role").GetString());
+        var other = await host.Create(owner);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{other}", session)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{member.Trip}/sessions/{current.GetProperty("sessionId").GetString()}/revoke", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", $"/api/v1/trips/{member.Trip}", session)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", $"/api/v1/trips/{member.Trip}", member)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Microsoft_personal_registration_rejects_wrong_issuer_audience_nonce_and_state()
+    {
+        await using var host = await Host.Start("https://api.travel.test", "https://travel.test");
+        var owner = await host.Bootstrap();
+        var member = await host.InvitedViewer(owner);
+        foreach (var failure in new[] { "issuer", "tenant-template", "audience", "nonce", "state", "signature", "expiry" })
+        {
+            var calls = host.Tokens.Calls;
+            var start = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+            var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+            host.Tokens.IdToken = host.Token(failure == "nonce" ? "wrong" : query["nonce"].ToString(),
+                issuer: failure == "issuer" ? "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0" :
+                    failure == "tenant-template" ? "https://login.microsoftonline.com/{tenantid}/v2.0" : Issuer,
+                audience: failure == "audience" ? "wrong" : Client, wrongSignature: failure == "signature", expired: failure == "expiry");
+            var result = await host.Callback(start, failure == "state" ? "wrong" : query["state"].ToString(), member);
+            Assert.AreEqual("https://travel.test/login?oidc=failed", result.Headers.Location?.AbsoluteUri, failure);
+            Assert.IsFalse(result.Headers.Contains("Set-Cookie") && result.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)), failure);
+            Assert.AreEqual(calls + (failure == "state" ? 0 : 1), host.Tokens.Calls, failure);
+        }
+        var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        Assert.AreEqual(0, identities.GetProperty("identities").GetArrayLength());
+    }
+
+    [TestMethod]
+    public async Task Microsoft_personal_registration_never_auto_links_email_or_reassigns_an_existing_subject()
+    {
+        await using var host = await Host.Start("https://api.travel.test", "https://travel.test");
+        var owner = await host.Bootstrap();
+        var member = await host.InvitedViewer(owner);
+        var another = await host.InvitedViewer(owner);
+        var unlinked = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
+        var unlinkedQuery = QueryHelpers.ParseQuery(unlinked.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(unlinkedQuery["nonce"].ToString());
+        var denied = await host.Callback(unlinked, unlinkedQuery["state"].ToString());
+        Assert.AreEqual("https://travel.test/login?oidc=unlinked", denied.Headers.Location?.AbsoluteUri);
+        Assert.IsFalse(denied.Headers.Contains("Set-Cookie") && denied.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)));
+
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString());
+        Assert.AreEqual("https://travel.test/login?oidc=linked", (await host.Callback(start, query["state"].ToString(), member)).Headers.Location?.AbsoluteUri);
+        var conflict = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", another);
+        var conflictQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(conflict)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(conflictQuery["nonce"].ToString());
+        Assert.AreEqual("https://travel.test/login?oidc=conflict", (await host.Callback(conflict, conflictQuery["state"].ToString(), another)).Headers.Location?.AbsoluteUri);
+        var otherIdentities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", another));
+        Assert.AreEqual(0, otherIdentities.GetProperty("identities").GetArrayLength());
+        var distinct = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
+        var distinctQuery = QueryHelpers.ParseQuery(distinct.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(distinctQuery["nonce"].ToString(), subject: "different-synthetic-subject");
+        Assert.AreEqual("https://travel.test/login?oidc=unlinked", (await host.Callback(distinct, distinctQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/microsoft", member)).StatusCode);
+        var after = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
+        var afterQuery = QueryHelpers.ParseQuery(after.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(afterQuery["nonce"].ToString());
+        Assert.AreEqual("https://travel.test/login?oidc=unlinked", (await host.Callback(after, afterQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", $"/api/v1/trips/{member.Trip}", member)).StatusCode);
+    }
+
+    private sealed class Host(WebApplication app, HttpClient client, TokenHandler tokens) : IAsyncDisposable
+    {
+        public TokenHandler Tokens { get; } = tokens;
+
+        public static async Task<Host> Start(string api, string ui)
+        {
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Travel.Api.Api).Assembly.GetName().Name });
+            builder.WebHost.UseTestServer();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
+                ["Travel:AllowedOrigins:0"] = ui, ["Travel:Oidc:Enabled"] = "true", ["Travel:Oidc:UiOrigin"] = ui,
+                ["Travel:Oidc:Providers:microsoft:DisplayName"] = "Microsoft / Hotmail",
+                ["Travel:Oidc:Providers:microsoft:Authority"] = Authority, ["Travel:Oidc:Providers:microsoft:Issuer"] = Issuer,
+                ["Travel:Oidc:Providers:microsoft:ClientId"] = Client, ["Travel:Oidc:Providers:microsoft:ClientSecret"] = Secret,
+                ["Travel:Oidc:Providers:microsoft:ClientAuthenticationMethod"] = "client_secret_post",
+                ["Travel:Oidc:Providers:microsoft:RedirectUri"] = api + CallbackPath
+            });
+            builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+            var tokens = new TokenHandler();
+            builder.Services.PostConfigure<OpenIdConnectOptions>(OidcRegistration.SchemeName("microsoft"), oidc =>
+            {
+                oidc.Configuration = new OpenIdConnectConfiguration { Issuer = Issuer, AuthorizationEndpoint = AuthorizationEndpoint, TokenEndpoint = TokenEndpoint, JwksUri = JwksUri };
+                oidc.Configuration.SigningKeys.Add(new RsaSecurityKey(tokens.PublicKey) { KeyId = "synthetic" });
+                oidc.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(oidc.Configuration);
+                oidc.Backchannel = new HttpClient(tokens);
+            });
+            builder.Services.RemoveAll<IWorkerGateway>();
+            builder.Services.AddSingleton<IWorkerGateway>(new TestGateway());
+            var app = builder.Build();
+            app.UseTravelApi();
+            await app.StartAsync();
+            var client = app.GetTestClient();
+            client.BaseAddress = new Uri(api);
+            return new Host(app, client, tokens);
+        }
+
+        public string Token(string nonce, string issuer = Issuer, string audience = Client, bool wrongSignature = false, bool expired = false, string subject = Subject)
+        {
+            var claims = new[]
+            {
+                new Claim("sub", subject), new Claim("nonce", nonce),
+                new Claim("email", "synthetic@example.test"), new Claim("email_verified", "true"),
+                new Claim("tid", "9188040d-6c67-4c5b-b112-36a304b66dad"),
+                new Claim("iat", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64)
+            };
+            return new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(issuer, audience, claims, DateTime.UtcNow.AddMinutes(-5),
+                DateTime.UtcNow.AddMinutes(expired ? -1 : 5),
+                new SigningCredentials(new RsaSecurityKey(wrongSignature ? Tokens.OtherKey : Tokens.Key) { KeyId = "synthetic" }, SecurityAlgorithms.RsaSha256)));
+        }
+
+        public async Task<Session> Bootstrap()
+        {
+            var response = await Send("POST", "/api/v1/auth/bootstrap", body: new { displayName = "Owner", tripSlug = "owner", tripTitle = "Owner trip" }, bootstrap: true);
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+            return SessionFrom(await Body(response), response);
+        }
+
+        public async Task<Session> InvitedViewer(Session owner)
+        {
+            var invite = await Body(await Send("POST", "/api/v1/auth/invites", owner, new { tripId = owner.Trip, role = "viewer" }));
+            var response = await Send("POST", "/api/v1/auth/accept-invite", body: new { token = invite.GetProperty("token").GetString(), displayName = "Member" });
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            return SessionFrom(await Body(response), response);
+        }
+
+        public async Task<string> Create(Session owner)
+        {
+            var response = await Send("POST", "/api/v1/trips", owner, new { title = "Other", slug = "other" });
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+            return (await Body(response)).GetProperty("id").GetString()!;
+        }
+
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            if (body is not null) request.Content = JsonContent.Create(body);
+            if (session is not null)
+            {
+                request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
+                request.Headers.Add(Http.CsrfHeader, session.Csrf);
+            }
+            request.Headers.Add("Origin", app.Services.GetRequiredService<IOptions<TravelOptions>>().Value.Oidc.UiOrigin);
+            if (bootstrap) request.Headers.Add(Http.BootstrapHeader, "synthetic-bootstrap-secret-for-test-only-0001");
+            return await client.SendAsync(request);
+        }
+
+        public async Task<HttpResponseMessage> Callback(HttpResponseMessage start, string state, Session? session = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, CallbackPath);
+            var cookies = start.Headers.GetValues("Set-Cookie").Select(value => value.Split(';')[0]).ToList();
+            if (session is not null) cookies.AddRange([$"{Http.SessionCookie}={session.Token}", $"{Http.CsrfCookie}={session.Csrf}"]);
+            request.Headers.Add("Cookie", string.Join("; ", cookies));
+            request.Headers.Add("Origin", Authority);
+            request.Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["state"] = state, ["code"] = "synthetic-code" });
+            return await client.SendAsync(request);
+        }
+
+        public static Session Cookies(HttpResponseMessage response)
+        {
+            var values = response.Headers.GetValues("Set-Cookie").ToArray();
+            var session = values.Single(value => value.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
+            var csrf = values.Single(value => value.StartsWith(Http.CsrfCookie + "=", StringComparison.Ordinal));
+            return new("", csrf.Split(';')[0].Split('=', 2)[1], session.Split(';')[0].Split('=', 2)[1], "");
+        }
+
+        private static Session SessionFrom(JsonElement body, HttpResponseMessage response)
+        {
+            var cookies = Cookies(response);
+            return new(body.GetProperty("userId").GetString()!, cookies.Csrf, cookies.Token, body.TryGetProperty("tripId", out var trip) ? trip.GetString() ?? "" : "");
+        }
+
+        public static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
+
+        public async ValueTask DisposeAsync()
+        {
+            client.Dispose();
+            await app.StopAsync();
+            await app.DisposeAsync();
+            Tokens.Dispose();
+        }
+    }
+
+    private sealed record Session(string UserId, string Csrf, string Token, string Trip);
+
+    private sealed class TokenHandler : HttpMessageHandler
+    {
+        private readonly RSA signing = RSA.Create(2048);
+        private readonly RSA other = RSA.Create(2048);
+        public RSAParameters Key => signing.ExportParameters(true);
+        public RSAParameters PublicKey => signing.ExportParameters(false);
+        public RSAParameters OtherKey => other.ExportParameters(true);
+        public string? IdToken { get; set; }
+        public int Calls { get; private set; }
+        public Dictionary<string, string>? Form { get; private set; }
+        public string? Authorization { get; private set; }
+        public HttpMethod? Method { get; private set; }
+        public string? Endpoint { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            Method = request.Method;
+            Endpoint = request.RequestUri?.AbsoluteUri;
+            Assert.AreEqual(TokenEndpoint, Endpoint);
+            Authorization = request.Headers.Authorization?.ToString();
+            Form = QueryHelpers.ParseQuery(await request.Content!.ReadAsStringAsync(cancellationToken)).ToDictionary(item => item.Key, item => item.Value.ToString());
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { id_token = IdToken, access_token = "synthetic-access", token_type = "Bearer", expires_in = 300 }) };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { signing.Dispose(); other.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+}
