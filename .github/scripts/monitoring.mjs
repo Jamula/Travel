@@ -1,5 +1,6 @@
 import { appendFile, readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const revisionPattern = /^[0-9a-f]{64}$/i;
@@ -19,6 +20,14 @@ const publicCheckNames = new Set(["public", "pwa", "static-build", "api-live", "
 const requiredPublicChecks = ["pwa", "static-build", "api-live", "anonymous-auth", "anonymous-mcp", "build-match"];
 const historyRuns = 10;
 const historyAttempts = 3;
+const artifactNames = new Map([
+  ["EVIDENCE_FILE", "monitoring-evidence.json"], ["REPORT_FILE", "monitoring-report.md"], ["REPORT_JSON", "monitoring-report.json"],
+]);
+const guid = "(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
+const commandNames = new Map([
+  ["GITHUB_STEP_SUMMARY", new RegExp(`^step_summary_${guid}(?:_${guid})?$`, "i")],
+  ["GITHUB_OUTPUT", new RegExp(`^set_output_${guid}(?:_${guid})?$`, "i")],
+]);
 const gateText = {
   public: "Public liveness and build identity",
   authenticated: "Owner-approved synthetic authenticated readiness",
@@ -36,6 +45,53 @@ export const publicGate = checks => publicFailed(checks) ? "failed" :
   requiredPublicChecks.every(key => checks?.[key]?.status === "passed") ? "observed" : "not-verified";
 const botAuthored = item => item?.user?.login === "github-actions[bot]" && (!item.user.type || item.user.type === "Bot");
 const marked = (item, marker) => botAuthored(item) && typeof item.body === "string" && item.body.includes(marker);
+
+async function noSymlinks(path, directory = false, stat = lstat) {
+  const root = parse(path).root;
+  for (let current = path; ; current = dirname(current)) {
+    let entry;
+    try { entry = await stat(current); }
+    catch (error) {
+      if (error.code === "ENOENT" && current === path && !directory) {
+        if (current === root) throw error;
+        continue;
+      }
+      throw error;
+    }
+    if (entry.isSymbolicLink()) throw new Error("Monitoring paths must not use symlinks");
+    if (current === path && !directory && !entry.isFile()) throw new Error("Monitoring output paths must be regular files");
+    if ((current !== path || directory) && !entry.isDirectory()) throw new Error("Monitoring path parent must be a directory");
+    if (current === root) break;
+  }
+}
+
+export async function runnerPath(env, key, { stat = lstat } = {}) {
+  const supplied = env[key];
+  if (!supplied) return null;
+  if (typeof supplied !== "string" || typeof env.RUNNER_TEMP !== "string" || !isAbsolute(env.RUNNER_TEMP) || !isAbsolute(supplied))
+    throw new Error("Monitoring paths require an absolute runner temporary directory");
+  const root = resolve(env.RUNNER_TEMP);
+  await noSymlinks(root, true, stat);
+  const actualRoot = await realpath(root);
+  const fixed = artifactNames.get(key);
+  let expected;
+  if (fixed) expected = join(actualRoot, fixed);
+  else {
+    const pattern = commandNames.get(key);
+    if (!pattern) throw new Error("Unknown monitoring path");
+    const commandDirectory = join(actualRoot, "_runner_file_commands");
+    const name = supplied.slice(Math.max(supplied.lastIndexOf("/"), supplied.lastIndexOf("\\")) + 1);
+    if (!pattern.test(name)) throw new Error("Invalid GitHub command file");
+    expected = join(commandDirectory, name);
+  }
+  if (resolve(supplied) !== expected) throw new Error("Monitoring path must match its trusted runner location");
+  await noSymlinks(expected, false, stat);
+  return expected;
+}
+
+async function monitoringPaths(env) {
+  return Object.fromEntries(await Promise.all([...artifactNames.keys(), ...commandNames.keys()].map(async key => [key, await runnerPath(env, key)])));
+}
 
 export function publicOrigin(value = defaultOrigin) {
   let url;
@@ -121,6 +177,7 @@ async function authenticatedChecks(origin, credentials, fetchImpl) {
   try {
     const account = checkResponse(await request(fetchImpl, origin, "/api/v1/auth/session", { headers: cookieHeaders }), 200, "Synthetic session");
     jsonCondition(typeof account?.userId === "string" && typeof account?.sessionId === "string" && account.csrfToken === csrf, "Synthetic session identity");
+    jsonCondition(account.isOwner === false, "Synthetic session must not be the global owner");
     const readiness = checkResponse(await request(fetchImpl, origin, "/api/v1/health", { headers: cookieHeaders }), 200, "Persistence readiness");
     jsonCondition(readiness?.status === "ok", "Persistence readiness");
     const issued = checkResponse(await request(fetchImpl, origin, "/api/v1/mcp/authorizations", {
@@ -157,7 +214,7 @@ async function authenticatedChecks(origin, credentials, fetchImpl) {
 
 export async function collectEvidence({
   origin = defaultOrigin, expectedRevision, authenticatedEnabled = false, session, csrf, tripId,
-  syntheticFailure = false, runAttempt = 1, owner = "cyrusjamula", actor = owner, workflowRevision, runId, event,
+  syntheticFailure = false, runAttempt = 1, owner = "cyrusjamula", actor, workflowRevision, runId, event,
   now = new Date().toISOString(), fetchImpl = fetch,
 }) {
   const root = publicOrigin(origin);
@@ -188,7 +245,7 @@ export async function collectEvidence({
   else if (expected) evidence.checks["expected-revision"] = result("failed", "expected production revision cannot be compared");
   else if (expectedRevision) evidence.checks["expected-revision"] = result("failed", "configured expected revision is invalid");
   else evidence.checks["expected-revision"] = result("skipped", "no verified production baseline or explicit expected revision");
-  if (requested && attempt === 1 && (!ownerPattern.test(owner) || typeof actor !== "string" || actor.toLowerCase() !== owner.toLowerCase()))
+  if (requested && attempt === 1 && (!ownerPattern.test(owner) || typeof actor !== "string" || !ownerPattern.test(actor) || actor.toLowerCase() !== owner.toLowerCase()))
     evidence.checks.synthetic = result("failed", "synthetic failure requires owner dispatch approval");
   else if (requested && attempt === 1) {
     evidence.syntheticFailureTriggered = true;
@@ -462,22 +519,23 @@ async function load(path) {
 async function main() {
   const mode = process.argv[2];
   const env = process.env;
+  const paths = await monitoringPaths(env);
   if (mode === "check") {
     const evidence = await collectEvidence({
       origin: env.MONITORING_ORIGIN || defaultOrigin, expectedRevision: env.MONITORING_EXPECTED_REVISION,
       authenticatedEnabled: env.MONITORING_AUTHENTICATED_ENABLED, session: env.MONITORING_SESSION, csrf: env.MONITORING_CSRF,
       tripId: env.MONITORING_TRIP_ID, syntheticFailure: env.SYNTHETIC_FAILURE, runAttempt: env.GITHUB_RUN_ATTEMPT,
-      owner: env.MONITORING_OWNER || "cyrusjamula", actor: env.SYNTHETIC_ACTOR || env.MONITORING_OWNER || "cyrusjamula",
+      owner: env.MONITORING_OWNER || "cyrusjamula", actor: env.SYNTHETIC_ACTOR,
       workflowRevision: env.GITHUB_SHA, runId: env.GITHUB_RUN_ID, event: env.GITHUB_EVENT_NAME,
     });
-    if (!env.EVIDENCE_FILE) throw new Error("EVIDENCE_FILE is required");
-    await writeFile(env.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    if (!paths.EVIDENCE_FILE) throw new Error("EVIDENCE_FILE is required");
+    await writeFile(paths.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
     if (evidence.status !== "passed") process.exitCode = 1;
     return;
   }
   const github = new GitHub(env.GITHUB_REPOSITORY, env.GH_TOKEN);
   if (mode === "report") {
-    const stored = await load(env.EVIDENCE_FILE);
+    const stored = await load(paths.EVIDENCE_FILE);
     const evidence = stored ?? {
       schema: 1, workflowRevision: revision(env.GITHUB_SHA), runId: positive(env.GITHUB_RUN_ID),
       attempt: positive(env.GITHUB_RUN_ATTEMPT) ?? 1, observedAt: timestamp(new Date().toISOString()),
@@ -503,17 +561,17 @@ async function main() {
       evidence.gates.recovery = baseline ? "baseline-verified; owner recovery unverified" : "not-verified";
     }
     const content = dashboard(evidence, { repository: github.repository, baseline, lastSuccess: past?.lastSuccess, failures: past?.failures, alert, warnings });
-    if (!env.REPORT_FILE || !env.REPORT_JSON) throw new Error("REPORT_FILE and REPORT_JSON are required");
-    await writeFile(env.REPORT_FILE, content, { mode: 0o600 });
-    await writeFile(env.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
-    if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, content);
-    if (evidence) await writeFile(env.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
-    if (env.GITHUB_OUTPUT) await appendFile(env.GITHUB_OUTPUT, "evidence_ready=true\n");
+    if (!paths.REPORT_FILE || !paths.REPORT_JSON) throw new Error("REPORT_FILE and REPORT_JSON are required");
+    await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
+    await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
+    if (paths.GITHUB_STEP_SUMMARY) await appendFile(paths.GITHUB_STEP_SUMMARY, content);
+    if (evidence && paths.EVIDENCE_FILE) await writeFile(paths.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence.status !== "passed") process.exitCode = 1;
     return;
   }
   if (mode === "notify") {
-    const evidence = await load(env.EVIDENCE_FILE);
+    const evidence = await load(paths.EVIDENCE_FILE);
     if (!evidence) throw new Error("Monitoring evidence is unavailable");
     const owner = env.MONITORING_OWNER || "cyrusjamula";
     const [alertResult, trackingResult] = await Promise.allSettled([
@@ -529,13 +587,13 @@ async function main() {
     console.log(`Monitoring owner alert: ${change.action}${change.number ? ` #${change.number}` : ""}`);
     const tracking = trackingResult.value;
     const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""}\n`;
-    if (env.REPORT_FILE) await appendFile(env.REPORT_FILE, line);
-    if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, line);
-    if (env.REPORT_JSON) {
-      const report = await load(env.REPORT_JSON);
+    if (paths.REPORT_FILE) await appendFile(paths.REPORT_FILE, line);
+    if (paths.GITHUB_STEP_SUMMARY) await appendFile(paths.GITHUB_STEP_SUMMARY, line);
+    if (paths.REPORT_JSON) {
+      const report = await load(paths.REPORT_JSON);
       if (report) {
         report.alert = change.number ? { number: change.number, state: change.action === "closed" ? "closed" : "open" } : null;
-        await writeFile(env.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+        await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
       }
     }
     return;
