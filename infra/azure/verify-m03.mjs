@@ -253,11 +253,11 @@ export async function verifyM03({
     unique([firstItinerary[0].sourceId, secondItinerary[0].sourceId], "Itinerary source IDs");
     check(firstItinerary[0].sourceId === firstItinerary[1].sourceId && secondItinerary[0].sourceId === secondItinerary[1].sourceId,
       "Itinerary source IDs: sibling entries must share their trip source");
-    unique([tripA, tripB, templateId, first, second, ...source.entries.map(row => row.id),
+    const observedIds = [tripA, tripB, templateId, first, second, ...source.entries.map(row => row.id),
       ...firstEntries.map(row => row.id), ...secondEntries.map(row => row.id),
       ...firstItinerary.map(row => row.id), ...secondItinerary.map(row => row.id),
-      firstItinerary[0].sourceId, secondItinerary[0].sourceId],
-      "Template, trip, entry, itinerary and source IDs");
+      firstItinerary[0].sourceId, secondItinerary[0].sourceId];
+    unique(observedIds, "Template, trip, entry, itinerary and source IDs");
     const sameCloneData = async (target, initialEntries, initialItinerary, label) => {
       const currentEntries = await cloneCollection(target, "template-entries", "entries", `${label} entries`);
       const currentItinerary = await cloneCollection(target, "itinerary", "itinerary", `${label} itinerary`);
@@ -294,8 +294,8 @@ export async function verifyM03({
     const snapshotData = await template(accountA, snapshotId, "Snapshot read");
     sameId(snapshotData.id, snapshotId, "Snapshot read"); noPrivateFields(snapshotData, "Snapshot read");
     expectedEntries(snapshotData.entries, "Snapshot read");
-    unique([templateId, first, second, snapshotId, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
-      ...secondEntries.map(row => row.id), ...snapshotData.entries.map(row => row.id)], "Snapshot template IDs");
+    const snapshotIds = [snapshotId, ...snapshotData.entries.map(row => row.id)];
+    unique([...observedIds, ...snapshotIds], "Snapshot template IDs");
     const update = await request(accountA, templatePath(templateId), 200, "Update template", "PATCH",
       { name: "M03 synthetic updated", entries: [{ title: "Synthetic replacement", dayOffset: 0 }] });
     noPrivateFields(update, "Update template");
@@ -305,7 +305,7 @@ export async function verifyM03({
     check(updatedTemplate.name === "M03 synthetic updated" && updatedTemplate.entries.length === 1 &&
       updatedTemplate.entries[0]?.title === "Synthetic replacement" && updatedTemplate.entries[0]?.dayOffset === 0 &&
       JSON.stringify(updatedTemplate) === JSON.stringify(update), "Template after update: replacement did not persist");
-    unique([templateId, ...source.entries.map(row => row.id), ...updatedTemplate.entries.map(row => row.id)],
+    unique([...observedIds, ...snapshotIds, ...updatedTemplate.entries.map(row => row.id)],
       "Updated template entry IDs");
     await sameCloneData(first, firstEntries, firstItinerary, "First clone after template update");
     await sameCloneData(second, secondEntries, secondItinerary, "Sibling after template update");
