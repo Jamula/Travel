@@ -18,6 +18,9 @@ public static class ManualReservations
 
     public static RouteGroupBuilder MapManualReservations(this RouteGroupBuilder api)
     {
+        api.MapGet("/trips/{tripId}/reservation-editor", (string tripId, HttpContext context, IWorkerGateway data,
+            CancellationToken token) => List(tripId, context, data, token))
+            .WithMetadata(new OperationName("trip.reservation.editor"));
         api.MapPost("/trips/{tripId}/reservations", (string tripId, ManualReservationRequest body, HttpContext context,
             IWorkerGateway data, CancellationToken token) => Change(tripId, null, body, context, data, token))
             .WithMetadata(new OperationName("trip.reservation.create"));

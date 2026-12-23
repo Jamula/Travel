@@ -6,7 +6,7 @@ public sealed partial class TravelApi
 {
     public async Task<ApiResult<ManualReservationList>> ReservationsAsync(string trip)
     {
-        var result = await GetAsync<ManualReservationList>($"api/v1/trips/{Uri.EscapeDataString(trip)}/reservations");
+        var result = await GetAsync<ManualReservationList>($"api/v1/trips/{Uri.EscapeDataString(trip)}/reservation-editor");
         await ClearDeniedAsync(trip, result.Status);
         return result;
     }

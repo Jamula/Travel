@@ -40,7 +40,7 @@ public sealed class ManualReservationClientTests
         await api.AddReservationAsync("trip", new("Synthetic", "hotel"));
         await api.EditReservationAsync("trip", "key", new("Synthetic edit", "hotel", Status: "optional", Revision: 2));
         CollectionAssert.AreEqual(new[] { "GET", "GET", "POST", "PATCH" }, requests.Select(request => request.Method).ToArray());
-        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/reservations", "/api/v1/auth/session", "/api/v1/trips/trip/reservations",
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/reservation-editor", "/api/v1/auth/session", "/api/v1/trips/trip/reservations",
             "/api/v1/trips/trip/reservations/key" }, requests.Select(request => request.Path).ToArray());
         using var edit = JsonDocument.Parse(requests[3].Body!);
         Assert.AreEqual(2, edit.RootElement.GetProperty("revision").GetInt32());

@@ -68,6 +68,17 @@ internal static class CosmosImportCommands
         if (section == "sources") list = list.Concat(Items(calendar, section)).ToArray();
         var pages = n == "suggestions-snapshot" ? (await c.List("import-calendar-page", trip)).ToList() : null;
         if (section == "itinerary") list = list.Concat(await CosmosCalendar.Entries(c, trip, pages)).ToArray();
+        if (n == "reservations")
+        {
+            var importedKeys = list.Select(item => Text(item, "key")).ToHashSet(StringComparer.Ordinal);
+            list = list.Concat((await c.List("manual-reservation", trip)).Where(row => !importedKeys.Contains(row.Text("key")) &&
+                row.Text("source_key") == ManualReservations.SourceKey).Select(row =>
+                {
+                    var values = new Dictionary<string, object?>(row.Values);
+                    values["reference"] = "";
+                    return values;
+                })).ToArray();
+        }
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         var manual = section is "sources" or "itinerary" ? await c.Read("manual-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
@@ -126,6 +137,8 @@ internal static class CosmosImportCommands
         if (n is "itinerary" or "itinerary-entry" or "reservations" or "suggestions" or "suggestions-snapshot" or "import-documents" or "import-document")
         {
             var sources = Items(import, "sources").Concat(Items(calendar, "sources")).Concat(CosmosTemplateItinerary.Sources(state)).Concat(ManualSources(manual)).ToArray();
+            if (n == "reservations" && await c.Read("manual-reservation-source", trip) is { } manualSourceRecord)
+                sources = sources.Append(manualSourceRecord.Values).ToArray();
             if (n is "suggestions" or "suggestions-snapshot")
                 list = list.Where(item => Text(item, "reservation_id") is null && !string.IsNullOrWhiteSpace(Text(item, "source_id")) &&
                     !string.IsNullOrWhiteSpace(Text(item, "source_reference")) &&
