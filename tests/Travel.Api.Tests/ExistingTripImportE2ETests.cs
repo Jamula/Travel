@@ -146,17 +146,26 @@ public sealed class ExistingTripImportE2ETests
         var draft = await Body(preview);
         var draftId = draft.Get("draftId");
         var revision = draft.GetProperty("revision").GetInt64();
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"{basePath}/preview", other,
+            new { source = "icalendar", content = Calendar })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"{basePath}/{draftId}/confirm", other,
+            new { revision })).StatusCode);
         var otherPath = $"/api/v1/trips/{other.Trip}/imports/{draftId}";
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"{otherPath}/confirm", other,
             new { revision })).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"{otherPath}/commit", other,
+            new { revision })).StatusCode);
+        var confirmed = await host.Send("POST", $"{basePath}/{draftId}/confirm", owner, new { revision });
+        Assert.IsTrue(confirmed.IsSuccessStatusCode, await confirmed.Content.ReadAsStringAsync());
+        revision = (await Body(confirmed)).GetProperty("revision").GetInt64();
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"{basePath}/{draftId}/commit", other,
             new { revision })).StatusCode);
         Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
         Assert.AreEqual(0, await host.Count("itinerary_entries", other.Trip));
     }
 
     [TestMethod]
-    public async Task Conflicts_require_owner_selection_and_injected_commit_failure_is_atomic()
+    public async Task Conflicts_require_owner_selection_and_prewrite_failure_is_rejected()
     {
         await using var host = await Host.Start();
         var owner = await host.Bootstrap();
@@ -192,6 +201,51 @@ public sealed class ExistingTripImportE2ETests
         Assert.IsTrue((await Body(commit)).GetProperty("imported").GetBoolean());
         Assert.AreEqual(3, await host.Count("itinerary_entries", owner.Trip));
         Assert.AreEqual(2, await host.Count("reservations", owner.Trip));
+    }
+
+    [TestMethod]
+    public async Task Persistence_failure_after_partial_writes_rolls_back_and_allows_retry()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var basePath = $"/api/v1/trips/{owner.Trip}/imports";
+        var preview = await host.Send("POST", $"{basePath}/preview", owner, new { source = "icalendar", content = Calendar });
+        Assert.IsTrue(preview.IsSuccessStatusCode, await preview.Content.ReadAsStringAsync());
+        var draft = await Body(preview);
+        var draftId = draft.Get("draftId");
+        var revision = draft.GetProperty("revision").GetInt64();
+        var confirmed = await host.Send("POST", $"{basePath}/{draftId}/confirm", owner, new { revision });
+        Assert.IsTrue(confirmed.IsSuccessStatusCode, await confirmed.Content.ReadAsStringAsync());
+        revision = (await Body(confirmed)).GetProperty("revision").GetInt64();
+        await host.Query("""
+            CREATE TRIGGER e2e_partial_failure AFTER INSERT ON itinerary_entries
+            WHEN EXISTS(SELECT 1 FROM sources WHERE trip_id=NEW.trip_id AND key='icalendar')
+              AND EXISTS(SELECT 1 FROM m08_import_records WHERE trip_id=NEW.trip_id AND record_key=NEW.key)
+            BEGIN SELECT RAISE(ABORT,'synthetic failure after source and record writes'); END
+            """);
+
+        var failed = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision });
+        Assert.AreEqual(HttpStatusCode.InternalServerError, failed.StatusCode, await failed.Content.ReadAsStringAsync());
+        Assert.AreEqual("internal_error", (await Body(failed)).GetProperty("error").Get("code"));
+        Assert.AreEqual(0, await host.Count("m08_import_commands", owner.Trip));
+        Assert.AreEqual(0, await host.Count("m08_import_records", owner.Trip));
+        Assert.AreEqual(0, await host.Count("sources", owner.Trip));
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+        var unchanged = (await host.Query("SELECT state,revision FROM m08_import_drafts WHERE id=?", [draftId])).First!.Value;
+        Assert.AreEqual("confirmed", unchanged.Text("state"));
+        Assert.AreEqual(revision, unchanged.Number("revision"));
+
+        await host.Query("DROP TRIGGER e2e_partial_failure");
+        var retry = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision });
+        Assert.IsTrue(retry.IsSuccessStatusCode, await retry.Content.ReadAsStringAsync());
+        var committed = await Body(retry);
+        Assert.IsTrue(committed.GetProperty("imported").GetBoolean());
+        Assert.AreEqual("committed", committed.Get("state"));
+        Assert.AreEqual(revision + 1, committed.GetProperty("revision").GetInt64());
+        Assert.AreEqual(1, await host.Count("m08_import_commands", owner.Trip));
+        Assert.AreEqual(1, await host.Count("m08_import_records", owner.Trip));
+        Assert.AreEqual(1, await host.Count("sources", owner.Trip));
+        Assert.AreEqual(1, await host.Count("itinerary_entries", owner.Trip));
     }
 
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
@@ -249,6 +303,8 @@ public sealed class ExistingTripImportE2ETests
 
         public async Task<int> Count(string table, string trip) =>
             (int)(await gateway.Query($"SELECT COUNT(*) AS count FROM {table} WHERE trip_id=?", [trip], default)).First!.Value.Number("count");
+
+        public Task<QueryResult> Query(string sql, object?[]? parameters = null) => gateway.Query(sql, parameters ?? [], default);
 
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null,
             string? mediaType = null, string? secret = null)
