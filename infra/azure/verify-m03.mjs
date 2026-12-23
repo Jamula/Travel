@@ -123,14 +123,20 @@ export async function verifyM03({
     check(!unsafe(data), `${label}: private sentinel leaked`);
   };
   const crossTrip = (data, foreign, target, own, label) => {
-    const markers = [target, target.replaceAll("-", ""), foreign.slug].map(marker => marker.toLowerCase());
+    const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const ids = [target, target.replaceAll("-", "")].map(marker =>
+      new RegExp(`(?<![0-9a-f])${escape(marker)}(?![0-9a-f])`, "i"));
+    const slug = new RegExp(`(?<![a-z0-9-])${escape(foreign.slug)}(?![a-z0-9-])`, "i");
     const title = typeof foreign.title === "string" && foreign.title.trim().length > 0 ? foreign.title.trim() : null;
-    const titleMarker = title && (typeof own.title !== "string" || title.toLowerCase() !== own.title.trim().toLowerCase()) ? title.toLowerCase() : null;
+    const ownTitle = typeof own.title === "string" ? own.title.trim().toLowerCase() : null;
+    const titleMarker = title && title.toLowerCase() !== ownTitle ? title.toLowerCase() : null;
+    const titlePattern = titleMarker && new RegExp(`(?<![\\p{L}\\p{N}])${escape(titleMarker)}(?![\\p{L}\\p{N}])`, "iu");
     const matches = (value, key = false) => {
       if (typeof value !== "string") return false;
       const text = value.toLowerCase();
-      return markers.some(marker => text.includes(marker)) ||
-        titleMarker !== null && (titleMarker.length >= 8 ? text.includes(titleMarker) : !key && text.trim() === titleMarker);
+      return ids.some(marker => marker.test(text)) || slug.test(text) ||
+        titleMarker !== null && text.trim() !== ownTitle &&
+        (titleMarker.length >= 8 ? (key ? text.includes(titleMarker) : titlePattern.test(text)) : !key && text.trim() === titleMarker);
     };
     const unsafe = value => {
       if (Array.isArray(value)) return value.some(unsafe);
