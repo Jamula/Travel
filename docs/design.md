@@ -293,7 +293,7 @@ The following are proposed testable requirements for owner approval; sources for
 **AI-agent scenario:** 4-6 concurrent agents plus owner review, integration/QA gates and prompt responses. **8-14 calendar weeks** is the planning range; **6-10 weeks** is an optimistic scenario, not a delivery commitment. The repository has no application baseline or measured agent velocity. M01 is the 1-2 week critical-path pilot; reforecast after accepted M01 work and observed QA/rework. External Singapore data, live provider credentials/scopes and Travel notification delivery are unverified; they can add **2-6+ weeks**, with no fixed upper bound if unavailable. The chart shows an illustrative **8-9 week** path, not a promised kickoff or completion date.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-23 06:17 UTC**. 0 issue(s) are not mapped to M01-M08.
+Last GitHub refresh: **2026-12-23 07:23 UTC**. 0 issue(s) are not mapped to M01-M08.
 
 | Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- | --- |

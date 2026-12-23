@@ -55,7 +55,7 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M01-S04 | P00 / security | Reuse a valid session, then logout and revoke another session; try recovery without owner verification. | Valid session is reusable until expiry/revocation; logout/revocation affect the next protected request; unverified recovery is denied. | M01-08 |
 | M01-S05 | P00 / security | Run owner/editor/viewer/nonmember operations against API/PWA for membership, content and document reads. | Only owner manages membership; editor writes content; viewer reads; nonmember denied; API/PWA share the same policy. | M01-09 |
 | M01-I03 | P00 / integration | Through deployed Azure Functions -> Cosmos/private storage, commit and roll back a synthetic transaction, then request a private document without access. | Commit/rollback and private document denial are proven through the real Azure binding path; errors surface without PII. | M01-01, M01-06, M02-02 |
-| M01-O04 | P01 / operational | Trigger a synthetic failed release/health probe and a recovery; inspect the owner-visible alert and no-cost reporting dashboard. | Failure and recovery are distinguishable; the dashboard reports exact revision and evidence state without secrets or private trip data; no paid monitoring is required. | M01-05 |
+| M01-O04 | P01 / operational | Trigger a synthetic failed release/health probe, then a successful rerun; inspect the owner-visible notification and no-cost reporting dashboard. | The owner receives the failure; the successful rerun clears it without duplicate alerts. The dashboard reports exact revision and evidence state, defines refresh cadence and retention, and proves a refresh updates the report; no secrets, private trip data or paid monitoring are required. | M01-05 |
 
 ### M02: Singapore migration and reconciliation
 
@@ -147,6 +147,26 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M08-E01 | P01 / E2E | Run end-to-end import for at least one no-credential path (`.ics` or synthetic PDF), then replay. | Owner sees source/confidence/unknowns and confirms; one trip/record set persists without duplication. | M08-01, M08-03 |
 | M08-L01 | P01 / live gate | Owner provides a sanitized real TripIt calendar export or explicitly approves a protected path. | Actual export shape, event types and timezone limitations are recorded without private data; fixture success does not replace this gate. | M08-01, M08-05 |
 | M08-L02 | P01 / live gate | Owner approves real PDF processing or separately qualifies TripIt OAuth API access and credentials. | Verify the approved source with sanitized evidence; if API access is unavailable, record an explicit owner fallback decision and do not claim live sync. | M08-02, M08-05 |
+
+#### M08 issue-to-case and evidence ownership
+
+The owner of each issue is `@cyrusjamula` for acceptance and evidence decisions; the assigned implementer owns producing the linked evidence. Synthetic proof is local unless a row explicitly requires an owner-approved live source. Every row must link its evidence to its GitHub issue before that issue is closed.
+
+| GitHub issue | Required local evidence | Live/owner gate |
+| --- | --- | --- |
+| [#80](https://github.com/Jamula/Travel/issues/80) PDF extraction | M08-C02: field confidence, source-page evidence, ambiguity and unsafe-input rejection. | M08-L02 only when real PDF processing is approved; no real data is required for fixture completion. |
+| [#81](https://github.com/Jamula/Travel/issues/81) Preview and confirmation | M08-I01 and M08-S01: source/unknowns and owner confirmation before any write; role denials. | None beyond protected owner access if tested live. |
+| [#82](https://github.com/Jamula/Travel/issues/82) Commit and rollback | M08-I01: replay, conflicts and synthetic partial failure with atomic rollback. | None beyond owner approval for real import. |
+| [#83](https://github.com/Jamula/Travel/issues/83) API qualification | M08-L02: record official API access, consent, read-only permission and revocation evidence; use public docs when no owner credentials exist. | Owner decides go/no-go and records any fallback; do not claim live access from documentation alone. |
+| [#84](https://github.com/Jamula/Travel/issues/84) API adapter | M08-S01 and M08-L02: synthetic OAuth/retrieval, denied/throttled access, provenance and no token leakage. | #99 owns live API verification; fixture completion does not require provider credentials. |
+| [#85](https://github.com/Jamula/Travel/issues/85) Privacy and retention | M08-S01: owner-only upload/draft/commit/delete, cross-trip denial, retention and redacted sentinels. | Owner approves real-source processing boundaries and retention; record sanitized live evidence when applicable. |
+| [#86](https://github.com/Jamula/Travel/issues/86) E2E import | M08-E01 plus M08-I01 and M08-S01: full no-credential import, replay and denial evidence. | Real import remains separately owner-approved; E2E fixtures are sufficient for local completion. |
+| [#87](https://github.com/Jamula/Travel/issues/87) Import contract | M08-C01, M08-C02 and M08-I01: normalize source, confidence, unknowns and duplicate keys; document synthetic examples. | None; owner approval is required only for real-source processing. |
+| [#88](https://github.com/Jamula/Travel/issues/88) iCalendar parser | M08-C01: timezone, all-day, recurring/cancelled events, malformed input and duplicate UID. | #89 owns actual export compatibility; parser fixtures do not require TripIt credentials. |
+| [#89](https://github.com/Jamula/Travel/issues/89) Calendar compatibility | M08-C01: sanitized compatibility fixtures and field limitations. | M08-L01: owner provides a sanitized TripIt `.ics` or approves a protected path; record the gate if unavailable. |
+| [#95](https://github.com/Jamula/Travel/issues/95) Public roadmap | Roadmap updater tests: M08 native milestone/title/label mapping, numeric issue links and generated Gantt status. | Verify live GitHub-generated status is mapped and linked; no trip data is used. |
+| [#99](https://github.com/Jamula/Travel/issues/99) Live TripIt API | M08-L02: fixture-backed adapter and read-only request/denial contract from #84. | Owner-approved API access; verify selected-trip import, revocation and sanitized evidence, or explicitly record owner fallback. |
+| [#111](https://github.com/Jamula/Travel/issues/111) Test/evidence tracking | This mapping and M08-C01/C02, M08-I01/S01/E01: the cases and evidence owners are explicit. | M08-L01/L02 distinguish owner-provided calendar/PDF and optional API; no live claim from fixture passes. |
 
 ## 4. Release gates and traceability
 
