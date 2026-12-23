@@ -138,7 +138,7 @@ test("owner manifest and read-only public verification agree on exact issuer, JW
   const approved = JSON.parse(await readFile(manifest, "utf8"));
   assert.equal(approved.audience, "https://travel.jamula.net/api/mcp");
   assert.equal(validateMcpOAuthConfiguration(approved), approved);
-  assert.ok(Object.keys(approved).every(key => !/secret|credential|token$/i.test(key) || key === "tokenAudience"));
+  assert.ok(Object.keys(approved).every(key => !["secret", "credential", "token"].some(value => key.toLowerCase().includes(value)) || key === "tokenAudience"));
   const { requests, fetchImpl } = fixture();
   assert.deepEqual(await verifyMcpOAuth(configuration, { fetchImpl }), { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience });
   assert.deepEqual(requests.map(([url]) => url), [audience, `${audience}/.well-known/oauth-protected-resource`,
