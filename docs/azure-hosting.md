@@ -55,6 +55,19 @@ When production is selected, preview is automatically deployed and verified **be
 
 An empty environment has no existing API/release credentials to probe. Use the manual `initial_bootstrap=true` input only when there is no verified production baseline and no release credentials are configured: it validates configuration and the deployment token, deploys the gated revision, checks both public identifiers and the anonymous auth/MCP/bootstrap routes, and deliberately does **not** save a production recovery baseline. The operator must then bootstrap the global owner separately, invite the synthetic release account, store its session/CSRF/trip ID in the protected environment settings, and rerun normally (without `initial_bootstrap`) to perform full preflight and verification before a baseline can be recorded. If any release credentials are supplied, the normal full gate is still required; partial configuration fails closed. Do not use the initial mode to bypass an existing baseline or a broken full gate.
 
+## M03 authenticated persistence verification
+
+The M03 verifier is separate from the public rollout and the standard release-account viewer probe. It uses two distinct, non-global-owner synthetic accounts, each owning a dedicated `m03-synthetic-...` trip; the accounts must not have access to each other's trip. The [protected release-account gate #50](https://github.com/Jamula/Travel/issues/50) remains open. Its standard viewer credentials are not sufficient for M03 owner operations; obtain distinct M03 trip-owner accounts through the operator, without sharing credentials in chat or committing them.
+
+Set `M03_PUBLIC_ORIGIN`, `M03_BUILD_ID` (the exact deployed 64-character revision), `M03_A_TRIP_ID`, `M03_B_TRIP_ID`, `M03_A_SESSION`, `M03_A_CSRF`, `M03_B_SESSION` and `M03_B_CSRF` in the operator's protected environment. Then run from the repository root:
+
+```powershell
+node infra/azure/verify-m03.mjs --read-only
+node infra/azure/verify-m03.mjs --mutate-synthetic
+```
+
+`--read-only` is the default; it verifies the deployed revision, Cosmos readiness and distinct dashboards without mutations. `--mutate-synthetic` also verifies [membership revocation #57](https://github.com/Jamula/Travel/issues/57), [archive/export/restore #74](https://github.com/Jamula/Travel/issues/74), and [budget/timezone/preference isolation #91](https://github.com/Jamula/Travel/issues/91), along with independent templates. It temporarily adds a synthetic member to a disposable clone and to A's dedicated trip, removes those memberships, deletes its templates and archives its clones (there is no trip deletion endpoint). It does not use real trips or operator sessions, and failed/ambiguous mutations are cleaned up only when attributable to that run. It prints only the exact revision and sanitized evidence; local fixture tests are not live verification.
+
 ## Gates for a usable rollout
 
 - Adapt the existing API to Functions without depending on ASP.NET Core endpoint routing or middleware running automatically. Verify authorization, secure session cookies and CSRF, imports, and bearer MCP compatibility under `/api/mcp`.

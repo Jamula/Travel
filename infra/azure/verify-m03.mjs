@@ -90,6 +90,10 @@ export async function verifyM03({
   const tripPath = trip => `/api/v1/trips/${trip}`;
   const templatePath = template => `/api/v1/templates/${template}`;
   const sameId = (value, expected, label) => check(value?.toLowerCase() === expected.toLowerCase(), `${label}: unexpected identifier`);
+  const sameSettings = (value, expected, label) => {
+    for (const key of ["budget", "currency", "timeZone", "preferences"])
+      check(JSON.stringify(value?.[key] ?? null) === JSON.stringify(expected?.[key] ?? null), `${label}: ${key} changed`);
+  };
   const list = async (actor, label) => {
     const data = await request(actor, "/api/v1/trips", 200, label);
     check(Array.isArray(data?.trips), `${label}: missing trips`);
@@ -146,6 +150,7 @@ export async function verifyM03({
     return member.role;
   };
   const memberPath = (target, userId) => `${tripPath(target)}/members/${userId}`;
+  const archivePath = (target, action) => `${tripPath(target)}/archive${action ? `/${action}` : ""}`;
   const settings = (actor, target, revision, values, expected, label) =>
     request(actor, `${tripPath(target)}/settings`, expected, label, "PATCH", { revision, ...values });
   const lifecycle = (actor, target, action, revision, expected, label) =>
@@ -205,9 +210,16 @@ export async function verifyM03({
   const templates = new Map();
   const clones = new Map();
   let memberAdded = false;
+  let cloneMemberAdded = false;
+  let memberClone;
   let failure;
   const cleanupFailures = [];
   const clean = async (label, action) => { try { await action(); } catch { cleanupFailures.push(label); } };
+  const removeMember = async (target, actor, userId, label) => {
+    const current = await request(actor, `${tripPath(target)}/members`, 200, label);
+    if (roles(current, label).some(row => row.userId?.toLowerCase() === userId.toLowerCase()))
+      await request(actor, memberPath(target, userId), 200, label, "DELETE");
+  };
   try {
     templates.set(templateName, null);
     const created = await request(accountA, "/api/v1/templates", 201, "Create template", "POST", {
@@ -252,6 +264,41 @@ export async function verifyM03({
       "Editor-safe settings: update was not persisted");
     const unchanged = await trip(accountA, second, "Second clone");
     check(unchanged.title === "M03 synthetic clone" && unchanged.budget === null, "Second clone: sibling settings changed");
+    memberClone = first;
+    try {
+      await request(accountA, `${tripPath(first)}/members`, 200, "Add B to clone as viewer", "POST", { userId: sessionB.userId, role: "viewer" });
+      cloneMemberAdded = true;
+    } catch (error) {
+      if (!error.status || error.status >= 500) cloneMemberAdded = true;
+      throw error;
+    }
+    check(memberRole(await request(accountA, `${tripPath(first)}/members`, 200, "Clone member list"), sessionB.userId, "Clone member list") === "viewer",
+      "Clone member list: unexpected role");
+    check((await trip(accountB, first, "B viewer reads clone")).role === "viewer", "B viewer reads clone: unexpected role");
+    hidden(await list(accountB, "B clone dashboard"), second, "B clone dashboard");
+    denial(await call(accountB, tripPath(second)), "B cannot read sibling clone");
+    await settings(accountB, first, changed.revision, { budget: 1 }, 403, "Clone viewer cannot edit settings");
+    await request(accountB, `${tripPath(first)}/members`, 403, "Clone viewer cannot list members");
+    await request(accountB, memberPath(first, sessionA.userId), 403, "Clone viewer cannot change roles", "PUT", { role: "viewer" });
+    await request(accountB, memberPath(first, sessionA.userId), 403, "Clone viewer cannot revoke members", "DELETE");
+    await request(accountA, memberPath(first, sessionB.userId), 200, "Promote B to clone editor", "PUT", { role: "editor" });
+    await request(accountB, `${tripPath(first)}/members`, 403, "Clone editor cannot list members");
+    await request(accountB, memberPath(first, sessionA.userId), 403, "Clone editor cannot change roles", "PUT", { role: "viewer" });
+    await request(accountB, memberPath(first, sessionA.userId), 403, "Clone editor cannot revoke members", "DELETE");
+    const edited = await settings(accountB, first, changed.revision, { budget: 87.25, currency: "EUR",
+      timeZone: "America/New_York", preferences: { dietary: "vegan", pace: "relaxed" } }, 200, "Clone editor settings");
+    check(edited.revision === changed.revision + 1 && edited.budget === 87.25 && edited.currency === "EUR" &&
+      edited.timeZone === "America/New_York" && edited.preferences?.dietary === "vegan" && edited.preferences?.pace === "relaxed",
+      "Clone editor settings: update was not persisted");
+    for (const [values, label] of [[{ timeZone: "Mars/Olympus" }, "Invalid timezone"], [{ budget: -1 }, "Negative budget"],
+      [{ budget: 1.001 }, "Fractional budget"], [{ budget: 1000000000000 }, "Excessive budget"],
+      [{ preferences: { email: "synthetic@example.test" } }, "Disallowed preference"]])
+      await settings(accountB, first, edited.revision, values, 400, label);
+    sameSettings(await trip(accountA, first, "Settings after invalid edits"), edited, "Settings after invalid edits");
+    sameSettings(await trip(accountA, second, "Sibling settings"), unchanged, "Sibling settings");
+    sameSettings(await trip(accountB, tripB, "B settings"), sourceB, "B settings");
+    await request(accountA, memberPath(first, sessionB.userId), 200, "Demote clone B to viewer", "PUT", { role: "viewer" });
+    await settings(accountB, first, edited.revision, { budget: 1 }, 403, "Demoted clone viewer cannot edit");
     templates.set(snapshotName, null);
     const snapshot = await request(accountA, `${tripPath(second)}/template`, 201, "Snapshot clone", "POST", { name: snapshotName });
     const snapshotId = id(snapshot?.id, "Snapshot clone"); templates.set(snapshotName, snapshotId);
@@ -280,7 +327,7 @@ export async function verifyM03({
     await settings(accountB, tripA, currentA.revision, { title: currentA.title }, 403, "Viewer cannot edit");
     await request(accountB, `${tripPath(tripA)}/members`, 403, "Viewer cannot manage members", "POST", { userId: sessionA.userId, role: "viewer" });
     await lifecycle(accountB, tripA, "archive", currentA.revision, 403, "Viewer cannot archive A");
-    await lifecycle(accountB, first, "archive", changed.revision, 404, "Viewer cannot access sibling");
+    await lifecycle(accountB, second, "archive", unchanged.revision, 404, "Viewer cannot access sibling");
     await request(accountA, memberPath(tripA, sessionA.userId), 409, "Last owner removal", "DELETE");
     await request(accountA, memberPath(tripA, sessionA.userId), 409, "Last owner demotion", "PUT", { role: "viewer" });
     await request(accountA, memberPath(tripA, sessionB.userId), 200, "Promote B to editor", "PUT", { role: "editor" });
@@ -290,6 +337,8 @@ export async function verifyM03({
     await request(accountB, `${tripPath(tripA)}/members`, 403, "Editor cannot manage members", "POST", { userId: sessionA.userId, role: "viewer" });
     await request(accountA, memberPath(tripA, sessionB.userId), 200, "Promote B to owner", "PUT", { role: "owner" });
     await role("owner", "Owner membership");
+    check(memberRole(await request(accountB, `${tripPath(tripA)}/members`, 200, "Promoted B can list members"), sessionA.userId,
+      "Promoted B can list members") === "owner", "Promoted B can list members: original owner missing");
     await request(accountA, memberPath(tripA, sessionB.userId), 200, "Demote B to editor", "PUT", { role: "editor" });
     await role("editor", "Owner demotion");
     await request(accountA, memberPath(tripA, sessionB.userId), 200, "Demote B to viewer", "PUT", { role: "viewer" });
@@ -300,38 +349,76 @@ export async function verifyM03({
     await request(accountA, memberPath(tripA, sessionB.userId), 200, "Revoke B membership", "DELETE");
     memberAdded = false;
     denial(await call(accountB, tripPath(tripA)), "B revoked from A");
+    denial(await call(accountB, `${tripPath(tripA)}/settings`, "PATCH", { revision: editorEdit.revision, budget: 1 }), "B revoked from A settings");
+    denial(await call(accountB, `${tripPath(tripA)}/members`), "B revoked from A members");
+    denial(await call(accountB, `${tripPath(tripA)}/archive`, "POST", { revision: editorEdit.revision }), "B revoked from A archive");
     check((await trip(accountB, tripB, "B still reads B")).role === "owner", "B still reads B: unexpected role");
     hidden(await list(accountB, "B dashboard after revocation"), tripA, "B dashboard after revocation");
     record("viewer/editor/owner changes, last-owner protection and next-request revocation");
 
-    const archived = await lifecycle(accountA, first, "archive", changed.revision, 200, "Archive clone");
+    const memory = await request(accountA, `${tripPath(first)}/memories`, 201, "Create clone memory", "POST",
+      { title: "M03 synthetic memory", body: "M03 authorized memory" });
+    const siblingMemory = await request(accountA, `${tripPath(second)}/memories`, 201, "Create sibling memory", "POST",
+      { title: "M03 sibling-only memory", body: "M03 sibling-only body" });
+    const lesson = await request(accountA, `${tripPath(first)}/lessons`, 201, "Create clone lesson", "POST",
+      { title: "M03 synthetic lesson", body: "M03 authorized lesson" });
+    for (const [row, label] of [[memory, "Clone memory"], [siblingMemory, "Sibling memory"], [lesson, "Clone lesson"]]) id(row?.id, label);
+    await request(accountB, archivePath(first, "export"), 403, "Viewer cannot export archive");
+    await request(accountB, archivePath(second, "export"), 404, "Cross-trip export denied");
+    await lifecycle(accountB, first, "archive", edited.revision, 403, "Clone viewer cannot archive");
+    await request(accountB, archivePath(first, "restore"), 403, "Clone viewer cannot restore", "POST", { revision: edited.revision });
+    const archived = await lifecycle(accountA, first, "archive", edited.revision, 200, "Archive clone");
+    await lifecycle(accountA, second, "archive", unchanged.revision, 200, "Archive sibling");
     noPrivateFields(archived, "Archive clone");
-    check(archived.state === "archived" && archived.revision === changed.revision + 1 && archived.title === changed.title &&
-      archived.budget === 125.5 && archived.timeZone === "UTC" && archived.preferences?.dietary === "vegetarian",
+    check(archived.state === "archived" && archived.revision === edited.revision + 1 && archived.title === edited.title &&
+      archived.budget === 87.25 && archived.timeZone === "America/New_York" && archived.preferences?.dietary === "vegan",
       "Archive clone: data or revision changed unexpectedly");
     await lifecycle(accountA, first, "archive", archived.revision, 409, "Repeated archive");
     const archivedDashboard = await request(accountA, "/api/v1/trips", 200, "Archived dashboard");
     check(Array.isArray(archivedDashboard?.archived), "Archived dashboard: missing archived list");
     shown(archivedDashboard.archived, first, "Archived dashboard");
+    const viewerArchive = await request(accountB, archivePath(first), 200, "Viewer reads archive");
+    sameId(viewerArchive?.tripId, first, "Viewer reads archive");
+    check(viewerArchive.memories?.some(row => row.id === memory.id) && viewerArchive.lessons?.some(row => row.id === lesson.id),
+      "Viewer reads archive: expected records missing");
+    const siblingArchive = await request(accountA, archivePath(second), 200, "Owner reads sibling archive");
+    check(siblingArchive.memories?.some(row => row.id === siblingMemory.id), "Owner reads sibling archive: expected records missing");
+    await request(accountB, archivePath(first, "export"), 403, "Viewer cannot export archived clone");
+    denial(await call(accountB, archivePath(second, "export")), "Cross-trip archived export denied");
+    const exported = await request(accountA, archivePath(first, "export"), 200, "Owner exports selected archive");
+    sameId(exported?.tripId, first, "Owner exports selected archive");
+    check(exported.format === "travel-trip-archive" && exported.version === 1 && exported.slug === `${prefix}${run}-one` &&
+      exported.title === edited.title && exported.startDate === "2099-06-10" && exported.endDate === "2099-06-12" &&
+      typeof exported.archivedAt === "string" && exported.memories?.some(row => row.id === memory.id) &&
+      exported.lessons?.some(row => row.id === lesson.id) && Array.isArray(exported.reservations) && exported.reservations.length === 0 &&
+      Array.isArray(exported.sources) && exported.sources.some(row => row.reference === "template") &&
+      !JSON.stringify(exported).includes(second) && !JSON.stringify(exported).includes("M03 sibling-only"),
+      "Owner exports selected archive: expected records or trip scope missing");
+    noPrivateFields(exported, "Owner exports selected archive");
+    check(!("budget" in exported) && !("preferences" in exported) && !("timeZone" in exported), "Owner exports selected archive: trip settings leaked");
+    check(JSON.stringify(exported.itinerary) === JSON.stringify(viewerArchive.itinerary), "Owner exports selected archive: viewer records differ");
     check(JSON.stringify(await itinerary(accountA, first, "Archived itinerary")) === JSON.stringify(firstItinerary),
       "Archived itinerary: data changed");
-    const restored = await lifecycle(accountA, first, "restore", archived.revision, 200, "Restore clone");
+    const restored = await request(accountA, archivePath(first, "restore"), 200, "Restore clone", "POST", { revision: archived.revision });
     noPrivateFields(restored, "Restore clone");
     check(restored.state === "upcoming" && restored.revision === archived.revision + 1 && restored.title === changed.title &&
-      restored.budget === 125.5 && restored.timeZone === "UTC", "Restore clone: data or revision changed unexpectedly");
+      restored.budget === 87.25 && restored.timeZone === "America/New_York" && restored.preferences?.dietary === "vegan",
+      "Restore clone: data or revision changed unexpectedly");
     await lifecycle(accountA, first, "restore", restored.revision, 409, "Repeated restore");
     check(JSON.stringify(await itinerary(accountA, first, "Restored itinerary")) === JSON.stringify(firstItinerary),
       "Restored itinerary: data changed");
+    check((await request(accountA, `${tripPath(first)}/memories`, 200, "Restored memories")).memories?.some(row => row.id === memory.id) &&
+      (await request(accountA, `${tripPath(first)}/lessons`, 200, "Restored lessons")).lessons?.some(row => row.id === lesson.id),
+      "Restored archive: expected records missing");
     check((await trip(accountA, second, "Sibling after lifecycle")).title === unchanged.title, "Sibling after lifecycle: data changed");
-    record(`archive/restore revisions ${changed.revision}->${archived.revision}->${restored.revision}; data retained`);
+    record(`archive/restore revisions ${edited.revision}->${archived.revision}->${restored.revision}; data retained; owner-only selected export`);
+    record("editor budget/timezone/preferences, invalid states and sibling/account isolation");
   } catch (error) {
     failure = error;
   } finally {
-    if (memberAdded) await clean("remove temporary A membership", async () => {
-      const current = await request(accountA, `${tripPath(tripA)}/members`, 200, "Cleanup member list");
-      if (roles(current, "Cleanup member list").some(row => row.userId?.toLowerCase() === sessionB.userId.toLowerCase()))
-        await request(accountA, memberPath(tripA, sessionB.userId), 200, "Cleanup membership", "DELETE");
-    });
+    if (memberAdded) await clean("remove temporary A membership", () => removeMember(tripA, accountA, sessionB.userId, "Cleanup A membership"));
+    if (cloneMemberAdded && memberClone) await clean("remove temporary clone membership", () =>
+      removeMember(memberClone, accountA, sessionB.userId, "Cleanup clone membership"));
     if ([...clones.values()].some(value => !value)) await clean("discover disposable clones", async () => {
       const current = await list(accountA, "Cleanup clone list");
       for (const [slug, known] of clones) if (!known) {

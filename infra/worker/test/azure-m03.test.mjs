@@ -23,7 +23,7 @@ function mock(fault) {
   const sessions = new Map([[accountA.session, { userId: userA, sessionId: randomUUID(), csrfToken: accountA.csrf, isOwner: false }],
     [accountB.session, { userId: userB, sessionId: randomUUID(), csrfToken: accountB.csrf, isOwner: false }]]);
   const trip = (id, slug, title) => ({ id, slug, title, revision: 1, state: "upcoming", budget: null, currency: null,
-    preferences: null, startDate: "2099-06-10", endDate: "2099-06-12", members: new Map(), entries: [], itinerary: [] });
+    preferences: null, startDate: "2099-06-10", endDate: "2099-06-12", members: new Map(), entries: [], itinerary: [], memories: [], lessons: [] });
   const a = trip(tripA, "m03-synthetic-a", "M03 synthetic A");
   const b = trip(tripB, "m03-synthetic-b", "M03 synthetic B");
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
@@ -32,6 +32,9 @@ function mock(fault) {
   const role = (item, user) => item?.members.get(user);
   const view = (item, user) => ({ id: item.id, slug: item.slug, title: item.title, revision: item.revision, role: role(item, user),
     state: item.state, budget: item.budget, currency: item.currency, timeZone: item.timeZone, preferences: item.preferences });
+  const archive = item => ({ tripId: item.id, slug: item.slug, title: item.title, startDate: item.startDate, endDate: item.endDate,
+    archivedAt: item.archivedAt, memories: item.memories, lessons: item.lessons, itinerary: item.itinerary, reservations: [],
+    sources: [{ reference: "template" }] });
   const entries = values => values.map(row => ({ id: randomUUID(), title: row.title, dayOffset: row.dayOffset ?? 0, sortOrder: row.sortOrder ?? 0 }));
   const itinerary = values => values.map(row => ({ id: randomUUID(), title: row.title,
     day: row.dayOffset === 1 ? "2099-06-11" : "2099-06-10", sourceId: undefined, position: row.sortOrder,
@@ -102,23 +105,55 @@ function mock(fault) {
       } else if (pathParts[4] === "settings" && method === "PATCH") {
         if (access === "viewer") result = forbidden();
         else if (target.revision !== data.revision) result = conflict();
+        else if (data.timeZone === "Mars/Olympus" || data.budget < 0 || data.budget > 999999999999.99 ||
+          Number.isFinite(data.budget) && data.budget * 100 !== Math.round(data.budget * 100) || data.preferences?.email) {
+          result = fault === "invalid-settings" ? ok(view(target, user)) : { status: 400, body: { error: "invalid" } };
+        }
         else {
           for (const key of ["title", "budget", "currency", "timeZone", "preferences"]) if (key in data) target[key] = data[key];
           target.revision++; result = ok(view(target, user));
         }
       } else if (pathParts[4] === "template-entries" && method === "GET") result = ok({ entries: target.entries });
       else if (pathParts[4] === "itinerary" && method === "GET") result = ok({ itinerary: target.itinerary });
+      else if (["memories", "lessons"].includes(pathParts[4])) {
+        const key = pathParts[4];
+        if (method === "POST") {
+          if (access === "viewer") result = forbidden();
+          else {
+            const row = { id: randomUUID(), kind: key === "memories" ? "memory" : "lesson", title: data.title, body: data.body };
+            target[key].push(row); result = ok(row, 201);
+          }
+        } else result = ok({ [key]: target[key] });
+      }
       else if (pathParts[4] === "template" && method === "POST") {
         const id = randomUUID();
         templates.set(id, { id, name: data.name, owner: user, entries: entries(target.itinerary.map(row => ({
           title: row.title, dayOffset: row.day === "2099-06-11" ? 1 : 0, sortOrder: row.position }))) });
         result = ok({ id, name: data.name }, 201);
+      } else if (pathParts[4] === "archive" && pathParts[5] === "restore" && method === "POST") {
+        if (access !== "owner") result = forbidden();
+        else if (target.revision !== data.revision || target.state !== "archived") result = conflict();
+        else { target.state = "upcoming"; target.revision++; target.archivedAt = null; result = ok(view(target, user)); }
+      } else if (pathParts[4] === "archive" && method === "GET") {
+        if (pathParts[5] === "export" && access !== "owner") result = fault === "viewer-export" ? ok(archive(target)) : forbidden();
+        else if (target.state !== "archived") result = conflict();
+        else if (pathParts[5] === "export") result = ok({ format: "travel-trip-archive", version: 1, ...archive(target) });
+        else result = ok(archive(target));
       } else if (["archive", "restore"].includes(pathParts[4]) && method === "POST") {
         if (access !== "owner") result = forbidden();
         else if (fault === "archive-once" && !archiveFailed && pathParts[4] === "archive") { archiveFailed = true; result = { status: 503, body: { error: privateValues[0] } }; }
         else if (target.revision !== data.revision || (pathParts[4] === "archive" ? target.state === "archived" : target.state !== "archived")) result = conflict();
-        else { target.state = pathParts[4] === "archive" ? "archived" : "upcoming"; target.revision++; result = ok(view(target, user)); }
+        else { target.state = pathParts[4] === "archive" ? "archived" : "upcoming"; target.archivedAt = target.state === "archived" ? "2099-06-10T00:00:00Z" : null; target.revision++; result = ok(view(target, user)); }
       }
+    }
+    if (fault === "unsafe-export" && pathParts[4] === "archive" && pathParts[5] === "export" && result?.status === 200) {
+      result.body.itinerary[0].privateDocument = privateValues[1];
+    }
+    if (fault === "cross-export" && pathParts[4] === "archive" && pathParts[5] === "export" && !trips.get(pathParts[3])?.members.has(user)) {
+      result = ok(archive(trips.get(pathParts[3])));
+    }
+    if (fault === "settings-isolation" && pathParts[4] === "settings" && method === "PATCH" && data.currency === "EUR") {
+      trips.get(tripB).budget = data.budget;
     }
     if (fault === "unsafe-template" && path === `/api/v1/templates/${[...templates.keys()][0]}` && method === "GET") {
       result.body.entries[0].bookingReference = privateValues[0];
@@ -131,7 +166,8 @@ function mock(fault) {
     }
     if (fault === "template-ambiguous" && path === "/api/v1/templates" && method === "POST" ||
       fault === "clone-ambiguous" && pathParts[2] === "templates" && pathParts[4] === "trips" && method === "POST" ||
-      fault === "member-ambiguous" && path === `/api/v1/trips/${tripA}/members` && method === "POST") {
+      fault === "member-ambiguous" && path === `/api/v1/trips/${tripA}/members` && method === "POST" ||
+      fault === "clone-member-ambiguous" && pathParts[2] === "trips" && pathParts[4] === "members" && pathParts[3] !== tripA && method === "POST") {
       if (!ambiguous) { ambiguous = true; result = { status: 503, body: { error: privateValues[0] } }; }
     }
     return new Response(JSON.stringify((result ?? notFound()).body), { status: (result ?? notFound()).status });
@@ -157,15 +193,19 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   const fixture = mock();
   const result = await verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl });
   assert.equal(result.mode, "synthetic-mutations");
-  assert.equal(result.evidence.length, 5);
-  assert.match(result.evidence[4], /revisions 2->3->4; data retained/);
+  assert.equal(result.evidence.length, 6);
+  assert.match(result.evidence[4], /revisions 3->4->5; data retained; owner-only selected export/);
+  assert.match(result.evidence[5], /editor budget\/timezone\/preferences, invalid states and sibling\/account isolation/);
   assert.equal(fixture.templates.size, 0);
   assert.equal(fixture.trips.size, 4);
   const synthetic = [...fixture.trips.values()];
   assert.equal(synthetic.filter(row => row.slug !== "m03-synthetic-a" && row.slug !== "m03-synthetic-b" && row.state === "archived").length, 2);
   assert.equal(synthetic[0].members.size, 1);
   assert.equal(synthetic[1].members.size, 1);
+  assert.ok(synthetic.slice(2).every(row => row.members.size === 1));
   assert.equal(synthetic[0].title, "M03 synthetic A");
+  assert.equal(synthetic[0].budget, null);
+  assert.equal(synthetic[1].budget, null);
   assert.ok(fixture.calls.filter(call => call.method !== "GET").every(call =>
     call.headers.Origin === origin && (call.headers["X-Travel-CSRF"] === accountA.csrf || call.headers["X-Travel-CSRF"] === accountB.csrf)));
   assert.ok(fixture.calls.every(call => !("Authorization" in call.headers)));
@@ -173,6 +213,9 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.deepEqual([template.data.entries[0].bookingReference, template.data.entries[0].privateDocument, template.data.travelerName], privateValues);
   assert.doesNotMatch(JSON.stringify(result), new RegExp(privateValues.join("|")));
   assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}/archive` && call.method === "POST" && call.headers["X-Travel-CSRF"] === accountB.csrf));
+  assert.ok(fixture.calls.some(call => call.path.endsWith("/archive/restore") && call.method === "POST" && call.headers["X-Travel-CSRF"] === accountA.csrf));
+  assert.ok(fixture.calls.some(call => call.path.endsWith("/archive/export") && call.headers.Cookie?.includes(accountB.session)));
+  assert.ok(fixture.calls.some(call => call.path.endsWith("/settings") && call.data?.timeZone === "America/New_York" && call.headers["X-Travel-CSRF"] === accountB.csrf));
 });
 
 test("M03 fails closed for unsafe configuration and never calls the network for invalid input", async () => {
@@ -278,11 +321,33 @@ test("M03 detects a private sentinel and cleans up disposable clones and templat
   assert.equal(failed.trips.get(tripA).members.size, 1);
 });
 
+test("M03 rejects unsafe exports, cross-trip export access, and invalid or leaking editor settings", async () => {
+  for (const [fault, label] of [
+    ["unsafe-export", /Owner exports selected archive: private sentinel leaked/],
+    ["viewer-export", /Viewer cannot export archive: expected HTTP 403, got 200/],
+    ["cross-export", /Cross-trip export denied: expected HTTP 404, got 200/],
+    ["invalid-settings", /Invalid timezone: expected HTTP 400, got 200/],
+    ["settings-isolation", /B settings: budget changed/],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+      assert.match(error.message, label);
+      assert.doesNotMatch(error.message, new RegExp(privateValues.join("|")));
+      return true;
+    });
+    assert.equal(fixture.templates.size, 0);
+    assert.equal(fixture.trips.get(tripA).members.size, 1);
+    assert.ok([...fixture.trips.values()].filter(row => row.slug !== "m03-synthetic-a" && row.slug !== "m03-synthetic-b")
+      .every(row => row.members.size === 1));
+  }
+});
+
 test("M03 recovers only its own synthetic writes when a mutation result is ambiguous", async () => {
   for (const [fault, label] of [
     ["template-ambiguous", /Create template: expected HTTP 201, got 503/],
     ["clone-ambiguous", /Clone template: expected HTTP 201, got 503/],
     ["member-ambiguous", /Add B as viewer: expected HTTP 200, got 503/],
+    ["clone-member-ambiguous", /Add B to clone as viewer: expected HTTP 200, got 503/],
   ]) {
     const fixture = mock(fault);
     await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl, sleep: noDelay }), label);
@@ -292,5 +357,7 @@ test("M03 recovers only its own synthetic writes when a mutation result is ambig
       assert.equal([...fixture.trips.values()].filter(row => row.state === "archived").length, fault === "clone-ambiguous" ? 1 : 2);
     if (fault === "template-ambiguous") assert.ok(fixture.calls.some(call => call.path === "/api/v1/templates" && call.method === "GET"));
     if (fault === "member-ambiguous") assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}/members` && call.method === "GET"));
+    if (fault === "clone-member-ambiguous") assert.ok([...fixture.trips.values()].filter(row => row.slug !== "m03-synthetic-a" && row.slug !== "m03-synthetic-b")
+      .every(row => row.members.size === 1));
   }
 });
