@@ -177,5 +177,5 @@ test("Google continuation completes automatically after a synthetic cross-site c
   }]);
   expect(state.completions[0].cookie).toContain("__Host-travel_csrf=synthetic-csrf");
   expect(state.completions[0].cookie).toContain(".Travel.Oidc.Link.google.synthetic-browser-flow=synthetic-proof");
-  expect((await context.cookies(origin)).some(cookie => cookie.name === ".Travel.Oidc.Link.google.synthetic-browser-flow")).toBe(true);
+  expect((await context.cookies(`${origin}/api/v1/auth/oidc/complete/google`)).some(cookie => cookie.name === ".Travel.Oidc.Link.google.synthetic-browser-flow")).toBe(true);
 });
