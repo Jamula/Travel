@@ -131,19 +131,22 @@ export async function verifyM03({
     const ownTitle = typeof own.title === "string" ? own.title.trim().toLowerCase() : null;
     const titleMarker = title && title.toLowerCase() !== ownTitle ? title.toLowerCase() : null;
     const titlePattern = titleMarker && new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_])${escape(titleMarker)}(?![\\p{L}\\p{N}\\p{M}_])`, "iu");
+    const summary = path => dashboard ? path.length === 2 && ["trips", ...dashboardGroups].includes(path[0]) && typeof path[1] === "number" :
+      path.length === 0;
     const enumValue = (key, value, path) => {
-      const summary = dashboard ? path.length === 2 && ["trips", ...dashboardGroups].includes(path[0]) && typeof path[1] === "number" :
-        path.length === 0;
-      if (!summary || typeof value !== "string") return false;
+      if (!summary(path) || typeof value !== "string") return false;
       if (key === "state" || key === "status") return dashboardGroups.includes(value.toLowerCase());
       return key === "role" && ["owner", "editor", "viewer"].includes(value.toLowerCase());
     };
+    const authorizedSummaryValue = (key, value, path) => summary(path) &&
+      (key === "slug" && typeof own.slug === "string" && value === own.slug.toLowerCase() ||
+        key === "timeZone" && typeof own.timeZone === "string" && value === own.timeZone.toLowerCase());
     const matches = (value, key, path) => {
       if (typeof value !== "string") return false;
       const text = value.toLowerCase();
       return ids.some(marker => marker.test(text)) || slug.test(text) ||
         !key && titleMarker !== null && text.trim() !== ownTitle && !enumValue(path.at(-1), value, path.slice(0, -1)) &&
-        titlePattern.test(text);
+        !authorizedSummaryValue(path.at(-1), text, path.slice(0, -1)) && titlePattern.test(text);
     };
     const unsafe = (value, path = []) => {
       if (Array.isArray(value)) return value.some((child, index) => unsafe(child, [...path, index]));
