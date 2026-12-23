@@ -144,6 +144,111 @@ public sealed class FreshnessVerificationTests
     }
 
     [TestMethod]
+    [DataRow(false, "scheme", "http://www.ica.gov.sg/enter-transit-depart/entering-singapore", null)]
+    [DataRow(true, "scheme", "http://www.ica.gov.sg/enter-transit-depart/entering-singapore", null)]
+    [DataRow(false, "credentials", "https://user:synthetic@www.ica.gov.sg/enter-transit-depart/entering-singapore", null)]
+    [DataRow(true, "credentials", "https://user:synthetic@www.ica.gov.sg/enter-transit-depart/entering-singapore", null)]
+    [DataRow(false, "host", "https://www.ica.gov.sg.example.test/enter-transit-depart/entering-singapore", "https://www.ica.gov.sg.example.test/enter-transit-depart/entering-singapore")]
+    [DataRow(true, "host", "https://www.ica.gov.sg.example.test/enter-transit-depart/entering-singapore", "https://www.ica.gov.sg.example.test/enter-transit-depart/entering-singapore")]
+    [DataRow(false, "ip", "https://127.0.0.1/enter-transit-depart/entering-singapore", null)]
+    [DataRow(true, "ip", "https://127.0.0.1/enter-transit-depart/entering-singapore", null)]
+    [DataRow(false, "port", "https://www.ica.gov.sg:444/enter-transit-depart/entering-singapore", null)]
+    [DataRow(true, "port", "https://www.ica.gov.sg:444/enter-transit-depart/entering-singapore", null)]
+    [DataRow(false, "query", "https://www.ica.gov.sg/enter-transit-depart/entering-singapore?fixture=1", null)]
+    [DataRow(true, "query", "https://www.ica.gov.sg/enter-transit-depart/entering-singapore?fixture=1", null)]
+    [DataRow(false, "fragment", "https://www.ica.gov.sg/enter-transit-depart/entering-singapore#fixture", null)]
+    [DataRow(true, "fragment", "https://www.ica.gov.sg/enter-transit-depart/entering-singapore#fixture", null)]
+    [DataRow(false, "whitespace", "https://www.ica.gov.sg/enter transit-depart/entering-singapore", null)]
+    [DataRow(true, "whitespace", "https://www.ica.gov.sg/enter transit-depart/entering-singapore", null)]
+    [DataRow(false, "path", "https://www.ica.gov.sg/other", "https://www.ica.gov.sg/other")]
+    [DataRow(true, "path", "https://www.ica.gov.sg/other", "https://www.ica.gov.sg/other")]
+    [DataRow(false, "exact-limit", null, null)]
+    [DataRow(true, "exact-limit", null, null)]
+    [DataRow(false, "over-limit", null, null)]
+    [DataRow(true, "over-limit", null, null)]
+    public async Task Unsafe_url_boundaries_are_isolated_and_never_confirm_an_official_link(bool cosmos, string boundary, string? suppliedUrl, string? expectedUrl)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        var reminder = await host.Schedule(owner, "linked", "official");
+        if (boundary is "exact-limit" or "over-limit")
+        {
+            const string prefix = "https://www.ica.gov.sg/";
+            suppliedUrl = prefix + new string('a', (boundary == "exact-limit" ? 2048 : 2049) - prefix.Length);
+            expectedUrl = boundary == "exact-limit" ? suppliedUrl : null;
+        }
+        await host.SetOfficial(trip, "confirmed", suppliedUrl, "2026-12-21T12:00:00Z");
+        var source = await host.Get(trip, "freshness/official", owner);
+        Assert.AreEqual("confirmed", source.GetProperty("status").GetString(), boundary);
+        Assert.AreEqual(expectedUrl, source.GetProperty("url").GetString(), boundary);
+        AssertLink(source, "unverified", "unverified", expectedUrl);
+        var listed = (await host.Get(trip, "sources", owner)).GetProperty("sources").EnumerateArray().Single(item => item.GetProperty("key").GetString() == "official");
+        Assert.AreEqual(expectedUrl, listed.GetProperty("url").GetString(), boundary);
+        AssertLink(listed, "unverified", "unverified", expectedUrl);
+        var readiness = await host.Get(trip, "readiness", owner);
+        Assert.AreEqual("confirmed", readiness.GetProperty("sourceStatus").GetString(), boundary);
+        Assert.AreEqual(expectedUrl, readiness.GetProperty("sourceUrl").GetString(), boundary);
+        AssertLink(readiness, "unverified", "unverified", expectedUrl);
+        var detail = await host.Get(trip, $"reminders/{reminder.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual("confirmed", detail.GetProperty("sourceStatus").GetString(), boundary);
+        AssertLink(detail, "unverified", "unverified", expectedUrl);
+        AssertLink(detail.GetProperty("sourceFreshness"), "unverified", "unverified", expectedUrl);
+        if (boundary == "credentials") Assert.IsFalse(detail.GetRawText().Contains("user:synthetic", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(false, "malformed")]
+    [DataRow(true, "malformed")]
+    [DataRow(false, "offset-free")]
+    [DataRow(true, "offset-free")]
+    [DataRow(false, "utc")]
+    [DataRow(true, "utc")]
+    [DataRow(false, "offset")]
+    [DataRow(true, "offset")]
+    public async Task Stored_verification_timestamps_require_an_explicit_offset_before_confirming(bool cosmos, string timestampCase)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        var reminder = await host.Schedule(owner, "linked", "official");
+        await host.Patch(owner, new { maxAgeSeconds = 60 });
+        var timestamp = timestampCase switch
+        {
+            "malformed" => "not-a-timestamp",
+            "offset-free" => "2026-12-21T12:00:00",
+            "utc" => "2026-12-21T12:00:00Z",
+            _ => "2026-12-21T20:00:00+08:00"
+        };
+        var valid = timestampCase is "utc" or "offset";
+        var status = valid ? "confirmed" : "unverified";
+        await host.SetOfficial(trip, "confirmed", OfficialUrl, timestamp);
+        var source = await host.Get(trip, "freshness/official", owner);
+        Assert.AreEqual(status, source.GetProperty("status").GetString(), timestampCase);
+        Assert.AreEqual(valid, source.GetProperty("confirmed").GetBoolean(), timestampCase);
+        Assert.IsFalse(source.GetProperty("stale").GetBoolean(), timestampCase);
+        Assert.AreEqual(timestamp, source.GetProperty("checkedAt").GetString(), timestampCase);
+        Assert.AreEqual(timestamp, source.GetProperty("lastVerifiedAt").GetString(), timestampCase);
+        AssertLink(source, status, "official-domain", OfficialUrl);
+        var legacy = await host.Get(trip, "sources/official", owner);
+        Assert.AreEqual(status, legacy.GetProperty("status").GetString(), timestampCase);
+        Assert.AreEqual(valid, legacy.GetProperty("confirmed").GetBoolean(), timestampCase);
+        AssertLink(legacy, status, "official-domain", OfficialUrl);
+        var readiness = await host.Get(trip, "readiness", owner);
+        Assert.AreEqual(status, readiness.GetProperty("sourceStatus").GetString(), timestampCase);
+        Assert.AreEqual(status, readiness.GetProperty("entryStatus").GetString(), timestampCase);
+        Assert.AreEqual(status, readiness.GetProperty("entryEligibility").GetString(), timestampCase);
+        Assert.AreEqual(timestamp, readiness.GetProperty("checkedAt").GetString(), timestampCase);
+        AssertLink(readiness, status, "official-domain", OfficialUrl);
+        var detail = await host.Get(trip, $"reminders/{reminder.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual(status, detail.GetProperty("sourceStatus").GetString(), timestampCase);
+        Assert.AreEqual(valid, detail.GetProperty("sourceFreshness").GetProperty("confirmed").GetBoolean(), timestampCase);
+        AssertLink(detail, status, "official-domain", OfficialUrl);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Reminder_collections_batch_associations_and_load_each_trips_sources_once(bool cosmos)
