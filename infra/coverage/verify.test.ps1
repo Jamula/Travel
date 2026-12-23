@@ -3,7 +3,7 @@ param([string] $Report)
 
 $ErrorActionPreference = 'Stop'
 $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "travel-coverage-test-$([guid]::NewGuid())")
-$receipt = Join-Path $dir.FullName 'fixture.json'
+$receipt = Join-Path $dir.FullName 'coverage-receipt.json'
 $raw = Join-Path $dir.FullName 'fixture.cobertura.xml'
 $head = 'a' * 64
 $results = [Collections.Generic.List[object]]::new()
@@ -62,11 +62,16 @@ function Write-Fixture($data) {
     $data | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $receipt
 }
 
-function Test-Receipt($name, $data, $expectedError) {
+function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt) {
     if ($null -ne $data) { Write-Fixture $data }
     $failure = $null
-    try { & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head }
+    if ($BareReceipt) { Push-Location $dir.FullName }
+    try {
+        $path = if ($BareReceipt) { Split-Path -Leaf $receipt } else { $receipt }
+        & "$PSScriptRoot/verify.ps1" -Receipt $path -ExpectedCommit $head
+    }
     catch { $failure = $_.Exception.Message }
+    finally { if ($BareReceipt) { Pop-Location } }
     $results.Add([ordered]@{
         name = $name
         expectedOutcome = if ($expectedError) { 'fail' } else { 'pass' }
@@ -83,6 +88,7 @@ function Test-Receipt($name, $data, $expectedError) {
 try {
     Test-Receipt 'missing-receipt-fails' $null 'Missing coverage receipt.'
     Test-Receipt 'exact-floors-pass' (New-Fixture) $null
+    Test-Receipt 'bare-relative-receipt-passes' (New-Fixture) $null -BareReceipt
     Test-Receipt 'line-below-floor-fails-independently' (New-Fixture 9499 9500) 'Coverage below 95% for lines.'
     Test-Receipt 'branch-below-floor-fails-independently' (New-Fixture 9500 9499) 'Coverage below 95% for branches.'
     Test-Receipt 'both-below-floor-fail' (New-Fixture 9499 9499) 'Coverage below 95% for lines and branches.'
