@@ -135,6 +135,41 @@ public sealed class ArchivedMemberUiTests
         Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && (string)call.Arguments[0]! == "trip"));
     }
 
+    [TestMethod]
+    [DataRow(401)]
+    [DataRow(404)]
+    [DataRow(503)]
+    public async Task Offline_opt_in_preserves_itinerary_denial_status_without_saving(int status)
+    {
+        var fixture = new Fixture { ItineraryStatus = status };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        var result = await api.OptInAsync("synthetic-user", "trip");
+        Assert.AreEqual(status, result.Status);
+        Assert.IsFalse(result.Value);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary"));
+        if (status == 401) Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        if (status == 404) Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && (string)call.Arguments[0]! == "trip"));
+        if (status == 503) Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Offline_opt_in_reports_success_only_when_the_safe_itinerary_was_saved()
+    {
+        var fixture = new Fixture();
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        var result = await api.OptInAsync("synthetic-user", "trip");
+        Assert.AreEqual(200, result.Status);
+        Assert.IsTrue(result.Value);
+        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary" && (string)call.Arguments[1]! == "trip"));
+        fixture.Runtime.StoreItinerary = false;
+        fixture.Runtime.Calls.Clear();
+        result = await api.OptInAsync("synthetic-user", "trip");
+        Assert.AreEqual(200, result.Status);
+        Assert.IsFalse(result.Value);
+    }
+
     private static async Task<string> Render(Fixture fixture)
     {
         using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
@@ -157,6 +192,7 @@ public sealed class ArchivedMemberUiTests
         public int MemoryStatus { get; set; } = 200;
         public int LessonStatus { get; set; } = 200;
         public int TripStatus { get; set; } = 200;
+        public int ItineraryStatus { get; set; } = 200;
         public int TripRequests { get; private set; }
         public bool RestoreAfterArchiveRead { get; set; }
         public List<string> ArchiveRequests { get; } = [];
@@ -178,6 +214,7 @@ public sealed class ArchivedMemberUiTests
             }
             if (path == "/api/v1/trips/trip") TripRequests++;
             if (path == "/api/v1/trips/trip" && TripStatus != 200) return Task.FromResult(Response(TripStatus, "{}"));
+            if (path.EndsWith("/itinerary", StringComparison.Ordinal) && ItineraryStatus != 200) return Task.FromResult(Response(ItineraryStatus, "{}"));
             var body = path switch
             {
                 "/api/v1/auth/session" => """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""",
@@ -201,10 +238,15 @@ public sealed class ArchivedMemberUiTests
     private sealed class Runtime : IJSRuntime
     {
         public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
+        public bool StoreItinerary { get; set; } = true;
+        private OfflineItinerary? itinerary;
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
             Calls.Add((identifier, args ?? []));
+            if (identifier == "Travel.saveItinerary" && StoreItinerary) itinerary = new OfflineItinerary((string)args![1]!, (OfflineEntry[])args[2]!);
+            if (identifier == "Travel.itinerary" && typeof(TValue) == typeof(OfflineItinerary))
+                return ValueTask.FromResult(StoreItinerary && itinerary is not null ? (TValue)(object)itinerary : default(TValue)!);
             if (typeof(TValue) == typeof(OfflineState)) return ValueTask.FromResult((TValue)(object)new OfflineState(false, 0, false));
             return ValueTask.FromResult(default(TValue)!);
         }

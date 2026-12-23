@@ -190,12 +190,14 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         SendAsync<ItineraryEntry>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary", body);
     public Task<ApiResult<ItineraryEntry>> EditItineraryAsync(string trip, string entry, object body) =>
         SendAsync<ItineraryEntry>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary/{Uri.EscapeDataString(entry)}", body);
-    public async Task<bool> OptInAsync(string user, string trip)
+    public async Task<ApiResult<bool>> OptInAsync(string user, string trip)
     {
         var result = await ItineraryAsync(trip);
-        if (!result.IsSuccess || result.Value is null || js is null) return false;
+        if (!result.IsSuccess || result.Value is null) return new(result.Status, false, result.Error);
+        if (js is null) return new(0, false, "Offline storage is unavailable.");
         await PrivateAsync<object?>("saveItinerary", user, trip, result.Value.Entries);
-        return await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
+        var saved = await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
+        return new(200, saved, saved ? null : "Offline storage is unavailable.");
     }
     public async Task ForgetTripAsync(string trip) => await PrivateAsync<object?>("forgetTrip", trip);
     private async Task ClearDeniedAsync(string trip, int status)
