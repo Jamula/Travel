@@ -31,6 +31,13 @@ else if (session?.Authenticated == true)
             }
         }
     }
+    <h2>Accept a trip invitation</h2>
+    <p>Use the invitation shared privately with you. An invitation for an existing account must be accepted while signed in to that account.</p>
+    <form class="form-panel" @onsubmit="AcceptAsync" @onsubmit:preventDefault>
+        <label for="invite">Invitation token</label>
+        <input id="invite" @bind="token" required autocomplete="off" />
+        <button type="submit" disabled="@busy">Accept invitation</button>
+    </form>
     @if (session.IsOwner && trips is { Length: > 0 })
     {
         <h2>Invite a traveler</h2>
@@ -171,10 +178,15 @@ else
     private async Task AcceptAsync()
     {
         busy = true;
-        var result = await Api.AcceptInviteAsync(token, name);
+        var result = await Api.AcceptInviteAsync(token, session?.Authenticated == true ? null : name);
         if (result.IsSuccess) Navigation.NavigateTo(result.Value?.TripId is { } id ? $"/trips/{Uri.EscapeDataString(id)}" : "/trips", forceLoad: true);
-        else message = result.Error;
-        token = "";
+        else message = result.Status switch
+        {
+            401 => "Sign in to the Travel account this invitation was sent to before accepting it.",
+            403 => "This invitation belongs to another Travel account. Sign in to the intended account and try again.",
+            _ => result.Error
+        };
+        if (result.IsSuccess) token = "";
         busy = false;
     }
 
