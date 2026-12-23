@@ -297,25 +297,62 @@ public sealed class OidcTests
         var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
         host.Tokens.IdToken = host.Token(query["nonce"].ToString());
         var callback = await host.Callback(start, query["state"].ToString());
-        Assert.AreEqual(Origin + "/login?oidc=continue&provider=oidc", callback.Headers.Location?.AbsoluteUri);
+        var flow = QueryHelpers.ParseQuery(callback.Headers.Location!.Query)["flow"].ToString();
+        Assert.IsTrue(TokenService.IsToken(flow));
+        Assert.AreEqual(Origin + "/login?oidc=continue&provider=oidc&flow=" + flow, callback.Headers.Location?.AbsoluteUri);
         Assert.IsFalse(callback.Headers.Location!.AbsoluteUri.Contains("synthetic-subject", StringComparison.Ordinal));
-        var pending = callback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc") + "=", StringComparison.Ordinal));
+        var pending = callback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", flow) + "=", StringComparison.Ordinal));
         Assert.IsTrue(pending.Contains("samesite=strict", StringComparison.OrdinalIgnoreCase));
         Assert.IsTrue(pending.Contains("httponly", StringComparison.OrdinalIgnoreCase));
         Assert.IsTrue(pending.Contains("secure", StringComparison.OrdinalIgnoreCase));
         Assert.IsFalse(callback.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)));
         Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
-        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member: another, cookie: pending)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Complete(cookie: pending)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, OidcService.LinkCookie("oidc") + "=invalid")).StatusCode);
-        var completed = await host.Complete(member, pending);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member: another, cookie: pending, flow: flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Complete(cookie: pending, flow: flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, flow: flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, OidcService.LinkCookie("oidc", flow) + "=invalid", flow)).StatusCode);
+        var completed = await host.Complete(member, pending, flow);
         Assert.AreEqual(HttpStatusCode.OK, completed.StatusCode);
         Assert.AreEqual("linked", (await Host.Body(completed)).GetProperty("outcome").GetString());
-        Assert.IsTrue(completed.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc") + "=;", StringComparison.Ordinal)));
+        Assert.IsTrue(completed.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", flow) + "=;", StringComparison.Ordinal)));
         Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{member.Trip}", another)).StatusCode);
         Assert.AreEqual(1, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+    }
+
+    [TestMethod]
+    public async Task Parallel_tabs_keep_distinct_pending_proofs_for_the_same_provider()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var first = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var second = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var firstQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(first)).GetProperty("url").GetString()!).Query);
+        var secondQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(second)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(firstQuery["nonce"].ToString(), subjects: ["first-subject"]);
+        var firstCallback = await host.Callback(first, firstQuery["state"].ToString());
+        host.Tokens.IdToken = host.Token(secondQuery["nonce"].ToString(), subjects: ["second-subject"]);
+        var secondCallback = await host.Callback(second, secondQuery["state"].ToString());
+        var firstFlow = QueryHelpers.ParseQuery(firstCallback.Headers.Location!.Query)["flow"].ToString();
+        var secondFlow = QueryHelpers.ParseQuery(secondCallback.Headers.Location!.Query)["flow"].ToString();
+        Assert.AreNotEqual(firstFlow, secondFlow);
+        var firstCookie = firstCallback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", firstFlow) + "=", StringComparison.Ordinal));
+        var secondCookie = secondCallback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", secondFlow) + "=", StringComparison.Ordinal));
+        Assert.AreNotEqual(firstCookie, secondCookie);
+        var completed = await host.Complete(member, firstCookie, firstFlow);
+        Assert.AreEqual("linked", (await Host.Body(completed)).GetProperty("outcome").GetString());
+        var signIn = await host.Send("GET", "/api/v1/auth/oidc/signin");
+        var signQuery = QueryHelpers.ParseQuery(signIn.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(signQuery["nonce"].ToString(), subjects: ["first-subject"]);
+        Assert.AreEqual(Origin + "/login?oidc=signed-in", (await host.Callback(signIn, signQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
+        signIn = await host.Send("GET", "/api/v1/auth/oidc/signin");
+        signQuery = QueryHelpers.ParseQuery(signIn.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(signQuery["nonce"].ToString(), subjects: ["second-subject"]);
+        Assert.AreEqual(Origin + "/login?oidc=unlinked", (await host.Callback(signIn, signQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
+        var conflict = await host.Complete(member, secondCookie, secondFlow);
+        Assert.AreEqual("conflict", (await Host.Body(conflict)).GetProperty("outcome").GetString());
     }
 
     [TestMethod]
@@ -531,9 +568,9 @@ public sealed class OidcTests
             request.Content = new FormUrlEncodedContent(fields);
             return await client.SendAsync(request);
         }
-        public async Task<HttpResponseMessage> Complete(Session? member = null, string? cookie = null)
+        public async Task<HttpResponseMessage> Complete(Session? member = null, string? cookie = null, string? flow = null)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/oidc/complete");
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/oidc/complete" + (flow is null ? "" : "?flow=" + Uri.EscapeDataString(flow)));
             var cookies = new List<string>();
             if (member is not null)
             {
