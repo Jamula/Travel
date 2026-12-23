@@ -230,7 +230,7 @@ public sealed class PdfImportTests
         Assert.AreEqual("JFK", candidates[3].Fields.Single(field => field.Name == "origin").Value);
         Assert.AreNotEqual(candidates[2].Key, candidates[3].Key);
         Assert.AreNotEqual(candidates[4].Key, candidates[5].Key);
-        Assert.IsFalse(candidates[6].Fields.Any(field => field.Name == "origin"));
+        Assert.AreEqual("JFK", candidates[6].Fields.Single(field => field.Name == "origin").Value);
         Assert.IsTrue(candidates[1].Fields.Single(field => field.Name == "startsAtUtc").Evidence!.Text.Contains("09:30+08:00", StringComparison.Ordinal));
         var separate = PdfCandidates.Extract([new(1, ["Category: flight", "Origin:"]), new(2, ["SIN"])]);
         Assert.IsFalse(separate[0].Fields.Any(field => field.Name == "origin"));
