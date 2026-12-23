@@ -105,7 +105,9 @@ public sealed class TravelApiTests
         Assert.AreEqual(404, denied.AccessStatus);
         Assert.AreEqual("missing", js.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
         response = HttpStatusCode.Unauthorized;
-        Assert.AreEqual(401, (await api.ReadinessAsync("revoked")).Status);
+        var revoked = await api.ReadinessAsync("revoked");
+        Assert.AreEqual(401, revoked.Status);
+        Assert.AreEqual(401, revoked.AccessStatus);
         Assert.IsTrue(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
         Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
     }

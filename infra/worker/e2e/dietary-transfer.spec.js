@@ -196,3 +196,23 @@ test("a readiness 404 clears opted-in data only when trip access is also denied"
   await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
   await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toHaveCount(0);
 });
+
+test("a direct readiness 401 clears in-memory trip and edit controls and offers sign-in", async ({ page, baseURL }) => {
+  const state = await setup(page, "editor", readiness, baseURL);
+  state.itinerary = [{ title: "Synthetic itinerary sentinel", kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
+  state.expiryDelay = 8_000;
+  await page.goto(`/trips/${trip}`);
+  const section = page.getByRole("region", { name: "Dietary and transfer options" });
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  await page.getByText("Edit trip title with revision protection", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
+  state.expiryDelay = 0;
+  state.status = 401;
+  await expect(page.getByText("You need to sign in to view this trip.")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save title" })).toHaveCount(0);
+  await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toHaveCount(0);
+  await expect.poll(() => page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, trip)).toBeNull();
+});
