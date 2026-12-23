@@ -15,6 +15,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
 using Travel.Api;
 using Travel.Api.Data;
 
@@ -25,6 +28,31 @@ public sealed class TravelHttpTests
 {
     private const string Secret = "synthetic-azure-bootstrap-secret-for-test-only";
     private const string Origin = "https://travel.test";
+
+    [TestMethod]
+    public async Task Managed_pipeline_initializes_and_exports_traces_and_metrics_without_hosting()
+    {
+        var spans = new ConcurrentQueue<Activity>();
+        var metrics = new ConcurrentQueue<string>();
+        var reader = new BaseExportingMetricReader(new CaptureMetrics(metrics));
+        await using var pipeline = Pipeline(new Gateway(), configure: services =>
+        {
+            services.AddOpenTelemetry().WithTracing(tracing => tracing.AddProcessor(new CaptureSpans(spans)))
+                .WithMetrics(measurements => measurements.AddReader(reader));
+        });
+        var functions = new TravelHttp(pipeline);
+        var request = Request("GET", "/api/v1/auth/session?booking=synthetic-private-sentinel");
+        request.Request.Headers["traceparent"] = "00-11111111111111111111111111111111-2222222222222222-01";
+        await functions.Api(request.Request);
+        Assert.AreEqual(401, request.Response.StatusCode);
+        Assert.IsTrue(spans.Any(span => span.OperationName == "azure.request" && span.TraceId.ToString() == "11111111111111111111111111111111"));
+        Assert.IsTrue(spans.Any(span => span.OperationName == "http.request" && span.GetTagItem("operation") as string == "auth.session"));
+        Assert.IsTrue(reader.Collect());
+        Assert.IsTrue(metrics.Any(metric => metric.Contains("travel.request.count|operation=auth.session|outcome=unauthorized", StringComparison.Ordinal)));
+        Assert.IsTrue(metrics.Any(metric => metric.Contains("travel.request.duration|operation=auth.session|outcome=unauthorized", StringComparison.Ordinal)));
+        Assert.IsFalse(string.Join("\n", spans.Select(span => $"{span.DisplayName}|{string.Join("|", span.TagObjects)}").Concat(metrics))
+            .Contains("synthetic-private-sentinel", StringComparison.Ordinal));
+    }
 
     [TestMethod]
     public async Task Managed_api_and_mcp_spans_honor_w3c_without_private_headers()
@@ -432,7 +460,7 @@ public sealed class TravelHttpTests
     private static HttpTriggerAttribute Trigger(Type type, string method) => type.GetMethod(method)!.GetParameters()[0]
         .GetCustomAttribute<HttpTriggerAttribute>()!;
 
-    private static TravelApiPipeline Pipeline(Gateway gateway, bool includeSecret = true)
+    private static TravelApiPipeline Pipeline(Gateway gateway, bool includeSecret = true, Action<IServiceCollection>? configure = null)
     {
         var values = new Dictionary<string, string?> { ["Travel:AllowedOrigins:0"] = Origin };
         if (includeSecret) values["Travel:BootstrapSecret"] = Secret;
@@ -441,6 +469,7 @@ public sealed class TravelHttpTests
         {
             services.RemoveAll<IWorkerGateway>();
             services.AddSingleton<IWorkerGateway>(gateway);
+            configure?.Invoke(services);
         });
     }
 
@@ -477,6 +506,26 @@ public sealed class TravelHttpTests
         public string ApplicationName { get; set; } = "Travel.Azure.Tests";
         public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
         public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
+    }
+
+    private sealed class CaptureSpans(ConcurrentQueue<Activity> spans) : BaseProcessor<Activity>
+    {
+        public override void OnEnd(Activity activity) => spans.Enqueue(activity);
+    }
+
+    private sealed class CaptureMetrics(ConcurrentQueue<string> metrics) : BaseExporter<Metric>
+    {
+        public override ExportResult Export(in Batch<Metric> batch)
+        {
+            foreach (var metric in batch)
+                foreach (ref readonly var point in metric.GetMetricPoints())
+                {
+                    var tags = new List<string>();
+                    foreach (var tag in point.Tags) tags.Add($"{tag.Key}={tag.Value}");
+                    metrics.Enqueue($"{metric.Name}|{string.Join("|", tags)}");
+                }
+            return ExportResult.Success;
+        }
     }
 
     private sealed class Gateway : IWorkerGateway
