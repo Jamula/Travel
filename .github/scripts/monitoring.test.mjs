@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, publicOrigin, releaseBaseline } from "./monitoring.mjs";
+import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicOrigin, releaseBaseline } from "./monitoring.mjs";
 
 const repository = "Jamula/Travel";
 const origin = "https://travel.jamula.net";
@@ -148,6 +148,39 @@ test("synthetic failure occurs only on attempt one and a successful rerun clears
   assert.equal(stillFailed.checks.synthetic.status, "passed");
 });
 
+test("synthetic failure is explicitly owner-approved and #109 receives idempotent failure and recovery mentions", async () => {
+  const calls = [];
+  const comments = [];
+  const github = githubMock(async (path, init) => {
+    assert.equal(path, "/repos/Jamula/Travel/issues/109/comments");
+    if (init.method === "GET") return response(200, comments);
+    const data = JSON.parse(init.body);
+    calls.push(data);
+    comments.push(data);
+    return response(201, {});
+  });
+  const { fetchImpl } = fixture();
+  const denied = await collectEvidence({ ...options, syntheticFailure: true, owner: "cyrusjamula", actor: "another-user", fetchImpl });
+  assert.equal(denied.status, "failed");
+  assert.equal(denied.syntheticFailureTriggered, false);
+  assert.match(denied.checks.synthetic.reason, /owner dispatch approval/);
+  assert.deepEqual(await notifyTrackingIssue(github, denied), { action: "none" });
+  const failed = await collectEvidence({ ...options, syntheticFailure: true, owner: "cyrusjamula", actor: "CyrusJamula", fetchImpl });
+  assert.equal(failed.syntheticFailureTriggered, true);
+  assert.deepEqual(await notifyTrackingIssue(github, failed), { action: "failure-commented", number: 109 });
+  assert.deepEqual(await notifyTrackingIssue(github, failed), { action: "none" });
+  assert.match(calls[0].body, /@cyrusjamula: owner-approved synthetic monitoring failure/);
+  assert.match(calls[0].body, /actions\/runs\/123\/attempts\/1/);
+  const realFailure = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  assert.deepEqual(await notifyTrackingIssue(github, realFailure), { action: "none" });
+  const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl });
+  assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "recovery-commented", number: 109 });
+  assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "none" });
+  assert.match(calls[1].body, /@cyrusjamula: synthetic monitoring recovery verified/);
+  assert.match(calls[1].body, /actions\/runs\/123\/attempts\/2/);
+  assert.doesNotMatch(JSON.stringify(calls), new RegExp(`${session}|${csrf}|${bearer}|${tripId}|sentinel|private`));
+});
+
 test("dashboard reports exact evidence, previous attempts, external gates and safe failure categories", async () => {
   const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
   const report = dashboard(evidence, { repository, baseline: { id: 321, attempt: 1, revision: otherRevision },
@@ -268,5 +301,6 @@ test("workflow keeps native Actions, evidence and alerts scoped to main live run
   assert.match(workflow, /continue-on-error: true/);
   assert.match(workflow, /id: notify/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY|REPORT_FILE/);
+  assert.match(workflow, /SYNTHETIC_ACTOR: \$\{\{ github\.actor \}\}/);
   assert.doesNotMatch(workflow, /azure\/login|OTEL_EXPORTER|monitoring\.azure|application-insights/);
 });
