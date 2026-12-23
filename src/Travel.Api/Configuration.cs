@@ -86,6 +86,7 @@ public sealed class OidcOptions
     public string? RedirectUri { get; set; }
     public string ClientAuthenticationMethod { get; set; } = "client_secret_post";
     public string? DisplayName { get; set; }
+    public string[]? Scopes { get; set; }
 
     public IReadOnlyDictionary<string, OidcProviderOptions> ConfiguredProviders()
     {
@@ -93,7 +94,7 @@ public sealed class OidcOptions
         return new Dictionary<string, OidcProviderOptions>(StringComparer.Ordinal)
         {
             [Provider] = new() { Authority = Authority, Issuer = Issuer, ClientId = ClientId, ClientSecret = ClientSecret,
-                RedirectUri = RedirectUri, ClientAuthenticationMethod = ClientAuthenticationMethod, DisplayName = DisplayName }
+                RedirectUri = RedirectUri, ClientAuthenticationMethod = ClientAuthenticationMethod, DisplayName = DisplayName, Scopes = Scopes }
         };
     }
 }
@@ -114,6 +115,7 @@ public sealed class OidcProviderOptions
     public string? ClientSecret { get; set; }
     public string? RedirectUri { get; set; }
     public string ClientAuthenticationMethod { get; set; } = "client_secret_post";
+    public string[]? Scopes { get; set; }
 }
 
 public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfiguration configuration) : IValidateOptions<TravelOptions>
@@ -188,6 +190,11 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                     errors.Add("Travel:Oidc:Providers get token exchange must use query client authentication or disable SendClientSecret.");
                 if (provider.ClientAuthenticationMethod == "query" && provider.TokenEndpointMethod != "get")
                     errors.Add("Travel:Oidc:Providers query client authentication is only valid with GET token exchange.");
+                if (provider.Scopes is not null && (provider.Scopes.Length is 0 or > 32 || provider.Scopes[0] != "openid" ||
+                    provider.Scopes.Any(scope => scope is not { Length: > 0 and <= 256 } ||
+                        !System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) ||
+                    provider.Scopes.Distinct(StringComparer.Ordinal).Count() != provider.Scopes.Length))
+                    errors.Add("Travel:Oidc:Providers Scopes must contain 1-32 distinct OAuth scope tokens, start with openid, and be at most 256 characters each.");
                 if (provider.AuthorizationEndpoint is not null || provider.TokenEndpoint is not null || provider.JwksUri is not null)
                 {
                     if (provider.AuthorizationEndpoint is null || provider.TokenEndpoint is null || provider.JwksUri is null)

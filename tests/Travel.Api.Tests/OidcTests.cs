@@ -357,6 +357,24 @@ public sealed class OidcTests
     }
 
     [TestMethod]
+    public async Task Provider_scopes_are_opt_in_and_preserve_the_openid_default()
+    {
+        await using var host = await Host.Start(true, named: true, scopes: ["openid", "email"]);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var microsoft = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+        Assert.AreEqual("openid", QueryHelpers.ParseQuery(new Uri((await Host.Body(microsoft)).GetProperty("url").GetString()!).Query)["scope"].ToString());
+        var google = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(google)).GetProperty("url").GetString()!).Query);
+        Assert.AreEqual("openid email", query["scope"].ToString());
+        Assert.AreEqual("S256", query["code_challenge_method"].ToString());
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString(), issuer: "https://google.travel.test", audience: "google-client");
+        var linked = await host.Callback(google, query["state"].ToString(), member, provider: "google");
+        Assert.AreEqual(Origin + "/login?oidc=linked", linked.Headers.Location?.AbsoluteUri);
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
+    }
+
+    [TestMethod]
     public void Enabled_configuration_rejects_insecure_or_incomplete_values()
     {
         var environment = WebApplication.CreateBuilder().Environment;
@@ -382,6 +400,16 @@ public sealed class OidcTests
         Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("lowercase", StringComparison.Ordinal)));
         options.Oidc.Providers.Remove("bad id");
         options.Oidc.Providers["google"].RedirectUri = Api + OidcService.ProviderCallback("google");
+        var google = options.Oidc.Providers["google"];
+        google.Scopes = ["openid", "email"];
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        foreach (var scopes in new[] { Array.Empty<string>(), ["email"], ["email", "openid"], ["openid", "openid"], ["openid", "bad scope"], ["openid", ""] })
+        {
+            google.Scopes = scopes;
+            Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("Scopes", StringComparison.Ordinal)));
+        }
+        google.Scopes = null;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
         options.Oidc.Providers["meta"] = new() { Authority = "https://www.facebook.com", ClientId = Client, ClientSecret = Secret,
             RedirectUri = Api + OidcService.ProviderCallback("meta"), AuthorizationEndpoint = "https://www.facebook.com/v27.0/dialog/oauth",
             TokenEndpoint = "https://graph.facebook.com/v27.0/oauth/access_token", JwksUri = "https://www.facebook.com/.well-known/oauth/openid/jwks/",
@@ -415,7 +443,7 @@ public sealed class OidcTests
         public TokenHandler Tokens { get; }
         private readonly RSA signing = RSA.Create(2048);
         private Host(WebApplication app, TokenHandler tokens) { this.app = app; client = app.GetTestClient(); client.BaseAddress = new Uri(Api); Tokens = tokens; }
-        public static async Task<Host> Start(bool enabled = false, string? issuer = null, string clientAuth = "client_secret_post", bool named = false, bool meta = false, bool metaSecret = true)
+        public static async Task<Host> Start(bool enabled = false, string? issuer = null, string clientAuth = "client_secret_post", bool named = false, bool meta = false, bool metaSecret = true, string[]? scopes = null)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Travel.Api.Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -437,6 +465,12 @@ public sealed class OidcTests
                         [prefix + "DisplayName"] = provider == "microsoft" ? "Microsoft / Hotmail" : "Google / Gmail"
                     });
                 }
+            if (scopes is not null)
+            {
+                var prefix = named ? "Travel:Oidc:Providers:google:Scopes:" : "Travel:Oidc:Scopes:";
+                for (var index = 0; index < scopes.Length; index++)
+                    builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { [prefix + index] = scopes[index] });
+            }
             if (meta)
             {
                 const string prefix = "Travel:Oidc:Providers:meta:";
