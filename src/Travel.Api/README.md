@@ -53,6 +53,7 @@ The separate public `GET /healthz` readiness route checks D1 and returns `200` o
 | `GET /trips/{tripId}/documents/{key}` | Member | `200`: raw `application/octet-stream`; `404` absent |
 | `PUT /trips/{tripId}/documents/{key}` | Editor/owner; raw bytes, max 1 MiB | `200`: `{key}`; key is 1–64 ASCII letters/digits/underscore/hyphen |
 | `POST /trips/{tripId}/import` | Trip owner; `{fixture:"SG-TEST"}` | `201` first import; `200` repeat with no duplicates; returns reconciliation counts |
+| `POST /trips/{tripId}/imports/icalendar/preview` | Trip owner; raw `text/calendar`, optional repeated `knownKey` query | `200`: stateless normalized draft, in-file/caller-known duplicate keys and explicit limitations; never commits |
 | `GET /trips/{tripId}/itinerary` | Member | `200`: itinerary entries and provenance |
 | `GET /trips/{tripId}/reservations` | Member | `200`: reservations and explicit source status |
 | `GET /trips/{tripId}/sources` | Member | `200`: source inventory; owner-only mutations are available |
@@ -71,5 +72,7 @@ The API sends no data or tokens to a public D1/R2 URL. The Worker should impleme
 M01 migration: `infra/d1/migrations/0001_m01.sql`. From `infra/worker` (once Worker agent integrates it), a disposable check can use `wrangler d1 execute <database> --local --file ../d1/migrations/0001_m01.sql` twice. The migration is idempotent and keeps `schema_migrations`. Auth state transitions use single-statement `INSERT ... RETURNING` plus SQLite triggers, so D1 does not need multi-statement transaction support. Back up disposable D1 with `wrangler d1 export <database> --local --output <safe-temp-file>`, then restore to an empty disposable database with `wrangler d1 execute <database> --local --file <safe-temp-file>` (review the backup for secrets before storing it; never commit it). Production backup/restore and deployed D1/R2 transaction/trace verification are not claimed here and still require the owner’s Cloudflare account/credentials and the Worker agent’s wiring.
 
 M02 migration: `infra/d1/migrations/0002_m02.sql`. Apply it after M01 to a disposable D1 using `wrangler d1 execute <database> --local --file ../d1/migrations/0002_m02.sql`. The synthetic import is owner-only and repeatable; real Singapore source data remains blocked pending owner access and approval.
+
+M08's [normalized import contract](../../docs/m08-import-contract.md) and [TripIt calendar preview](../../docs/m08-tripit-calendar.md) are separate from the M02 synthetic import and require no external credentials.
 
 OTel emits request and gateway spans, request/denial/gateway counters, durations and structured request logs. Only operation names/outcomes/statuses are retained; URL paths, raw queries, headers, credentials, SQL parameters, names and document keys are stripped from spans/logs. W3C context is propagated by standard .NET HTTP instrumentation. No OTLP collector/retention policy is assumed.
