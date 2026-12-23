@@ -36,7 +36,7 @@ public sealed class MicrosoftOidcTests
     private const string Secret = "synthetic-microsoft-secret";
     private const string CallbackPath = "/api/v1/auth/oidc/callback/microsoft";
     private const string CompletePath = "/api/v1/auth/oidc/complete/microsoft";
-    private const string PendingCookie = ".Travel.Oidc.Link.microsoft";
+    private const string PendingCookie = ".Travel.Oidc.Link.microsoft.";
     private const string Subject = "synthetic-microsoft-subject";
 
     [TestMethod]
@@ -56,15 +56,17 @@ public sealed class MicrosoftOidcTests
         var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
         host.Tokens.IdToken = host.Token(query["nonce"].ToString());
         var callback = await host.Callback(start, query["state"].ToString());
-        Assert.AreEqual("https://travel.test/login?oidc=continue&provider=microsoft", callback.Headers.Location?.AbsoluteUri);
+        Host.Continuation(callback, "https://travel.test");
         Host.Pending(callback);
         Assert.IsFalse(callback.Headers.Contains("Set-Cookie") && callback.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)));
         var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
         Assert.AreEqual(0, identities.GetProperty("identities").GetArrayLength());
         var noSession = await host.Complete(callback);
         Assert.AreEqual(HttpStatusCode.Unauthorized, noSession.StatusCode);
-        var noPending = await host.Complete(callback, member, pending: false);
+        var noPending = await host.Complete(callback, member, cookies: []);
         Assert.AreEqual(HttpStatusCode.BadRequest, noPending.StatusCode);
+        var noFlow = await host.Complete(callback, member, includeFlow: false);
+        Assert.AreEqual(HttpStatusCode.BadRequest, noFlow.StatusCode);
         var another = await host.InvitedViewer(owner);
         var second = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
         var secondQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(second)).GetProperty("url").GetString()!).Query);
@@ -74,6 +76,48 @@ public sealed class MicrosoftOidcTests
         Assert.AreEqual(HttpStatusCode.Forbidden, wrong.StatusCode);
         identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
         Assert.AreEqual(0, identities.GetProperty("identities").GetArrayLength());
+    }
+
+    [TestMethod]
+    public async Task Microsoft_concurrent_link_tabs_keep_their_own_subjects_and_completion_cookies()
+    {
+        await using var host = await Host.Start("https://api.travel.test", "https://travel.test");
+        var owner = await host.Bootstrap();
+        var member = await host.InvitedViewer(owner);
+        var firstStart = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+        var firstQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(firstStart)).GetProperty("url").GetString()!).Query);
+        var secondStart = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+        var secondQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(secondStart)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(firstQuery["nonce"].ToString(), subject: "synthetic-first-tab");
+        var first = await host.Callback(firstStart, firstQuery["state"].ToString());
+        host.Tokens.IdToken = host.Token(secondQuery["nonce"].ToString(), subject: "synthetic-second-tab");
+        var second = await host.Callback(secondStart, secondQuery["state"].ToString());
+        var firstFlow = Host.Continuation(first, "https://travel.test");
+        var secondFlow = Host.Continuation(second, "https://travel.test");
+        Assert.AreNotEqual(firstFlow, secondFlow);
+        Assert.AreNotEqual(Host.Pending(first).Split(';')[0].Split('=')[0], Host.Pending(second).Split(';')[0].Split('=')[0]);
+
+        var linked = await host.Complete(first, member, cookies: [first, second]);
+        Assert.AreEqual(HttpStatusCode.OK, linked.StatusCode);
+        Assert.AreEqual("linked", (await Host.Body(linked)).GetProperty("outcome").GetString());
+        var deleted = linked.Headers.GetValues("Set-Cookie").ToArray();
+        Assert.IsTrue(deleted.Any(cookie => cookie.StartsWith(PendingCookie + firstFlow + "=;", StringComparison.Ordinal)));
+        Assert.IsFalse(deleted.Any(cookie => cookie.StartsWith(PendingCookie + secondFlow + "=", StringComparison.Ordinal)));
+        var wrongCookie = await host.Complete(first, member, cookies: [second]);
+        Assert.AreEqual(HttpStatusCode.BadRequest, wrongCookie.StatusCode);
+        var conflict = await host.Complete(second, member, cookies: [second]);
+        Assert.AreEqual(HttpStatusCode.OK, conflict.StatusCode);
+        Assert.AreEqual("conflict", (await Host.Body(conflict)).GetProperty("outcome").GetString());
+        var signin = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
+        var signinQuery = QueryHelpers.ParseQuery(signin.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(signinQuery["nonce"].ToString(), subject: "synthetic-first-tab");
+        var signed = await host.Callback(signin, signinQuery["state"].ToString());
+        Assert.AreEqual("https://travel.test/login?oidc=signed-in", signed.Headers.Location?.AbsoluteUri);
+        var other = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
+        var otherQuery = QueryHelpers.ParseQuery(other.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(otherQuery["nonce"].ToString(), subject: "synthetic-second-tab");
+        var unlinked = await host.Callback(other, otherQuery["state"].ToString());
+        Assert.AreEqual("https://travel.test/login?oidc=unlinked", unlinked.Headers.Location?.AbsoluteUri);
     }
 
     [TestMethod]
@@ -108,12 +152,12 @@ public sealed class MicrosoftOidcTests
         Assert.IsFalse(challenge.Query.Contains(Secret, StringComparison.Ordinal));
         host.Tokens.IdToken = host.Token(query["nonce"].ToString());
         var callback = await host.Callback(start, query["state"].ToString());
-        Assert.AreEqual(ui + "/login?oidc=continue&provider=microsoft", callback.Headers.Location?.AbsoluteUri);
+        var flow = Host.Continuation(callback, ui);
         Host.Pending(callback);
         var linked = await host.Complete(callback, member);
         Assert.AreEqual(HttpStatusCode.OK, linked.StatusCode);
         Assert.AreEqual("linked", (await Host.Body(linked)).GetProperty("outcome").GetString());
-        Assert.IsTrue(linked.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(PendingCookie + "=;", StringComparison.Ordinal)));
+        Assert.IsTrue(linked.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(PendingCookie + flow + "=;", StringComparison.Ordinal)));
         Assert.AreEqual(HttpMethod.Post, host.Tokens.Method);
         Assert.AreEqual(TokenEndpoint, host.Tokens.Endpoint);
         Assert.IsNull(host.Tokens.Authorization);
@@ -188,7 +232,7 @@ public sealed class MicrosoftOidcTests
         var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
         host.Tokens.IdToken = host.Token(query["nonce"].ToString());
         var callback = await host.Callback(start, query["state"].ToString());
-        Assert.AreEqual("https://travel.test/login?oidc=continue&provider=microsoft", callback.Headers.Location?.AbsoluteUri);
+        Host.Continuation(callback, "https://travel.test");
         var linked = await host.Complete(callback, member);
         Assert.AreEqual(HttpStatusCode.OK, linked.StatusCode);
         Assert.AreEqual("linked", (await Host.Body(linked)).GetProperty("outcome").GetString());
@@ -196,7 +240,7 @@ public sealed class MicrosoftOidcTests
         var conflictQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(conflict)).GetProperty("url").GetString()!).Query);
         host.Tokens.IdToken = host.Token(conflictQuery["nonce"].ToString());
         var conflictCallback = await host.Callback(conflict, conflictQuery["state"].ToString());
-        Assert.AreEqual("https://travel.test/login?oidc=continue&provider=microsoft", conflictCallback.Headers.Location?.AbsoluteUri);
+        Host.Continuation(conflictCallback, "https://travel.test");
         var conflictCompletion = await host.Complete(conflictCallback, another);
         Assert.AreEqual(HttpStatusCode.OK, conflictCompletion.StatusCode);
         Assert.AreEqual("conflict", (await Host.Body(conflictCompletion)).GetProperty("outcome").GetString());
@@ -303,30 +347,50 @@ public sealed class MicrosoftOidcTests
             return await client.SendAsync(request);
         }
 
-        public async Task<HttpResponseMessage> Complete(HttpResponseMessage callback, Session? session = null, bool pending = true)
+        public async Task<HttpResponseMessage> Complete(HttpResponseMessage callback, Session? session = null, bool includeFlow = true, HttpResponseMessage[]? cookies = null)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, CompletePath);
-            var cookies = new List<string>();
+            var path = includeFlow ? QueryHelpers.AddQueryString(CompletePath, "flow", Flow(callback)) : CompletePath;
+            using var request = new HttpRequestMessage(HttpMethod.Post, path);
+            var headers = new List<string>();
             if (session is not null)
             {
-                cookies.Add($"{Http.SessionCookie}={session.Token}");
-                cookies.Add($"{Http.CsrfCookie}={session.Csrf}");
+                headers.Add($"{Http.SessionCookie}={session.Token}");
+                headers.Add($"{Http.CsrfCookie}={session.Csrf}");
                 request.Headers.Add(Http.CsrfHeader, session.Csrf);
             }
-            if (pending) cookies.Add(Pending(callback).Split(';')[0]);
-            if (cookies.Count > 0) request.Headers.Add("Cookie", string.Join("; ", cookies));
+            foreach (var source in cookies ?? [callback]) headers.Add(Pending(source).Split(';')[0]);
+            if (headers.Count > 0) request.Headers.Add("Cookie", string.Join("; ", headers));
             request.Headers.Add("Origin", app.Services.GetRequiredService<IOptions<TravelOptions>>().Value.Oidc.UiOrigin);
             request.Headers.Add("Sec-Fetch-Site", "same-site");
             return await client.SendAsync(request);
         }
 
+        public static string Flow(HttpResponseMessage callback)
+        {
+            var flow = QueryHelpers.ParseQuery(callback.Headers.Location!.Query)["flow"].ToString();
+            Assert.MatchesRegex("^[A-Za-z0-9_-]{16,}$", flow);
+            return flow;
+        }
+
+        public static string Continuation(HttpResponseMessage callback, string ui)
+        {
+            var location = callback.Headers.Location!;
+            Assert.AreEqual(HttpStatusCode.Redirect, callback.StatusCode);
+            Assert.AreEqual(ui + "/login", location.GetLeftPart(UriPartial.Path));
+            var query = QueryHelpers.ParseQuery(location.Query);
+            Assert.AreEqual("continue", query["oidc"].ToString());
+            Assert.AreEqual("microsoft", query["provider"].ToString());
+            return Flow(callback);
+        }
+
         public static string Pending(HttpResponseMessage callback)
         {
-            var cookie = callback.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(PendingCookie + "=", StringComparison.Ordinal));
+            var name = PendingCookie + Flow(callback);
+            var cookie = callback.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(name + "=", StringComparison.Ordinal));
             Assert.IsTrue(cookie.Split(';').Any(attribute => attribute.Trim().Equals("HttpOnly", StringComparison.OrdinalIgnoreCase)));
             Assert.IsTrue(cookie.Split(';').Any(attribute => attribute.Trim().Equals("SameSite=Strict", StringComparison.OrdinalIgnoreCase)));
             Assert.IsTrue(cookie.Split(';').Any(attribute => attribute.Trim().Equals("Secure", StringComparison.OrdinalIgnoreCase)));
-            Assert.IsFalse(string.IsNullOrWhiteSpace(cookie.Split(';')[0][(PendingCookie.Length + 1)..]));
+            Assert.IsFalse(string.IsNullOrWhiteSpace(cookie.Split(';')[0][(name.Length + 1)..]));
             return cookie;
         }
 
