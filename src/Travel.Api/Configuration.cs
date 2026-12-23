@@ -186,16 +186,19 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                     errors.Add("Travel:Oidc:Providers TokenEndpointMethod must be post or get.");
                 if (provider.TokenEndpointMethod == "get" && provider.SendClientSecret && provider.ClientAuthenticationMethod != "query")
                     errors.Add("Travel:Oidc:Providers get token exchange must use query client authentication or disable SendClientSecret.");
-                if (provider.ClientAuthenticationMethod == "query" && (provider.TokenEndpointMethod != "get" || !provider.SendClientSecret))
-                    errors.Add("Travel:Oidc:Providers query client authentication is only valid with GET and SendClientSecret enabled.");
+                if (provider.ClientAuthenticationMethod == "query" && provider.TokenEndpointMethod != "get")
+                    errors.Add("Travel:Oidc:Providers query client authentication is only valid with GET token exchange.");
                 if (provider.AuthorizationEndpoint is not null || provider.TokenEndpoint is not null || provider.JwksUri is not null)
                 {
                     if (provider.AuthorizationEndpoint is null || provider.TokenEndpoint is null || provider.JwksUri is null)
                         errors.Add("Travel:Oidc:Providers explicit protocol requires AuthorizationEndpoint, TokenEndpoint and JwksUri together.");
                 }
-                if (string.IsNullOrWhiteSpace(provider.ClientId) || provider.ClientId.Length > 256 || provider.ClientSecret is not { Length: >= 1 and <= 4096 } ||
-                    string.IsNullOrWhiteSpace(provider.ClientSecret))
-                    errors.Add("Travel:Oidc:Providers ClientId and ClientSecret must be configured (a confidential client is required).");
+                if (string.IsNullOrWhiteSpace(provider.ClientId) || provider.ClientId.Length > 256)
+                    errors.Add("Travel:Oidc:Providers ClientId must be configured (1-256 characters).");
+                var pkceOnly = provider.TokenEndpointMethod == "get" && !provider.SendClientSecret;
+                if (pkceOnly ? provider.ClientSecret is not null && (provider.ClientSecret.Length is 0 or > 4096 || string.IsNullOrWhiteSpace(provider.ClientSecret)) :
+                    provider.ClientSecret is not { Length: >= 1 and <= 4096 } || string.IsNullOrWhiteSpace(provider.ClientSecret))
+                    errors.Add("Travel:Oidc:Providers ClientSecret must contain 1-4096 characters; it is required unless explicit GET token exchange opts out with SendClientSecret=false.");
                 if (!Https(provider.RedirectUri, environment) || !Uri.TryCreate(provider.RedirectUri, UriKind.Absolute, out var redirect) ||
                     redirect.AbsolutePath != OidcService.ProviderCallback(key) && (key != "oidc" || redirect.AbsolutePath != OidcService.CallbackPath))
                     errors.Add("Travel:Oidc:Providers RedirectUri must end in that provider's exact /api/v1/auth/oidc/callback/{provider} path (legacy oidc may use /callback).");
