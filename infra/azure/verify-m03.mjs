@@ -309,6 +309,13 @@ export async function verifyM03({
       "Updated template entry IDs");
     await sameCloneData(first, firstEntries, firstItinerary, "First clone after template update");
     await sameCloneData(second, secondEntries, secondItinerary, "Sibling after template update");
+    for (const [target, baseline, label] of [[first, persisted, "First clone after template update"],
+      [second, sibling, "Sibling after template update"]]) {
+      const current = await trip(accountA, target, label);
+      noPrivateFields(current, label);
+      sameId(current.id, target, label);
+      check(JSON.stringify(current) === JSON.stringify(baseline), `${label}: trip settings changed`);
+    }
     record("independent template, trip, itinerary and source IDs; clone and template edits isolated; private sentinels excluded");
 
     const memberList = () => request(accountA, `${tripPath(tripA)}/members`, 200, "A member list");
