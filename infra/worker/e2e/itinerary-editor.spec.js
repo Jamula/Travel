@@ -21,7 +21,8 @@ async function setup(page, role = "editor") {
       const body = request.postDataJSON();
       state.requests.push({ path, method, body, csrf: request.headers()["x-travel-csrf"] });
       const entry = { ...initial, id: "created", key: "created", title: body.title, kind: body.kind, status: "unverified", sourceStatus: "unverified",
-        dateOnly: true, day: body.localDate, localDate: body.localDate, revision: 1 };
+        dateOnly: body.dateOnly ?? true, day: body.localDate ?? "2027-04-04", localDate: body.localDate ?? "2027-04-04",
+        startsAtUtc: body.startsAtUtc, endsAtUtc: body.endsAtUtc, timeZone: body.timeZone, revision: 1 };
       state.entries.push(entry);
       return json(entry, 201);
     }
@@ -46,11 +47,13 @@ async function setup(page, role = "editor") {
 test("editor can add and edit safe itinerary fields and explicitly recover from revision conflicts", async ({ page }) => {
   const state = await setup(page);
   await expect(page.getByText("Source: suggested")).toBeVisible();
+  await expect(page.getByLabel("Kind")).toHaveCount(1);
   await page.getByLabel("Itinerary title").fill("Synthetic added walk");
+  await page.getByLabel("Itinerary type").fill("walk");
   await page.getByLabel("Local date").fill("2027-04-03");
   await page.getByRole("button", { name: "Add itinerary entry" }).click();
   await expect(page.getByText("Itinerary entry added.")).toBeVisible();
-  expect(state.requests[0]).toMatchObject({ method: "POST", csrf: "synthetic-csrf", body: { title: "Synthetic added walk", localDate: "2027-04-03", status: "unverified" } });
+  expect(state.requests[0]).toMatchObject({ method: "POST", csrf: "synthetic-csrf", body: { title: "Synthetic added walk", kind: "walk", localDate: "2027-04-03", status: "unverified" } });
   await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
   await page.getByLabel("Itinerary title").fill("Synthetic changed walk");
   state.conflict = true;
@@ -64,6 +67,20 @@ test("editor can add and edit safe itinerary fields and explicitly recover from 
   await page.getByRole("button", { name: "Save itinerary entry" }).click();
   await expect(page.getByText("Itinerary entry saved.")).toBeVisible();
   await expect(page.getByText("Synthetic changed walk", { exact: false })).toBeVisible();
+});
+
+test("timed itinerary controls preserve offsets and the explicit time zone", async ({ page }) => {
+  const state = await setup(page);
+  await page.getByLabel("Itinerary title").fill("Synthetic timed walk");
+  await page.getByLabel("Itinerary timing").selectOption("false");
+  await page.getByLabel("Starts at (with offset)").fill("2027-04-04T09:30:00+08:00");
+  await page.getByLabel("Ends at (with offset, optional)").fill("2027-04-04T10:30:00+08:00");
+  await page.getByLabel("IANA time zone").fill("Asia/Singapore");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+  expect(state.requests[0]).toMatchObject({ body: { dateOnly: false, startsAtUtc: "2027-04-04T09:30:00+08:00",
+    endsAtUtc: "2027-04-04T10:30:00+08:00", timeZone: "Asia/Singapore" } });
+  expect(state.requests[0].body).not.toHaveProperty("localDate");
 });
 
 test("viewers can read but cannot see itinerary mutation controls", async ({ page }) => {

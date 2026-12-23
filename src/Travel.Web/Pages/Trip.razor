@@ -52,7 +52,7 @@ else if (trip is not null)
             <button type="button" class="secondary" @onclick="RefreshItinerary" disabled="@busy">Refresh itinerary</button>
             <form @onsubmit="SaveItinerary" @onsubmit:preventDefault>
                 <label for="itinerary-title">Itinerary title</label><input id="itinerary-title" @bind="itineraryTitle" maxlength="160" required />
-                <label for="itinerary-kind">Itinerary kind</label><input id="itinerary-kind" @bind="itineraryKind" maxlength="40" required />
+                <label for="itinerary-kind">Itinerary type</label><input id="itinerary-kind" @bind="itineraryKind" maxlength="40" required />
                 <label for="itinerary-status">Itinerary status</label>
                 <select id="itinerary-status" @bind="itineraryStatus">
                     <option value="unverified">Unverified</option><option value="optional">Optional</option><option value="conflicted">Conflicted</option>
