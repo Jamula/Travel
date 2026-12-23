@@ -361,6 +361,25 @@ public sealed class OidcTests
     }
 
     [TestMethod]
+    public async Task Unlink_while_a_flow_is_at_the_provider_invalidates_its_later_callback()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var first = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var firstQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(first)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(firstQuery["nonce"].ToString(), subjects: ["first-subject"]);
+        Assert.AreEqual(Origin + "/login?oidc=linked", (await host.Callback(first, firstQuery["state"].ToString(), member)).Headers.Location?.AbsoluteUri);
+        var pending = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var pendingQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(pending)).GetProperty("url").GetString()!).Query);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/oidc", member)).StatusCode);
+        host.Tokens.IdToken = host.Token(pendingQuery["nonce"].ToString(), subjects: ["second-subject"]);
+        var callback = await host.Callback(pending, pendingQuery["state"].ToString());
+        Assert.AreEqual(Origin + "/login?oidc=failed", callback.Headers.Location?.AbsoluteUri);
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+    }
+
+    [TestMethod]
     public async Task Named_providers_coexist_and_same_subject_at_different_providers_remains_isolated()
     {
         await using var host = await Host.Start(true, named: true);

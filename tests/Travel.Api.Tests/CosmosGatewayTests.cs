@@ -408,20 +408,54 @@ public sealed class CosmosGatewayTests
         var flow = TokenService.NewToken();
         var subject = TokenService.Hash("oidc:synthetic-subject");
         var create = SqlText("M04Sql", "ContinuationCreate");
+        var bind = SqlText("M04Sql", "ContinuationBind");
         var complete = SqlText("M04Sql", "ContinuationComplete");
         var unlink = SqlText("M04Sql", "IdentityUnlink");
-        object?[] Create(string value) => [TokenService.Hash(value), owner, "oidc", session, subject, TokenService.NewId(), expiry, now, session, owner, now];
-        object?[] Complete(string value) => [now, "oidc", subject, owner, "oidc", subject, owner, "oidc", TokenService.Hash(value), owner, "oidc", session, subject, now, session, owner, now];
+        object?[] Create(string value) => [TokenService.Hash(value), owner, "oidc", session, expiry, now, owner, "oidc", session, owner, now];
+        object?[] Bind(string value) => [subject, TokenService.NewId(), expiry, TokenService.Hash(value), owner, "oidc", session, now, owner, "oidc"];
+        object?[] Complete(string value) => [now, "oidc", subject, owner, "oidc", subject, owner, "oidc", TokenService.Hash(value), owner, "oidc", session, subject, now, session, owner, now, owner, "oidc"];
         Assert.IsNotNull((await gateway.Query(create, Create(flow), default)).First);
+        Assert.IsNotNull((await gateway.Query(bind, Bind(flow), default)).First);
         Assert.AreEqual("linked", (await gateway.Query(complete, Complete(flow), default)).First!.Value.Text("result"));
         Assert.AreEqual(0, (await gateway.Query(complete, Complete(flow), default)).Rows.Count);
         var pending = TokenService.NewToken();
         Assert.IsNotNull((await gateway.Query(create, Create(pending), default)).First);
+        Assert.IsNotNull((await gateway.Query(bind, Bind(pending), default)).First);
         Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
         Assert.AreEqual(0, (await gateway.Query(complete, Complete(pending), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(complete, Complete(flow), default)).Rows.Count);
         var identities = await gateway.Query(SqlText("M04Sql", "Identities"), [owner], default);
         Assert.AreEqual(0, identities.Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Oidc_cleanup_and_unlink_stay_within_cosmos_transaction_limits()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, TokenService.NewId(), session, TokenService.Hash("recovery"), now, expiry);
+        var expired = Enumerable.Range(0, 120).Select(index => new CosmosWrite(new CosmosItem("oidc-continuation-" +
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("expired-" + index))).ToLowerInvariant(),
+            "oidc-continuation", null, JsonSerializer.SerializeToElement(new { id = "expired-" + index, user_id = owner, provider = "oidc",
+                session_id = session, expires_at = "2020-01-01T00:00:00Z", created_at = now, generation = "initial" })))).ToArray();
+        Assert.IsTrue(await store.Commit(expired[..60], default));
+        Assert.IsTrue(await store.Commit(expired[60..], default));
+        store.BatchSizes.Clear();
+        var flow = TokenService.NewToken();
+        var create = SqlText("M04Sql", "ContinuationCreate");
+        var bind = SqlText("M04Sql", "ContinuationBind");
+        var subject = TokenService.Hash("oidc:synthetic-subject");
+        Assert.IsNotNull((await gateway.Query(create, [TokenService.Hash(flow), owner, "oidc", session, expiry, now, owner, "oidc", session, owner, now], default)).First);
+        Assert.AreEqual(100, store.BatchSizes.Last());
+        store.BatchSizes.Clear();
+        var unlink = SqlText("M04Sql", "IdentityUnlink");
+        Assert.IsFalse((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
+        Assert.IsTrue(store.BatchSizes.Last() <= 100);
+        Assert.AreEqual(0, (await gateway.Query(bind, [subject, TokenService.NewId(), expiry, TokenService.Hash(flow), owner, "oidc", session, now, owner, "oidc"], default)).Rows.Count);
     }
 
     [TestMethod]
