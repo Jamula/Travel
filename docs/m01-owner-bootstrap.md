@@ -18,6 +18,9 @@ safe observations, not evidence that an owner exists or is absent:
 | `GET /api/healthz` returns `200` | The gateway can read Cosmos container metadata; it does not query for a global owner. |
 | `POST /api/v1/auth/bootstrap` without a valid protected key returns `403` | The key is checked before owner lookup. The same result is possible with or without an owner. An invalid display name also returns `403` before lookup, even with a valid key. |
 
+The deployed revision observed for this gate returned `404` for `/api/healthz`
+on preview and production; that is not an owner-state result either.
+
 `POST /api/v1/auth/bootstrap` is a mutation, not a probe. With a valid key and
 valid input it attempts to create the global owner, starter trip, session and
 one-time recovery token. `201` means it created them; `409` means it did not
