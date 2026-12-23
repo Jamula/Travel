@@ -127,6 +127,7 @@ else if (trip is not null)
     private int status;
     private string? message, notice, user, body, title, editing;
     private string? itineraryError, itineraryTitle, itineraryLocalDate, itineraryStart, itineraryEnd, itineraryZone;
+    private string? pendingItineraryKey, pendingItineraryFingerprint, itineraryTrip;
     private DateOnly? itineraryDate
     {
         get => DateOnly.TryParseExact(itineraryLocalDate ?? "", "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
@@ -176,7 +177,7 @@ else if (trip is not null)
         notice = null;
         itinerary = null;
         itineraryDetails = null;
-        ResetItinerary();
+        if (itineraryTrip != Id) { ResetItinerary(); itineraryTrip = Id; }
         messages = null;
         history = null;
         conflicts = null;
@@ -186,6 +187,7 @@ else if (trip is not null)
         {
             status = 401;
             offline = new(false, 0, false);
+            ResetItinerary();
             loading = false;
             return;
         }
@@ -202,6 +204,7 @@ else if (trip is not null)
             titleRevision = trip?.Revision;
         }
         if (trip is not null && titleRevision is null) titleRevision = trip.Revision;
+        if (status == 404) ResetItinerary();
         if (trip is not null) await Refresh();
         if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(Id)).Value;
         loading = false;
@@ -263,7 +266,7 @@ else if (trip is not null)
         loading = false;
         StateHasChanged();
     }
-    private async Task Refresh()
+    private async Task<bool> Refresh()
     {
         offline = await Api.OfflineStateAsync(Id);
         var itineraryResult = await Api.ItineraryDetailsAsync(Id);
@@ -276,6 +279,7 @@ else if (trip is not null)
         messages = (await Api.MessagesAsync(Id)).Value;
         history = (await Api.HistoryAsync(Id)).Value;
         conflicts = (await Api.ConflictsAsync(Id)).Value;
+        return itineraryResult.IsSuccess && itineraryResult.Value is not null;
     }
     private async Task OptIn()
     {
@@ -303,14 +307,14 @@ else if (trip is not null)
     {
         selectedItinerary = null; itineraryTitle = null; itineraryKind = "activity"; itineraryStatus = "unverified";
         itineraryDateOnly = true; itineraryLocalDate = null; itineraryStart = null; itineraryEnd = null; itineraryZone = null; itineraryPosition = null; itineraryError = null;
+        pendingItineraryKey = null; pendingItineraryFingerprint = null;
     }
     private void CancelItinerary() => ResetItinerary();
     private void SetItineraryTiming(ChangeEventArgs args) => itineraryDateOnly = args.Value as string != "timed";
     private async Task RefreshItinerary()
     {
-        await Refresh();
-        ResetItinerary();
-        notice = "Itinerary refreshed. Select an entry to edit its latest revision.";
+        if (await Refresh()) { ResetItinerary(); notice = "Itinerary refreshed. Select an entry to edit its latest revision."; }
+        else itineraryError = "Itinerary could not be refreshed. Your draft was kept; reconnect and try again.";
     }
     private async Task SaveItinerary()
     {
@@ -332,13 +336,19 @@ else if (trip is not null)
         if (current is null && zone is not null || current is not null && current.TimeZone != zone) fields["timeZone"] = zone;
         if (current is null && itineraryPosition is not null || current is not null && current.Position != itineraryPosition) fields["position"] = itineraryPosition;
         if (current is not null) fields["revision"] = current.Revision;
-        fields["idempotencyKey"] = Guid.NewGuid().ToString("D");
+        var fingerprint = current?.Id + ":" + System.Text.Json.JsonSerializer.Serialize(fields);
+        if (pendingItineraryFingerprint != fingerprint) { pendingItineraryKey = Guid.NewGuid().ToString("D"); pendingItineraryFingerprint = fingerprint; }
+        fields["idempotencyKey"] = pendingItineraryKey;
         busy = true; itineraryError = null;
         var result = current is null ? await Api.CreateItineraryAsync(Id, fields) : await Api.EditItineraryAsync(Id, current.Id, fields);
-        if (result.Status == 0) itineraryError = "Itinerary changes require a connection; nothing was queued.";
-        else if (result.Status == 409) itineraryError = "The itinerary revision changed. Refresh and explicitly retry with the current revision.";
-        else if (!result.IsSuccess) itineraryError = result.Error;
-        else { notice = current is null ? "Itinerary entry added." : "Itinerary entry saved."; ResetItinerary(); await Refresh(); if (offline?.Enabled == true && user is not null) await Api.OptInAsync(user, Id); }
+        if (result.Status == 0) itineraryError = "Itinerary changes require a connection; nothing was queued. The change may already have been saved; retry to check without repeating it.";
+        else
+        {
+            pendingItineraryKey = null; pendingItineraryFingerprint = null;
+            if (result.Status == 409) itineraryError = "The itinerary revision changed. Refresh and explicitly retry with the current revision.";
+            else if (!result.IsSuccess) itineraryError = result.Error;
+            else { notice = current is null ? "Itinerary entry added." : "Itinerary entry saved."; ResetItinerary(); await Refresh(); if (offline?.Enabled == true && user is not null) await Api.OptInAsync(user, Id); }
+        }
         busy = false;
     }
     private async Task Send()

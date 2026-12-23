@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS m02_itinerary_revisions (
   entry_id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id), revision INTEGER NOT NULL CHECK(revision>=1),
-  UNIQUE(trip_id,entry_id), FOREIGN KEY(trip_id,entry_id) REFERENCES itinerary_entries(trip_id,id)
+  UNIQUE(trip_id,entry_id), FOREIGN KEY(trip_id,entry_id) REFERENCES itinerary_entries(trip_id,id) ON DELETE CASCADE
 );
 CREATE TRIGGER IF NOT EXISTS m02_itinerary_revision_insert AFTER INSERT ON itinerary_entries
 BEGIN

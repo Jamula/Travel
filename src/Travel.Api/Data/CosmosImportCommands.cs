@@ -96,7 +96,8 @@ internal static class CosmosImportCommands
             }).ToArray();
         }
         if (n == "import-document") list = list.Where(item => Text(item, "key") == key).ToArray();
-        if (n == "itinerary-entry") list = list.Where(item => Text(item, "id") == S(a[1]) || Text(item, "key") == S(a[2])).ToArray();
+        if (n == "itinerary-entry") list = list.Where(item => Text(item, "id") == S(a[1]) || Text(item, "key") == S(a[2]))
+            .OrderBy(item => Text(item, "id") == S(a[1]) ? 0 : 1).ToArray();
         if (n is "itinerary" or "itinerary-entry" or "reservations" or "suggestions" or "import-documents" or "import-document")
         {
             var sources = Items(import, "sources").Concat(CosmosTemplateItinerary.Sources(state)).Concat(ManualSources(manual)).ToArray();
@@ -183,6 +184,11 @@ internal static class CosmosImportCommands
             if (await c.Read("import-id", S(a[0])!) is not null) throw new DataUnavailableException();
             using var json = JsonDocument.Parse(S(a[5])!);
             var fields = CosmosRow.ValuesOf(json.RootElement);
+            var template = await c.Read("template-itinerary", trip);
+            var manual = await c.Read("manual-itinerary", trip);
+            var previous = CosmosTemplateItinerary.Items(template, "entries").Concat(CosmosTemplateItinerary.Items(manual, "entries")).ToArray();
+            if (fields.GetValueOrDefault("itinerary") is object?[] proposed && proposed.Cast<Dictionary<string, object?>>().Any(item =>
+                previous.Any(old => Text(old, "key") == Text(item, "key") || Text(old, "id") == Text(item, "id")))) return [];
             var data = new Dictionary<string, object?> { ["id"] = a[0], ["trip_id"] = trip, ["fixture"] = a[2], ["runs"] = 1, ["freshness"] = new Dictionary<string, object?>() };
             foreach (var section in Fields)
             {
@@ -282,7 +288,7 @@ internal static class CosmosImportCommands
         }
         if (operation == "create")
         {
-            if (entries.Any(item => Text(item, "id") == entry || Text(item, "key") == entryKey)) return [];
+            if (entries.Any(item => Text(item, "id") == entry || Text(item, "key") == entryKey || Text(item, "id") == entryKey || Text(item, "key") == entry)) return [];
             if (manual is null) manual = c.New("manual-itinerary", [trip], CosmosRow.Map(("entries", Array.Empty<object?>()), ("source", null)), trip);
             var source = ManualSources(manual).FirstOrDefault();
             if (source is null)

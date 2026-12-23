@@ -38,7 +38,7 @@ internal static class ImportSql
         INSERT INTO m02_itinerary_commands(id,trip_id,actor_id,idempotency_key,fingerprint,entry_id,entry_key,operation,source_id,payload,created_at)
         SELECT ?,?,?,?,?,?,?,'create',?,?,?
         WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
-          AND NOT EXISTS(SELECT 1 FROM itinerary_entries WHERE trip_id=? AND (id=? OR key=?))
+          AND NOT EXISTS(SELECT 1 FROM itinerary_entries WHERE trip_id=? AND (id=? OR key=? OR id=? OR key=?))
           AND NOT EXISTS(SELECT 1 FROM m02_itinerary_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?)
         RETURNING id,entry_id,operation,fingerprint
         """;

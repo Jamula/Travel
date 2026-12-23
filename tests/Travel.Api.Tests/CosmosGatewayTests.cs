@@ -313,11 +313,13 @@ public sealed class CosmosGatewayTests
         var command = SqlText("ImportSql", "ItineraryCommand", "Travel.Api.Data");
         var entry = TokenService.NewId(); var source = TokenService.NewId();
         var payload = JsonSerializer.Serialize(new { title = "Synthetic", kind = "activity", status = "optional", dateOnly = true, localDate = "2027-04-02", timeZone = "Asia/Singapore", position = 1 });
-        object?[] Create(string actor, string key, string id) => [TokenService.NewId(), trip, actor, key, "fingerprint", id, "manual-key", source, payload, now, trip, actor, trip, id, "manual-key", trip, actor, key];
+        object?[] Create(string actor, string key, string id, string entryKey = "manual-key") => [TokenService.NewId(), trip, actor, key, "fingerprint", id, entryKey, source, payload, now, trip, actor, trip, id, entryKey, entryKey, id, trip, actor, key];
         Assert.AreEqual(0, (await gateway.Query(create, Create(viewer, "denied", entry), default)).Rows.Count);
         Assert.AreEqual(1, (await gateway.Query(create, Create(editor, "key", entry), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(create, Create(editor, "key", entry), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "another", TokenService.NewId()), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "id-collision", TokenService.NewId(), entry), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "key-collision", TokenService.NewId(), "manual-key"), default)).Rows.Count);
         var row = (await gateway.Query(single, [trip, entry, "manual-key"], default)).First!.Value;
         Assert.AreEqual(1, row.Number("revision"));
         Assert.AreEqual("unverified", row.Text("source_status"));
@@ -325,6 +327,10 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual("Asia/Singapore", row.Text("time_zone"));
         var sourceView = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [trip, "manual"], default)).First!.Value;
         Assert.AreEqual(source, sourceView.Text("id"));
+        var import = SqlText("ImportSql", "Import", "Travel.Api.Data");
+        var collision = JsonSerializer.Serialize(new { itinerary = new[] { new { id = TokenService.NewId(), key = "manual-key" } } });
+        Assert.AreEqual(0, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, collision], default)).Rows.Count);
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "import"));
         var editPayload = JsonSerializer.Serialize(new { title = "Edited", kind = "activity", status = "unverified", dateOnly = true, localDate = "2027-04-03", timeZone = "Asia/Singapore", position = 1 });
         object?[] Edit(string actor, string key, long revision) => [TokenService.NewId(), trip, actor, key, "edit-fingerprint", entry, "manual-key", revision, editPayload, now, trip, actor, trip, entry, revision, trip, actor, key];
         Assert.AreEqual(0, (await gateway.Query(edit, Edit(viewer, "denied-edit", 1), default)).Rows.Count);
