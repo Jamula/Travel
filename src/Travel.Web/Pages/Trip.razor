@@ -44,7 +44,7 @@ else if (trip is not null)
         @Itinerary
     </section>
     <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" />
-    <section aria-labelledby="archive-entries-heading">
+    <section aria-labelledby="archive-entries-heading" style="overflow-wrap: anywhere; min-width: 0;">
         <h2 id="archive-entries-heading">Memories and lessons</h2>
         @if (trip.ArchivedAt is not null) { <p>This trip is archived. Its memories and lessons remain available to trip members.</p> }
         @if (archiveError is not null) { <p role="alert">@archiveError</p> }
@@ -112,6 +112,7 @@ else if (trip is not null)
     private CollaborationConflicts? conflicts;
     private ArchiveEntry[]? archiveMemories, archiveLessons;
     private string? archiveError;
+    private int refreshVersion;
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
         @if (itinerary is not null)
@@ -124,33 +125,28 @@ else if (trip is not null)
     protected override async Task OnParametersSetAsync()
     {
         loading = true;
-        trip = null;
-        message = null;
         notice = null;
-        itinerary = null;
-        messages = null;
-        history = null;
-        conflicts = null;
-        archiveMemories = null;
-        archiveLessons = null;
-        archiveError = null;
+        ClearTrip(0);
+        var tripId = Id;
+        var version = refreshVersion;
         var session = await Api.SessionAsync();
+        if (Id != tripId || version != refreshVersion) return;
         user = session.Value?.UserId;
-        if (session.Status == 401)
+        if (await AccessDenied(tripId, session.Status))
         {
-            status = 401;
-            offline = new(false, 0, false);
             loading = false;
             return;
         }
         offline = await Api.OfflineStateAsync(Id);
-        var result = await Api.TripAsync(Id);
+        var result = await Api.TripAsync(tripId);
+        if (Id != tripId || version != refreshVersion) return;
         status = result.Status;
         trip = result.Value;
         message = result.Error;
         title = trip?.Title;
+        if (await AccessDenied(tripId, result.Status)) { loading = false; return; }
         if (trip is not null) await Refresh();
-        if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(Id)).Value;
+        if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(tripId)).Value;
         loading = false;
     }
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -170,36 +166,107 @@ else if (trip is not null)
     }
     private async Task Refresh()
     {
-        offline = await Api.OfflineStateAsync(Id);
-        var itineraryResult = await Api.ItineraryAsync(Id);
+        var tripId = Id;
+        var version = ++refreshVersion;
+        offline = await Api.OfflineStateAsync(tripId);
+        var itineraryResult = await Api.ItineraryAsync(tripId);
+        if (Id != tripId || version != refreshVersion) return;
+        if (await AccessDenied(tripId, itineraryResult.Status)) return;
         if (itineraryResult.IsSuccess) itinerary = itineraryResult.Value;
-        await RefreshArchiveEntries();
-        messages = (await Api.MessagesAsync(Id)).Value;
-        history = (await Api.HistoryAsync(Id)).Value;
-        conflicts = (await Api.ConflictsAsync(Id)).Value;
+        if (!await RefreshArchiveEntries(tripId, version) || Id != tripId || version != refreshVersion) return;
+        var messageResult = await Api.MessagesAsync(tripId);
+        if (Id != tripId || version != refreshVersion) return;
+        if (await AccessDenied(tripId, messageResult.Status)) return;
+        messages = messageResult.Value;
+        var historyResult = await Api.HistoryAsync(tripId);
+        if (Id != tripId || version != refreshVersion) return;
+        if (await AccessDenied(tripId, historyResult.Status)) return;
+        history = historyResult.Value;
+        var conflictResult = await Api.ConflictsAsync(tripId);
+        if (Id != tripId || version != refreshVersion) return;
+        if (await AccessDenied(tripId, conflictResult.Status)) return;
+        conflicts = conflictResult.Value;
     }
-    private async Task RefreshArchiveEntries()
+    private async Task<bool> RefreshArchiveEntries(string tripId, int version)
     {
         archiveMemories = null;
         archiveLessons = null;
         archiveError = null;
-        var tripId = Id;
         var archived = trip?.ArchivedAt is not null;
         var memories = await Api.ArchiveMemoriesAsync(tripId, archived);
         var lessons = await Api.ArchiveLessonsAsync(tripId, archived);
-        if (Id != tripId) return;
-        if (memories.Status is 401 or 403 or 404 || lessons.Status is 401 or 403 or 404)
+        if (Id != tripId || version != refreshVersion) return false;
+        if (memories.Status == 401 || lessons.Status == 401)
+        {
+            await AccessDenied(tripId, 401);
+            return false;
+        }
+        if (archived && (memories.Status == 409 || lessons.Status == 409))
+        {
+            var current = await Api.TripAsync(tripId);
+            if (Id != tripId || version != refreshVersion) return false;
+            if (await AccessDenied(tripId, current.Status)) return false;
+            if (current.IsSuccess && current.Value is { ArchivedAt: null } restored)
+            {
+                trip = restored;
+                title = restored.Title;
+                memories = await Api.ArchiveMemoriesAsync(tripId, false);
+                lessons = await Api.ArchiveLessonsAsync(tripId, false);
+                if (Id != tripId || version != refreshVersion) return false;
+                if (memories.Status == 401 || lessons.Status == 401)
+                {
+                    await AccessDenied(tripId, 401);
+                    return false;
+                }
+            }
+        }
+        if (memories.Status == 404 || lessons.Status == 404)
+        {
+            var current = await Api.TripAsync(tripId);
+            if (Id != tripId || version != refreshVersion) return false;
+            if (await AccessDenied(tripId, current.Status)) return false;
+        }
+        if (memories.Status is 403 or 404 || lessons.Status is 403 or 404)
         {
             archiveError = "Memories and lessons are unavailable for this trip.";
-            return;
+            return true;
         }
         if (!memories.IsSuccess || memories.Value?.Memories is null || !lessons.IsSuccess || lessons.Value?.Lessons is null)
         {
             archiveError = "Memories and lessons could not be loaded. Please try again.";
-            return;
+            return true;
         }
         archiveMemories = memories.Value.Memories;
         archiveLessons = lessons.Value.Lessons;
+        return true;
+    }
+    private void ClearTrip(int deniedStatus)
+    {
+        status = deniedStatus;
+        trip = null;
+        itinerary = null;
+        messages = null;
+        history = null;
+        conflicts = null;
+        archiveMemories = null;
+        archiveLessons = null;
+        archiveError = null;
+        message = null;
+        refreshVersion++;
+    }
+    private async Task<bool> AccessDenied(string tripId, int result)
+    {
+        if (result is not (401 or 404)) return false;
+        if (result == 401) await Api.ClearPrivateAsync();
+        else await Api.ForgetTripAsync(tripId);
+        ClearTrip(result);
+        title = null;
+        body = null;
+        editing = null;
+        editRevision = 0;
+        if (result == 401) user = null;
+        offline = new(false, 0, false);
+        return true;
     }
     private async Task OptIn()
     {
@@ -221,6 +288,7 @@ else if (trip is not null)
         busy = true;
         var key = Guid.NewGuid().ToString("D");
         var result = editing is null ? await Api.MessageAsync(Id, kind, body, key) : await Api.EditMessageAsync(Id, editing, body, editRevision, key);
+        if (await AccessDenied(Id, result.Status)) { busy = false; return; }
         if (result.Status == 0 && offline?.Enabled == true && user is not null)
         {
             var queued = editing is null ? await Api.QueueMessageAsync(user, Id, kind, body, key) : await Api.QueueMessageEditAsync(user, Id, editing, body, editRevision, key);
@@ -238,9 +306,16 @@ else if (trip is not null)
         busy = true;
         var key = Guid.NewGuid().ToString("D");
         var result = await Api.EditTripAsync(Id, title, trip.Revision ?? 1, key);
+        if (await AccessDenied(Id, result.Status)) { busy = false; return; }
         if (result.Status == 0 && offline?.Enabled == true && user is not null)
             notice = await Api.QueueTripEditAsync(user, Id, title, trip.Revision ?? 1, key) ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
-        else if (result.IsSuccess) { trip = result.Value; notice = "Trip title saved."; await Refresh(); }
+        else if (result.IsSuccess && result.Value is { } updated && trip is { } current)
+        {
+            trip = current with { Title = updated.Title ?? current.Title, Revision = updated.Revision ?? current.Revision };
+            notice = "Trip title saved.";
+            await Refresh();
+        }
+        else if (result.IsSuccess) notice = "Trip title saved.";
         else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision. No change was overwritten.";
         else notice = result.Error;
         offline = await Api.OfflineStateAsync(Id);
@@ -252,6 +327,13 @@ else if (trip is not null)
         var result = await Api.ReplayAsync(user, Id);
         notice = result switch { 200 => "Queued changes replayed.", 409 => "A queued change conflicts; refresh and discard it before retrying.", 401 or 403 or 404 => "Access changed; queued changes were not replayed.", _ => "No changes were replayed; reconnect and try again." };
         offline = await Api.OfflineStateAsync(Id);
+        if (result is 401 or 404)
+        {
+            var replayNotice = notice;
+            await OnParametersSetAsync();
+            notice = replayNotice;
+            return;
+        }
         if (result == 200) await Refresh();
     }
     private async Task DiscardConflicts()

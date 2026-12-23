@@ -63,7 +63,7 @@ public sealed class ArchivedMemberUiTests
             Memories = """[{"id":"memory","kind":"memory","title":"Do not display","body":"Synthetic private fixture"}]"""
         };
         var html = await Render(fixture);
-        StringAssert.Contains(html, "Memories and lessons are unavailable for this trip.");
+        StringAssert.Contains(html, status == 401 ? "You need to sign in to view this trip." : "Memories and lessons are unavailable for this trip.");
         Assert.IsFalse(html.Contains("Do not display", StringComparison.Ordinal));
         Assert.IsFalse(html.Contains("Synthetic private fixture", StringComparison.Ordinal));
         Assert.IsFalse(html.Contains("No memories yet.", StringComparison.Ordinal));
@@ -82,7 +82,27 @@ public sealed class ArchivedMemberUiTests
         fixture = new Fixture { Archived = true, LessonStatus = 409 };
         html = await Render(fixture);
         StringAssert.Contains(html, "Memories and lessons could not be loaded. Please try again.");
+        Assert.AreEqual(2, fixture.TripRequests);
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/archive/memories", "/api/v1/trips/trip/archive/lessons" }, fixture.ArchiveRequests);
         Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
+    public async Task Restored_archive_conflict_reloads_parent_and_retries_active_routes_once()
+    {
+        var fixture = new Fixture
+        {
+            Archived = true, RestoreAfterArchiveRead = true,
+            Memories = """[{"id":"memory","kind":"memory","title":"Shared memory","body":"Synthetic memory text"}]""",
+            Lessons = """[{"id":"lesson","kind":"lesson","title":"Shared lesson","body":"Synthetic lesson text"}]"""
+        };
+        var html = await Render(fixture);
+        StringAssert.Contains(html, "Synthetic memory text");
+        StringAssert.Contains(html, "Synthetic lesson text");
+        Assert.IsFalse(html.Contains("This trip is archived.", StringComparison.Ordinal));
+        Assert.AreEqual(2, fixture.TripRequests);
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/archive/memories", "/api/v1/trips/trip/archive/lessons",
+            "/api/v1/trips/trip/memories", "/api/v1/trips/trip/lessons" }, fixture.ArchiveRequests);
     }
 
     [TestMethod]
@@ -137,6 +157,8 @@ public sealed class ArchivedMemberUiTests
         public int MemoryStatus { get; set; } = 200;
         public int LessonStatus { get; set; } = 200;
         public int TripStatus { get; set; } = 200;
+        public int TripRequests { get; private set; }
+        public bool RestoreAfterArchiveRead { get; set; }
         public List<string> ArchiveRequests { get; } = [];
         public Runtime Runtime { get; } = new();
 
@@ -147,8 +169,14 @@ public sealed class ArchivedMemberUiTests
             {
                 ArchiveRequests.Add(path);
                 var memory = path.EndsWith("/memories", StringComparison.Ordinal);
+                if (RestoreAfterArchiveRead && path.Contains("/archive/", StringComparison.Ordinal))
+                {
+                    Archived = false;
+                    return Task.FromResult(Response(409, "{}"));
+                }
                 return Task.FromResult(Response(memory ? MemoryStatus : LessonStatus, memory ? "{\"memories\":" + Memories + "}" : "{\"lessons\":" + Lessons + "}"));
             }
+            if (path == "/api/v1/trips/trip") TripRequests++;
             if (path == "/api/v1/trips/trip" && TripStatus != 200) return Task.FromResult(Response(TripStatus, "{}"));
             var body = path switch
             {

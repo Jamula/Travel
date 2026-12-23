@@ -10,6 +10,8 @@ const sharedMessage = "Synthetic shared message sentinel";
 const offlineMessage = "Synthetic offline message sentinel";
 const itinerary = [{ title: itineraryTitle, kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
 const timestamp = "2027-04-02T12:00:00Z";
+const memory = { id: "synthetic-memory", kind: "memory", title: "Synthetic archived memory", body: "Synthetic archived memory body" };
+const lesson = { id: "synthetic-lesson", kind: "lesson", title: "Synthetic archived lesson", body: "Synthetic archived lesson body" };
 
 const failure = (code, message) => ({ error: { code, message } });
 const messageView = (id, body, revision = 1) => ({
@@ -19,7 +21,8 @@ const messageView = (id, body, revision = 1) => ({
 async function collaboration(page) {
   const state = {
     network: true, tripUnavailable: false, access: 200, session: 200, revision: 1, archiveAccess: 200,
-    messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
+    archived: false, title: "Synthetic collaboration trip", memories: [], lessons: [], archiveRequests: [], tripRequests: 0, sessionRequests: 0,
+    messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
@@ -34,14 +37,16 @@ async function collaboration(page) {
       status === 401 ? "A valid session is required." : status === 403 ? "The operation is not permitted." : "This trip is unavailable."), status);
     const offline = () => route.abort("internetdisconnected");
     if (path === "/api/v1/auth/session") {
+      state.sessionRequests++;
       return state.session === 200
         ? json({ userId: user, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
         : denied(state.session);
     }
     if (path === `/api/v1/trips/${tripId}` && method === "GET") {
+      state.tripRequests++;
       if (state.tripUnavailable) return offline();
       if (state.access !== 200) return denied(state.access);
-      return json({ id: tripId, slug: "synthetic-collaboration", title: "Synthetic collaboration trip", revision: state.revision, role: "editor" });
+      return json({ id: tripId, slug: "synthetic-collaboration", title: state.title, revision: state.revision, role: "editor", archivedAt: state.archived ? timestamp : null });
     }
     if (path === `/api/v1/trips/${tripId}/itinerary`) {
       if (state.tripUnavailable) return offline();
@@ -57,15 +62,19 @@ async function collaboration(page) {
       state.documentReads++;
       return !state.network ? offline() : state.access === 200 ? json({ documents: [] }) : denied(state.access);
     }
-    if (path === `/api/v1/trips/${tripId}/memories` || path === `/api/v1/trips/${tripId}/lessons`) {
+    if ([`/api/v1/trips/${tripId}/memories`, `/api/v1/trips/${tripId}/lessons`,
+      `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`].includes(path)) {
+      state.archiveRequests.push(path);
       if (state.tripUnavailable) return offline();
       if (state.archiveAccess !== 200) return denied(state.archiveAccess);
       if (state.access !== 200) return denied(state.access);
-      return path.endsWith("/memories") ? json({ memories: [] }) : json({ lessons: [] });
+      if (path.includes("/archive/") && !state.archived) return json(failure("conflict", "This trip is not archived."), 409);
+      return path.endsWith("/memories") ? json({ memories: state.memories }) : json({ lessons: state.lessons });
     }
     if (path === `/api/v1/trips/${tripId}/messages` && method === "GET") {
       if (state.tripUnavailable) return offline();
       if (state.access !== 200) return denied(state.access);
+      if (state.messagesAccess !== 200) return denied(state.messagesAccess);
       return json({ messages: state.messages, suggestions: [] });
     }
     if (path === `/api/v1/trips/${tripId}/messages` && method === "POST") {
@@ -73,6 +82,7 @@ async function collaboration(page) {
       state.attempts.push({ path, body });
       if (!state.network) return offline();
       if (state.access !== 200) return denied(state.access);
+      if (state.mutationAccess !== 200) return denied(state.mutationAccess);
       const prior = state.committed.find(item => item.key === body.idempotencyKey);
       if (prior) return json(prior.message);
       const message = messageView(`synthetic-created-${state.committed.length + 1}`, body.body);
@@ -85,8 +95,10 @@ async function collaboration(page) {
       state.attempts.push({ path, body });
       if (!state.network) return offline();
       if (state.access !== 200) return denied(state.access);
+      if (state.mutationAccess !== 200) return denied(state.mutationAccess);
       if (state.conflict && body.revision !== state.revision) return json(failure("conflict", "The revision changed. Refresh and explicitly retry with the current revision."), 409);
       state.revision++;
+      state.title = body.title;
       return json({ id: tripId, slug: "synthetic-collaboration", title: body.title, revision: state.revision, role: "editor" });
     }
     if (path === `/api/v1/trips/${tripId}/history`) return state.access === 200 ? json({ history: [] }) : denied(state.access);
@@ -100,6 +112,20 @@ async function openTrip(page) {
   await page.goto(`/trips/${tripId}`, { waitUntil: "domcontentloaded" });
   await expect(page.getByRole("heading", { name: "Synthetic collaboration trip" })).toBeVisible();
   await expect(page.getByText(sharedMessage, { exact: false })).toBeVisible();
+}
+
+async function openArchive(page, state) {
+  state.archived = true;
+  state.memories = [memory];
+  state.lessons = [lesson];
+  await openTrip(page);
+  await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+  await expect(page.getByText(lesson.body, { exact: true })).toBeVisible();
+}
+
+async function sendMessage(page, body) {
+  await page.getByLabel("Message", { exact: true }).fill(body);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
 }
 
 async function optIn(page) {
@@ -202,6 +228,105 @@ test("missing archive entries do not clear opted-in itinerary or queued changes"
   await expect(page.getByText(offlineMessage, { exact: false })).toHaveCount(1);
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
   expect(state.committed).toHaveLength(1);
+});
+
+for (const status of [401, 404]) {
+  test(`loaded archive state clears when a later collaboration read returns ${status}`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    state.messagesAccess = status;
+    if (status === 401) state.session = status;
+    await sendMessage(page, "Synthetic refresh after revocation");
+    await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
+    await expect(page.getByText(memory.body, { exact: true })).toHaveCount(0);
+    await expect(page.getByText(lesson.body, { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Memories and lessons" })).toHaveCount(0);
+  });
+
+  test(`loaded archive state clears when a later collaboration mutation returns ${status}`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    state.mutationAccess = status;
+    if (status === 401) state.session = status;
+    await sendMessage(page, "Synthetic denied mutation");
+    await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
+    await expect(page.getByText(memory.body, { exact: true })).toHaveCount(0);
+    await expect(page.getByText(lesson.body, { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Memories and lessons" })).toHaveCount(0);
+  });
+
+  test(`populated archive clears when replay returns ${status} and revalidates the parent`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    await optIn(page);
+    await page.evaluate(({ user, trip, body }) => window.Travel.enqueue(user, trip, "synthetic-replay-key", "message", { kind: "message", body }), { user, trip: tripId, body: offlineMessage });
+    await page.reload();
+    await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Replay queued changes (1)" })).toBeVisible();
+    const previousTripReads = state.tripRequests;
+    const previousSessionReads = state.sessionRequests;
+    state.access = status;
+    if (status === 401) state.session = status;
+    await page.getByRole("button", { name: "Replay queued changes (1)" }).click();
+    await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
+    await expect(page.getByText(memory.body, { exact: true })).toHaveCount(0);
+    await expect(page.getByText(lesson.body, { exact: true })).toHaveCount(0);
+    if (status === 401) await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessionReads);
+    else await expect.poll(() => state.tripRequests).toBeGreaterThan(previousTripReads);
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  });
+}
+
+test("editing an archived title preserves the archive and its member entry routes", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await page.getByText("Edit trip title with revision protection", { exact: true }).click();
+  await page.getByLabel("Trip title").fill("Synthetic renamed archived trip");
+  await page.getByRole("button", { name: "Save title" }).click();
+  await expect(page.getByRole("heading", { name: "Synthetic renamed archived trip" })).toBeVisible();
+  await expect(page.getByText("This trip is archived. Its memories and lessons remain available to trip members.")).toBeVisible();
+  await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+  await expect(page.getByText(lesson.body, { exact: true })).toBeVisible();
+  await expect.poll(() => state.archiveRequests).toEqual([
+    `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`,
+    `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`,
+  ]);
+});
+
+test("restored archive conflict re-fetches the trip and retries active entries only once", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  const previousTripReads = state.tripRequests;
+  state.archived = false;
+  await sendMessage(page, "Synthetic refresh after restore");
+  await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+  await expect(page.getByText(lesson.body, { exact: true })).toBeVisible();
+  await expect(page.getByText("This trip is archived. Its memories and lessons remain available to trip members.")).toHaveCount(0);
+  await expect.poll(() => state.tripRequests).toBe(previousTripReads + 1);
+  await expect.poll(() => state.archiveRequests).toEqual([
+    `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`,
+    `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`,
+    `/api/v1/trips/${tripId}/memories`, `/api/v1/trips/${tripId}/lessons`,
+  ]);
+  await sendMessage(page, "Synthetic second refresh after restore");
+  await expect(page.getByText("Synthetic second refresh after restore", { exact: false })).toBeVisible();
+  expect(state.archiveRequests.slice(-2)).toEqual([`/api/v1/trips/${tripId}/memories`, `/api/v1/trips/${tripId}/lessons`]);
+});
+
+test("long unbroken archive titles and bodies wrap without mobile overflow", async ({ page }) => {
+  const state = await collaboration(page);
+  state.archived = true;
+  state.memories = [{ ...memory, title: "M".repeat(110), body: "B".repeat(1900) }];
+  state.lessons = [{ ...lesson, title: "L".repeat(110), body: "D".repeat(1900) }];
+  await page.setViewportSize({ width: 320, height: 812 });
+  await openTrip(page);
+  const section = page.getByRole("region", { name: "Memories and lessons" });
+  await expect(section.getByText("M".repeat(110))).toBeVisible();
+  await expect(section.getByText("D".repeat(1900))).toBeVisible();
+  expect(await section.evaluate(element => getComputedStyle(element).overflowWrap)).toBe("anywhere");
+  expect(await section.locator("strong").first().evaluate(element => getComputedStyle(element).overflowWrap)).toBe("anywhere");
+  expect(await section.locator("p").last().evaluate(element => getComputedStyle(element).overflowWrap)).toBe("anywhere");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
 test("a queued revision conflict stays explicit and can be discarded without a new edit", async ({ page, context }) => {
