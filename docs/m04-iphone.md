@@ -12,11 +12,11 @@ dotnet build src/Travel.Web/Travel.Web.csproj
 dotnet build src/Travel.Api/Travel.Api.csproj
 dotnet build src/Travel.DevGateway/Travel.DevGateway.csproj
 npm --prefix infra/worker ci
-npm --prefix infra/worker exec -- playwright install webkit
+npm --prefix infra/worker exec -- playwright install chromium
 npm --prefix infra/worker run test:e2e -- m04-iphone.spec.js
 ```
 
-The spec is discovered by both `infra/worker/playwright.config.js` and `infra/worker/playwright.m04.config.js`. To use the latter explicitly, run `npm --prefix infra/worker exec -- playwright test --config infra/worker/playwright.m04.config.js m04-iphone.spec.js`. The default command above uses ports 5180-5182; the M04 config uses 5280-5282. The tests use a synthetic editor, trip and itinerary; no real account, trip data or credentials are required. The tests enable an actual service worker in Playwright WebKit and use iPhone 13 viewport/touch emulation. The browser is not physical Safari and cannot establish installation, standalone reopening or iOS-specific storage behavior.
+The spec is discovered by both `infra/worker/playwright.config.js` and `infra/worker/playwright.m04.config.js`. To use the latter explicitly, run `npm --prefix infra/worker exec -- playwright test --config infra/worker/playwright.m04.config.js m04-iphone.spec.js`. The default command above uses ports 5180-5182; the M04 config uses 5280-5282. The tests use a synthetic editor, trip and itinerary; no real account, trip data or credentials are required. The tests enable an actual service worker in Playwright Chromium and explicitly use the iPhone 13 user-agent, viewport and touch emulation; they require only the Chromium browser already installed by CI. The browser is not physical Safari and cannot establish installation, standalone reopening or iOS-specific storage behavior.
 
 | Automated case | What it proves locally |
 | --- | --- |
