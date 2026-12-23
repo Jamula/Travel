@@ -396,6 +396,8 @@ else if (trip is not null)
         var version = refreshVersion;
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
+        if (importTripId != Id) ResetImport();
+        importTripId = Id;
         var session = await Api.SessionAsync(false);
         if (await AccessDenied(tripId, session.Status, navigation, false, version, authorization)) return;
         if (generation != pageGeneration || Id != tripId || version != refreshVersion) return;

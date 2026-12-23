@@ -57,6 +57,11 @@ internal static class CosmosImportCommands
                     ("media_type", "application/octet-stream"), ("status", "unverified"), ("object_key", item.Text("object_key")))).ToArray();
             list = list.Concat(uploaded).ToArray();
         }
+        if (section is "sources" or "itinerary")
+        {
+            var calendar = await c.Read("import-calendar", trip);
+            list = list.Concat(Items(calendar, section)).ToArray();
+        }
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         var manual = section is "sources" or "itinerary" ? await c.Read("manual-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
