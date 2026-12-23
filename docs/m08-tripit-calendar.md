@@ -17,7 +17,10 @@ calendar snapshots up to 1 MiB and 1,000 events.
 
 `POST /api/v1/trips/{tripId}/imports/icalendar/preview` accepts raw UTF-8
 `text/calendar` (also `text/plain` or `application/octet-stream`) and optional
-repeated `?knownKey=<stable-key>` query parameters. It uses the authenticated
+repeated `?knownKey=<stable-key>` query parameters for small comparisons. For
+large comparisons send `application/json` with `{content:"...",knownKeys:[...]}`
+instead; up to 1,000 distinct 64-character uppercase hexadecimal keys are
+accepted within the 1 MiB request limit. It uses the authenticated
 trip owner's membership, enforces the normal origin/CSRF boundary and never
 writes trip/import data. Other members receive `403`; inaccessible trips return
 `404`. Malformed input returns `400`, an unsupported media type `415` and an
@@ -30,14 +33,17 @@ The result contains `source` (`type:"TripItCalendar"`,
 `title`, `time`, `status`, `location`, `description`, `reference` (the source
 UID), `recurrenceId`, `cancelled`, `unknownFields`/`unknownValues`,
 `recurrenceRule`, `recurrenceDates`, `excludedDates`, `sequence`,
-`recurrenceTimeZone` and `recurrenceRange`. An item key is SHA-256 of source
+`recurrenceTimeZone`, `recurrenceRange` and `recurrenceDateDetails` (field,
+value and parameters per RDATE/EXDATE value). An item key is SHA-256 of source
 type, UID and optional recurrence ID; duplicate UIDs with distinct recurrence
 IDs are distinct candidates. The key is 64 uppercase hex characters from
 UTF-8 fields separately framed with a 4-byte big-endian length, in source type
 `tripit-calendar`, UID, recurrence ID order; null recurrence is an empty field.
 `duplicates` contains `{key,recurrenceId}` for
 each key repeated in one snapshot; `knownDuplicates` lists input item keys
-matched against caller-provided known keys. Nothing is silently overwritten.
+matched against caller-provided known keys; `null` means the comparison was
+not requested and `[]` means it was requested but no matches were found.
+Nothing is silently overwritten.
 Cross-request persistence/idempotency belongs to #82; this stateless route
 cannot infer historical imports without caller-provided known keys.
 
@@ -52,7 +58,8 @@ cannot infer historical imports without caller-provided known keys.
   spring-forward times, the offset before the gap is used; explicit warnings
   identify both cases. A custom
   `VTIMEZONE` is supported for fixed offsets and yearly `BYMONTH`/`BYDAY`
-  transitions; unsupported zones are explicitly warned and retain their wall
+  transitions; embedded definitions take precedence over system definitions.
+  Unsupported timezone recurrence clauses are explicitly warned and retain wall
   time and zone without inventing UTC. Floating date-times have no timezone
   or UTC conversion. `X-WR-TIMEZONE` is informational and does not change
   floating event semantics.
@@ -73,7 +80,8 @@ cannot infer historical imports without caller-provided known keys.
 - Malformed nesting, missing UID, missing start on non-cancelled events,
   conflicting end/duration, invalid dates, ranges, recurrence or sequences
   produce explicit redacted errors. A valid empty calendar is returned with a
-  `no-events` warning.
+  `no-events` warning. Unmapped properties such as `DTSTAMP`, `CREATED`,
+  `LAST-MODIFIED`, `TRANSP` and `CLASS` are retained as unknown fields/values.
 
 ## Synthetic verification
 

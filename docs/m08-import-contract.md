@@ -61,6 +61,7 @@ messages, exception messages, logs or telemetry.
 | `Cancelled` | Explicit item-level cancellation flag. A cancelled occurrence must retain its key and provenance; the existing trip is not automatically changed. |
 | `UnknownFields`, `UnknownValues` | Names of unsupported source fields and optional raw values by field name (multiple values preserved as string arrays). Do not guess their meaning, expose them to unauthorized users or log their values. A missing dictionary is not proof that fields were absent. |
 | `RecurrenceRule`, `RecurrenceDates`, `ExcludedDates` | Preserve supplied RRULE, RDATE and EXDATE data respectively without expanding or inventing occurrences. Optional `RecurrenceTimeZone` and `RecurrenceRange` preserve source recurrence parameters when supplied. |
+| `RecurrenceDateDetails` | Optional field/value/parameters for every RDATE and EXDATE value, preserving separate TZIDs or value types on repeated properties. |
 | `Sequence` | Optional source revision/sequence for duplicate ordering when available; a higher value is not an owner decision or authorization to overwrite. |
 
 For `ImportDraft`, optional `Duplicates` reports duplicate observations as
