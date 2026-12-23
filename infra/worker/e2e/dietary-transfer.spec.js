@@ -14,9 +14,9 @@ const readiness = {
   }],
 };
 
-async function setup(page, role, initial = readiness) {
+async function setup(page, role, initial = readiness, baseURL) {
   const state = { readiness: initial, status: 200, offline: false, calls: [] };
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5181/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: baseURL } } }));
   await page.route("**/api/v1/**", route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -35,8 +35,8 @@ async function setup(page, role, initial = readiness) {
 }
 
 for (const role of ["owner", "editor", "viewer"]) {
-  test(`${role} sees sourced suggestions and unverified conflicts without booking claims`, async ({ page }) => {
-    const state = await setup(page, role);
+  test(`${role} sees sourced suggestions and unverified conflicts without booking claims`, async ({ page, baseURL }) => {
+    const state = await setup(page, role, readiness, baseURL);
     await page.goto(`/trips/${trip}`);
     const section = page.getByRole("region", { name: "Dietary and transfer options" });
     await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
@@ -51,8 +51,8 @@ for (const role of ["owner", "editor", "viewer"]) {
   });
 }
 
-test("missing evidence is explicit and failed requests can retry", async ({ page }) => {
-  const state = await setup(page, "viewer", { ...readiness, suitableOptions: [], dietaryStatus: "unverified", dietaryEvidenceStatus: "unverified", transferBuffers: [] });
+test("missing evidence is explicit and failed requests can retry", async ({ page, baseURL }) => {
+  const state = await setup(page, "viewer", { ...readiness, suitableOptions: [], dietaryStatus: "unverified", dietaryEvidenceStatus: "unverified", transferBuffers: [] }, baseURL);
   await page.goto(`/trips/${trip}`);
   const section = page.getByRole("region", { name: "Dietary and transfer options" });
   await expect(section.getByText("No suitable dietary options are verified for this trip.")).toBeVisible();
