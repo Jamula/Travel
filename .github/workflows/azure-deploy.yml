@@ -234,6 +234,7 @@ jobs:
         timeout-minutes: 6
         env:
           RELEASE_ENVIRONMENT: production
+          RELEASE_MODE: rollback
           EXPECTED_BUILD_ID: ${{ steps.baseline.outputs.sha }}
           REQUIRE_TRAVEL_API: 'true'
           PUBLIC_ORIGIN: ${{ vars.AZURE_TRAVEL_PRODUCTION_URL || 'https://blue-flower-061bd8910.5.azurestaticapps.net' }}

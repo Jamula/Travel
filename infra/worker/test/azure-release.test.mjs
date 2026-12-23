@@ -156,6 +156,7 @@ test("Azure production verifies preview first and restores only a verified produ
   assert.equal([...text.matchAll(/if: \$\{\{ failure\(\) && \(steps\.deploy\.outcome == 'failure' \|\| steps\.verify\.outcome == 'failure'\) && steps\.baseline\.outputs\.available == 'true' \}\}/g)].length, 2);
   assert.match(text, /Preflight production Azure configuration and credentials[\s\S]*?DEPLOYMENT_TOKEN: \$\{\{ secrets\.AZURE_STATIC_WEB_APPS_API_TOKEN \}\}[\s\S]*?RELEASE_MODE: preflight[\s\S]*?Deploy Azure production/);
   assert.match(text, /Preflight preview Azure configuration and credentials[\s\S]*?DEPLOYMENT_TOKEN: \$\{\{ secrets\.AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN \}\}[\s\S]*?RELEASE_MODE: preflight[\s\S]*?Deploy Azure preview/);
+  assert.match(text, /Verify restored Azure surface[\s\S]*?RELEASE_MODE: rollback[\s\S]*?EXPECTED_BUILD_ID: \$\{\{ steps\.baseline\.outputs\.sha \}\}/);
   assert.match(text, /initial_bootstrap:[\s\S]*?type: boolean[\s\S]*?default: false/);
   assert.match(text, /AZURE_PACKAGE_ROOT: \$\{\{ github\.workspace \}\}\/artifacts\/rollback\s+run: bash artifacts\/azure\/deploy\.sh/);
   assert.doesNotMatch(text, /bash artifacts\/rollback\/deploy\.sh/);

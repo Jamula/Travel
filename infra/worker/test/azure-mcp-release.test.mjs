@@ -126,16 +126,37 @@ test("Azure rejects a global owner or a release account with access outside its 
   await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account trips: expected HTTP 200, got 503/);
   const missing = mock("membership-endpoint-missing");
   await assert.rejects(verify({ ...credentials, fetchImpl: missing.fetchImpl, sleep: noDelay, log: quiet }),
-    /minimal membership endpoint is unavailable; deploy this API revision with an explicit preview-only foundation run/);
+    /Release account trips: expected HTTP 200, got 404/);
   assert.equal(missing.requests.some(({ path }) => path === "/api/v1/trips"), false);
 });
 
-test("Azure preflight never falls back to private dashboard data if membership projection is unavailable", async () => {
-  const { requests, fetchImpl } = mock("membership-endpoint-missing");
-  await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "unused",
-    fetchImpl, sleep: noDelay, log: quiet }), /minimal membership endpoint is unavailable/);
-  assert.equal(requests.some(({ path }) => path === "/api/v1/trips"), false);
-  assert.equal(requests.some(({ path }) => path === "/api/v1/mcp/authorizations"), false);
+test("Azure legacy preflight and production rollback tolerate only missing minimal memberships without a dashboard fallback", async t => {
+  const dir = join(process.cwd(), ".azure-legacy-membership-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "token");
+  const legacy = mock("membership-endpoint-missing");
+  const logs = [];
+  await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
+    preflight: true, mintToken: true, tokenFile, fetchImpl: legacy.fetchImpl, sleep: noDelay,
+    log: { log: message => logs.push(message), error() {} } });
+  assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
+  assert.ok(logs.some(message => message.includes("normal post-deployment verification enforces it")));
+  assert.equal(legacy.requests.some(({ path }) => path === "/api/v1/trips"), false);
+  assert.ok(legacy.requests.some(({ path }) => path === "/api/v1/mcp/authorizations"));
+  const rollback = mock("membership-endpoint-missing");
+  await verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
+    rollback: true, fetchImpl: rollback.fetchImpl, sleep: noDelay, log: quiet });
+  assert.equal(rollback.requests.some(({ path }) => path === "/api/v1/trips"), false);
+  for (const failure of ["trips-unavailable", "extra-trip"]) {
+    const failed = mock(failure);
+    await assert.rejects(verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
+      rollback: true, fetchImpl: failed.fetchImpl, sleep: noDelay, log: quiet }), /Release account trips/);
+  }
+  await assert.rejects(verify({ ...credentials, rollback: true, fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }),
+    /only available for production rollback/);
+  await assert.rejects(verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
+    rollback: true, preflight: true, fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /only available for production rollback/);
 });
 
 test("Azure MCP verification fails closed when the bearer endpoint or trip-scoped token is unusable", async () => {

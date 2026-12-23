@@ -9,14 +9,17 @@ const tripPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 
 export async function verify({
   origin, previewOrigin, productionOrigin, session, csrf, tripId, mcpToken, buildId, environment, preflight = false,
-  initialBootstrap = false, baselineAvailable = false, mintToken = false, tokenFile, requireApi = true, fetchImpl = fetch,
+  initialBootstrap = false, baselineAvailable = false, mintToken = false, rollback = false, tokenFile, requireApi = true, fetchImpl = fetch,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console,
 }) {
   requireApi = requireApi !== false && requireApi !== "false";
   preflight = preflight === true || preflight === "true";
+  rollback = rollback === true || rollback === "true";
   initialBootstrap = initialBootstrap === true || initialBootstrap === "true";
   baselineAvailable = baselineAvailable === true || baselineAvailable === "true";
   mintToken = mintToken === true || mintToken === "true";
+  if (rollback && (preflight || environment !== "production"))
+    throw new Error("Legacy Azure membership compatibility is only available for production rollback");
   if (typeof origin !== "string" || !origin) throw new Error("The Azure public origin is required");
   const parseOrigin = value => {
     const url = new URL(value);
@@ -90,8 +93,10 @@ export async function verify({
   };
   const releaseTrips = async () => {
     const memberships = await call("/api/v1/auth/session/trips", { headers: auth });
-    if (memberships.status === 404)
-      throw new Error("Release account trips: minimal membership endpoint is unavailable; deploy this API revision with an explicit preview-only foundation run, then rerun the normal gate");
+    if (memberships.status === 404 && (preflight || rollback)) {
+      log.log("Azure legacy release API lacks minimal memberships; preflight or rollback proceeds without dashboard fallback; normal post-deployment verification enforces it");
+      return;
+    }
     status(memberships, 200, "Release account trips");
     const trips = memberships.body?.trips;
     expected(Array.isArray(trips), "Release account trips: expected a trips list");
@@ -201,6 +206,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     initialBootstrap: process.env.INITIAL_BOOTSTRAP,
     baselineAvailable: process.env.BASELINE_AVAILABLE,
     mintToken: process.env.RELEASE_MODE === "preflight" && process.env.RELEASE_MCP_TOKEN_FILE !== undefined,
+    rollback: process.env.RELEASE_MODE === "rollback",
     tokenFile: process.env.RELEASE_MCP_TOKEN_FILE,
     requireApi: process.env.REQUIRE_TRAVEL_API,
   }).catch(error => { console.error(error.message); process.exitCode = 1; });
