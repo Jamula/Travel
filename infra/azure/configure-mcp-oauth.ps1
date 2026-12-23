@@ -33,6 +33,33 @@ function Test-Scope([string]$Value) {
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+function Set-Settings([string]$Site, [string]$Group, [System.Collections.Generic.Dictionary[string,object]]$Values) {
+    $id = az staticwebapp show --name $Site --resource-group $Group --query id --output tsv --only-show-errors
+    if ($LASTEXITCODE -ne 0 -or -not $id) { throw "Azure static site could not be identified for $Site." }
+    $directory = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+    $null = [IO.Directory]::CreateDirectory($directory)
+    try {
+        if ($IsWindows) {
+            $acl = Get-Acl -LiteralPath $directory
+            $acl.SetAccessRuleProtection($true, $false)
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new($identity, [Security.AccessControl.FileSystemRights]::FullControl,
+                'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+            Set-Acl -LiteralPath $directory -AclObject $acl -Confirm:$false
+        } else {
+            & chmod 700 $directory
+            if ($LASTEXITCODE -ne 0) { throw "Temporary Azure settings permissions could not be secured." }
+        }
+        $file = Join-Path $directory 'settings.json'
+        $body = @{ properties = $Values } | ConvertTo-Json -Depth 5 -Compress
+        [IO.File]::WriteAllText($file, $body, [Text.UTF8Encoding]::new($false))
+        az rest --method put --uri "$id/config/appsettings?api-version=2024-11-01" --body "@$file" --output none --only-show-errors
+        if ($LASTEXITCODE -ne 0) { throw "MCP OAuth settings could not be updated for $Site." }
+    } finally {
+        if ([IO.Directory]::Exists($directory)) { [IO.Directory]::Delete($directory, $true) }
+    }
+}
 
 if ($ConfigurationFile) {
     $fields = @('publicOrigin','audience','issuer','jwksUri','tokenAudience','scopes','scopeGrants','algorithms','discoveryUrl')
@@ -118,15 +145,20 @@ if ($null -ne $current.PSObject.Properties['properties']) { $current = $current.
 if ($null -eq $current -or $current -isnot [pscustomobject]) { throw "Azure app settings could not be read for $SiteName." }
 $desired = @($settings | ForEach-Object { $_.Split('=', 2)[0] })
 $obsolete = @($current.PSObject.Properties.Name | Where-Object {
-    ($_ -match '^Travel__Mcp(OAuthScopes__[0-9]+|OAuthIssuers__0__ScopeMappings__[0-9]+__(Scope|Grant)|OAuthIssuers__0__Algorithms__[0-9]+)$' -or
-        $_ -cin @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience')) -and $desired -cnotcontains $_
+    ($_ -imatch '^Travel__Mcp(OAuthScopes__[0-9]+|OAuthIssuers__0__ScopeMappings__[0-9]+__(Scope|Grant)|OAuthIssuers__0__Algorithms__[0-9]+)$' -or
+        $_ -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience')) -and $desired -inotcontains $_
 })
 if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and remove obsolete settings')) {
-    if ($obsolete.Count -gt 0) {
-        az staticwebapp appsettings delete --name $SiteName --resource-group $ResourceGroup --setting-names @obsolete --output none
-        if ($LASTEXITCODE -ne 0) { throw "Obsolete MCP settings could not be removed for $SiteName." }
+    $values = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($property in $current.PSObject.Properties) {
+        if ($property.Name -in $obsolete) { continue }
+        $values[$property.Name] = $property.Value
     }
-    az staticwebapp appsettings set --name $SiteName --resource-group $ResourceGroup --setting-names @settings --output none
-    if ($LASTEXITCODE -ne 0) { throw "MCP OAuth settings could not be updated for $SiteName." }
+    foreach ($setting in $settings) {
+        $key, $value = $setting.Split('=', 2)
+        $values.Remove($key) | Out-Null
+        $values.Add($key, $value)
+    }
+    Set-Settings $SiteName $ResourceGroup $values
     Write-Output "Configured public MCP OAuth settings for $SiteName; existing unrelated settings and secrets were preserved."
 }
