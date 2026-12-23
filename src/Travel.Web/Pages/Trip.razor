@@ -43,7 +43,7 @@ else if (trip is not null)
         else { <button type="button" @onclick="OptIn" disabled="@busy">Save approved itinerary for offline use</button> }
         @Itinerary
     </section>
-    <ReadinessChecklist Trip="@trip" />
+    <ReadinessChecklist TripId="@Id" />
     <section aria-labelledby="messages-heading">
         <h2 id="messages-heading">Trip messages and suggestions</h2>
         @if (messages is not null)

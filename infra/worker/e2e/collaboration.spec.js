@@ -19,7 +19,7 @@ const messageView = (id, body, revision = 1) => ({
 async function collaboration(page) {
   const state = {
     network: true, tripUnavailable: false, access: 200, session: 200, revision: 1,
-    messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false,
+    messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: `${new URL(test.info().project.use.baseURL).origin}/` } },
@@ -48,9 +48,15 @@ async function collaboration(page) {
       if (state.access !== 200) return denied(state.access);
       return json({ itinerary });
     }
-    if (path === `/api/v1/trips/${tripId}/readiness`) return state.access === 200
-      ? json({ tripId, entryStatus: "unverified", entryEligibility: "unverified" }) : denied(state.access);
-    if (path === `/api/v1/trips/${tripId}/documents`) return state.access === 200 ? json({ documents: [] }) : denied(state.access);
+    if (path === `/api/v1/trips/${tripId}/readiness`) {
+      state.readinessReads++;
+      return !state.network ? offline() : state.access === 200
+        ? json({ tripId, entryStatus: "unverified", entryEligibility: "unverified" }) : denied(state.access);
+    }
+    if (path === `/api/v1/trips/${tripId}/documents`) {
+      state.documentReads++;
+      return !state.network ? offline() : state.access === 200 ? json({ documents: [] }) : denied(state.access);
+    }
     if (path === `/api/v1/trips/${tripId}/messages` && method === "GET") {
       if (state.tripUnavailable) return offline();
       if (state.access !== 200) return denied(state.access);
@@ -128,6 +134,7 @@ test("opt-in itinerary and queued messages replay on reconnect without duplicate
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
   expect(JSON.stringify(await privateContents(page))).not.toContain(sharedMessage);
   await optIn(page);
+  await expect.poll(() => [state.readinessReads, state.documentReads]).toEqual([1, 1]);
   const stored = await page.evaluate(trip => window.Travel.itinerary(trip), tripId);
   expect(stored).toEqual({ user, trip: tripId, entries: itinerary });
   expect(JSON.stringify(await privateContents(page))).not.toContain(sharedMessage);
@@ -135,6 +142,7 @@ test("opt-in itinerary and queued messages replay on reconnect without duplicate
   state.network = false;
   await context.setOffline(true);
   await queueMessage(page);
+  expect([state.readinessReads, state.documentReads]).toEqual([1, 1]);
   const queued = await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId });
   expect(queued).toHaveLength(1);
   expect(queued[0]).toMatchObject({ key: expect.any(String), operation: "message", payload: { kind: "message", body: offlineMessage }, conflict: false });

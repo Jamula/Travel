@@ -49,7 +49,7 @@
                     @foreach (var document in documents)
                     {
                         <li>
-                            <a href="@Api.DocumentUrl(Trip.Id, document.Key)" target="_blank" rel="noopener noreferrer">@document.Title</a>
+                            <a href="@Api.DocumentUrl(TripId, document.Key)" target="_blank" rel="noopener noreferrer">@document.Title</a>
                             <span aria-hidden="true"> — </span><span>@ReadinessEvidence.Label(ReadinessEvidence.DocumentStatus(document))</span>
                             @if (!string.IsNullOrWhiteSpace(document.MediaType)) { <span> (@document.MediaType)</span> }
                             @if (!string.IsNullOrWhiteSpace(document.SourceReference)) { <p>Source: @document.SourceReference</p> }
@@ -71,7 +71,7 @@
 </section>
 
 @code {
-    [Parameter, EditorRequired] public TripSummary Trip { get; set; } = default!;
+    [Parameter, EditorRequired] public string TripId { get; set; } = "";
     private TripReadiness? readiness;
     private TravelDocument[]? documents;
     private string? readinessError, documentsError;
@@ -80,7 +80,7 @@
 
     protected override async Task OnParametersSetAsync()
     {
-        var trip = Trip.Id;
+        var trip = TripId;
         var current = ++generation;
         loading = true;
         readiness = null;
@@ -91,7 +91,7 @@
         var documentsRequest = Api.DocumentsAsync(trip);
         var result = await readinessRequest;
         var documentResult = await documentsRequest;
-        if (current != generation || trip != Trip.Id) return;
+        if (current != generation || trip != TripId) return;
         readiness = result.Value;
         readinessError = result.IsSuccess && readiness is not null ? null : ReadError(result.Status, result.Error);
         documents = documentResult.Value;
