@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, publicOrigin, releaseBaseline } from "./monitoring.mjs";
+
+const repository = "Jamula/Travel";
+const origin = "https://travel.jamula.net";
+const revision = "a".repeat(64);
+const otherRevision = "b".repeat(64);
+const tripId = "8dce2a42-eaad-4f36-a883-0bccdd1d3b1c";
+const session = "s".repeat(43);
+const csrf = "c".repeat(43);
+const bearer = "t".repeat(43);
+const grant = "d6e38115-6ef3-4cbd-abd3-89be7d0c63ba";
+const now = "2026-12-22T20:00:00Z";
+const options = { origin, workflowRevision: revision, runId: 123, runAttempt: 1, event: "schedule", now };
+
+function response(status, body) {
+  return new Response(body === undefined ? undefined : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+function fixture({ staticBuild = revision, apiBuild = revision, anonymous = 401, health = 200, trip = tripId, revoke = 200 } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const path = new URL(url).pathname;
+    const call = { path, ...init };
+    calls.push(call);
+    if (path === "/") return new Response("private HTML sentinel", { status: 200 });
+    if (path === "/build.json") return response(200, { buildId: staticBuild, privateField: "private static sentinel" });
+    if (path === "/api/live") return response(200, { status: "alive", buildId: apiBuild, privateField: "private live sentinel" });
+    if (path === "/api/v1/auth/session") return init.headers.Cookie ?
+      response(200, { userId: "private user sentinel", sessionId: "private session sentinel", csrfToken: csrf, privateField: "private session sentinel" }) :
+      response(anonymous, { privateField: "private anonymous sentinel" });
+    if (path === "/api/v1/health") return response(health, { status: health === 200 ? "ok" : "unavailable", privateField: "private health sentinel" });
+    if (path === "/api/v1/mcp/authorizations") return response(201, { id: grant, token: bearer, tripId, scope: "read", privateField: "private grant sentinel" });
+    if (path === `/api/v1/mcp/authorizations/${grant}`) return response(revoke, { id: grant, revoked: revoke === 200 });
+    if (path === "/api/mcp") {
+      if (!init.headers.Authorization) return response(anonymous, { privateField: "private anonymous sentinel" });
+      const data = JSON.parse(init.body);
+      if (data.method === "tools/list") return response(200, { jsonrpc: "2.0", id: data.id, result: { tools: [{ name: "travel.get_trip" }] } });
+      return response(200, { jsonrpc: "2.0", id: data.id, result: { isError: false, structuredContent: { tripId: trip, bookingReference: "private booking sentinel", traveler: "private traveler sentinel" } } });
+    }
+    throw new Error("Unexpected mock URL");
+  };
+  return { calls, fetchImpl };
+}
+
+test("public checks validate exact identities and anonymous boundaries without publishing payloads", async () => {
+  const { calls, fetchImpl } = fixture();
+  const evidence = await collectEvidence({ ...options, fetchImpl, expectedRevision: revision.toUpperCase() });
+  assert.equal(evidence.status, "passed");
+  assert.equal(evidence.staticBuild, revision);
+  assert.equal(evidence.apiBuild, revision);
+  assert.equal(evidence.expectedRevision, revision);
+  assert.equal(evidence.checks["build-match"].status, "passed");
+  assert.equal(evidence.checks.authenticated.status, "skipped");
+  assert.equal(evidence.gates.authenticated, "owner-blocked");
+  assert.equal(evidence.gates.otel, "not-verified");
+  assert.equal(evidence.gates.recovery, "not-verified");
+  assert.equal(calls.length, 5);
+  assert.equal(calls.every(call => call.redirect === "manual" && call.signal), true);
+  assert.doesNotMatch(JSON.stringify(evidence), /sentinel|private/);
+});
+
+test("public failures are explicit and never inferred from local green checks", async () => {
+  const mismatch = await collectEvidence({ ...options, fetchImpl: fixture({ apiBuild: otherRevision }).fetchImpl, expectedRevision: revision });
+  assert.equal(mismatch.status, "failed");
+  assert.equal(mismatch.checks["build-match"].status, "failed");
+  assert.equal(mismatch.checks["expected-revision"].status, "failed");
+  const anonymous = await collectEvidence({ ...options, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  assert.equal(anonymous.checks["anonymous-auth"].status, "failed");
+  assert.equal(anonymous.checks["anonymous-mcp"].status, "failed");
+  const unavailable = await collectEvidence({ ...options, fetchImpl: async () => { throw new Error("private network sentinel"); } });
+  assert.equal(unavailable.status, "failed");
+  assert.doesNotMatch(JSON.stringify(unavailable), /network sentinel/);
+  assert.match(unavailable.checks.pwa.reason, /network or timeout/);
+});
+
+test("origin allowlist rejects credentials, private hosts and redirects", async () => {
+  assert.equal(publicOrigin(origin), origin);
+  assert.equal(publicOrigin("https://blue-flower-061bd8910.5.azurestaticapps.net"), "https://blue-flower-061bd8910.5.azurestaticapps.net");
+  for (const value of ["https://evil.test", "http://travel.jamula.net", "https://travel.jamula.net/a", "https://travel.jamula.net?secret=sentinel", "https://user:password@travel.jamula.net", "http://localhost", "https://travel.jamula.net#sentinel", "not a URL"])
+    assert.equal(publicOrigin(value), null);
+  let called = false;
+  const evidence = await collectEvidence({ ...options, origin: "https://evil.test", authenticatedEnabled: true, session, csrf, tripId,
+    fetchImpl: async () => { called = true; throw new Error("not called"); } });
+  assert.equal(called, false);
+  assert.equal(evidence.status, "failed");
+  assert.equal(evidence.checks.authenticated.status, "skipped");
+  const redirected = await collectEvidence({ ...options, fetchImpl: async () => response(302, { location: "https://evil.test" }) });
+  assert.equal(redirected.status, "failed");
+  assert.equal(redirected.checks.pwa.reason, "PWA: HTTP 302");
+});
+
+test("synthetic authentication is opt-in, read-only, trip-scoped and revokes its token", async () => {
+  const { calls, fetchImpl } = fixture();
+  const evidence = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl });
+  assert.equal(evidence.status, "passed");
+  assert.equal(evidence.checks.authenticated.status, "passed");
+  assert.equal(evidence.gates.authenticated, "live-verified");
+  const grantCall = calls.find(call => call.path === "/api/v1/mcp/authorizations");
+  assert.equal(grantCall.headers.Cookie, `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`);
+  assert.equal(grantCall.headers.Origin, origin);
+  assert.equal(grantCall.headers["X-Travel-CSRF"], csrf);
+  assert.deepEqual(JSON.parse(grantCall.body), { tripId, scope: "read" });
+  const mcp = calls.filter(call => call.path === "/api/mcp");
+  assert.equal(mcp[0].headers.Authorization, undefined);
+  assert.equal(mcp[1].headers.Authorization, `Bearer ${bearer}`);
+  assert.deepEqual(JSON.parse(mcp[2].body).params, { name: "travel.get_trip", arguments: { tripId } });
+  const revokeCall = calls.find(call => call.method === "DELETE");
+  assert.equal(revokeCall.path, `/api/v1/mcp/authorizations/${grant}`);
+  assert.equal(revokeCall.headers.Cookie, grantCall.headers.Cookie);
+  assert.doesNotMatch(JSON.stringify(evidence), new RegExp(`${session}|${csrf}|${bearer}|${tripId}|${grant}|sentinel`));
+  const report = dashboard(evidence, { repository });
+  assert.doesNotMatch(report, new RegExp(`${session}|${csrf}|${bearer}|${tripId}|${grant}|sentinel`));
+  assert.match(report, /live-verified/);
+});
+
+test("partial or invalid owner-approved configuration fails closed and cleanup failures surface", async () => {
+  const { fetchImpl } = fixture();
+  const missing = await collectEvidence({ ...options, authenticatedEnabled: true, session, fetchImpl });
+  assert.equal(missing.checks.authenticated.status, "failed");
+  assert.match(missing.checks.authenticated.reason, /requires synthetic/);
+  const invalid = await collectEvidence({ ...options, authenticatedEnabled: "invalid", fetchImpl });
+  assert.equal(invalid.checks.authenticated.status, "failed");
+  const wrongTrip = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: fixture({ trip: grant }).fetchImpl });
+  assert.equal(wrongTrip.checks.authenticated.status, "failed");
+  const cleanup = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: fixture({ revoke: 503 }).fetchImpl });
+  assert.equal(cleanup.checks.authenticated.status, "failed");
+  assert.match(cleanup.checks.authenticated.reason, /revocation: HTTP 503/);
+  const persistence = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: fixture({ health: 503 }).fetchImpl });
+  assert.equal(persistence.gates.public, "observed");
+  assert.equal(persistence.gates.authenticated, "failed");
+});
+
+test("synthetic failure occurs only on attempt one and a successful rerun clears it", async () => {
+  const { fetchImpl } = fixture();
+  const failed = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.checks.synthetic.status, "failed");
+  assert.equal(failed.checks.pwa.status, "passed");
+  const rerun = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl });
+  assert.equal(rerun.status, "passed");
+  assert.equal(rerun.checks.synthetic.status, "passed");
+  assert.match(rerun.checks.synthetic.reason, /cleared by rerun/);
+  const stillFailed = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  assert.equal(stillFailed.status, "failed");
+  assert.equal(stillFailed.checks.synthetic.status, "passed");
+});
+
+test("dashboard reports exact evidence, previous attempts, external gates and safe failure categories", async () => {
+  const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  const report = dashboard(evidence, { repository, baseline: { id: 321, attempt: 1, revision: otherRevision },
+    lastSuccess: { id: 120, attempt: 3, at: now }, failures: [{ id: 121, attempt: 2, at: now, conclusion: "failure" }],
+    alert: { number: 333 } });
+  assert.match(report, new RegExp(revision));
+  assert.match(report, new RegExp(otherRevision));
+  assert.match(report, /run 120, attempt 3/);
+  assert.match(report, /Run 121, attempt 2/);
+  assert.match(report, /Run 123, attempt 1/);
+  assert.match(report, /issues\/333/);
+  assert.match(report, /Azure OTel collection/);
+  assert.match(report, /Recovery and a verified production baseline/);
+  assert.match(report, /Owner approvals/);
+  assert.match(report, /Local tests are not live evidence/);
+  assert.match(report, /14 days/);
+  assert.doesNotMatch(report, /sentinel|private trip data/);
+});
+
+function githubMock(handler) {
+  return new GitHub(repository, "github-token-sentinel", async (url, init) => handler(new URL(url).pathname, init, new URL(url).searchParams));
+}
+
+test("GitHub history retains distinct rerun attempts and reports prior failure/success", async () => {
+  const seen = [];
+  const github = githubMock(async (path, init, params) => {
+    seen.push(path);
+    if (path.endsWith("/runs")) {
+      if (params.get("event") === "schedule") return response(200, { workflow_runs: [
+        { id: 123, run_attempt: 2, conclusion: null, head_sha: revision },
+        { id: 120, run_attempt: 1, conclusion: "success", head_sha: revision, updated_at: now },
+      ] });
+      return response(200, { workflow_runs: [{ id: 121, run_attempt: 1, conclusion: "failure", head_sha: revision, updated_at: now }] });
+    }
+    if (path.endsWith("/attempts/1")) return response(200, { id: 123, run_attempt: 1, conclusion: "failure", head_sha: revision, updated_at: now });
+    throw new Error("Unexpected GitHub path");
+  });
+  const result = await history(github, { currentId: 123, attempt: 2 });
+  assert.equal(result.lastSuccess.id, 120);
+  assert.deepEqual(result.failures.map(run => [run.id, run.attempt]), [[123, 1], [121, 1]]);
+  assert.equal(seen.filter(path => path.endsWith("/attempts/1")).length, 1);
+});
+
+test("release baseline requires a real production verification and saved recovery artifact", async () => {
+  const github = githubMock(async path => {
+    if (path.endsWith("/runs")) return response(200, { workflow_runs: [
+      { id: 1, head_branch: "main", head_sha: revision },
+      { id: 2, head_branch: "feature", head_sha: revision },
+      { id: 3, head_branch: "v1", head_sha: revision },
+    ] });
+    if (path.endsWith("/1/jobs")) return response(200, { jobs: [{ name: "production", conclusion: "success", steps: [
+      { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "skipped" },
+    ] }] });
+    if (path.endsWith("/3/jobs")) return response(200, { jobs: [{ name: "production", conclusion: "success", steps: [
+      { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "success" },
+    ] }] });
+    throw new Error("Unexpected GitHub path");
+  });
+  assert.equal((await releaseBaseline(github)).id, 3);
+});
+
+test("a discovered production baseline mismatch fails the workflow, and an invalid explicit override is not ignored", async () => {
+  const evidence = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+  assert.equal(evidence.status, "passed");
+  assert.equal(applyBaseline(evidence, { revision: otherRevision }).status, "failed");
+  assert.equal(evidence.checks["expected-revision"].status, "failed");
+  const invalid = await collectEvidence({ ...options, expectedRevision: "invalid", fetchImpl: fixture().fetchImpl });
+  assert.equal(invalid.status, "failed");
+  assert.match(invalid.checks["expected-revision"].reason, /invalid/);
+  applyBaseline(invalid, { revision });
+  assert.equal(invalid.expectedRevision, null);
+});
+
+test("native owner alert is created, retained for repeated failures and closed on recovery", async () => {
+  let issue = null;
+  const mutations = [];
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const body = JSON.parse(init.body);
+    mutations.push({ path, body });
+    if (path.endsWith("/issues") && init.method === "POST") {
+      issue = { number: 333, state: "open", title: body.title, body: body.body };
+      return response(201, issue);
+    }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") {
+      issue = { ...issue, ...body };
+      return response(200, issue);
+    }
+    if (path.endsWith("/comments")) return response(201, {});
+    throw new Error("Unexpected GitHub mutation");
+  });
+  const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, evidence, { owner: "cyrusjamula" }), { action: "created", number: 333 });
+  assert.deepEqual(mutations[0].body.assignees, ["cyrusjamula"]);
+  assert.match(mutations[0].body.body, /@cyrusjamula/);
+  assert.match(mutations[0].body.body, /synthetic failure/);
+  assert.doesNotMatch(JSON.stringify(mutations), /sentinel|private|bookingReference/);
+  await notify(github, evidence, { owner: "cyrusjamula" });
+  assert.equal(mutations.filter(item => item.path.endsWith("/comments")).length, 0);
+  const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, recovered, { owner: "cyrusjamula" }), { action: "closed", number: 333 });
+  assert.match(mutations.find(item => item.path.endsWith("/comments")).body.body, /Recovery verified/);
+  assert.equal(mutations.find(item => item.body.state === "closed").body.state_reason, "completed");
+  assert.deepEqual(await notify(github, recovered, { owner: "cyrusjamula" }), { action: "none" });
+  assert.deepEqual(await notify(github, evidence, { owner: "cyrusjamula" }), { action: "reopened", number: 333 });
+  assert.equal(mutations.find(item => item.body.state === "open").body.assignees[0], "cyrusjamula");
+  assert.match(mutations.filter(item => item.path.endsWith("/comments")).at(-1).body.body, /@cyrusjamula/);
+});
+
+test("workflow keeps native Actions, evidence and alerts scoped to main live runs", async () => {
+  const workflow = await readFile(new URL("../workflows/monitoring.yml", import.meta.url), "utf8");
+  assert.match(workflow, /cron: '17 \*\/6 \* \* \*'/);
+  assert.match(workflow, /github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
+  assert.match(workflow, /environment: monitoring/);
+  assert.match(workflow, /issues: write/);
+  assert.match(workflow, /actions: read/);
+  assert.match(workflow, /retention-days: 14/);
+  assert.match(workflow, /continue-on-error: true/);
+  assert.match(workflow, /id: notify/);
+  assert.match(workflow, /GITHUB_STEP_SUMMARY|REPORT_FILE/);
+  assert.doesNotMatch(workflow, /azure\/login|OTEL_EXPORTER|monitoring\.azure|application-insights/);
+});
