@@ -1,0 +1,229 @@
+@inject TravelApi Api
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<section aria-labelledby="readiness-heading">
+    <h2 id="readiness-heading">Travel readiness checklist</h2>
+    <p>Review entry requirements and travel documents. Suggestions and links are not confirmation; absent evidence is unverified.</p>
+    @if (readinessLoading && documentsLoading)
+    {
+        <p role="status">Loading travel readiness and documents…</p>
+    }
+    else if (readinessLoading) { <p role="status">Loading travel readiness…</p> }
+    else if (documentsLoading) { <p role="status">Loading travel documents…</p> }
+        @if (readinessError is not null) { <p role="alert">@readinessError</p> }
+        @if (documentsError is not null && documentsError != readinessError) { <p role="alert">@documentsError</p> }
+        @if (readiness is not null)
+        {
+            <ul>
+                <li>
+                    <strong>Entry requirements:</strong> <span>@ReadinessEvidence.Label(ReadinessEvidence.EntryEligibility(readiness))</span>
+                    @if (!string.IsNullOrWhiteSpace(readiness.EntryRequirement)) { <p>@readiness.EntryRequirement</p> }
+                    else { <p>No entry requirement has been recorded.</p> }
+                    @if (readiness.EntryStatus is "optional" or "conflicted") { <p>Recorded status: @ReadinessEvidence.Label(readiness.EntryStatus).</p> }
+                    @if (ReadinessEvidence.SafeSourceUrl(readiness.SourceUrl) is { } source)
+                    {
+                        <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(readiness.SourceType) ? "Official entry guidance" : "Entry guidance")</a></p>
+                        @if (!string.IsNullOrWhiteSpace(readiness.SourceReference)) { <p>Source: @readiness.SourceReference</p> }
+                    }
+                    else { <p>No source link has been recorded.</p> }
+                    @if (readiness.SourceId is not null)
+                    {
+                        <p>Source freshness: @ReadinessEvidence.Label(ReadinessEvidence.Freshness(readiness.SourceStatus, readiness.SourceExpiresAt)).</p>
+                        @if (readiness.CheckedAt is { } verification)
+                        {
+                            <p>Last checked: <time datetime="@verification">@verification</time>.</p>
+                        }
+                        else { <p>No verification date recorded.</p> }
+                    }
+                    else { <p>No source or verification date has been recorded.</p> }
+                </li>
+            </ul>
+        }
+        @if (documents is not null)
+        {
+            <h3>Travel documents</h3>
+            @if (documents.Length == 0) { <p>No travel document evidence has been recorded; unverified.</p> }
+            else
+            {
+                <p>Protected documents are available only to trip members.</p>
+                <ul>
+                    @foreach (var document in documents)
+                    {
+                        <li>
+                            @if (document.ContentAvailable == true)
+                            {
+                                <a href="@Api.DocumentUrl(TripId, document.Key)" target="_blank" rel="noopener noreferrer">@document.Title</a>
+                            }
+                            else
+                            {
+                                <span>@document.Title</span>
+                                <p>Document content is unavailable; only metadata is recorded.</p>
+                            }
+                            <span aria-hidden="true"> — </span><span>@ReadinessEvidence.Label(ReadinessEvidence.DocumentStatus(document))</span>
+                            @if (!string.IsNullOrWhiteSpace(document.MediaType)) { <span> (@document.MediaType)</span> }
+                            @if (!string.IsNullOrWhiteSpace(document.SourceReference)) { <p>Source: @document.SourceReference</p> }
+                            <p>Source freshness: @ReadinessEvidence.Label(ReadinessEvidence.Freshness(document.SourceStatus, document.SourceExpiresAt)).</p>
+                            @if (document.SourceCheckedAt is { } verification)
+                            {
+                                <p>Source last checked: <time datetime="@verification">@verification</time>.</p>
+                            }
+                            @if (ReadinessEvidence.SafeSourceUrl(document.SourceUrl) is { } source)
+                            {
+                                <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(document.SourceType) ? "Official document source" : "Document source")</a></p>
+                            }
+                        </li>
+                    }
+                </ul>
+            }
+        }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public TripSummary Trip { get; set; } = default!;
+    [Parameter] public EventCallback<int> AccessDenied { get; set; }
+    private string TripId => Trip.Id;
+    private TripSummary? loadedTrip;
+    private TripReadiness? readiness;
+    private TravelDocument[]? documents;
+    private string? readinessError, documentsError;
+    private bool readinessLoading = true, documentsLoading = true;
+    private bool accessDenied;
+    private int generation;
+    private string? refreshTrip;
+    private Task? refreshTask;
+    private DotNetObjectReference<ReadinessChecklist>? reference;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (ReferenceEquals(loadedTrip, Trip)) return;
+        loadedTrip = Trip;
+        await Refresh(true);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            reference = DotNetObjectReference.Create(this);
+            await Watch();
+        }
+    }
+
+    [JSInvokable] public Task Revalidate() => InvokeAsync(async () => { await Refresh(false); StateHasChanged(); });
+
+    private Task Refresh(bool initial)
+    {
+        var trip = TripId;
+        if (refreshTask is { IsCompleted: false } && refreshTrip == trip)
+        {
+            if (!initial) return NormalizeAndWatch();
+            return refreshTask;
+        }
+        refreshTrip = trip;
+        var current = ++generation;
+        refreshTask = RefreshCore(trip, current, initial);
+        return refreshTask;
+    }
+
+    private async Task RefreshCore(string trip, int current, bool initial)
+    {
+        accessDenied = false;
+        if (initial)
+        {
+            readinessLoading = true;
+            documentsLoading = true;
+            readiness = null;
+            documents = null;
+            readinessError = null;
+            documentsError = null;
+        }
+        else
+        {
+            await NormalizeAndWatch();
+        }
+        var readinessRequest = Api.ReadinessAsync(trip);
+        var documentsRequest = Api.DocumentsAsync(trip);
+        await Task.WhenAll(LoadReadiness(readinessRequest, trip, current), LoadDocuments(documentsRequest, trip, current));
+    }
+
+    private async Task NormalizeAndWatch()
+    {
+        if (readiness is not null) readiness = ReadinessEvidence.Normalize(readiness);
+        if (documents is not null) documents = documents.Select(ReadinessEvidence.Normalize).ToArray();
+        StateHasChanged();
+        await Watch();
+    }
+
+    private async Task LoadReadiness(Task<ApiResult<TripReadiness>> request, string trip, int current)
+    {
+        var result = await request;
+        if (current != generation || trip != TripId) return;
+        if (result.Status is 401 or 403 or 404) { await DenyAccess(result.Status); return; }
+        if (accessDenied) return;
+        readiness = result.IsSuccess && result.Value is not null ? ReadinessEvidence.Normalize(result.Value) : null;
+        readinessError = result.IsSuccess && readiness is not null ? null : ReadError(result.Status, result.Error);
+        readinessLoading = false;
+        StateHasChanged();
+        await Watch();
+    }
+
+    private async Task LoadDocuments(Task<ApiResult<TravelDocument[]>> request, string trip, int current)
+    {
+        var result = await request;
+        if (current != generation || trip != TripId) return;
+        if (result.Status is 401 or 403 or 404) { await DenyAccess(result.Status); return; }
+        if (accessDenied) return;
+        documents = result.IsSuccess && result.Value is not null ? result.Value.Select(ReadinessEvidence.Normalize).ToArray() : null;
+        documentsError = result.IsSuccess && documents is not null ? null : ReadError(result.Status, result.Error);
+        documentsLoading = false;
+        StateHasChanged();
+        await Watch();
+    }
+
+    private async Task DenyAccess(int status)
+    {
+        if (accessDenied) return;
+        accessDenied = true;
+        readiness = null;
+        documents = null;
+        readinessError = null;
+        documentsError = null;
+        readinessLoading = false;
+        documentsLoading = false;
+        StateHasChanged();
+        await AccessDenied.InvokeAsync(status);
+    }
+
+    private async Task Watch()
+    {
+        if (reference is null) return;
+        var now = DateTimeOffset.UtcNow;
+        var times = new List<DateTimeOffset>();
+        if (DateTimeOffset.TryParse(readiness?.SourceExpiresAt, out var entry)) times.Add(entry);
+        if (documents is not null)
+            foreach (var document in documents)
+                if (DateTimeOffset.TryParse(document.SourceExpiresAt, out var expiry)) times.Add(expiry);
+        var next = times.Where(time => time > now).Select(time => (time - now).TotalMilliseconds).DefaultIfEmpty(60_000).Min();
+        try { await JS.InvokeVoidAsync("Travel.watchReadiness", reference, Math.Clamp(Math.Ceiling(next), 1, 60_000)); } catch (JSException) { }
+    }
+
+    private static string ReadError(int status, string? error) => status switch
+    {
+        401 => "Sign in again to review readiness and protected documents.",
+        403 => "You do not have permission to review readiness and protected documents.",
+        404 => "Readiness and protected documents are unavailable for this trip.",
+        _ => status >= 200 && status < 300 ? "Readiness and protected documents could not be loaded. Refresh to retry." :
+            error ?? "Readiness and protected documents could not be loaded. Refresh to retry."
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        ++generation;
+        if (reference is not null)
+        {
+            try { await JS.InvokeVoidAsync("Travel.stopReadiness", reference); } catch (JSException) { }
+            reference.Dispose();
+        }
+    }
+}

@@ -341,6 +341,42 @@ public sealed class FreshnessVerificationTests
         Assert.AreEqual(1, host.Queries(Sql("Sources")));
     }
 
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task Dispatch_returns_committed_states_when_source_enrichment_is_unavailable(bool cosmos, bool association)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        var linked = await host.Schedule(owner, "linked", "official");
+        var legacy = await host.Schedule(owner, "legacy", null);
+        host.FailQuery(association && !cosmos ? Sql("ReminderSources") : Sql("Sources"));
+        var response = await host.Send("POST", $"/api/v1/trips/{trip}/reminders/dispatch", owner);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+        var reminders = (await Host.Body(response)).GetProperty("reminders").EnumerateArray().ToArray();
+        Assert.HasCount(2, reminders);
+        Assert.IsTrue(reminders.All(item => item.GetProperty("state").GetString() == "accepted"));
+        var linkedResult = reminders.Single(item => item.GetProperty("id").GetString() == linked.GetProperty("id").GetString());
+        Assert.AreEqual("unverified", linkedResult.GetProperty("sourceStatus").GetString());
+        Assert.IsFalse(linkedResult.GetProperty("sourceFreshness").GetProperty("confirmed").GetBoolean());
+        AssertLink(linkedResult, "unverified", "unverified", null);
+        if (cosmos || !association) Assert.AreEqual("official", linkedResult.GetProperty("sourceKey").GetString());
+        else Assert.AreEqual(JsonValueKind.Null, linkedResult.GetProperty("sourceKey").ValueKind);
+        var legacyResult = reminders.Single(item => item.GetProperty("id").GetString() == legacy.GetProperty("id").GetString());
+        Assert.AreEqual("unverified", legacyResult.GetProperty("sourceStatus").GetString());
+        Assert.AreEqual(0, (await Host.Body(await host.Send("POST", $"/api/v1/trips/{trip}/reminders/dispatch", owner))).GetProperty("reminders").GetArrayLength());
+        host.FailQuery(null);
+        var stored = await host.Get(trip, $"reminders/{linked.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual("accepted", stored.GetProperty("state").GetString());
+        Assert.AreEqual(1, stored.GetProperty("attempts").GetInt32());
+        Assert.AreEqual("suggested", stored.GetProperty("sourceStatus").GetString());
+        AssertLink(stored, "unverified", "official-domain", OfficialUrl);
+    }
+
     private static void AssertLink(JsonElement row, string status, string provenance, string? url)
     {
         var link = row.GetProperty("officialLink");
@@ -461,6 +497,7 @@ public sealed class FreshnessVerificationTests
         public Task<QueryResult> Query(string sql, object?[] args) => gateway.Query(sql, args, default);
         public int RawReads(string type, string trip) => tracking?.Gets.Count(id => id == PointId(type, trip)) ?? 0;
         public void Reset() { gateway.Calls.Clear(); tracking?.Gets.Clear(); }
+        public void FailQuery(string? sql) => gateway.Failure = sql;
 
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
         {
@@ -490,12 +527,15 @@ public sealed class FreshnessVerificationTests
     {
         public IWorkerGateway Inner { get; } = inner;
         public ConcurrentQueue<(string Sql, object?[] Args)> Calls { get; } = new();
+        public string? Failure { get; set; }
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
         {
             Calls.Enqueue((sql, parameters));
+            if (sql == Failure) throw new DataUnavailableException();
             return Inner.Query(sql, parameters, cancellationToken);
         }
         public Task<bool> Health(CancellationToken token) => Inner.Health(token);
+        public Task<bool> DocumentExists(string key, CancellationToken token) => Inner.DocumentExists(key, token);
         public Task<byte[]?> GetDocument(string key, CancellationToken token) => Inner.GetDocument(key, token);
         public Task PutDocument(string key, byte[] content, CancellationToken token) => Inner.PutDocument(key, content, token);
     }
@@ -505,6 +545,7 @@ public sealed class FreshnessVerificationTests
         public ConcurrentQueue<string> Gets { get; } = new();
         public Task<bool> Health(CancellationToken token) => inner.Health(token);
         public Task<CosmosItem?> Get(string id, CancellationToken token) { Gets.Enqueue(id); return inner.Get(id, token); }
+        public Task<bool> Exists(string id, CancellationToken token) => inner.Exists(id, token);
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) => inner.List(type, tripId, token);
         public Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token) =>
             inner.Reminders(query, threshold, tripId, limit, token);

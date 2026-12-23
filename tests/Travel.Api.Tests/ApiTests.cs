@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
@@ -157,8 +158,9 @@ public sealed class ApiTests
         var trip = owner.Get("tripId");
         var session = Session(factory, owner);
         var count = (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM schema_migrations", [], default)).First!.Value.Number("count");
+        long[] baseline = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         var expected = Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "migrations"), "*.sql")
-            .Select(path => long.Parse(Path.GetFileName(path)[..4], CultureInfo.InvariantCulture)).Distinct().Order().ToArray();
+            .Select(path => long.Parse(Path.GetFileName(path)[..4], CultureInfo.InvariantCulture)).Concat(baseline).Distinct().Order().ToArray();
         Assert.AreEqual((long)expected.Length, count);
         var versions = (await factory.Gateway.Query("SELECT version FROM schema_migrations ORDER BY version", [], default)).Rows
             .Select(row => row.Number("version")).ToArray();
@@ -202,16 +204,14 @@ public sealed class ApiTests
     }
 
     [TestMethod]
-    public async Task Configuration_requires_a_bootstrap_secret()
+    public void Configuration_requires_a_bootstrap_secret()
     {
-        using var factory = new Factory(configureSecret: false);
-        try
-        {
-            using var client = factory.Client();
-            await client.GetAsync("/api/v1/trips");
-            Assert.Fail("Expected invalid options to fail closed.");
-        }
-        catch (OptionsValidationException) { }
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "" });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        using var services = builder.Services.BuildServiceProvider();
+        var error = Assert.ThrowsExactly<OptionsValidationException>(() => services.GetRequiredService<IOptions<TravelOptions>>().Value);
+        Assert.IsTrue(error.Failures.Any(failure => failure.Contains("Travel:BootstrapSecret", StringComparison.Ordinal)));
     }
 
     [TestMethod]
@@ -314,6 +314,38 @@ public sealed class ApiTests
         Assert.IsTrue(data.All(activity => !string.Join("|", activity.TagObjects).Contains("sentinel", StringComparison.Ordinal)));
     }
 
+    [TestMethod]
+    public async Task Document_existence_uses_escaped_HEAD_and_records_safe_outcomes()
+    {
+        var handler = new StubHandler();
+        using var http = new HttpClient(handler) { BaseAddress = new Uri(TravelOptions.DefaultGateway) };
+        var gateway = new WorkerGateway(http);
+        var spans = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == Observability.Source,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => spans.Enqueue(activity)
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var parent = new Activity("synthetic-document-existence").SetIdFormat(ActivityIdFormat.W3C).Start();
+        handler.Status = HttpStatusCode.NoContent;
+        Assert.IsTrue(await gateway.DocumentExists("private key/part?", default));
+        Assert.AreEqual("HEAD", handler.Method);
+        Assert.AreEqual("http://travel-data.internal/documents/private%20key%2Fpart%3F", handler.Url);
+        handler.Status = HttpStatusCode.NotFound;
+        Assert.IsFalse(await gateway.DocumentExists("missing", default));
+        handler.Status = HttpStatusCode.ServiceUnavailable;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.DocumentExists("private failure", default));
+        handler.Throw = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.DocumentExists("private transport", default));
+        parent.Stop();
+        var data = spans.Where(activity => activity.OperationName == "data.gateway" && activity.GetTagItem("operation") as string == "document_exists").ToArray();
+        CollectionAssert.AreEqual(new[] { "ok", "not_found", "failure", "failure" }, data.Select(activity => activity.GetTagItem("outcome") as string).ToArray());
+        Assert.IsTrue(data.All(activity => activity.TraceId == parent.TraceId));
+        Assert.IsTrue(data.All(activity => !string.Join("|", activity.TagObjects).Contains("private", StringComparison.Ordinal)));
+    }
+
     private static async Task<JsonElement> Bootstrap(Factory factory)
     {
         var response = await Send(factory, "POST", "/api/v1/auth/bootstrap", body: new { displayName = "Synthetic owner", tripTitle = "Synthetic trip", tripSlug = "synthetic" }, secret: Secret);
@@ -413,16 +445,21 @@ public sealed class ApiTests
         public string? Url { get; private set; }
         public string? Body { get; private set; }
         public string? ContentType { get; private set; }
+        public string? Method { get; private set; }
+        public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
+        public bool Throw { get; set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Url = request.RequestUri!.ToString();
+            Url = request.RequestUri!.AbsoluteUri;
+            Method = request.Method.Method;
+            if (Throw) throw new HttpRequestException("private transport sentinel");
             if (request.Content is not null)
             {
                 Body = await request.Content.ReadAsStringAsync(cancellationToken);
                 ContentType = request.Content.Headers.ContentType?.MediaType;
             }
             if (Url.EndsWith("/missing", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.NotFound);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"success":true,"results":[]}""") };
+            return new HttpResponseMessage(Status) { Content = new StringContent("""{"success":true,"results":[]}""") };
         }
     }
 

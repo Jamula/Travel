@@ -158,7 +158,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (role is null) return Http.Error(Http.NotFound);
         if (role != "owner") return Denied("reminder.dispatch");
         var result = await DispatchDueAsync(tripId, DispatchLimit, token);
-        return Http.Json(new { reminders = await ReminderViews(result, token) });
+        return Http.Json(new { reminders = await ReminderViews(result, token, preserveCommitted: true) });
     }
 
     /// <summary>For scheduling; call without an HTTP principal. It never polls or retries failed delivery automatically.</summary>
@@ -330,7 +330,16 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             TravelNotificationStatus.Rejected => "rejected", TravelNotificationStatus.Timeout => "timeout", _ => "provider_failure"
         };
         var finished = (await data.Query(M07Sql.Finish, [failure is null ? "accepted" : "failed", failure, Now, trip, id, attempt], token)).First;
-        if (finished is null) throw new DataUnavailableException();
+        if (finished is null)
+        {
+            var latest = (await data.Query(M07Sql.Reminder, [trip, id], token)).First;
+            if (latest is not { } current || current.Number("attempts") < attempt ||
+                current.Text("state") is not ("submitting" or "accepted" or "failed") ||
+                current.Number("attempts") == attempt && current.Text("state") == "submitting")
+                throw new DataUnavailableException();
+            Record(RemindersCount, "delivery", "superseded");
+            return current;
+        }
         Record(RemindersCount, "delivery", failure ?? "accepted");
         if (failure is not null) Record(RemindersCount, "failure", failure);
         return finished.Value;
@@ -440,7 +449,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
     private static int? OptionalNumber(JsonElement row, string field) =>
         row.TryGetProperty(field, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetInt32() : null;
 
-    private async Task<object[]> ReminderViews(IReadOnlyList<JsonElement> rows, CancellationToken token)
+    private async Task<object[]> ReminderViews(IReadOnlyList<JsonElement> rows, CancellationToken token, bool preserveCommitted = false)
     {
         if (rows.Count == 0) return [];
         var keys = new Dictionary<(string Trip, string Reminder), string?>();
@@ -458,8 +467,15 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         }
         foreach (var (trip, ids) in missing)
         {
-            var linked = await data.Query(M07Sql.ReminderSources, [trip, JsonSerializer.Serialize(ids.Distinct())], token);
-            foreach (var row in linked.Rows) keys[(trip, row.Text("reminder_id"))] = row.OptionalText("source_key");
+            try
+            {
+                var linked = await data.Query(M07Sql.ReminderSources, [trip, JsonSerializer.Serialize(ids.Distinct())], token);
+                foreach (var row in linked.Rows) keys[(trip, row.Text("reminder_id"))] = row.OptionalText("source_key");
+            }
+            catch (DataUnavailableException) when (preserveCommitted && !token.IsCancellationRequested)
+            {
+                Record(FreshnessCount, "enrichment", "unavailable");
+            }
         }
         var sources = new Dictionary<(string Trip, string Key), SourceFreshness>();
         foreach (var group in rows.GroupBy(row => row.Text("trip_id"), StringComparer.Ordinal))
@@ -467,11 +483,18 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             var trip = group.Key;
             var linked = group.Select(row => keys.GetValueOrDefault((trip, row.Text("id")))).OfType<string>().ToHashSet(StringComparer.Ordinal);
             if (linked.Count == 0) continue;
-            var found = await data.Query(M07Sql.Sources, [trip], token);
-            foreach (var row in found.Rows)
+            try
             {
-                var key = row.Text("key");
-                if (linked.Contains(key)) sources[(trip, key)] = Freshness(row, key, clock);
+                var found = await data.Query(M07Sql.Sources, [trip], token);
+                foreach (var row in found.Rows)
+                {
+                    var key = row.Text("key");
+                    if (linked.Contains(key)) sources[(trip, key)] = Freshness(row, key, clock);
+                }
+            }
+            catch (DataUnavailableException) when (preserveCommitted && !token.IsCancellationRequested)
+            {
+                Record(FreshnessCount, "enrichment", "unavailable");
             }
         }
         return rows.Select(row =>
