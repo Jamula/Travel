@@ -499,7 +499,7 @@ public sealed class OidcTests
     [TestMethod]
     public void Enabled_configuration_rejects_insecure_or_incomplete_values()
     {
-        var environment = WebApplication.CreateBuilder().Environment;
+        var environment = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" }).Environment;
         var validator = new TravelOptionsValidator(environment, new ConfigurationBuilder().Build());
         var options = new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001" };
         options.Oidc = new() { Enabled = true, Authority = "http://id.test", ClientId = Client, ClientSecret = Secret, RedirectUri = "https://api.travel.test/elsewhere" };
@@ -559,6 +559,19 @@ public sealed class OidcTests
         meta.TokenEndpoint = "https://graph.facebook.com/v27.0/oauth/access_token";
         options.Oidc.Providers["meta"].JwksUri = null;
         Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("together", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public void Production_requires_the_same_public_browser_and_callback_origin()
+    {
+        var environment = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" }).Environment;
+        var validator = new TravelOptionsValidator(environment, new ConfigurationBuilder().Build());
+        var options = new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001" };
+        options.Oidc = new() { Enabled = true, UiOrigin = options.AllowedOrigins[0], Authority = Authority, ClientId = Client,
+            ClientSecret = Secret, RedirectUri = "https://api.travel.jamula.net" + OidcService.CallbackPath };
+        Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("same public origin", StringComparison.Ordinal)));
+        options.Oidc.RedirectUri = options.AllowedOrigins[0] + OidcService.CallbackPath;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
     }
 
     private sealed class Host : IAsyncDisposable
