@@ -121,6 +121,32 @@ public sealed class MicrosoftOidcTests
     }
 
     [TestMethod]
+    public async Task Microsoft_completed_continuation_cannot_relink_after_unlink()
+    {
+        await using var host = await Host.Start("https://api.travel.test", "https://travel.test");
+        var owner = await host.Bootstrap();
+        var member = await host.InvitedViewer(owner);
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString());
+        var callback = await host.Callback(start, query["state"].ToString());
+        Host.Continuation(callback, "https://travel.test");
+        var linked = await host.Complete(callback, member);
+        Assert.AreEqual(HttpStatusCode.OK, linked.StatusCode);
+        var replay = await host.Complete(callback, member);
+        Assert.AreEqual(HttpStatusCode.BadRequest, replay.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/microsoft", member)).StatusCode);
+        var afterUnlink = await host.Complete(callback, member);
+        Assert.AreEqual(HttpStatusCode.BadRequest, afterUnlink.StatusCode);
+        var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        Assert.AreEqual(0, identities.GetProperty("identities").GetArrayLength());
+        var signin = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
+        var signinQuery = QueryHelpers.ParseQuery(signin.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(signinQuery["nonce"].ToString());
+        Assert.AreEqual("https://travel.test/login?oidc=unlinked", (await host.Callback(signin, signinQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
+    }
+
+    [TestMethod]
     [DataRow("https://api.travel.test", "https://travel.test")]
     [DataRow("https://preview-api.travel.test", "https://preview.travel.test")]
     public async Task Microsoft_personal_registration_links_invited_viewer_and_preserves_roles(string api, string ui)
