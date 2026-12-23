@@ -67,6 +67,62 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Readiness_and_document_contracts_preserve_evidence_and_encode_protected_links()
+    {
+        var requests = new List<string>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            var body = path.EndsWith("/readiness") ? """
+                {"tripId":"trip id","entryStatus":"confirmed","entryEligibility":"unverified","sourceId":"source","sourceStatus":"suggested","sourceUrl":"https://www.ica.gov.sg/","checkedAt":"2026-12-21T00:00:00Z"}
+                """ : """
+                {"documents":[{"id":"document","key":"key with space","title":"Synthetic document","status":"confirmed","sourceStatus":"unverified","sourceUrl":"https://www.ica.gov.sg/","sourceCheckedAt":"2026-12-21T00:00:00Z"}]}
+                """;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var readiness = await api.ReadinessAsync("trip id");
+        var documents = await api.DocumentsAsync("trip id");
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip%20id/readiness", "/api/v1/trips/trip%20id/documents" }, requests);
+        Assert.AreEqual("confirmed", readiness.Value!.EntryStatus);
+        Assert.AreEqual("unverified", readiness.Value.EntryEligibility);
+        Assert.AreEqual("suggested", readiness.Value.SourceStatus);
+        Assert.AreEqual("https://travel.test/api/v1/trips/trip%20id/documents/key%20with%20space", api.DocumentUrl("trip id", "key with space"));
+        var document = documents.Value!.Single();
+        Assert.AreEqual("unverified", ReadinessEvidence.DocumentStatus(document));
+        Assert.AreEqual("2026-12-21T00:00:00Z", document.SourceCheckedAt);
+        Assert.AreEqual("https://www.ica.gov.sg/", ReadinessEvidence.OfficialUrl(document.SourceUrl));
+        Assert.IsNull(ReadinessEvidence.OfficialUrl("javascript:alert(1)"));
+        Assert.IsNull(ReadinessEvidence.OfficialUrl("http://www.ica.gov.sg/"));
+        Assert.IsNull(ReadinessEvidence.OfficialUrl("https://user@www.ica.gov.sg/"));
+        Assert.AreEqual("confirmed", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "confirmed" }));
+        Assert.AreEqual("stale", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "stale" }));
+        Assert.AreEqual("conflicted", ReadinessEvidence.DocumentStatus(document with { Status = "conflicted" }));
+        Assert.AreEqual("Optional", ReadinessEvidence.Label("optional"));
+        Assert.AreEqual("Unverified", ReadinessEvidence.Label(null));
+    }
+
+    [TestMethod]
+    public async Task Readiness_and_documents_clear_only_revoked_or_inaccessible_trip_data()
+    {
+        var status = HttpStatusCode.Unauthorized;
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((_, _) => new HttpResponseMessage(status));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual(401, (await api.ReadinessAsync("first")).Status);
+        Assert.AreEqual(401, (await api.DocumentsAsync("first")).Status);
+        Assert.AreEqual(2, js.Calls.Count(call => call.Identifier == "Travel.clearPrivate"));
+        js.Calls.Clear();
+        status = HttpStatusCode.NotFound;
+        Assert.AreEqual(404, (await api.ReadinessAsync("second")).Status);
+        Assert.AreEqual(404, (await api.DocumentsAsync("third")).Status);
+        CollectionAssert.AreEqual(new[] { "second", "third" }, js.Calls.Where(call => call.Identifier == "Travel.forgetTrip")
+            .Select(call => (string)call.Arguments[0]!).ToArray());
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task McpGrantAndRevocationUseAuthenticatedVersionedRoutes()
     {
         var requests = new List<(string Path, string? Csrf)>();

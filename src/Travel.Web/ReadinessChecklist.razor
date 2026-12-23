@@ -1,0 +1,110 @@
+@inject TravelApi Api
+
+<section aria-labelledby="readiness-heading">
+    <h2 id="readiness-heading">Travel readiness checklist</h2>
+    <p>Review entry requirements and travel documents. Suggestions and links are not confirmation; absent evidence is unverified.</p>
+    @if (loading)
+    {
+        <p role="status">Loading travel readiness and documents…</p>
+    }
+    else
+    {
+        @if (readinessError is not null) { <p role="alert">@readinessError</p> }
+        @if (documentsError is not null && documentsError != readinessError) { <p role="alert">@documentsError</p> }
+        @if (readiness is not null)
+        {
+            <ul>
+                <li>
+                    <strong>Entry requirements:</strong> <span>@ReadinessEvidence.Label(readiness.EntryEligibility)</span>
+                    @if (!string.IsNullOrWhiteSpace(readiness.EntryRequirement)) { <p>@readiness.EntryRequirement</p> }
+                    else { <p>No entry requirement has been recorded.</p> }
+                    @if (readiness.EntryStatus is "optional" or "conflicted") { <p>Recorded status: @ReadinessEvidence.Label(readiness.EntryStatus).</p> }
+                    @if (ReadinessEvidence.OfficialUrl(readiness.SourceUrl) is { } source)
+                    {
+                        <p><a href="@source" target="_blank" rel="noopener noreferrer">Official entry guidance</a></p>
+                        @if (!string.IsNullOrWhiteSpace(readiness.SourceReference)) { <p>Source: @readiness.SourceReference</p> }
+                    }
+                    else { <p>No official source link has been recorded.</p> }
+                    @if (readiness.SourceId is not null)
+                    {
+                        <p>Source freshness: @ReadinessEvidence.Label(readiness.SourceStatus).</p>
+                        @if (readiness.CheckedAt is { } verification)
+                        {
+                            <p>Last checked: <time datetime="@verification">@verification</time>.</p>
+                        }
+                        else { <p>No verification date recorded.</p> }
+                    }
+                    else { <p>No official source or verification date has been recorded.</p> }
+                </li>
+            </ul>
+        }
+        @if (documents is not null)
+        {
+            <h3>Travel documents</h3>
+            @if (documents.Length == 0) { <p>No travel document evidence has been recorded; unverified.</p> }
+            else
+            {
+                <p>Protected documents are available only to trip members.</p>
+                <ul>
+                    @foreach (var document in documents)
+                    {
+                        <li>
+                            <a href="@Api.DocumentUrl(Trip.Id, document.Key)" target="_blank" rel="noopener noreferrer">@document.Title</a>
+                            <span aria-hidden="true"> — </span><span>@ReadinessEvidence.Label(ReadinessEvidence.DocumentStatus(document))</span>
+                            @if (!string.IsNullOrWhiteSpace(document.MediaType)) { <span> (@document.MediaType)</span> }
+                            @if (!string.IsNullOrWhiteSpace(document.SourceReference)) { <p>Source: @document.SourceReference</p> }
+                            <p>Source freshness: @ReadinessEvidence.Label(document.SourceStatus).</p>
+                            @if (document.SourceCheckedAt is { } verification)
+                            {
+                                <p>Source last checked: <time datetime="@verification">@verification</time>.</p>
+                            }
+                            @if (ReadinessEvidence.OfficialUrl(document.SourceUrl) is { } official)
+                            {
+                                <p><a href="@official" target="_blank" rel="noopener noreferrer">Official document source</a></p>
+                            }
+                        </li>
+                    }
+                </ul>
+            }
+        }
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public TripSummary Trip { get; set; } = default!;
+    private TripReadiness? readiness;
+    private TravelDocument[]? documents;
+    private string? readinessError, documentsError;
+    private bool loading = true;
+    private int generation;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        var trip = Trip.Id;
+        var current = ++generation;
+        loading = true;
+        readiness = null;
+        documents = null;
+        readinessError = null;
+        documentsError = null;
+        var readinessRequest = Api.ReadinessAsync(trip);
+        var documentsRequest = Api.DocumentsAsync(trip);
+        var result = await readinessRequest;
+        var documentResult = await documentsRequest;
+        if (current != generation || trip != Trip.Id) return;
+        readiness = result.Value;
+        readinessError = result.IsSuccess && readiness is not null ? null : ReadError(result.Status, result.Error);
+        documents = documentResult.Value;
+        documentsError = documentResult.IsSuccess && documents is not null ? null : ReadError(documentResult.Status, documentResult.Error);
+        loading = false;
+    }
+
+    private static string ReadError(int status, string? error) => status switch
+    {
+        401 => "Sign in again to review readiness and protected documents.",
+        403 => "You do not have permission to review readiness and protected documents.",
+        404 => "Readiness and protected documents are unavailable for this trip.",
+        _ => status >= 200 && status < 300 ? "Readiness and protected documents could not be loaded. Refresh to retry." :
+            error ?? "Readiness and protected documents could not be loaded. Refresh to retry."
+    };
+}

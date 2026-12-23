@@ -16,6 +16,19 @@ internal static class CosmosImportCommands
             if (readiness is null) return [];
             var result = new Dictionary<string, object?>(readiness) { ["trip_id"] = trip };
             if (result.GetValueOrDefault("suitable_options") is object?[] options) result["suitable_options"] = JsonSerializer.Serialize(options);
+            var linked = Items(import, "sources").FirstOrDefault(item => Text(item, "id") == Text(readiness, "source_id"));
+            if (linked is not null)
+            {
+                result["source_status"] = Text(linked, "status");
+                result["source_checked_at"] = Text(linked, "checked_at");
+                result["linked_source_url"] = Text(linked, "url");
+                if (import?.Values.GetValueOrDefault("freshness") is Dictionary<string, object?> current &&
+                    current.GetValueOrDefault(Text(linked, "id")!) is Dictionary<string, object?> freshnessState)
+                {
+                    result["source_stale"] = freshnessState.GetValueOrDefault("stale");
+                    result["source_max_age_seconds"] = freshnessState.GetValueOrDefault("max_age_seconds");
+                }
+            }
             return [result];
         }
         var source = n is "source" or "freshness-source" ? S(a[1]) : null;
@@ -72,6 +85,7 @@ internal static class CosmosImportCommands
                 var current = matched is null ? null : freshness?.GetValueOrDefault(Text(matched, "id")!) as Dictionary<string, object?>;
                 values["source_status"] = matched is null ? null : Text(matched, "status");
                 values["source_checked_at"] = matched is null ? null : Text(matched, "checked_at");
+                if (section == "documents") values["source_url"] = matched is null ? null : Text(matched, "url");
                 values["source_stale"] = current?.GetValueOrDefault("stale");
                 values["source_max_age_seconds"] = current?.GetValueOrDefault("max_age_seconds");
                 if (section == "documents") values["object_key"] = trip + "." + Text(item, "key");
@@ -91,7 +105,7 @@ internal static class CosmosImportCommands
             "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone",
                 "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference",
-                "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
+                "source_status", "source_checked_at", "source_url", "source_stale", "source_max_age_seconds"],
             "import-conflicts" => ["id", "target_type", "target_id", "source_id", "other_source_id", "detail"],
             "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
                 "time_zone", "buffer_minutes", "required_buffer_minutes", "status"],

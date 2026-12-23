@@ -22,7 +22,7 @@ async function collaboration(page) {
     messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
-    json: { Travel: { ApiUrl: "http://localhost:5181/" } },
+    json: { Travel: { ApiUrl: `${new URL(test.info().project.use.baseURL).origin}/` } },
   }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request();
@@ -48,6 +48,9 @@ async function collaboration(page) {
       if (state.access !== 200) return denied(state.access);
       return json({ itinerary });
     }
+    if (path === `/api/v1/trips/${tripId}/readiness`) return state.access === 200
+      ? json({ tripId, entryStatus: "unverified", entryEligibility: "unverified" }) : denied(state.access);
+    if (path === `/api/v1/trips/${tripId}/documents`) return state.access === 200 ? json({ documents: [] }) : denied(state.access);
     if (path === `/api/v1/trips/${tripId}/messages` && method === "GET") {
       if (state.tripUnavailable) return offline();
       if (state.access !== 200) return denied(state.access);
