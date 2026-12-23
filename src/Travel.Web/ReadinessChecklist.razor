@@ -90,6 +90,8 @@
     private bool readinessLoading = true, documentsLoading = true;
     private bool accessDenied;
     private int generation;
+    private string? refreshTrip;
+    private Task? refreshTask;
     private DotNetObjectReference<ReadinessChecklist>? reference;
 
     protected override async Task OnParametersSetAsync()
@@ -110,10 +112,18 @@
 
     [JSInvokable] public Task Revalidate() => InvokeAsync(async () => { await Refresh(false); StateHasChanged(); });
 
-    private async Task Refresh(bool initial)
+    private Task Refresh(bool initial)
     {
         var trip = TripId;
+        if (refreshTask is { IsCompleted: false } && refreshTrip == trip) return refreshTask;
+        refreshTrip = trip;
         var current = ++generation;
+        refreshTask = RefreshCore(trip, current, initial);
+        return refreshTask;
+    }
+
+    private async Task RefreshCore(string trip, int current, bool initial)
+    {
         accessDenied = false;
         if (initial)
         {

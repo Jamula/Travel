@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
@@ -199,16 +200,14 @@ public sealed class ApiTests
     }
 
     [TestMethod]
-    public async Task Configuration_requires_a_bootstrap_secret()
+    public void Configuration_requires_a_bootstrap_secret()
     {
-        using var factory = new Factory(configureSecret: false);
-        try
-        {
-            using var client = factory.Client();
-            await client.GetAsync("/api/v1/trips");
-            Assert.Fail("Expected invalid options to fail closed.");
-        }
-        catch (OptionsValidationException) { }
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "" });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        using var services = builder.Services.BuildServiceProvider();
+        var error = Assert.ThrowsExactly<OptionsValidationException>(() => services.GetRequiredService<IOptions<TravelOptions>>().Value);
+        Assert.IsTrue(error.Failures.Any(failure => failure.Contains("Travel:BootstrapSecret", StringComparison.Ordinal)));
     }
 
     [TestMethod]

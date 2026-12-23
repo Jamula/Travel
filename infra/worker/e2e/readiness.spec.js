@@ -168,6 +168,7 @@ test("readiness and documents render independently when either request stalls", 
   state.holdReadiness = false;
   await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
   state.holdDocuments = true;
+  state.expiresIn = 1000;
   state.entry.sourceType = "synthetic-research";
   await page.reload();
   await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
@@ -176,6 +177,12 @@ test("readiness and documents render independently when either request stalls", 
   await expect(checklist.getByRole("link", { name: "Official entry guidance" })).toHaveCount(0);
   await expect(checklist.getByText("Loading travel documents…")).toBeVisible();
   await expect.poll(() => typeof state.releaseDocuments).toBe("function");
+  const documentReads = state.documentReads;
+  const readinessReads = state.readinessReads;
+  await page.waitForTimeout(2200);
+  expect(state.documentReads).toBe(documentReads);
+  expect(state.readinessReads).toBe(readinessReads);
+  state.expiresIn = null;
   state.releaseDocuments();
   state.holdDocuments = false;
   await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toBeVisible();
