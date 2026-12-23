@@ -92,6 +92,24 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task OidcCompletionUsesTheAuthenticatedCsrfProtectedSameOriginRoute()
+    {
+        var requests = new List<(string Path, string Method, string? Csrf)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add((path, request.Method.Method, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null));
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" : """{"outcome":"linked"}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.CompleteOidcAsync("google");
+        Assert.IsTrue(result.IsSuccess);
+        Assert.AreEqual("linked", result.Value!.Outcome);
+        CollectionAssert.AreEqual(new[] { ("/api/v1/auth/session", "GET", (string?)null), ("/api/v1/auth/oidc/complete/google", "POST", "synthetic-csrf") }, requests);
+    }
+
+    [TestMethod]
     public void McpEndpointAdvertisesTheAzureManagedApiRoute()
     {
         foreach (var origin in new[] { "https://travel.jamula.net", "https://app.5.azurestaticapps.net", "https://app-preview.centralus.5.azurestaticapps.net" })
