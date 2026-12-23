@@ -218,6 +218,8 @@ public sealed class TripImportTests
         var ids = ImportIds(import);
         foreach (var section in new[] { ("sources", 6), ("reservations", 2), ("itinerary", 3), ("documents", 1), ("conflicts", 1), ("transportation", 1) })
             Assert.AreEqual(section.Item2, ids[section.Item1].Length, section.Item1);
+        var readiness = import.Data.GetProperty("readiness");
+        CollectionAssert.Contains(ids["sources"], readiness.Get("source_id"));
         var repeat = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
         Assert.AreEqual(HttpStatusCode.OK, repeat.StatusCode, await repeat.Content.ReadAsStringAsync());
         var repeated = await Body(repeat);
@@ -225,8 +227,14 @@ public sealed class TripImportTests
         Assert.AreEqual(1, repeated.GetProperty("duplicates").GetInt32());
         Assert.AreEqual(2L, store.Snapshot().Single(item => item.Type == "import" && item.TripId == trip).Data.Number("runs"));
         var after = store.Snapshot().Single(item => item.Type == "import" && item.TripId == trip);
-        foreach (var pair in ImportIds(after))
-            CollectionAssert.AreEqual(ids[pair.Key], pair.Value, pair.Key);
+        var replayedIds = ImportIds(after);
+        foreach (var pair in ids)
+        {
+            Assert.IsTrue(replayedIds.TryGetValue(pair.Key, out var replayed), pair.Key);
+            CollectionAssert.AreEqual(pair.Value, replayed, pair.Key);
+        }
+        Assert.IsTrue(after.Data.TryGetProperty("readiness", out var replayedReadiness));
+        Assert.AreEqual(readiness.GetRawText(), replayedReadiness.GetRawText());
         CollectionAssert.AreEqual(documents, store.Snapshot().Where(item => item.Type == "document" && item.TripId == trip).Select(item => item.Id).ToArray());
         Assert.AreEqual(1, store.Snapshot().Count(item => item.Type == "import-id" && item.Data.Get("trip_id") == trip));
         Assert.AreEqual(1, store.Snapshot().Count(item => item.Type == "audit" && item.TripId == trip && item.Data.Get("action") == "import.synthetic"));
