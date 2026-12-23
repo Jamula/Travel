@@ -112,7 +112,15 @@ function mock(fault) {
         const id = randomUUID();
         templates.set(id, { id, name: data.name, owner: user, entries: entries(target.itinerary.map(row => ({
           title: row.title, dayOffset: row.day === "2099-06-11" ? 1 : 0, sortOrder: row.position }))) });
-        result = ok({ id, name: data.name }, 201);
+        if (fault === "snapshot-template-itinerary-id-collision") {
+          const collision = [...trips.values()].find(item => item.slug.endsWith("-one")).itinerary[0].id;
+          const snapshot = templates.get(id); snapshot.id = collision; templates.delete(id); templates.set(collision, snapshot);
+          result = ok({ id: collision, name: data.name }, 201);
+        }
+        if (fault === "snapshot-entry-trip-id-collision") templates.get(id).entries[0].id = tripA;
+        if (fault === "snapshot-entry-source-id-collision")
+          templates.get(id).entries[0].id = [...trips.values()].find(item => item.slug.endsWith("-two")).itinerary[0].sourceId;
+        if (result === undefined) result = ok({ id, name: data.name }, 201);
       } else if (["archive", "restore"].includes(pathParts[4]) && method === "POST") {
         if (access !== "owner") result = forbidden();
         else if (fault === "archive-once" && !archiveFailed && pathParts[4] === "archive") { archiveFailed = true; result = { status: 503, body: { error: privateValues[0] } }; }
@@ -269,6 +277,9 @@ test("M03 rejects clone and template mutations that leak into each other or expo
     ["unsafe-snapshot", /Snapshot clone: private sentinel leaked/],
     ["unsafe-template-update", /Update template: private sentinel leaked/],
     ["unsafe-sibling-after-template-update", /Sibling after template update: private sentinel leaked/],
+    ["snapshot-template-itinerary-id-collision", /Snapshot template IDs: expected distinct UUIDs/],
+    ["snapshot-entry-trip-id-collision", /Snapshot template IDs: expected distinct UUIDs/],
+    ["snapshot-entry-source-id-collision", /Snapshot template IDs: expected distinct UUIDs/],
     ["duplicate-itinerary-trip", /Template, trip, entry, itinerary and source IDs: expected distinct UUIDs/],
     ["duplicate-itinerary-sibling", /Itinerary IDs: expected distinct UUIDs/],
   ]) {
