@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,20 +23,36 @@ const oidc = `${issuer}/.well-known/openid-configuration`;
 const configuration = { publicOrigin: origin, audience, issuer, jwksUri: jwks, tokenAudience: "11111111-2222-4333-8444-555555555555",
   algorithms: ["RS256"], scopes: ["travel:read", "custom.read"], scopeGrants: { "custom.read": "read" } };
 
-function invoke(args = "", current = {}, supplied = true, input) {
+function invoke(args = "", current = {}, supplied = true, input, failure = "") {
   const mock = `
 $global:LASTEXITCODE = 0
 $global:calls = @()
 $global:deleted = @()
 $global:written = @()
 function az {
+  if ($args[0] -eq 'rest') {
+    $global:calls += 'rest'
+    $global:bodyPath = ($args[$args.IndexOf('--body') + 1]).Substring(1)
+    $global:bodyUri = $args[$args.IndexOf('--uri') + 1]
+    $global:payload = Get-Content -LiteralPath $global:bodyPath -Raw | ConvertFrom-Json -AsHashtable
+    $global:written = @($global:payload.properties.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
+    if (${quote(failure)} -eq 'rest') { $global:LASTEXITCODE = 1 }
+    return
+  }
   $global:calls += $args[2]
+  if ($args[1] -eq 'show') { $global:calls[-1] = 'show'; return '/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web' }
   if ($args -contains 'list') { return ${quote(JSON.stringify({ properties: current }))} }
   if ($args -contains 'delete') { $global:deleted = @($args | Where-Object { $_ -like 'Travel__*' }) }
   if ($args -contains 'set') { $global:written = @($args | Where-Object { $_ -like 'Travel__*' }) }
 }
-& ${quote(script)} ${supplied ? `-PublicOrigin 'https://travel.test' -Audience 'https://travel.test/api/mcp' -Issuer 'https://issuer.test/tenant' -JwksUri 'https://keys.test/' -TokenAudience '49b3e142-2061-4918-8928-4ca4d638957e' -Scopes @('api://49b3e142-2061-4918-8928-4ca4d638957e/read') -ScopeGrants @{'api://49b3e142-2061-4918-8928-4ca4d638957e/read'='read'}` : ""} ${args}
-@{calls=$global:calls;deleted=$global:deleted;written=$global:written} | ConvertTo-Json -Depth 4 -Compress
+try {
+  & ${quote(script)} ${supplied ? `-PublicOrigin 'https://travel.test' -Audience 'https://travel.test/api/mcp' -Issuer 'https://issuer.test/tenant' -JwksUri 'https://keys.test/' -TokenAudience '49b3e142-2061-4918-8928-4ca4d638957e' -Scopes @('api://49b3e142-2061-4918-8928-4ca4d638957e/read') -ScopeGrants @{'api://49b3e142-2061-4918-8928-4ca4d638957e/read'='read'}` : ""} ${args}
+} finally {
+  $summary = @{calls=$global:calls;deleted=$global:deleted;written=$global:written}
+  if (${quote(failure)} -eq 'rest') { $summary.written=@() }
+  if ($global:payload) { if (${quote(failure)} -ne 'rest') { $summary.payload=$global:payload }; $summary.bodyPath=$global:bodyPath; $summary.bodyUri=$global:bodyUri }
+  $summary | ConvertTo-Json -Depth 5 -Compress
+}
 `;
   return spawnSync("pwsh", ["-NoProfile", "-Command", mock], { encoding: "utf8", input });
 }
@@ -49,12 +66,17 @@ function run(args = "", current = {}, supplied = true) {
 
 test("Azure MCP configuration preserves unrelated secrets and replaces only stale indexed settings", () => {
   const result = run("", { Travel__BootstrapSecret: "keep-secret", Travel__McpOAuthScopes__9: "stale", Unrelated: "keep" });
-  assert.deepEqual(result.deleted, ["Travel__McpOAuthScopes__9"]);
+  assert.deepEqual(result.deleted, []);
+  assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthScopes__9"), false);
+  assert.equal(result.payload.properties.Travel__BootstrapSecret, "keep-secret");
+  assert.equal(result.payload.properties.Unrelated, "keep");
+  assert.equal(existsSync(result.bodyPath), false);
+  assert.equal(result.bodyUri, "/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web/config/appsettings?api-version=2024-11-01");
   assert.ok(result.written.includes("Travel__McpPublicOrigin=https://travel.test"));
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__TokenAudience=49b3e142-2061-4918-8928-4ca4d638957e"));
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__0__Scope=api://49b3e142-2061-4918-8928-4ca4d638957e/read"));
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__0__Grant=read"));
-  assert.equal(result.written.some(value => value.includes("BootstrapSecret")), false);
+  assert.equal(result.written.some(value => value.includes("BootstrapSecret")), true);
 });
 
 test("Azure MCP configuration clears omitted optional values and stale indexes without touching unrelated issuer settings", () => {
@@ -68,11 +90,17 @@ test("Azure MCP configuration clears omitted optional values and stale indexes w
     Travel__McpOAuthIssuers__0__ScopeMappings__other: "unrelated",
     Travel__BootstrapSecret: "keep-secret",
   }, false);
-  assert.deepEqual(new Set(result.deleted), new Set(["Travel__McpOAuthIssuers__0__JwksUri", "Travel__McpOAuthIssuers__0__TokenAudience",
-    "Travel__McpOAuthIssuers__0__Algorithms__8", "Travel__McpOAuthIssuers__0__ScopeMappings__8__Scope", "Travel__McpOAuthIssuers__0__ScopeMappings__8__Grant"]));
+  assert.deepEqual(result.deleted, []);
+  for (const name of ["Travel__McpOAuthIssuers__0__JwksUri", "Travel__McpOAuthIssuers__0__TokenAudience",
+    "Travel__McpOAuthIssuers__0__Algorithms__8", "Travel__McpOAuthIssuers__0__ScopeMappings__8__Scope", "Travel__McpOAuthIssuers__0__ScopeMappings__8__Grant"])
+    assert.equal(Object.hasOwn(result.payload.properties, name), false);
+  assert.equal(result.payload.properties.Travel__McpOAuthIssuers__1__JwksUri, "https://other.test/keys");
+  assert.equal(result.payload.properties.Travel__McpOAuthIssuers__0__ScopeMappings__other, "unrelated");
+  assert.equal(result.payload.properties.Travel__BootstrapSecret, "keep-secret");
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__Algorithms__0=RS256"));
-  assert.equal(result.written.some(value => value.includes("JwksUri") || value.includes("TokenAudience")), false);
-  assert.deepEqual(result.calls, ["list", "delete", "set"]);
+  assert.equal(result.written.some(value => value.startsWith("Travel__McpOAuthIssuers__0__JwksUri=") ||
+    value.startsWith("Travel__McpOAuthIssuers__0__TokenAudience=")), false);
+  assert.deepEqual(result.calls, ["list", "show", "rest"]);
 });
 
 test("Azure MCP manifest is public, reproducible and WhatIf never contacts Azure", () => {
@@ -84,7 +112,7 @@ test("Azure MCP manifest is public, reproducible and WhatIf never contacts Azure
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__TokenAudience=49b3e142-2061-4918-8928-4ca4d638957e"));
   assert.ok(settings.written.includes("Travel__McpOAuthScopes__1=api://49b3e142-2061-4918-8928-4ca4d638957e/write"));
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__1__Grant=write"));
-  assert.deepEqual(settings.calls, ["list", "set"]);
+  assert.deepEqual(settings.calls, ["list", "show", "rest"]);
   const dryRun = invoke(`-ConfigurationFile ${quote(manifest)} -WhatIf`, {}, false);
   assert.ifError(dryRun.error);
   assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
@@ -93,7 +121,7 @@ test("Azure MCP manifest is public, reproducible and WhatIf never contacts Azure
   const mixed = invoke(`-ConfigurationFile ${quote(manifest)} -Issuer 'https://override.test'`, {}, false);
   assert.equal(mixed.status, 1);
   assert.match(mixed.stderr, /Do not combine ConfigurationFile/);
-  assert.equal(mixed.stdout.trim(), "");
+  assert.deepEqual(JSON.parse(mixed.stdout.trim()).calls, []);
 });
 
 test("Azure MCP parameters reject non-exact and duplicate public values before contacting Azure", () => {
@@ -117,7 +145,7 @@ test("Azure MCP parameters reject non-exact and duplicate public values before c
     const invalid = invoke(args, {}, false);
     assert.equal(invalid.status, 1, args);
     assert.match(invalid.stderr, error);
-    assert.equal(invalid.stdout.trim(), "");
+    assert.deepEqual(JSON.parse(invalid.stdout.trim()).calls, []);
   }
   const matching = run(`${base} -Scopes @('custom.Read') -ScopeGrants @{'custom.Read'='read'}`, {}, false);
   assert.ok(matching.written.includes("Travel__McpOAuthScopes__0=custom.Read"));
@@ -135,8 +163,29 @@ test("Azure MCP confirms cleanup and set together and declining skips both write
   assert.ifError(accepted.error);
   assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
   const result = JSON.parse(accepted.stdout.trim().split("\n").at(-1));
-  assert.deepEqual(result.calls, ["list", "delete", "set"]);
-  assert.deepEqual(result.deleted, ["Travel__McpOAuthScopes__9"]);
+  assert.deepEqual(result.calls, ["list", "show", "rest"]);
+  assert.deepEqual(result.deleted, []);
+  assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthScopes__9"), false);
+});
+
+test("Azure MCP replaces case variants atomically and leaves old settings intact when replacement fails", () => {
+  const base = "-PublicOrigin https://travel.test -Audience https://travel.test/api/mcp -Issuer https://issuer.test/tenant";
+  const current = { travel__mcpoauthissuers__0__tokenaudience: "old-token", "TRAVEL__MCPOAUTHISSUERS__0__JWKSURI": "https://old.test/keys",
+    travel__mcpoauthscopes__9: "old-scope", "TRAVEL__MCPOAUTHISSUERS__0__ALGORITHMS__8": "ES256",
+    "TRAVEL__MCPOAUTHISSUERS__0__SCOPEMAPPINGS__8__SCOPE": "old", Travel__BootstrapSecret: "synthetic-secret" };
+  const result = run(base, current, false);
+  assert.deepEqual(result.calls, ["list", "show", "rest"]);
+  assert.equal(Object.keys(result.payload.properties).some(key => key.toLowerCase().includes("tokenaudience") || key.toLowerCase().includes("jwksuri") ||
+    key.toLowerCase().includes("scopes__9") || key.toLowerCase().includes("algorithms__8") || key.toLowerCase().includes("scopemappings__8")), false);
+  assert.equal(result.payload.properties.Travel__BootstrapSecret, "synthetic-secret");
+  const failed = invoke(base, current, false, undefined, "rest");
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /MCP OAuth settings could not be updated/);
+  assert.equal(failed.stderr.includes("synthetic-secret"), false);
+  assert.equal(failed.stdout.includes("synthetic-secret"), false);
+  const summary = JSON.parse(failed.stdout.trim().split("\n").at(-1));
+  assert.deepEqual(summary.calls, ["list", "show", "rest"]);
+  assert.equal(existsSync(summary.bodyPath), false);
 });
 
 test("Azure MCP rejects malformed manifest fields without writing settings", t => {
@@ -160,11 +209,12 @@ test("Azure MCP rejects malformed manifest fields without writing settings", t =
     assert.ifError(result.error);
     assert.equal(result.status, 1);
     assert.match(result.stderr, error);
-    assert.equal(result.stdout.trim(), "");
+    assert.deepEqual(JSON.parse(result.stdout.trim()).calls, []);
   }
 });
 
 const publicKey = { kty: "RSA", kid: "synthetic", alg: "RS256", use: "sig", n: Buffer.alloc(256, 1).toString("base64url"), e: "AQAB" };
+const ecPublic = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "jwk" });
 const resource = { resource: audience, authorization_servers: [issuer], bearer_methods_supported: ["header"], scopes_supported: configuration.scopes };
 
 function fixture(overrides = {}) {
@@ -184,6 +234,7 @@ function fixture(overrides = {}) {
     const result = responses[url];
     if (!result) throw new Error(`Unexpected mock URL ${url}`);
     if (result.networkError) throw new Error("Mock network failure");
+    if (result.stream) return new Response(result.stream, { status: result.status ?? 200, headers: result.headers });
     if (result.raw !== undefined) return new Response(result.raw, { status: result.status ?? 200, headers: result.headers });
     return new Response(result.body === undefined ? null : JSON.stringify(result.body), { status: result.status ?? 200, headers: result.headers });
   };
@@ -309,9 +360,41 @@ test("standard discovery falls back on non-404, network and malformed failures b
   }
 });
 
+test("issuer documents reject duplicate properties and enforce the API byte and depth limits", async () => {
+  const valid = JSON.stringify({ issuer, jwks_uri: jwks });
+  const key = JSON.stringify(publicKey);
+  const keyDuplicate = `{"keys":[${key.replace('"kid":"synthetic"', '"kid":"synthetic","k\\u0069d":"other"')}]}`;
+  const rootDuplicate = `{"keys":[${key}],"keys":[${key}]}`;
+  for (const [target, raw, message] of [
+    [oidc, valid.replace('"issuer":', '"issuer":"https://other.test","issuer":'), /duplicate JSON properties/],
+    [jwks, keyDuplicate, /duplicate JSON properties/],
+    [jwks, rootDuplicate, /duplicate JSON properties/],
+    [jwks, `{"keys":[],"x":${"[".repeat(17)}0${"]".repeat(17)}}`, /maximum depth/],
+  ]) {
+    const mock = fixture({ [target]: { raw } });
+    await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }), message);
+  }
+  const jwksBody = JSON.stringify({ keys: [publicKey] });
+  const exact = jwksBody + " ".repeat(262144 - Buffer.byteLength(jwksBody));
+  const within = fixture({ [jwks]: { raw: exact } });
+  assert.equal((await verifyMcpOAuth(configuration, { fetchImpl: within.fetchImpl })).jwksUri, jwks);
+  const announced = fixture({ [jwks]: { raw: jwksBody, headers: { "content-length": "262145" } } });
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: announced.fetchImpl }), /document exceeds 262144 bytes/);
+  const oversized = fixture({ [jwks]: { raw: exact + " " } });
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: oversized.fetchImpl }), /document exceeds 262144 bytes/);
+  const streamed = fixture({ [jwks]: { stream: new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode(jwksBody)); controller.enqueue(new Uint8Array(262145 - Buffer.byteLength(jwksBody))); controller.close();
+  } }) } });
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: streamed.fetchImpl }), /document exceeds 262144 bytes/);
+  const explicit = "https://keys.test/custom";
+  const custom = fixture({ [explicit]: { raw: valid.replace('"issuer":', '"issuer":"https://other.test","issuer":') } });
+  await assert.rejects(verifyMcpOAuth({ ...configuration, discoveryUrl: explicit }, { fetchImpl: custom.fetchImpl }), /duplicate JSON properties/);
+  assert.equal(custom.requests.some(([url]) => url === oidc), false);
+});
+
 test("verifier defaults to RS256 and accounts for unique expanded RSA and EC algorithm pairs", async () => {
   const rsa = { ...publicKey, alg: undefined };
-  const ec = { kty: "EC", kid: "ec", crv: "P-256", x: Buffer.alloc(32, 1).toString("base64url"), y: Buffer.alloc(32, 2).toString("base64url") };
+  const ec = { ...ecPublic, kid: "ec" };
   const cases = [
     [[rsa, publicKey], undefined, false],
     [[rsa, { ...publicKey, kid: "another" }], undefined, true],
@@ -324,6 +407,7 @@ test("verifier defaults to RS256 and accounts for unique expanded RSA and EC alg
     [[{ ...publicKey, alg: "PS256" }], undefined, false],
     [[{ ...publicKey, alg: "PS256" }], ["PS256"], true],
     [[ec], undefined, false],
+    [[{ ...ec, x: Buffer.alloc(32, 1).toString("base64url"), y: Buffer.alloc(32, 2).toString("base64url") }], ["ES256"], false],
     [[ec, { ...ec, alg: "ES256" }], ["ES256"], false],
     [[ec, { ...ec, kid: "another" }], ["ES256"], true],
     [[{ ...publicKey, kid: "same" }, { ...ec, kid: "same" }], ["RS256", "ES256"], true],
@@ -379,7 +463,7 @@ test("public request and response failures are explicit and never leak the respo
 });
 
 test("JWKS validates key type, metadata and encoded key material before matching algorithms", async () => {
-  const ec = { kty: "EC", kid: "ec", crv: "P-256", x: Buffer.alloc(32, 1).toString("base64url"), y: Buffer.alloc(32, 2).toString("base64url") };
+  const ec = { ...ecPublic, kid: "ec" };
   const invalid = [null, [], {}, { ...publicKey, kid: 1 }, { ...publicKey, kid: "" }, { ...publicKey, kid: "x".repeat(257) },
     { ...publicKey, kid: "bad\nkey" }, { ...publicKey, use: "enc" }, { ...publicKey, key_ops: "verify" },
     { ...publicKey, key_ops: ["sign"] }, { ...publicKey, kty: "oct" }, { ...publicKey, n: "YWJj" },

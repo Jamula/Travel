@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
+import { createPublicKey } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const defaults = new URL("./mcp-oauth.json", import.meta.url);
+const maxDocument = 262144;
 const fields = new Set(["publicOrigin", "audience", "issuer", "jwksUri", "tokenAudience", "algorithms", "scopes", "scopeGrants", "discoveryUrl"]);
 const algorithms = new Set(["RS256", "ES256", "PS256"]);
 const grants = new Map([["read", "read"], ["write", "write"], ["travel:read", "read"], ["travel:write", "write"]]);
@@ -53,8 +55,12 @@ function signingKey(key, allowed) {
       ["RS256", "PS256"].includes(key.alg) && allowed.includes(key.alg) ? [key.alg] : [];
   }
   if (key.kty === "EC") {
-    return key.crv === "P-256" && base64url(key.x)?.length === 32 && base64url(key.y)?.length === 32 &&
-      (key.alg === undefined || key.alg === "ES256") && allowed.includes("ES256") ? ["ES256"] : [];
+    if (key.crv !== "P-256" || base64url(key.x)?.length !== 32 || base64url(key.y)?.length !== 32 ||
+      (key.alg !== undefined && key.alg !== "ES256") || !allowed.includes("ES256")) return [];
+    try {
+      createPublicKey({ key: { kty: "EC", crv: key.crv, x: key.x, y: key.y }, format: "jwk" });
+      return ["ES256"];
+    } catch { return []; }
   }
   return [];
 }
@@ -133,7 +139,50 @@ async function request(fetchImpl, target, label, options = {}) {
 }
 
 async function json(response, label) {
-  try { return await response.json(); } catch { throw new Error(`${label}: expected JSON.`); }
+  let bytes;
+  try {
+    const length = response.headers.get("content-length");
+    if (length !== null && Number(length) > maxDocument) throw new Error("document too large");
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("missing body");
+    const chunks = []; let size = 0;
+    try {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        size += part.value.length;
+        if (size > maxDocument) throw new Error("document too large");
+        chunks.push(part.value);
+      }
+    } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    bytes = Buffer.concat(chunks, size);
+  } catch (error) {
+    if (error.message === "document too large") throw new Error(`${label}: document exceeds ${maxDocument} bytes.`);
+    throw new Error(`${label}: expected JSON.`);
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const value = JSON.parse(text);
+    const stack = [];
+    const tokens = text.match(/"(?:\\.|[^"\\])*"|[{}[\],:]|[^\s{}[\],:]+/g) ?? [];
+    for (let index = 0; index < tokens.length; index++) {
+      const token = tokens[index];
+      if (token === "{" || token === "[") {
+        stack.push(token === "{" ? new Set() : null);
+        if (stack.length > 16) throw new Error("maximum depth");
+      } else if (token === "}" || token === "]") stack.pop();
+      else if (token.startsWith('"') && tokens[index + 1] === ":") {
+        const key = JSON.parse(token); const keys = stack.at(-1);
+        if (keys.has(key)) throw new Error("duplicate property");
+        keys.add(key);
+      }
+    }
+    return value;
+  } catch (error) {
+    if (error.message === "duplicate property") throw new Error(`${label}: duplicate JSON properties are not allowed.`);
+    if (error.message === "maximum depth") throw new Error(`${label}: JSON maximum depth is 16.`);
+    throw new Error(`${label}: expected JSON.`);
+  }
 }
 
 async function discovery(fetchImpl, config) {
