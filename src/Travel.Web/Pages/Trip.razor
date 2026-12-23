@@ -342,6 +342,7 @@ else if (trip is not null)
         busy = true; itineraryError = null;
         var result = current is null ? await Api.CreateItineraryAsync(Id, fields) : await Api.EditItineraryAsync(Id, current.Id, fields);
         if (result.Status == 0) itineraryError = "Itinerary changes require a connection; nothing was queued. The change may already have been saved; retry to check without repeating it.";
+        else if (result.Status >= 500) itineraryError = "The itinerary service could not confirm the change. It may already have been saved; retry to check without repeating it.";
         else
         {
             pendingItineraryKey = null; pendingItineraryFingerprint = null;

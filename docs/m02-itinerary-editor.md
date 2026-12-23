@@ -20,7 +20,7 @@ The trip page lets owners and editors add and edit itinerary entries. Viewers ca
 
 Unknown fields are rejected, including `bookingReference`, `confirmationNumber`, `sourceId`, `sourceReference` and `reservationId`. Provenance, source status and reservation links are read-only and retained on edits. Manual entries use a reserved unverified `manual` source; editing an existing imported or template entry retains its original source. Keys cannot collide with an existing entry ID or key, including before a synthetic import. No private booking references, passenger details, passport information, credentials or protected documents belong in any field.
 
-If a mutation loses its response, the PWA keeps the draft and retries with the same key and payload; a reconnect does not discard that pending retry. The change may already have been saved. Refreshing after a conflict preserves the draft if fresh data cannot be loaded.
+If a mutation loses its response or receives a server error, the PWA keeps the draft and retries with the same key and payload; a reconnect does not discard that pending retry. The change may already have been saved. Refreshing after a conflict preserves the draft if fresh data cannot be loaded.
 
 ## API
 

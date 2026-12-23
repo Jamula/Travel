@@ -27,7 +27,8 @@ async function setup(page, role = "editor") {
         startsAtUtc: body.startsAtUtc, endsAtUtc: body.endsAtUtc, timeZone: body.timeZone, revision: 1 };
       state.entries.push(entry);
       state.creates.push({ key: body.idempotencyKey, entry });
-      if (state.loseCreateResponse) { state.loseCreateResponse = false; return route.abort("internetdisconnected"); }
+      if (state.loseCreateResponse === true) { state.loseCreateResponse = false; return route.abort("internetdisconnected"); }
+      if (state.loseCreateResponse === "server") { state.loseCreateResponse = false; return json(failure("unavailable", "The data service is unavailable."), 503); }
       return json(entry, 201);
     }
     if (path === `/api/v1/trips/${trip}/itinerary/entry` && method === "PATCH") {
@@ -108,6 +109,21 @@ test("timed itinerary controls preserve offsets and the explicit time zone", asy
   expect(state.requests[0]).toMatchObject({ body: { dateOnly: false, startsAtUtc: "2027-04-04T09:30:00+08:00",
     endsAtUtc: "2027-04-04T10:30:00+08:00", timeZone: "Asia/Singapore" } });
   expect(state.requests[0].body).not.toHaveProperty("localDate");
+});
+
+test("a 503 after a committed create retains the key and retries without a duplicate", async ({ page }) => {
+  const state = await setup(page);
+  state.loseCreateResponse = "server";
+  await page.getByLabel("Itinerary title").fill("Synthetic uncertain server walk");
+  await page.getByLabel("Local date").fill("2027-04-03");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByRole("alert")).toContainText("It may already have been saved");
+  await expect(page.getByLabel("Itinerary title")).toHaveValue("Synthetic uncertain server walk");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+  expect(state.requests).toHaveLength(2);
+  expect(state.requests[0].body).toEqual(state.requests[1].body);
+  expect(state.creates).toHaveLength(1);
 });
 
 test("viewers can read but cannot see itinerary mutation controls", async ({ page }) => {
