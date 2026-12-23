@@ -467,6 +467,21 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Cosmos_active_continuation_query_reads_past_empty_pages()
+    {
+        var method = typeof(CosmosStore).GetMethod("HasAnyPage", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var pages = new Queue<bool>([false, false, true, false]);
+        var found = await (Task<bool>)method.Invoke(null, [new Func<bool>(() => pages.Count > 0),
+            new Func<CancellationToken, Task<bool>>(_ => Task.FromResult(pages.Dequeue())), default(CancellationToken)])!;
+        Assert.IsTrue(found);
+        Assert.AreEqual(1, pages.Count);
+        pages = new Queue<bool>([false, false]);
+        found = await (Task<bool>)method.Invoke(null, [new Func<bool>(() => pages.Count > 0),
+            new Func<CancellationToken, Task<bool>>(_ => Task.FromResult(pages.Dequeue())), default(CancellationToken)])!;
+        Assert.IsFalse(found);
+    }
+
+    [TestMethod]
     public async Task Cosmos_template_adapter_copy_is_atomic_and_uses_the_existing_source()
     {
         var store = new FakeCosmosStore();
