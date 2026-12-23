@@ -1,0 +1,16 @@
+{
+  "publicOrigin": "https://travel.jamula.net",
+  "audience": "https://travel.jamula.net/api/mcp",
+  "issuer": "https://06b3fa70-2f4e-4e65-87fe-bad522ac2705.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/v2.0",
+  "jwksUri": "https://traveljamula.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/discovery/v2.0/keys",
+  "tokenAudience": "49b3e142-2061-4918-8928-4ca4d638957e",
+  "algorithms": ["RS256"],
+  "scopes": [
+    "api://49b3e142-2061-4918-8928-4ca4d638957e/read",
+    "api://49b3e142-2061-4918-8928-4ca4d638957e/write"
+  ],
+  "scopeGrants": {
+    "api://49b3e142-2061-4918-8928-4ca4d638957e/read": "read",
+    "api://49b3e142-2061-4918-8928-4ca4d638957e/write": "write"
+  }
+}
