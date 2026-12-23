@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Diagnostics.Metrics;
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using Azure.Core;
@@ -41,7 +42,7 @@ public sealed class PdfImportTests
         var flight = candidates[0];
         Assert.AreEqual("flight", flight.Type);
         Assert.AreEqual("unverified", flight.Status);
-        Assert.AreEqual("2027-04-02T09:30+08:00", flight.Fields.Single(field => field.Name == "startsAtUtc").Value);
+        Assert.AreEqual("2027-04-02T01:30:00Z", flight.Fields.Single(field => field.Name == "startsAtUtc").Value);
         Assert.AreEqual("SIN", flight.Fields.Single(field => field.Name == "origin").Value);
         Assert.AreEqual(1, flight.Fields.Single(field => field.Name == "origin").Evidence?.Page);
         Assert.AreEqual("Origin: SIN", flight.Fields.Single(field => field.Name == "origin").Evidence?.Text);
@@ -192,9 +193,124 @@ public sealed class PdfImportTests
     {
         var candidates = PdfCandidates.Extract([new(1, ["Category: flight", "Origin: SIN", "Origin: JFK", "Flight number: XY123", "Departure: 2027-04-02T09:30+08:00",
             "Category: flight", "Origin: JFK", "Flight number: XY123", "Departure: 2027-04-02T09:30+08:00"])]);
-        Assert.AreEqual(1, candidates.Length);
+        Assert.AreEqual(2, candidates.Length);
         CollectionAssert.AreEqual(new[] { "origin", "destination" }, candidates[0].Unknowns);
         Assert.IsNull(candidates[0].Fields.Single(field => field.Name == "origin").Value);
+    }
+
+    [TestMethod]
+    public async Task Bounded_decoding_and_real_table_cells_are_safe()
+    {
+        var table = PdfFixtures.Document([["Category", "flight", "Origin", "SIN", "Destination", "JFK", "Flight number", "XY123"]], table: true);
+        var rows = await new LocalPdfLayoutProvider().Read(table, default);
+        Assert.AreEqual("flight", PdfCandidates.Extract(rows)[0].Type);
+        Assert.AreEqual("SIN", PdfCandidates.Extract(rows)[0].Fields.Single(field => field.Name == "origin").Value);
+        var compressed = PdfFixtures.Document([["Category: flight", "Origin: SIN"]], compressed: true);
+        Assert.AreEqual("flight", PdfCandidates.Extract(await new LocalPdfLayoutProvider().Read(compressed, default))[0].Type);
+        var bomb = PdfFixtures.Document([[new string('A', BoundedPdfFilters.MaxDecodedBytes + 1)]], compressed: true);
+        var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await new LocalPdfLayoutProvider().Read(bomb, default));
+        Assert.AreEqual("pdf_too_complex", failure.Code);
+    }
+
+    [TestMethod]
+    public void Split_fields_and_distinct_complete_identities_preserve_source_and_routes()
+    {
+        var candidates = PdfCandidates.Extract([
+            new(1, ["Category:", "lodging", "Property:", "Synthetic Hotel", "Check-in:", "2027-04-02", "Check-out:", "2027-04-04",
+                "Category: flight", "Origin: SIN", "Origin:", "SIN", "Destination: JFK", "Flight number: XY123", "Departure:",
+                "2027-04-02T09:30+08:00", "Departure: 2027-04-02T01:30Z", "Category: ground", "Origin: SIN", "Destination: JFK",
+                "Departure: 2027-04-02T01:30Z", "Category: ground", "Origin: JFK", "Destination: SIN", "Departure: 2027-04-02T01:30Z",
+                "Category: flight", "Flight number: ZZ999", "Category: flight", "Flight number: ZZ999"]),
+            new(2, ["Category: flight", "Origin:", "JFK"])]);
+        Assert.AreEqual(7, candidates.Length);
+        Assert.AreEqual("lodging", candidates[0].Type);
+        Assert.AreEqual("SIN", candidates[1].Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreEqual("2027-04-02T01:30:00Z", candidates[1].Fields.Single(field => field.Name == "startsAtUtc").Value);
+        Assert.AreEqual("SIN", candidates[2].Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreEqual("JFK", candidates[3].Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreNotEqual(candidates[2].Key, candidates[3].Key);
+        Assert.AreNotEqual(candidates[4].Key, candidates[5].Key);
+        Assert.IsFalse(candidates[6].Fields.Any(field => field.Name == "origin"));
+        Assert.IsTrue(candidates[1].Fields.Single(field => field.Name == "startsAtUtc").Evidence!.Text.Contains("09:30+08:00", StringComparison.Ordinal));
+        var separate = PdfCandidates.Extract([new(1, ["Category: flight", "Origin:"]), new(2, ["SIN"])]);
+        Assert.IsFalse(separate[0].Fields.Any(field => field.Name == "origin"));
+    }
+
+    [TestMethod]
+    public void Draft_expiry_purges_without_get_and_capacity_does_not_report_success()
+    {
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        clock.Advance(TimeSpan.FromMinutes(PdfImportPolicy.RetentionMinutes));
+        Assert.AreEqual(1, store.Sweep());
+        Assert.IsNull(store.Get("trip", draft.Id));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        for (var index = 0; index < PdfDraftStore.Capacity; index++) Assert.IsNotNull(store.Create("trip", [], [], clock.GetUtcNow()));
+        Assert.IsNull(store.Create("trip", [], [], clock.GetUtcNow()));
+    }
+
+    [TestMethod]
+    public async Task Hosted_sweeper_purges_without_reads()
+    {
+        await using var host = await Host.Start();
+        var store = host.Store;
+        var draft = store.Create("trip", [], [], host.Clock.GetUtcNow())!;
+        host.Clock.Advance(TimeSpan.FromMinutes(PdfImportPolicy.RetentionMinutes));
+        await Task.Delay(TimeSpan.FromMilliseconds(1400));
+        Assert.AreEqual(0, store.Sweep());
+        Assert.IsNull(store.Get("trip", draft.Id));
+    }
+
+    [TestMethod]
+    public async Task Azure_endpoint_requires_server_gate_and_maps_provider_failures()
+    {
+        var handler = new FakeHandler();
+        var fake = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }), new FakeCredential());
+        await using var host = await Host.Start(azure: true, real: false, provider: fake);
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic";
+        var pdf = PdfFixtures.Document([["Category: flight"]]);
+        var denied = await host.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.BadRequest, denied.StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+        await using var approved = await Host.Start(azure: true, real: true, provider: fake);
+        owner = await approved.Bootstrap();
+        path = $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic";
+        Assert.AreEqual(HttpStatusCode.Created, (await approved.Send("POST", path, owner, pdf)).StatusCode);
+        handler.Failure = "rejected";
+        var rejected = await approved.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
+        StringAssert.Contains(await rejected.Content.ReadAsStringAsync(), "pdf_provider_unavailable");
+        handler.Failure = "malformed";
+        var malformed = await approved.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, malformed.StatusCode);
+        handler.Failure = "status";
+        var status = await approved.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, status.StatusCode);
+        handler.Failure = "oversized";
+        var oversized = await approved.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, oversized.StatusCode);
+        handler.Failure = "failed";
+        var failed = await approved.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+        handler.Failure = "redirect";
+        var redirect = await approved.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, redirect.StatusCode);
+        handler.Failure = "timeout";
+        fake = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }), new FakeCredential(), TimeSpan.FromMilliseconds(100));
+        var timeout = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await fake.Read(pdf, default));
+        Assert.AreEqual(503, timeout.Status);
+    }
+
+    [TestMethod]
+    public void Pdf_configuration_rejects_invalid_endpoints_and_real_gate_without_azure()
+    {
+        var validator = new TravelOptionsValidator(new Microsoft.Extensions.Hosting.Internal.HostingEnvironment { EnvironmentName = "Production" }, new ConfigurationBuilder().Build());
+        foreach (var endpoint in new string?[] { null, "http://pdf.test", "https://user@pdf.test", "https://pdf.test/path", "https://pdf.test?query=1", "https://pdf.test/#fragment" })
+            Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = Secret, PdfImport = new() { AzureEnabled = true, AzureEndpoint = endpoint } }).Failed);
+        Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = Secret, PdfImport = new() { AllowOwnerApprovedRealDocuments = true } }).Failed);
+        Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = Secret, PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }).Succeeded);
     }
 
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
@@ -205,15 +321,22 @@ public sealed class PdfImportTests
     {
         public TestGateway Gateway { get; } = gateway;
         public TestClock Clock { get; } = clock;
+        public PdfDraftStore Store => app.Services.GetRequiredService<PdfDraftStore>();
 
-        public static async Task<Host> Start()
+        public static async Task<Host> Start(bool azure = false, bool real = false, AzurePdfLayoutProvider? provider = null)
         {
             var gateway = new TestGateway();
             var clock = new TestClock();
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = Secret, ["Travel:AllowedOrigins:0"] = Origin });
+            if (azure) builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Travel:PdfImport:AzureEnabled"] = "true", ["Travel:PdfImport:AzureEndpoint"] = "https://pdf.test",
+                ["Travel:PdfImport:AllowOwnerApprovedRealDocuments"] = real ? "true" : "false"
+            });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+            if (provider is not null) { builder.Services.RemoveAll<AzurePdfLayoutProvider>(); builder.Services.AddSingleton(provider); }
             builder.Services.RemoveAll<IWorkerGateway>();
             builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>();
@@ -275,18 +398,27 @@ public sealed class PdfImportTests
     private sealed class FakeHandler : HttpMessageHandler
     {
         public bool Unsafe { get; set; }
+        public string? Failure { get; set; }
+        public int Calls { get; private set; }
         public Uri? Request { get; private set; }
         public System.Net.Http.Headers.AuthenticationHeaderValue? Authorization { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Calls++;
             Authorization = request.Headers.Authorization;
             if (request.Method == HttpMethod.Post)
             {
                 Request = request.RequestUri;
+                if (Failure == "rejected") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
+                if (Failure == "redirect") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TemporaryRedirect) { Headers = { Location = new("https://external.test") } });
                 var response = new HttpResponseMessage(HttpStatusCode.Accepted);
-                response.Headers.Add("Operation-Location", Unsafe ? "https://external.test/result" : "https://pdf.test/result");
+                response.Headers.Add("Operation-Location", Unsafe ? "https://external.test/result" : Failure == "malformed" ? "not a uri" : "https://pdf.test/result");
                 return Task.FromResult(response);
             }
+            if (Failure == "timeout") return Task.Delay(Timeout.Infinite, cancellationToken).ContinueWith(_ => new HttpResponseMessage(HttpStatusCode.OK), cancellationToken);
+            if (Failure == "oversized") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(new string('x', 2_097_153)) });
+            if (Failure == "status") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":42}""") });
+            if (Failure == "failed") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"failed"}""") });
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
                 """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""") });
         }
@@ -295,7 +427,7 @@ public sealed class PdfImportTests
 
 public static class PdfFixtures
 {
-    public static byte[] Document(string[][] pages, bool encrypted = false)
+    public static byte[] Document(string[][] pages, bool encrypted = false, bool table = false, bool compressed = false)
     {
         var objects = new List<string> { "", "<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>" };
         var pageIds = new List<int>();
@@ -305,14 +437,25 @@ public static class PdfFixtures
             var content = page + 1;
             pageIds.Add(page);
             var commands = new StringBuilder("BT /F1 12 Tf 40 740 Td\n");
-            foreach (var line in lines)
+            for (var index = 0; index < lines.Length; index++)
             {
-                commands.Append('(').Append(line.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)")).Append(") Tj 0 -18 Td\n");
+                var line = lines[index];
+                if (table && index % 2 == 1)
+                    commands.Append("100 0 Td\n");
+                commands.Append('(').Append(line.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)")).Append(") Tj\n");
+                commands.Append(table && index % 2 == 0 ? "\n" : table ? " -100 -18 Td\n" : " 0 -18 Td\n");
             }
             commands.Append("ET");
             var stream = commands.ToString();
+            var streamBytes = Encoding.ASCII.GetBytes(stream);
+            if (compressed)
+            {
+                using var target = new MemoryStream();
+                using (var zlib = new ZLibStream(target, CompressionLevel.SmallestSize, leaveOpen: true)) zlib.Write(streamBytes);
+                streamBytes = target.ToArray();
+            }
             objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content} 0 R >>");
-            objects.Add($"<< /Length {Encoding.ASCII.GetByteCount(stream)} >>\nstream\n{stream}\nendstream");
+            objects.Add($"<< /Length {streamBytes.Length}{(compressed ? " /Filter /FlateDecode" : "")} >>\nstream\n{Encoding.Latin1.GetString(streamBytes)}\nendstream");
         }
         objects[2] = $"<< /Type /Pages /Kids [{string.Join(" ", pageIds.Select(id => $"{id} 0 R"))}] /Count {pages.Length} >>";
         var encryption = 0;
@@ -326,7 +469,7 @@ public static class PdfFixtures
         for (var index = 1; index < objects.Count; index++)
         {
             offsets.Add(bytes.Count);
-            bytes.AddRange(Encoding.ASCII.GetBytes($"{index} 0 obj\n{objects[index]}\nendobj\n"));
+            bytes.AddRange(Encoding.Latin1.GetBytes($"{index} 0 obj\n{objects[index]}\nendobj\n"));
         }
         var xref = bytes.Count;
         bytes.AddRange(Encoding.ASCII.GetBytes($"xref\n0 {objects.Count}\n0000000000 65535 f \n"));

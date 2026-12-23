@@ -118,13 +118,16 @@ The implemented routes are `POST /api/v1/trips/{tripId}/imports/pdf`,
 and require origin/CSRF for mutations. `POST` takes an `application/pdf` body;
 it defaults to local mode. Azure mode requires `?mode=azure&ownerApproved=true&dataClassification=synthetic`
 or `dataClassification=owner-approved`, plus runtime `Travel:PdfImport:AzureEnabled=true`
-and an explicit HTTPS origin. Real documents additionally require runtime
-`Travel:PdfImport:AllowOwnerApprovedRealDocuments=true`, which is disabled by
-default; the service/allowance and document approval are separate owner gates.
+and an explicit HTTPS origin. Because arbitrary uploads cannot be trusted as
+synthetic based on client metadata, both classifications require runtime
+`Travel:PdfImport:AllowOwnerApprovedRealDocuments=true`, disabled by default.
+This is the server-side approval gate; the service/allowance and document
+approval are separate owner gates.
 The Azure SDK uses `DefaultAzureCredential`; no key is configured here.
 
-Drafts live in an instance-local bounded memory cache (maximum 1,000 entries);
-they are not persisted across restarts or available across other instances.
+Drafts live in an instance-local bounded in-memory store (maximum 1,000 entries)
+with a periodic purge independent of cache activity; they are not persisted
+across restarts or available across other instances.
 Only supported fields and bounded page evidence are kept; the raw upload and
 full text are not stored. `DELETE` returns only a receipt with opaque IDs,
 state and time. It does not delete committed trip records. The application does

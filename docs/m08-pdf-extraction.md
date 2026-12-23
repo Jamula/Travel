@@ -75,9 +75,9 @@ Azure is optional and disabled by default. The adapter calls the
 [Document Intelligence prebuilt layout API](https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/prebuilt/layout?view=doc-intel-4.0.0)
 (`2024-11-30`) via managed/default Azure identity, not an API key. The
 owner must explicitly request Azure mode and approve the specific transfer;
-synthetic data is the only enabled classification by default. Real
-documents additionally require the explicit runtime gate described in the
-privacy contract. Azure processing is **not guaranteed $0**: see
+synthetic data is the only enabled classification by default. Arbitrary uploads
+require the explicit runtime real-document gate even when labeled synthetic;
+client classification alone is not trusted. Azure processing is **not guaranteed $0**: see
 [current Azure pricing](https://azure.microsoft.com/en-us/pricing/details/document-intelligence/).
 No Azure resource is provisioned by this work, no paid usage is authorized,
 and no live service call or real document processing is claimed. The adapter
