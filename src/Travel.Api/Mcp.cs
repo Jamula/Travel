@@ -430,15 +430,13 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             string? prompt = null;
             if (args.TryGetProperty("prompt", out var promptValue) && (promptValue.ValueKind != JsonValueKind.String ||
                 (prompt = promptValue.GetString()) is null || prompt.Length > 500)) return Invalid();
-            var items = (await data.Query(McpSql.Suggestions, [trip, source, source], token)).Rows;
-            if (!string.IsNullOrWhiteSpace(prompt))
-            {
-                var matching = items.Where(item => item.Text("title").Contains(prompt.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (matching.Length > 0) items = matching;
-            }
-            var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
+            var matching = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim();
+            var items = (await data.Query(McpSql.Suggestions, [trip, source, matching], token)).Rows;
+            var suggestions = items.Where(item => matching is null || item.Text("title").Contains(matching, StringComparison.OrdinalIgnoreCase))
+                .Take(20).Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
                 sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
                     item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
+                sourceCheckedAt = item.OptionalText("source_checked_at"),
                 status = "suggested", confirmed = false }).ToArray();
             return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
         }
@@ -696,18 +694,19 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 ["revision"] = new { type = "integer", minimum = 1 }, ["idempotencyKey"] = KeySchema() }),
             Schema(["tripId", "title", "revision"], new() { ["tripId"] = IdSchema(), ["title"] = StringSchema(), ["revision"] = new { type = "integer" } }),
             new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-        new("travel.suggest_itinerary", "Read itinerary suggestions", "Read sourced planning suggestions; never confirms or books a reservation. Optional sourceKey is a trip-local source key; prompt can narrow results.", false,
+        new("travel.suggest_itinerary", "Read itinerary suggestions", "Read sourced planning suggestions; never confirms or books a reservation and excludes reservation-linked itinerary entries. Optional sourceKey is a trip-local source key; prompt narrows titles and returns no suggestions if none match.", false,
             Schema(["tripId"], new() { ["tripId"] = IdSchema(), ["sourceKey"] = new { type = "string", maxLength = 64 },
                 ["prompt"] = new { type = "string", maxLength = 500 } }),
             Schema(["tripId", "status", "confirmed", "suggestions"], new()
             {
                 ["tripId"] = IdSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested", "unverified" } },
-                ["confirmed"] = new { type = "boolean" }, ["suggestions"] = new { type = "array", items = Schema(
-                    ["title", "sourceId", "sourceReference", "sourceStatus", "status", "confirmed"], new()
+                ["confirmed"] = new { type = "boolean", @const = false }, ["suggestions"] = new { type = "array", items = Schema(
+                    ["title", "sourceId", "sourceReference", "sourceStatus", "sourceCheckedAt", "status", "confirmed"], new()
                     {
                         ["title"] = StringSchema(), ["sourceId"] = StringSchema(), ["sourceReference"] = StringSchema(),
-                        ["sourceStatus"] = StringSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested" } },
-                        ["confirmed"] = new { type = "boolean" }
+                        ["sourceStatus"] = new { type = "string", @enum = new[] { "confirmed", "suggested", "unverified", "conflicted", "stale" } },
+                        ["sourceCheckedAt"] = new { type = new[] { "string", "null" }, format = "date-time" },
+                        ["status"] = new { type = "string", @enum = new[] { "suggested" } }, ["confirmed"] = new { type = "boolean", @const = false }
                     }) }
             }),
             new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
@@ -820,10 +819,14 @@ internal static class McpSql
         ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
         """;
     internal const string Suggestions = """
+        WITH filters(trip,source,prompt) AS (VALUES(?,?,?))
         SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds FROM itinerary_entries i
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
-        WHERE i.trip_id=? AND (? IS NULL OR s.key=?) ORDER BY i.position,i.key LIMIT 20
+        CROSS JOIN filters p
+        WHERE i.trip_id=p.trip AND (p.source IS NULL OR s.key=p.source) AND i.reservation_id IS NULL
+          AND length(trim(i.source_reference))>0 AND i.source_reference=s.reference
+        ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE -1 END FROM filters)
         """;
 }
