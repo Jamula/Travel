@@ -50,6 +50,8 @@ internal static class CosmosFeatureCommands
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
             case "itinerary" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "archive-itinerary" or "archive-reservations" or "freshness-sources" or "freshness-source":
                 return await CosmosImportCommands.Read(n, a, c);
+            case "import-draft" or "import-existing" or "import-known":
+                return await CosmosImportReviewCommands.Read(n, a, c);
             default: return await CosmosCollaborationCommands.Read(n, a, c);
         }
     }
@@ -186,6 +188,8 @@ internal static class CosmosFeatureCommands
                 return [Project(entry, "id", "kind", "title", "body", "created_at", "updated_at")];
             case "import" or "update-source" or "freshness":
                 return await CosmosImportCommands.Write(n, a, c);
+            case "import-preview" or "import-confirm" or "import-command":
+                return await CosmosImportReviewCommands.Write(n, a, c);
             default: return await CosmosCollaborationCommands.Write(n, a, c);
         }
     }

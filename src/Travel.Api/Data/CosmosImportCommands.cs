@@ -29,6 +29,11 @@ internal static class CosmosImportCommands
             "import-conflicts" => "conflicts", "transportation" => "transportation", _ => ""
         };
         var list = Items(import, section);
+        if (section is "sources" or "itinerary")
+        {
+            var calendar = await c.Read("import-calendar", trip);
+            list = list.Concat(Items(calendar, section)).ToArray();
+        }
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
             list = list.Concat(section == "sources" ? CosmosTemplateItinerary.Sources(state) : CosmosTemplateItinerary.Items(state, "entries")).ToArray();
