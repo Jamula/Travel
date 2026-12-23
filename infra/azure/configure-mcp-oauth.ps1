@@ -49,6 +49,7 @@ if ($ConfigurationFile) {
     $JwksUri = $config.jwksUri; $TokenAudience = $config.tokenAudience; $DiscoveryUrl = $config.discoveryUrl
     if ($config.ContainsKey('scopes')) {
         Assert ($config.scopes -is [array]) 'Configuration scopes must be an array.'
+        Assert (@($config.scopes | Where-Object { $_ -isnot [string] }).Count -eq 0) 'Configuration scopes must contain strings.'
         $Scopes = @($config.scopes)
     }
     if ($config.ContainsKey('scopeGrants')) {
@@ -57,19 +58,21 @@ if ($ConfigurationFile) {
     }
     if ($config.ContainsKey('algorithms')) {
         Assert ($config.algorithms -is [array]) 'Configuration algorithms must be an array.'
+        Assert (@($config.algorithms | Where-Object { $_ -isnot [string] }).Count -eq 0) 'Configuration algorithms must contain strings.'
         $Algorithms = @($config.algorithms)
     }
 }
 Assert (Test-Uri $PublicOrigin) 'PublicOrigin must be an explicit HTTPS origin without credentials, query or fragment.'
-Assert (([uri]$PublicOrigin).AbsolutePath -eq '/' -and $PublicOrigin -eq ([uri]$PublicOrigin).GetLeftPart([UriPartial]::Authority)) 'PublicOrigin must be the exact canonical origin without a path or trailing slash.'
+Assert (([uri]$PublicOrigin).AbsolutePath -ceq '/' -and $PublicOrigin -ceq ([uri]$PublicOrigin).GetLeftPart([UriPartial]::Authority)) 'PublicOrigin must be the exact canonical origin without a path or trailing slash.'
 Assert (Test-Uri $Issuer) 'Issuer must be an explicit HTTPS URL without credentials, query or fragment.'
-Assert ($Audience -eq $PublicOrigin.TrimEnd('/') -or $Audience -eq ($PublicOrigin.TrimEnd('/') + '/mcp') -or $Audience -eq ($PublicOrigin.TrimEnd('/') + '/api/mcp')) 'Audience must be the public origin or its /mcp or /api/mcp resource.'
+Assert ($Audience -ceq $PublicOrigin -or $Audience -ceq ($PublicOrigin + '/mcp') -or $Audience -ceq ($PublicOrigin + '/api/mcp')) 'Audience must be the public origin or its /mcp or /api/mcp resource.'
 Assert (-not $JwksUri -or (Test-Uri $JwksUri)) 'JwksUri must be HTTPS without credentials, query or fragment.'
 Assert (-not $TokenAudience -or (Test-TokenAudience $TokenAudience)) 'TokenAudience must be an exact GUID or safe absolute URI.'
 Assert (-not $DiscoveryUrl -or (Test-Uri $DiscoveryUrl)) 'DiscoveryUrl must be HTTPS without credentials, query or fragment.'
 if ($DiscoveryUrl) {
+    Assert (-not [string]::IsNullOrWhiteSpace($JwksUri)) 'DiscoveryUrl requires an explicit JwksUri pin; the API does not use custom discovery URLs.'
     $issuerOrigin = ([uri]$Issuer).GetLeftPart([UriPartial]::Authority)
-    $pinOrigin = if ($JwksUri) { ([uri]$JwksUri).GetLeftPart([UriPartial]::Authority) } else { $null }
+    $pinOrigin = ([uri]$JwksUri).GetLeftPart([UriPartial]::Authority)
     Assert (([uri]$DiscoveryUrl).GetLeftPart([UriPartial]::Authority) -in @($issuerOrigin, $pinOrigin)) 'DiscoveryUrl must be on the issuer or pinned JWKS origin.'
 }
 Assert ($Algorithms.Count -gt 0 -and @($Algorithms | Where-Object { $_ -cnotin @('RS256','ES256','PS256') }).Count -eq 0 -and @($Algorithms | Sort-Object -Unique -CaseSensitive).Count -eq $Algorithms.Count) 'Algorithms must be distinct values from RS256, ES256 or PS256.'
@@ -83,7 +86,8 @@ foreach ($key in $ScopeGrants.Keys) {
     }
 }
 foreach ($scope in $Scopes) {
-    Assert ($scope -cin @('read','write','travel:read','travel:write') -or $ScopeGrants.ContainsKey($scope)) 'Advertised scopes must be built in or explicitly mapped.'
+    $mapping = @($ScopeGrants.Keys | Where-Object { [string]::Equals($_, $scope, [StringComparison]::Ordinal) })
+    Assert ($scope -cin @('read','write','travel:read','travel:write') -or $mapping.Count -eq 1) 'Advertised scopes must be built in or explicitly mapped with exact case.'
 }
 
 $settings = @(
@@ -115,15 +119,13 @@ if ($null -eq $current -or $current -isnot [pscustomobject]) { throw "Azure app 
 $desired = @($settings | ForEach-Object { $_.Split('=', 2)[0] })
 $obsolete = @($current.PSObject.Properties.Name | Where-Object {
     ($_ -match '^Travel__Mcp(OAuthScopes__[0-9]+|OAuthIssuers__0__ScopeMappings__[0-9]+__(Scope|Grant)|OAuthIssuers__0__Algorithms__[0-9]+)$' -or
-        $_ -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience')) -and $desired -notcontains $_
+        $_ -cin @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience')) -and $desired -cnotcontains $_
 })
-if ($obsolete.Count -gt 0) {
-    if ($PSCmdlet.ShouldProcess("$SiteName obsolete MCP OAuth settings", 'Delete')) {
+if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and remove obsolete settings')) {
+    if ($obsolete.Count -gt 0) {
         az staticwebapp appsettings delete --name $SiteName --resource-group $ResourceGroup --setting-names @obsolete --output none
         if ($LASTEXITCODE -ne 0) { throw "Obsolete MCP settings could not be removed for $SiteName." }
     }
-}
-if ($PSCmdlet.ShouldProcess($SiteName, 'Set public MCP OAuth settings')) {
     az staticwebapp appsettings set --name $SiteName --resource-group $ResourceGroup --setting-names @settings --output none
     if ($LASTEXITCODE -ne 0) { throw "MCP OAuth settings could not be updated for $SiteName." }
     Write-Output "Configured public MCP OAuth settings for $SiteName; existing unrelated settings and secrets were preserved."

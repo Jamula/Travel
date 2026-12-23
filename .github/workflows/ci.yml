@@ -53,6 +53,8 @@ jobs:
         run: npm --prefix infra/worker ci
       - name: Test Worker
         run: npm --prefix infra/worker test
+      - name: Test MCP issuer verifier coverage
+        run: npm --prefix infra/worker run test:mcp-oauth
       - name: Install Playwright Chromium
         working-directory: infra/worker
         run: npx playwright install --with-deps chromium
