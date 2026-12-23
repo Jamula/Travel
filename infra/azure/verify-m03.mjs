@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const token = /^[A-Za-z0-9_-]{43}$/;
@@ -9,6 +10,7 @@ const prefix = "m03-synthetic-";
 const privateFields = ["bookingReference", "privateDocument", "travelerName", "documents", "objectKey", "url", "sourceUrl", "documentUrl"];
 const privateValues = ["M03-BOOKING-SENTINEL", "M03-DOCUMENT-SENTINEL", "M03-PII-SENTINEL", "SG-TEST-R1", "SG-TEST-R2"];
 const privateKeys = new Set(privateFields.map(field => field.toLowerCase()));
+const tripSettings = ["budget", "currency", "timeZone", "preferences", "travelerPreferences"];
 const configuration = [
   ["M03_PUBLIC_ORIGIN", "origin"], ["M03_BUILD_ID", "buildId"], ["M03_A_TRIP_ID", "tripA"], ["M03_B_TRIP_ID", "tripB"],
   ["M03_A_SESSION", "accountA", "session"], ["M03_A_CSRF", "accountA", "csrf"],
@@ -130,11 +132,29 @@ export async function verifyM03({
   const sameItinerary = (rows, expected, label) => {
     check(Array.isArray(rows) && rows.length === expected.length && rows.every((row, index) => {
       const original = expected[index];
-      return row?.id === original.id && row.key === original.key && row.title === original.title && row.kind === original.kind &&
+      return row && ["id", "key", "title", "kind", "status", "sourceReference", "position", "localDate", "startsAtUtc", "endsAtUtc",
+        "timeZone", "dateOnly"].every(field => Object.hasOwn(row, field)) &&
+        row.id === original.id && row.key === original.key && row.title === original.title && row.kind === original.kind &&
         row.status === original.status && row.sourceReference === original.sourceReference && row.position === original.position &&
         row.localDate === (original.dateOnly ? original.day : null) && row.startsAtUtc === original.startsAtUtc && row.endsAtUtc === original.endsAtUtc &&
         row.timeZone === original.timeZone && row.dateOnly === original.dateOnly;
     }), `${label}: itinerary IDs or retained fields changed`);
+  };
+  const sameTemplateItinerary = (rows, expected, label) => {
+    check(Array.isArray(rows) && rows.length === expected.length && rows.every((row, index) =>
+      row?.id === expected[index].id), `${label}: template itinerary IDs changed`);
+    const fields = ["id", "key", "title", "kind", "status", "sourceId", "sourceReference", "reservationId", "position",
+      "day", "startsAtUtc", "endsAtUtc", "timeZone", "dateOnly"];
+    check(rows.every((row, index) => fields.every(field => Object.hasOwn(row, field) && Object.hasOwn(expected[index], field) &&
+      row[field] === expected[index][field])),
+      `${label}: template itinerary retained fields changed`);
+  };
+  const sameRecords = (rows, expected, label) => {
+    check(Array.isArray(rows) && isDeepStrictEqual(rows, expected), `${label}: records changed`);
+  };
+  const noTripSettings = (data, label) => {
+    check(data !== null && typeof data === "object" && tripSettings.every(field => !Object.hasOwn(data, field)),
+      `${label}: trip settings leaked`);
   };
   const unique = (values, label) => {
     check(values.every(validId) && new Set(values.map(value => value.toLowerCase())).size === values.length, `${label}: expected distinct UUIDs`);
@@ -385,9 +405,10 @@ export async function verifyM03({
     check(await request(accountA, `${tripPath(first)}/documents/sg-test-itinerary`, 200, "Read private document bytes", "GET", undefined, true) === privateValues[1],
       "Read private document bytes: synthetic sentinel missing");
     const seededItinerary = await itinerary(accountA, first, "Seeded itinerary");
-    check(seededItinerary.length === firstItinerary.length + 3 &&
-      firstItinerary.every(row => seededItinerary.some(seeded => seeded.id === row.id && seeded.title === row.title)),
+    check(seededItinerary.length === firstItinerary.length + 3,
       "Seeded itinerary: template entries were not retained");
+    sameTemplateItinerary(seededItinerary.filter(row => firstItinerary.some(original => original.id === row?.id)),
+      firstItinerary, "Seeded itinerary");
     noPrivateFields(seededItinerary, "Seeded itinerary");
     const memory = await request(accountA, `${tripPath(first)}/memories`, 201, "Create clone memory", "POST",
       { title: "M03 synthetic memory", body: "M03 authorized memory" });
@@ -412,12 +433,14 @@ export async function verifyM03({
     shown(archivedDashboard.archived, first, "Archived dashboard");
     const viewerArchive = await request(accountB, archivePath(first), 200, "Viewer reads archive");
     noPrivateFields(viewerArchive, "Viewer reads archive");
+    noTripSettings(viewerArchive, "Viewer reads archive");
     sameId(viewerArchive?.tripId, first, "Viewer reads archive");
     check(viewerArchive.memories?.some(row => row.id === memory.id) && viewerArchive.lessons?.some(row => row.id === lesson.id),
       "Viewer reads archive: expected records missing");
     sameItinerary(viewerArchive.itinerary, seededItinerary, "Viewer reads archive");
     const siblingArchive = await request(accountA, archivePath(second), 200, "Owner reads sibling archive");
     noPrivateFields(siblingArchive, "Owner reads sibling archive");
+    noTripSettings(siblingArchive, "Owner reads sibling archive");
     check(siblingArchive.memories?.some(row => row.id === siblingMemory.id), "Owner reads sibling archive: expected records missing");
     await request(accountB, archivePath(first, "export"), 403, "Viewer cannot export archived clone");
     denial(await call(accountB, archivePath(second, "export")), "Cross-trip archived export denied");
@@ -434,8 +457,10 @@ export async function verifyM03({
       !JSON.stringify(exported).includes(second) && !JSON.stringify(exported).includes("M03 sibling-only"),
       "Owner exports selected archive: expected records or trip scope missing");
     noPrivateFields(exported, "Owner exports selected archive");
-    check(!("budget" in exported) && !("preferences" in exported) && !("timeZone" in exported), "Owner exports selected archive: trip settings leaked");
+    noTripSettings(exported, "Owner exports selected archive");
     sameItinerary(exported.itinerary, seededItinerary, "Owner exports selected archive");
+    sameItinerary(exported.itinerary.filter(row => firstItinerary.some(original => original.id === row.id)),
+      firstItinerary, "Owner exports selected archive template entries");
     check(JSON.stringify(exported.itinerary) === JSON.stringify(viewerArchive.itinerary), "Owner exports selected archive: viewer records differ");
     check(JSON.stringify(await itinerary(accountA, first, "Archived itinerary")) === JSON.stringify(seededItinerary),
       "Archived itinerary: data changed");
@@ -458,6 +483,13 @@ export async function verifyM03({
     check((await request(accountA, `${tripPath(first)}/memories`, 200, "Restored memories")).memories?.some(row => row.id === memory.id) &&
       (await request(accountA, `${tripPath(first)}/lessons`, 200, "Restored lessons")).lessons?.some(row => row.id === lesson.id),
       "Restored archive: expected records missing");
+    for (const [key, expected] of [["reservations", reservations.reservations], ["sources", sources.sources], ["documents", documents.documents]]) {
+      const label = `Restored ${key}`;
+      const restoredRecords = await request(accountA, `${tripPath(first)}/${key}`, 200, label);
+      sameRecords(restoredRecords?.[key], expected, label);
+    }
+    check(await request(accountA, `${tripPath(first)}/documents/sg-test-itinerary`, 200, "Restored document bytes", "GET", undefined, true) === privateValues[1],
+      "Restored document bytes: data changed");
     check((await trip(accountA, second, "Sibling after lifecycle")).title === unchanged.title, "Sibling after lifecycle: data changed");
     record(`archive/restore revisions ${edited.revision}->${archived.revision}->${restored.revision}; data retained; owner-only selected export`);
     record("editor budget/timezone/preferences, invalid states and sibling/account isolation");

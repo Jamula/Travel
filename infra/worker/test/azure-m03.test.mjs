@@ -11,6 +11,7 @@ const accountA = { session: "a".repeat(43), csrf: "b".repeat(43) };
 const accountB = { session: "c".repeat(43), csrf: "d".repeat(43) };
 const base = { origin, buildId: sha, tripA, tripB, accountA, accountB };
 const privateValues = ["M03-BOOKING-SENTINEL", "M03-DOCUMENT-SENTINEL", "M03-PII-SENTINEL"];
+const archiveSettings = ["budget", "currency", "timeZone", "preferences", "travelerPreferences"];
 const notFound = () => ({ status: 404, body: { error: { code: "not_found", message: "The resource was not found." } } });
 const forbidden = () => ({ status: 403, body: { error: { code: "forbidden" } } });
 const conflict = () => ({ status: 409, body: { error: { code: "conflict" } } });
@@ -77,7 +78,7 @@ function mock(fault) {
         const id = randomUUID(); const item = trip(id, data.slug, data.title);
         item.members.set(user, "owner"); item.entries = entries(target.entries);
         item.itinerary = itinerary(target.entries);
-        item.sources = [{ key: "template", reference: "template" }];
+        item.sources = [{ id: randomUUID(), key: "template", reference: "template" }];
         const sourceId = randomUUID();
         for (const row of item.itinerary) row.sourceId = sourceId;
         trips.set(id, item); result = ok(view(item, user), 201);
@@ -130,8 +131,9 @@ function mock(fault) {
           target.reservations = [{ id: randomUUID(), key: "hotel", title: "Hotel", category: "hotel", status: "confirmed",
             reference: "SG-TEST-R1", sourceReference: "SG-TEST:hotel" }, { id: randomUUID(), key: "flight", title: "Flight",
             category: "flight", status: "conflicted", reference: "SG-TEST-R2", sourceReference: "SG-TEST:flight" }];
-          target.documents = [{ key: "sg-test-itinerary" }];
-          target.sources.push({ key: "official", reference: "SG-TEST:official-entry", url: "https://example.test/official" });
+          target.documents = [{ id: randomUUID(), key: "sg-test-itinerary", title: "Synthetic itinerary metadata", mediaType: "application/pdf",
+            status: "unverified", sourceId: randomUUID(), sourceReference: "SG-TEST:hotel" }];
+          target.sources.push({ id: randomUUID(), key: "official", reference: "SG-TEST:official-entry", url: "https://example.test/official" });
         }
         result = ok({ tripId: target.id, reservations: 2, documents: 1 }, 201);
       } else if (pathParts[4] === "reservations" && method === "GET") result = ok({ reservations: target.reservations });
@@ -139,7 +141,8 @@ function mock(fault) {
       else if (pathParts[4] === "documents" && !pathParts[5] && method === "GET") result = ok({ documents: target.documents });
       else if (pathParts[4] === "documents" && pathParts[5] === "sg-test-itinerary") {
         if (method === "PUT") { target.rawDocument = data; result = ok({ key: pathParts[5] }); }
-        else if (method === "GET") return new Response(target.rawDocument, { status: 200 });
+        else if (method === "GET") return target.rawDocument === null ? new Response(null, { status: 404 }) :
+          new Response(target.rawDocument, { status: 200 });
       }
       else if (["memories", "lessons"].includes(pathParts[4])) {
         const key = pathParts[4];
@@ -159,7 +162,17 @@ function mock(fault) {
       } else if (pathParts[4] === "archive" && pathParts[5] === "restore" && method === "POST") {
         if (access !== "owner") result = forbidden();
         else if (target.revision !== data.revision || target.state !== "archived") result = conflict();
-        else { target.state = "upcoming"; target.revision++; target.archivedAt = null; result = ok(view(target, user)); }
+        else {
+          target.state = "upcoming"; target.revision++; target.archivedAt = null; result = ok(view(target, user));
+          if (fault === "restore-reservations") target.reservations.shift();
+          if (fault === "restore-reservation-reference") target.reservations[0].reference = "changed";
+          if (fault === "restore-sources") target.sources = target.sources.filter(row => row.key !== "official");
+          if (fault === "restore-source-url") target.sources.find(row => row.key === "official").url = "https://example.test/changed";
+          if (fault === "restore-documents") target.documents = [];
+          if (fault === "restore-document-metadata") target.documents[0].title = "Changed";
+          if (fault === "restore-document-bytes") target.rawDocument = "changed";
+          if (fault === "restore-document-missing") target.rawDocument = null;
+        }
       } else if (pathParts[4] === "archive" && method === "GET") {
         if (pathParts[5] === "export" && access !== "owner") result = fault === "viewer-export" ? ok(archive(target)) : forbidden();
         else if (target.state !== "archived") result = conflict();
@@ -191,6 +204,12 @@ function mock(fault) {
       if (fault === "empty-archive-itinerary") result.body.itinerary = [];
       if (fault === "wrong-archive-itinerary" || fault === "wrong-owner-itinerary") result.body.itinerary[0].id = randomUUID();
     }
+    if (fault?.startsWith("archive-settings-") && pathParts[4] === "archive" && method === "GET" && result?.status === 200) {
+      const [, , actor, field] = fault.split("-");
+      if (actor === "viewer" && !pathParts[5] || actor === "owner" && pathParts[5] === "export") result.body[field] = null;
+    }
+    if (fault === "changed-template-itinerary" && pathParts[4] === "itinerary" && method === "GET" && result?.status === 200 &&
+      trips.get(pathParts[3])?.reservations.length) result.body.itinerary[0].kind = "changed";
     if (fault === "clone-revocation" && pathParts[2] === "trips" && pathParts[4] === "members" && pathParts[3] !== tripA &&
       pathParts[5] === userB && user === userA && method === "DELETE" && !cloneRevocationFault) {
       cloneRevocationFault = true;
@@ -264,6 +283,10 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.ok(fixture.calls.some(call => call.path.endsWith("/archive/restore") && call.method === "POST" && call.headers["X-Travel-CSRF"] === accountA.csrf));
   assert.ok(fixture.calls.some(call => call.path.endsWith("/archive/export") && call.headers.Cookie?.includes(accountB.session)));
   assert.ok(fixture.calls.some(call => call.path.endsWith("/settings") && call.data?.timeZone === "America/New_York" && call.headers["X-Travel-CSRF"] === accountB.csrf));
+  const first = [...fixture.trips.values()].find(row => row.slug.endsWith("-one"));
+  const restore = fixture.calls.findIndex(call => call.path === `/api/v1/trips/${first.id}/archive/restore` && call.method === "POST");
+  for (const path of ["reservations", "sources", "documents", "documents/sg-test-itinerary"])
+    assert.equal(fixture.calls.slice(restore + 1).filter(call => call.path === `/api/v1/trips/${first.id}/${path}` && call.method === "GET").length, 1);
 });
 
 test("M03 fails closed for unsafe configuration and never calls the network for invalid input", async () => {
@@ -404,6 +427,44 @@ test("M03 rejects missing or altered archive itineraries and private fields in v
     const fixture = mock(fault);
     await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), label);
     assert.equal(fixture.templates.size, 0);
+  }
+});
+
+test("M03 rejects each root settings field in both viewer and owner archive snapshots", async () => {
+  for (const field of archiveSettings) for (const actor of ["viewer", "owner"]) {
+    const fixture = mock(`archive-settings-${actor}-${field}`);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }),
+      actor === "viewer" ? /Viewer reads archive: trip settings leaked/ : /Owner exports selected archive: trip settings leaked/);
+    assert.equal(fixture.templates.size, 0);
+  }
+});
+
+test("M03 rejects seeded template itinerary field changes before archive snapshots are compared", async () => {
+  const fixture = mock("changed-template-itinerary");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }),
+    /Seeded itinerary: template itinerary retained fields changed/);
+  assert.equal(fixture.templates.size, 0);
+});
+
+test("M03 rejects restored reservation, source, document metadata and raw document loss or changes", async () => {
+  for (const [fault, label] of [
+    ["restore-reservations", /Restored reservations: records changed/],
+    ["restore-reservation-reference", /Restored reservations: records changed/],
+    ["restore-sources", /Restored sources: records changed/],
+    ["restore-source-url", /Restored sources: records changed/],
+    ["restore-documents", /Restored documents: records changed/],
+    ["restore-document-metadata", /Restored documents: records changed/],
+    ["restore-document-bytes", /Restored document bytes: data changed/],
+    ["restore-document-missing", /Restored document bytes: expected HTTP 200, got 404/],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+      assert.match(error.message, label);
+      assert.doesNotMatch(error.message, new RegExp(privateValues.join("|")));
+      return true;
+    });
+    assert.equal(fixture.templates.size, 0);
+    assert.equal(fixture.trips.get(tripA).members.size, 1);
   }
 });
 
