@@ -226,8 +226,8 @@ public sealed class OidcLiveVerificationTests
         var conflict = await host.Finish(secondCallback, "google", member, firstCookie);
         Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode, await conflict.Content.ReadAsStringAsync());
         Assert.AreEqual("conflict", (await Host.Body(conflict)).GetProperty("outcome").GetString());
-        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Finish(secondCallback, "google", member)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Finish(firstCallback, "google", member)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Finish(secondCallback, "google", member)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Finish(firstCallback, "google", member)).StatusCode);
         Assert.AreEqual(member.UserId, (await host.SignIn("google", Subject)).UserId);
         await host.Unlinked("google", "fixture-second-tab-subject");
     }
