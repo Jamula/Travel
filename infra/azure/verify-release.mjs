@@ -103,17 +103,17 @@ export async function verify({
     const readiness = await call("/api/v1/health", { headers: auth });
     status(readiness, 200, "Persistence readiness");
     expected(readiness.body?.status === "ok", "Persistence readiness: expected status ok");
-    const tools = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token), body: JSON.stringify(mcp(2, "tools/list")) }), 2, "Authenticated MCP tools");
+    const bound = rpc(await call("/api/mcp", { method: "POST",
+      headers: { ...bearer(token), ...auth, Origin: root, "X-Travel-CSRF": csrf },
+      body: JSON.stringify(mcp(2, "tools/list")) }), 2, "Release session MCP binding");
+    expected(Array.isArray(bound.tools) && bound.tools.some(tool => tool.name === "travel.get_trip"),
+      "Release session MCP binding: travel.get_trip missing");
+    const tools = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token), body: JSON.stringify(mcp(3, "tools/list")) }), 3, "Authenticated MCP tools");
     expected(Array.isArray(tools.tools) && tools.tools.some(tool => tool.name === "travel.get_trip"), "Authenticated MCP tools: travel.get_trip missing");
     expected(tools.tools.some(tool => tool.name === "travel.send_feedback"), "Authenticated MCP tools: travel.send_feedback missing");
     const trip = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token),
-      body: JSON.stringify(mcp(3, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 3, "Authenticated MCP trip");
+      body: JSON.stringify(mcp(4, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 4, "Authenticated MCP trip");
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");
-    const bound = rpc(await call("/api/mcp", { method: "POST",
-      headers: { ...bearer(token), ...auth, Origin: root, "X-Travel-CSRF": csrf },
-      body: JSON.stringify(mcp(4, "tools/list")) }), 4, "Release session MCP binding");
-    expected(Array.isArray(bound.tools) && bound.tools.some(tool => tool.name === "travel.get_trip"),
-      "Release session MCP binding: travel.get_trip missing");
   };
   const once = async () => {
     if (preflight && emptyBootstrap) {
