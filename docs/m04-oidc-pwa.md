@@ -51,6 +51,8 @@ Private offline data is opt-in: only itinerary titles, kind/status/day/position 
 
 Local checks use synthetic identities and trips: `OidcTests`, `CollaborationTests`, `Travel.Web.Tests`, `node --test infra/worker/test/pwa.test.mjs`, and focused Playwright login tests. Physical iPhone, Android and desktop install/reopen, offline behavior, keyboard/screen-reader/focus and horizontal overflow still require owner-run sanitized evidence with browser/device versions. Production OIDC login, logout, revocation, unlinking and invalid callbacks require separately approved preview/production registrations, synthetic accounts, and a deployed API that actually serves these routes; do not use real accounts or data.
 
+For the multi-provider execution matrix and evidence template, see [M04 live OIDC verification](m04-oidc-live-verification.md). That plan is not evidence of a live sign-in.
+
 ### Owner live verification checklist
 
 | Gate | Required evidence |
