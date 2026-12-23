@@ -391,7 +391,9 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const markdown = await readFile(reportFile, "utf8");
   assert.equal(await readFile(summary, "utf8"), markdown);
   assert.match(markdown, /public revision differs from latest verified production revision/);
-  assert.equal(JSON.parse(await readFile(reportJson, "utf8")).evidence.status, "failed");
+  const mismatchReport = JSON.parse(await readFile(reportJson, "utf8"));
+  assert.equal(mismatchReport.evidence.status, "failed");
+  assert.deepEqual(mismatchReport.warnings, []);
   assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
 
   await writeFile(evidenceFile, JSON.stringify(run));
