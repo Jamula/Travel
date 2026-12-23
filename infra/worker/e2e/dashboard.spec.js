@@ -2,7 +2,6 @@ import { test, expect } from "@playwright/test";
 
 const tripId = "00000000-0000-4000-8000-000000000075";
 const member = "00000000-0000-4000-8000-000000000076";
-const origin = "http://localhost:5181";
 const failure = (code, message) => ({ error: { code, message } });
 const notFound = failure("not_found", "The resource was not found.");
 
@@ -12,6 +11,7 @@ const trip = (title = "Synthetic dashboard trip", slug = "synthetic-dashboard") 
 
 async function dashboard(page, initial = null) {
   const state = { trip: initial, dashboardStatus: 200, inaccessible: false, conflict: false, calls: [] };
+  const origin = new URL(test.info().project.use.baseURL).origin;
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${origin}/` } } }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request();
