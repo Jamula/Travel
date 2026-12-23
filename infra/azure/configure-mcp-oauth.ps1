@@ -21,14 +21,14 @@ function Test-Uri([string]$Value) {
     return $uri.Scheme -eq 'https' -and $uri.Host -and -not $uri.UserInfo -and $Value -notmatch '[\s?#]'
 }
 function Test-TokenAudience([string]$Value) {
-    if ($Value -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return $true }
+    if ($Value -match '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') { return $true }
     if ($Value.Length -gt 2048 -or $Value -match '[\s*?#]') { return $false }
     $uri = $null
     if (-not [uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri)) { return $false }
     return -not $uri.UserInfo -and (($uri.Scheme -in @('https','api') -and $uri.Host) -or ($uri.Scheme -eq 'urn' -and $Value.Length -gt 4))
 }
 function Test-Scope([string]$Value) {
-    return $Value.Length -in 1..256 -and $Value -cmatch '^[\x21\x23-\x5B\x5D-\x7E]+$'
+    return $Value.Length -in 1..256 -and $Value -cmatch '\A[\x21\x23-\x5B\x5D-\x7E]+\z'
 }
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
