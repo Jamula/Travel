@@ -254,6 +254,218 @@ public sealed class ReliabilityTests
     }
 
     [TestMethod]
+    public async Task M03_Archive_RevokedViewerCannotReadExportArchiveOrRestore()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Revoked viewer", "viewer", owner, owner.Trip);
+        var path = $"/api/v1/trips/{owner.Trip}/archive";
+        var ownerOnly = new[] { ("POST", path), ("GET", path + "/export"), ("POST", path + "/restore") };
+
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("GET", path, viewer)).StatusCode);
+        var archived = await host.Send("POST", path, owner);
+        Assert.AreEqual(HttpStatusCode.OK, archived.StatusCode, await archived.Content.ReadAsStringAsync());
+        var visible = await host.Body(await host.Send("GET", path, viewer));
+        Assert.AreEqual(owner.Trip, visible.GetProperty("tripId").GetString());
+        foreach (var (method, endpoint) in ownerOnly)
+        {
+            var denied = await host.Send(method, endpoint, viewer);
+            Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode, $"{method} {endpoint}: {await denied.Content.ReadAsStringAsync()}");
+        }
+        var removed = await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{viewer.UserId}", owner);
+        Assert.AreEqual(HttpStatusCode.OK, removed.StatusCode, await removed.Content.ReadAsStringAsync());
+
+        var hidden = await host.Send("GET", path, viewer);
+        Assert.AreEqual(HttpStatusCode.NotFound, hidden.StatusCode, await hidden.Content.ReadAsStringAsync());
+        foreach (var (method, endpoint) in ownerOnly)
+        {
+            var denied = await host.Send(method, endpoint, viewer);
+            Assert.AreEqual(HttpStatusCode.NotFound, denied.StatusCode, $"{method} {endpoint}: {await denied.Content.ReadAsStringAsync()}");
+            Assert.IsFalse((await denied.Content.ReadAsStringAsync()).Contains(owner.Trip, StringComparison.Ordinal));
+        }
+        var stillArchived = await host.Body(await host.Send("GET", path, owner));
+        Assert.AreEqual(owner.Trip, stillArchived.GetProperty("tripId").GetString());
+        var restored = await host.Send("POST", path + "/restore", owner);
+        Assert.AreEqual(HttpStatusCode.OK, restored.StatusCode, await restored.Content.ReadAsStringAsync());
+        Assert.AreEqual("unscheduled", (await host.Body(restored)).GetProperty("state").GetString());
+    }
+
+    [TestMethod]
+    public async Task M03_Archive_ExportIsScopedToEachDistinctTripOwner()
+    {
+        await using var host = await Host.Start();
+        var ownerA = await host.Bootstrap();
+        var tripB = await host.Create(ownerA, "archive-trip-b");
+        var ownerB = await host.User("Archive owner B", "owner", ownerA, tripB);
+        var removed = await host.Send("DELETE", $"/api/v1/trips/{tripB}/members/{ownerA.UserId}", ownerA);
+        Assert.AreEqual(HttpStatusCode.OK, removed.StatusCode, await removed.Content.ReadAsStringAsync());
+        Assert.AreNotEqual(ownerA.UserId, ownerB.UserId);
+        Assert.AreEqual("owner", (await host.Body(await host.Send("GET", $"/api/v1/trips/{ownerA.Trip}", ownerA))).GetProperty("role").GetString());
+        Assert.AreEqual("owner", (await host.Body(await host.Send("GET", $"/api/v1/trips/{tripB}", ownerB))).GetProperty("role").GetString());
+        await host.Import(ownerA);
+        await host.Import(ownerB);
+        await host.Gateway.Query("UPDATE itinerary_entries SET title=? WHERE trip_id=? AND key=?", ["Synthetic owner A arrival", ownerA.Trip, "arrival"], default);
+        await host.Gateway.Query("UPDATE itinerary_entries SET title=? WHERE trip_id=? AND key=?", ["Synthetic owner B arrival", tripB, "arrival"], default);
+        var pathA = $"/api/v1/trips/{ownerA.Trip}/archive";
+        var pathB = $"/api/v1/trips/{tripB}/archive";
+
+        foreach (var (path, actor) in new[] { (pathA, ownerB), (pathB, ownerA) })
+        {
+            foreach (var (method, endpoint) in new[] { ("GET", path), ("GET", path + "/export"), ("POST", path), ("POST", path + "/restore") })
+            {
+                var denied = await host.Send(method, endpoint, actor);
+                Assert.AreEqual(HttpStatusCode.NotFound, denied.StatusCode, $"{method} {endpoint}: {await denied.Content.ReadAsStringAsync()}");
+            }
+        }
+        var archiveA = await host.Send("POST", pathA, ownerA);
+        var archiveB = await host.Send("POST", pathB, ownerB);
+        Assert.AreEqual(HttpStatusCode.OK, archiveA.StatusCode, await archiveA.Content.ReadAsStringAsync());
+        Assert.AreEqual(HttpStatusCode.OK, archiveB.StatusCode, await archiveB.Content.ReadAsStringAsync());
+        var exportA = await host.Body(await host.Send("GET", pathA + "/export", ownerA));
+        var exportB = await host.Body(await host.Send("GET", pathB + "/export", ownerB));
+        Assert.AreEqual(ownerA.Trip, exportA.GetProperty("tripId").GetString());
+        Assert.AreEqual(tripB, exportB.GetProperty("tripId").GetString());
+        Assert.AreEqual("owner", exportA.GetProperty("slug").GetString());
+        Assert.AreEqual("archive-trip-b", exportB.GetProperty("slug").GetString());
+        Assert.AreEqual("Synthetic owner A arrival", exportA.GetProperty("itinerary")[0].GetProperty("title").GetString());
+        Assert.AreEqual("Synthetic owner B arrival", exportB.GetProperty("itinerary")[0].GetProperty("title").GetString());
+        var recordsA = exportA.GetProperty("itinerary").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray();
+        var recordsB = exportB.GetProperty("itinerary").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray();
+        Assert.IsTrue(recordsA.All(id => !exportB.GetRawText().Contains(id!, StringComparison.Ordinal)));
+        Assert.IsTrue(recordsB.All(id => !exportA.GetRawText().Contains(id!, StringComparison.Ordinal)));
+        Assert.IsFalse(exportA.GetRawText().Contains(tripB, StringComparison.Ordinal));
+        Assert.IsFalse(exportA.GetRawText().Contains("archive-trip-b", StringComparison.Ordinal));
+        Assert.IsFalse(exportA.GetRawText().Contains("Synthetic owner B", StringComparison.Ordinal));
+        Assert.IsFalse(exportB.GetRawText().Contains(ownerA.Trip, StringComparison.Ordinal));
+        Assert.IsFalse(exportB.GetRawText().Contains("Synthetic owner A", StringComparison.Ordinal));
+
+        foreach (var (path, actor) in new[] { (pathA, ownerB), (pathB, ownerA) })
+        {
+            foreach (var (method, endpoint) in new[] { ("GET", path), ("GET", path + "/export"), ("POST", path + "/restore") })
+            {
+                var denied = await host.Send(method, endpoint, actor);
+                Assert.AreEqual(HttpStatusCode.NotFound, denied.StatusCode, $"{method} {endpoint}: {await denied.Content.ReadAsStringAsync()}");
+            }
+        }
+        var restoredA = await host.Send("POST", pathA + "/restore", ownerA);
+        Assert.AreEqual(HttpStatusCode.OK, restoredA.StatusCode, await restoredA.Content.ReadAsStringAsync());
+        Assert.AreEqual("archived", (await host.Body(await host.Send("GET", $"/api/v1/trips/{tripB}", ownerB))).GetProperty("state").GetString());
+        var restoredB = await host.Send("POST", pathB + "/restore", ownerB);
+        Assert.AreEqual(HttpStatusCode.OK, restoredB.StatusCode, await restoredB.Content.ReadAsStringAsync());
+    }
+
+    [TestMethod]
+    public async Task M03_Archive_RestoreRetainsRecordsAndSnapshotsExcludePrivateFields()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}";
+        var viewer = await host.User("Archive viewer", "viewer", owner, owner.Trip);
+        await host.Import(owner);
+        var settings = await host.Send("PATCH", path + "/settings", owner, new { revision = 1, budget = 125.50m, currency = "USD",
+            timeZone = "America/New_York", preferences = new { dietary = "PRIVATE-PREFERENCES-SENTINEL" } });
+        Assert.AreEqual(HttpStatusCode.OK, settings.StatusCode, await settings.Content.ReadAsStringAsync());
+        await host.Gateway.PutDocument(owner.Trip + ".private", [1, 2, 3], default);
+        await host.Gateway.Query("INSERT INTO documents(trip_id,key,object_key,created_by,created_at) VALUES(?,?,?,?,?)",
+            [owner.Trip, "private", owner.Trip + ".private", owner.UserId, "2026-12-21T12:00:00Z"], default);
+        await host.Gateway.Query("UPDATE reservations SET reference=? WHERE trip_id=? AND key=?", ["PRIVATE-BOOKING-SENTINEL", owner.Trip, "hotel"], default);
+        await host.Gateway.Query("UPDATE sources SET url=? WHERE trip_id=? AND key=?", ["https://user:SECRET-SENTINEL@example.test", owner.Trip, "hotel"], default);
+        var memory = await host.Send("POST", path + "/memories", owner, new { title = "Synthetic archive memory", body = "Synthetic retained memory" });
+        var lesson = await host.Send("POST", path + "/lessons", owner, new { title = "Synthetic archive lesson", body = "Synthetic retained lesson" });
+        Assert.AreEqual(HttpStatusCode.Created, memory.StatusCode, await memory.Content.ReadAsStringAsync());
+        Assert.AreEqual(HttpStatusCode.Created, lesson.StatusCode, await lesson.Content.ReadAsStringAsync());
+        var memoryId = (await host.Body(memory)).GetProperty("id").GetString();
+        var lessonId = (await host.Body(lesson)).GetProperty("id").GetString();
+        var itineraryBefore = (await host.Body(await host.Send("GET", path + "/itinerary", owner))).GetProperty("itinerary");
+        var reservationsBefore = (await host.Body(await host.Send("GET", path + "/reservations", owner))).GetProperty("reservations");
+        var sourcesBefore = (await host.Body(await host.Send("GET", path + "/sources", owner))).GetProperty("sources");
+        var documentsBefore = (await host.Body(await host.Send("GET", path + "/documents", owner))).GetProperty("documents");
+        Assert.HasCount(3, itineraryBefore.EnumerateArray().ToArray());
+        Assert.HasCount(2, reservationsBefore.EnumerateArray().ToArray());
+        Assert.HasCount(6, sourcesBefore.EnumerateArray().ToArray());
+        Assert.HasCount(1, documentsBefore.EnumerateArray().ToArray());
+        var hotel = reservationsBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "hotel");
+        var arrival = itineraryBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "arrival");
+        Assert.AreEqual(hotel.GetProperty("id").GetString(), arrival.GetProperty("reservationId").GetString());
+        Assert.AreEqual("PRIVATE-BOOKING-SENTINEL", hotel.GetProperty("reference").GetString());
+        Assert.AreEqual("https://user:SECRET-SENTINEL@example.test", sourcesBefore.EnumerateArray()
+            .Single(row => row.GetProperty("key").GetString() == "hotel").GetProperty("url").GetString());
+
+        var archived = await host.Send("POST", path + "/archive", owner, new { revision = 2 });
+        Assert.AreEqual(HttpStatusCode.OK, archived.StatusCode, await archived.Content.ReadAsStringAsync());
+        var archive = await host.Body(await host.Send("GET", path + "/archive", owner));
+        var viewerArchive = await host.Body(await host.Send("GET", path + "/archive", viewer));
+        var exported = await host.Body(await host.Send("GET", path + "/archive/export", owner));
+        Assert.AreEqual(owner.Trip, archive.GetProperty("tripId").GetString());
+        Assert.AreEqual(owner.Trip, viewerArchive.GetProperty("tripId").GetString());
+        Assert.AreEqual(owner.Trip, exported.GetProperty("tripId").GetString());
+        Assert.AreEqual("travel-trip-archive", exported.GetProperty("format").GetString());
+        Assert.AreEqual(1, exported.GetProperty("version").GetInt32());
+        foreach (var snapshot in new[] { archive, viewerArchive, exported })
+        {
+            var raw = snapshot.GetRawText();
+            foreach (var field in new[] { "budget", "currency", "timeZone", "preferences", "travelerPreferences", "documents", "private", "objectKey" })
+            {
+                Assert.IsFalse(snapshot.TryGetProperty(field, out _), field);
+            }
+            foreach (var sentinel in new[] { "PRIVATE-PREFERENCES-SENTINEL", "PRIVATE-BOOKING-SENTINEL", "SG-TEST-R2", "SECRET-SENTINEL", owner.Trip + ".private" })
+            {
+                Assert.IsFalse(raw.Contains(sentinel, StringComparison.Ordinal), sentinel);
+            }
+            Assert.IsTrue(snapshot.GetProperty("itinerary").EnumerateArray().Any(row => row.GetProperty("timeZone").ValueKind == JsonValueKind.String));
+            Assert.IsTrue(snapshot.GetProperty("reservations").EnumerateArray().All(row => !row.TryGetProperty("reference", out _)));
+            Assert.IsTrue(snapshot.GetProperty("sources").EnumerateArray().All(row => !row.TryGetProperty("url", out _)));
+            Assert.AreEqual("SG-TEST:hotel", snapshot.GetProperty("sources").EnumerateArray()
+                .Single(row => row.GetProperty("key").GetString() == "hotel").GetProperty("reference").GetString());
+            CollectionAssert.AreEqual(itineraryBefore.EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray(),
+                snapshot.GetProperty("itinerary").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray());
+            CollectionAssert.AreEqual(reservationsBefore.EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray(),
+                snapshot.GetProperty("reservations").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray());
+            CollectionAssert.AreEqual(sourcesBefore.EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray(),
+                snapshot.GetProperty("sources").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray());
+            Assert.AreEqual(memoryId, snapshot.GetProperty("memories")[0].GetProperty("id").GetString());
+            Assert.AreEqual(lessonId, snapshot.GetProperty("lessons")[0].GetProperty("id").GetString());
+        }
+
+        var restored = await host.Send("POST", path + "/archive/restore", owner, new { revision = 3 });
+        Assert.AreEqual(HttpStatusCode.OK, restored.StatusCode, await restored.Content.ReadAsStringAsync());
+        var trip = await host.Body(restored);
+        Assert.AreEqual("unscheduled", trip.GetProperty("state").GetString());
+        Assert.AreEqual(4L, trip.GetProperty("revision").GetInt64());
+        Assert.AreEqual(125.50m, trip.GetProperty("budget").GetDecimal());
+        Assert.AreEqual("USD", trip.GetProperty("currency").GetString());
+        Assert.AreEqual("America/New_York", trip.GetProperty("timeZone").GetString());
+        Assert.AreEqual("PRIVATE-PREFERENCES-SENTINEL", trip.GetProperty("preferences").GetProperty("dietary").GetString());
+        var itineraryAfter = (await host.Body(await host.Send("GET", path + "/itinerary", owner))).GetProperty("itinerary");
+        var reservationsAfter = (await host.Body(await host.Send("GET", path + "/reservations", owner))).GetProperty("reservations");
+        var sourcesAfter = (await host.Body(await host.Send("GET", path + "/sources", owner))).GetProperty("sources");
+        var documentsAfter = (await host.Body(await host.Send("GET", path + "/documents", owner))).GetProperty("documents");
+        foreach (var (before, after, hasTitle) in new[] { (itineraryBefore, itineraryAfter, true), (reservationsBefore, reservationsAfter, true),
+            (sourcesBefore, sourcesAfter, false), (documentsBefore, documentsAfter, true) })
+        {
+            CollectionAssert.AreEqual(before.EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray(),
+                after.EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray());
+            if (hasTitle)
+            {
+                CollectionAssert.AreEqual(before.EnumerateArray().Select(row => row.GetProperty("title").GetString()).ToArray(),
+                    after.EnumerateArray().Select(row => row.GetProperty("title").GetString()).ToArray());
+            }
+        }
+        Assert.AreEqual(hotel.GetProperty("id").GetString(), itineraryAfter.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "arrival")
+            .GetProperty("reservationId").GetString());
+        Assert.AreEqual("PRIVATE-BOOKING-SENTINEL", reservationsAfter.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "hotel")
+            .GetProperty("reference").GetString());
+        var privateDocument = (await host.Gateway.Query("SELECT object_key FROM documents WHERE trip_id=? AND key=?", [owner.Trip, "private"], default)).First;
+        Assert.IsTrue(privateDocument.HasValue);
+        Assert.AreEqual(owner.Trip + ".private", privateDocument.Value.GetProperty("object_key").GetString());
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await host.Gateway.GetDocument(owner.Trip + ".private", default));
+        Assert.AreEqual(memoryId, (await host.Body(await host.Send("GET", path + "/memories", owner))).GetProperty("memories")[0].GetProperty("id").GetString());
+        Assert.AreEqual(lessonId, (await host.Body(await host.Send("GET", path + "/lessons", owner))).GetProperty("lessons")[0].GetProperty("id").GetString());
+        var unavailable = await host.Send("GET", path + "/archive/export", owner);
+        Assert.AreEqual(HttpStatusCode.Conflict, unavailable.StatusCode, await unavailable.Content.ReadAsStringAsync());
+    }
+
+    [TestMethod]
     public async Task M07_E02_ArchivedMemoriesAndLessons_AreVisibleOnlyToTripMembers()
     {
         await using var host = await Host.Start();
