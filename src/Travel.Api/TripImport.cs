@@ -29,6 +29,7 @@ public static class TripImport
         api.MapGet("/trips/{tripId}/imports/capability", (string tripId, HttpContext context, IWorkerGateway data,
             EndpointDataSource endpoints, CancellationToken token) => ImportCapability(tripId, context, data, endpoints, token))
             .WithMetadata(new OperationName("trip.import.capability"));
+        api.MapTripImportReview();
         api.MapPost("/trips/{tripId}/import", (string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
             TimeProvider clock, CancellationToken token) => Import(tripId, body, context, data, clock, token))
             .WithMetadata(new OperationName("trip.import"));
@@ -122,6 +123,7 @@ public static class TripImport
         return action == "preview" ? suffix.Equals(action, StringComparison.OrdinalIgnoreCase) :
             suffix.StartsWith('{') && suffix.EndsWith("}/" + action, StringComparison.OrdinalIgnoreCase) && suffix.Count(character => character == '/') == 1;
     }
+    internal static string SyntheticPayload(string tripId) => JsonSerializer.Serialize(Synthetic(tripId), JsonOptions);
 
     private static async Task<IResult> Import(string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
         TimeProvider clock, CancellationToken token)

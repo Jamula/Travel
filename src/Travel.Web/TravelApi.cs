@@ -205,6 +205,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         GetAsync<ImportCapability>($"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/capability");
     public Task<ApiResult<ImportDraft>> PreviewImportAsync(string trip) =>
         SendAsync<ImportDraft>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/preview", new { fixture = "SG-TEST" });
+    public Task<ApiResult<ImportDraft>> PreviewCalendarImportAsync(string trip, string content) =>
+        SendAsync<ImportDraft>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/preview", new { source = "icalendar", content });
     public Task<ApiResult<ImportDraft>> ConfirmImportAsync(string trip, string draft, long revision, ImportSelection[] selections) =>
         SendAsync<ImportDraft>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/{Uri.EscapeDataString(draft)}/confirm", new { revision, selections });
     public Task<ApiResult<ImportDraft>> CommitImportAsync(string trip, string draft, long revision) =>
