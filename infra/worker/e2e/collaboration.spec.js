@@ -26,6 +26,7 @@ async function collaboration(page) {
     network: true, tripUnavailable: false, access: 200, session: 200, revision: 1, archiveAccess: 200,
     archived: false, title: "Synthetic collaboration trip", memories: [], lessons: [], archiveRequests: [], tripRequests: 0, sessionRequests: 0,
     messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
+    secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [],
     holdMutation: false, mutationStarted: false, mutationReleased: false, releaseMutation: null, pendingMutationStatus: 200,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
@@ -47,12 +48,28 @@ async function collaboration(page) {
         : denied(state.session);
     }
     if (path.startsWith(`/api/v1/trips/${secondTripId}`)) {
-      if (path === `/api/v1/trips/${secondTripId}` && method === "GET")
+      if (path === `/api/v1/trips/${secondTripId}` && method === "GET") {
+        state.secondTripRequests++;
+        if (state.secondAccess !== 200) return denied(state.secondAccess);
         return json({ id: secondTripId, slug: "synthetic-second", title: "Synthetic second trip", revision: 1, role: "editor", archivedAt: timestamp });
+      }
+      if (path.endsWith("/messages") && method === "POST") {
+        const body = request.postDataJSON();
+        state.attempts.push({ path, body });
+        const message = { ...messageView(`synthetic-second-created`, body.body), tripId: secondTripId };
+        state.committed.push({ key: body.idempotencyKey, message });
+        return json(message, 201);
+      }
+      if (path.includes("/messages/") && method === "PATCH") {
+        const body = request.postDataJSON();
+        state.editRequests.push({ path, body });
+        if (state.secondEditStatus !== 200) return denied(state.secondEditStatus);
+        return json({ ...messageView(path.split("/").at(-1), body.body, body.revision), tripId: secondTripId });
+      }
       if (path.endsWith("/itinerary")) return json({ itinerary: secondItinerary });
       if (path.endsWith("/archive/memories")) return json({ memories: [{ ...memory, title: "Second trip memory", body: "Second trip memory body" }] });
       if (path.endsWith("/archive/lessons")) return json({ lessons: [{ ...lesson, title: "Second trip lesson", body: "Second trip lesson body" }] });
-      if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
+      if (path.endsWith("/messages")) return json({ messages: state.secondMessages, suggestions: [] });
       if (path.endsWith("/history")) return json({ history: [] });
       if (path.endsWith("/conflicts")) return json({ conflicts: [] });
       return denied(404);
@@ -111,6 +128,12 @@ async function collaboration(page) {
       state.committed.push({ key: body.idempotencyKey, message });
       state.messages = [...state.messages, message];
       return json(message, 201);
+    }
+    if (path.startsWith(`/api/v1/trips/${tripId}/messages/`) && method === "PATCH") {
+      const body = request.postDataJSON();
+      state.editRequests.push({ path, body });
+      if (state.mutationAccess !== 200) return denied(state.mutationAccess);
+      return denied(404);
     }
     if (path === `/api/v1/trips/${tripId}/collaboration` && method === "PATCH") {
       const body = request.postDataJSON();
@@ -194,6 +217,73 @@ async function assertSecondTrip(page) {
   expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: secondTripId })).toHaveLength(1);
   expect(await page.evaluate(trip => window.Travel.itinerary(trip), secondTripId)).toEqual({ user, trip: secondTripId, entries: secondItinerary });
 }
+
+test("selecting an edit in one trip and navigating to another starts a new message without carrying over the old edit", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue(sharedMessage);
+  await navigateTrip(page);
+  await seedSecondTrip(page);
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save edit" })).toHaveCount(0);
+  await sendMessage(page, "Synthetic second trip new message");
+  await expect(page.getByText("Shared change saved.")).toBeVisible();
+  expect(state.editRequests).toHaveLength(0);
+  expect(state.attempts.some(item => item.path === `/api/v1/trips/${secondTripId}/messages` && item.body.body === "Synthetic second trip new message")).toBe(true);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: true, pending: 1, conflict: false });
+  expect(await page.evaluate(trip => window.Travel.itinerary(trip), secondTripId)).toEqual({ user, trip: secondTripId, entries: secondItinerary });
+});
+
+test("a missing message edit preserves the trip and offline data after successful parent revalidation", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const previousTripReads = state.tripRequests;
+  await page.getByRole("button", { name: "Save edit" }).click();
+  await expect(page.getByText("This message is no longer available. Refresh before editing.")).toBeVisible();
+  await expect.poll(() => state.tripRequests).toBe(previousTripReads + 1);
+  await expect(page.getByRole("heading", { name: "Synthetic collaboration trip" })).toBeVisible();
+  await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+  expect(await page.evaluate(trip => window.Travel.itinerary(trip), tripId)).toEqual({ user, trip: tripId, entries: itinerary });
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+});
+
+test("a missing message edit in the current trip revalidates that trip without clearing its offline data", async ({ page }) => {
+  const state = await collaboration(page);
+  state.secondMessages = [{ ...messageView("synthetic-second-message", "Synthetic second trip message"), tripId: secondTripId }];
+  state.secondEditStatus = 404;
+  await openArchive(page, state);
+  await navigateTrip(page);
+  await seedSecondTrip(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const previousTripReads = state.secondTripRequests;
+  await page.getByRole("button", { name: "Save edit" }).click();
+  await expect(page.getByText("This message is no longer available. Refresh before editing.")).toBeVisible();
+  await expect.poll(() => state.secondTripRequests).toBe(previousTripReads + 1);
+  expect(state.editRequests[0].path).toBe(`/api/v1/trips/${secondTripId}/messages/synthetic-second-message`);
+  await assertSecondTrip(page);
+});
+
+test("a message-edit 404 clears the page and offline data when parent revalidation is denied", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  state.mutationAccess = 404;
+  state.access = 404;
+  const previousTripReads = state.tripRequests;
+  await page.getByRole("button", { name: "Save edit" }).click();
+  await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+  await expect.poll(() => state.tripRequests).toBe(previousTripReads + 1);
+  await expect(page.getByText(memory.body, { exact: true })).toHaveCount(0);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
+});
 
 async function optIn(page) {
   await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
