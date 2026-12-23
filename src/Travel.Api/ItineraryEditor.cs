@@ -99,12 +99,12 @@ internal static class ItineraryEditor
         var fingerprint = Fingerprint("edit", row.Text("id"), request);
         var prior = await Prior(trip, actor, key, data, token);
         if (prior is { } existing) return await Replay(existing, fingerprint, trip, context, data, token);
+        if (row.Number("revision") != request.Revision) return Conflict(request.Revision.Value, row.Number("revision"));
         var fields = Normalize(request, row);
         if (fields is null) return Invalid("Provide a safe title, a valid date or timestamp, time zone and nonnegative position; booking references are not accepted.");
         if (request.Has(nameof(request.Status)) && request.Status == "confirmed" &&
             TripImport.ItineraryView(row, Clock(context)).SourceStatus != "confirmed")
             return Invalid("A confirmed itinerary entry requires a confirmed, fresh source; manual entries remain unverified.");
-        if (row.Number("revision") != request.Revision) return Conflict(request.Revision.Value, row.Number("revision"));
         var result = (await data.Query(ImportSql.ItineraryEdit, [TokenService.NewId(), trip, actor, key, fingerprint, row.Text("id"), row.Text("key"),
             request.Revision, JsonSerializer.Serialize(fields, Json), Http.Stamp(Clock(context).GetUtcNow()), trip, actor, trip, row.Text("id"),
             request.Revision, trip, actor, key], token)).First;
@@ -134,7 +134,8 @@ internal static class ItineraryEditor
         var zone = request.Has(nameof(request.TimeZone)) ? request.TimeZone : current?.OptionalText("time_zone");
         var position = request.Has(nameof(request.Position)) ? request.Position : current is { } row ? (int)row.Number("position") : 0;
         if (title is null || title.Trim().Length is < 1 or > 160 || title.Any(char.IsControl) || PrivateText.IsMatch(title) ||
-            kind is null || !Kind.IsMatch(kind) || status is not ("confirmed" or "optional" or "unverified" or "conflicted") ||
+            kind is null || !Kind.IsMatch(kind) || PrivateText.IsMatch(kind.Replace('-', ' ').Replace('_', ' ')) ||
+            status is not ("confirmed" or "optional" or "unverified" or "conflicted") ||
             position is null or < 0 || zone is not null && (zone.Length is < 1 or > 100 || !ValidZone(zone))) return null;
         if (dateOnly == true)
         {
