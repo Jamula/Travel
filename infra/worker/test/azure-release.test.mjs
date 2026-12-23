@@ -340,7 +340,7 @@ const credentials = { origin, buildId: sha, session: "session-secret", csrf: "cs
 const noDelay = () => Promise.resolve();
 const quiet = { log() {}, error() {} };
 const response = (status, body) => new Response(body === undefined ? "html" : JSON.stringify(body), { status });
-const mock = (failure = "") => {
+const mock = (failure = "", mintedToken) => {
   const requests = [];
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname;
@@ -353,10 +353,11 @@ const mock = (failure = "") => {
       return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret", isOwner: false });
     }
     if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, role: "viewer" }] });
+    if (path === "/api/v1/mcp/authorizations" && mintedToken) return response(201, { token: mintedToken, tripId, scope: "read" });
     if (path === "/api/v1/health") return failure === "readiness" ? response(503, { error: "unavailable" }) : response(200, { status: "ok" });
     if (path === "/api/mcp") {
       if (!options.headers?.Authorization) return response(failure === "anonymous-mcp" ? 404 : 401);
-      assert.equal(options.headers.Authorization, "Bearer mcp-secret");
+      assert.equal(options.headers.Authorization, `Bearer ${mintedToken ?? "mcp-secret"}`);
       assert.equal(options.headers.Cookie, undefined);
       assert.equal(options.headers["X-Travel-CSRF"], undefined);
       assert.equal(options.headers.Origin, undefined);
@@ -388,6 +389,60 @@ test("Azure verification allows explicit foundation preview but blocks missing A
     "/api/v1/auth/session", "/api/v1/trips", "/api/v1/health", "/api/mcp", "/api/mcp"]);
   await assert.rejects(verify({ origin, buildId: sha, requireApi: true, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_SESSION/);
   await assert.rejects(verify({ ...credentials, previewOrigin: origin, fetchImpl, sleep: noDelay, log: quiet }), /distinct/);
+});
+
+test("Azure preflight reports only missing mandatory inputs and treats the MCP token as optional when minting", async t => {
+  const tokenFile = join(fixture(t), "token");
+  const mintedToken = "a".repeat(43);
+  const { requests, fetchImpl } = mock("", mintedToken);
+  const options = { ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
+  for (const [missing, names] of [
+    [{ session: "", csrf: "", tripId: "" }, ["RELEASE_SESSION", "RELEASE_CSRF", "RELEASE_TRIP_ID"]],
+    [{ session: "" }, ["RELEASE_SESSION"]],
+    [{ csrf: "" }, ["RELEASE_CSRF"]],
+    [{ tripId: "" }, ["RELEASE_TRIP_ID"]],
+    [{ session: "", tripId: "" }, ["RELEASE_SESSION", "RELEASE_TRIP_ID"]],
+  ]) {
+    await assert.rejects(verify({ ...options, ...missing }), {
+      message: `Authenticated Azure verification requires ${names.join(", ")}`,
+    });
+  }
+  assert.deepEqual(requests, []);
+  await verify(options);
+  assert.equal(await readFile(tokenFile, "utf8"), mintedToken);
+  const grant = requests.find(item => item.path === "/api/v1/mcp/authorizations");
+  assert.equal(grant.options.headers["X-Travel-CSRF"], credentials.csrf);
+  assert.equal(grant.options.headers.Origin, origin);
+  assert.deepEqual(JSON.parse(grant.options.body), { tripId, scope: "read" });
+  assert.equal(requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization).length, 2);
+});
+
+test("Azure verification reports the static MCP token only when required and missing", async () => {
+  const { requests, fetchImpl } = mock();
+  const options = { ...credentials, fetchImpl, sleep: noDelay, log: quiet };
+  for (const [missing, names] of [
+    [{ mcpToken: "" }, ["RELEASE_MCP_TOKEN"]],
+    [{ session: "", csrf: "", tripId: "", mcpToken: "" }, ["RELEASE_SESSION", "RELEASE_CSRF", "RELEASE_TRIP_ID", "RELEASE_MCP_TOKEN"]],
+    [{ csrf: "", mcpToken: "" }, ["RELEASE_CSRF", "RELEASE_MCP_TOKEN"]],
+    [{ mcpToken: "", mintToken: true }, ["RELEASE_MCP_TOKEN"]],
+  ]) {
+    await assert.rejects(verify({ ...options, ...missing }), {
+      message: `Authenticated Azure verification requires ${names.join(", ")}`,
+    });
+  }
+  assert.deepEqual(requests, []);
+});
+
+test("Azure preflight CLI reports only the missing protected inputs without a token secret", t => {
+  const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
+  const env = { ...process.env, PUBLIC_ORIGIN: origin, PRODUCTION_ORIGIN: "", EXPECTED_BUILD_ID: sha,
+    RELEASE_ENVIRONMENT: "preview", RELEASE_MODE: "preflight", INITIAL_BOOTSTRAP: "false", REQUIRE_TRAVEL_API: "true",
+    RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "",
+    RELEASE_MCP_TOKEN_FILE: join(fixture(t), "token") };
+  const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.trim(), "Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID");
 });
 
 test("Azure verification rejects missing and stale public identifiers in either package", async () => {
