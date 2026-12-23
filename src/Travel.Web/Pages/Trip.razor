@@ -77,7 +77,7 @@ else if (trip is not null)
         @if (history is not null) { <ul>@foreach (var item in history.History) { <li>@item.CreatedAt — @item.Action @(item.Revision is { } revision ? $"(revision {revision})" : "")</li> }</ul> }
         @if (conflicts is not null) { <ul>@foreach (var item in conflicts.Conflicts) { <li>Conflict: @item.Operation, expected @item.ExpectedRevision, current @item.CurrentRevision</li> }</ul> }
     </details>
-    <DietaryTransferReadiness @key="Id" TripId="@Id" RefreshGeneration="@readinessGeneration" Unavailable="@readinessUnavailable" RetryTrip="ReloadTrip" />
+    <DietaryTransferReadiness @key="Id" TripId="@Id" RefreshGeneration="@readinessGeneration" Unavailable="@readinessUnavailable" RetryTrip="ReloadTrip" AccessDenied="ReadinessAccessDenied" />
 }
 @if (!loading && trip is null && status == 0)
 {
@@ -169,6 +169,25 @@ else if (trip is not null)
         readinessGeneration++;
         await OnParametersSetAsync();
         StateHasChanged();
+    }
+    private Task ReadinessAccessDenied(string id, int access)
+    {
+        if (id != Id) return Task.CompletedTask;
+        status = access;
+        trip = null;
+        itinerary = null;
+        messages = null;
+        history = null;
+        conflicts = null;
+        title = null;
+        body = null;
+        editing = null;
+        notice = null;
+        message = null;
+        user = null;
+        offline = new(false, 0, false);
+        StateHasChanged();
+        return Task.CompletedTask;
     }
     private async Task Refresh()
     {

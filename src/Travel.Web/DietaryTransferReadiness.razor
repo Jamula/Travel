@@ -73,6 +73,7 @@
     [Parameter] public int RefreshGeneration { get; set; }
     [Parameter] public bool Unavailable { get; set; }
     [Parameter] public Func<Task>? RetryTrip { get; set; }
+    [Parameter] public Func<string, int, Task>? AccessDenied { get; set; }
     private TripReadiness? readiness;
     private string? error;
     private int status;
@@ -117,6 +118,7 @@
         error = result.Error;
         if (result.IsSuccess && readiness is null) error = "The service returned an unreadable response.";
         loading = false;
+        if (result.AccessStatus is { } access && AccessDenied is not null) await AccessDenied(trip, access);
         ScheduleExpiry();
     }
 

@@ -95,10 +95,14 @@ public sealed class TravelApiTests
         CollectionAssert.AreEqual(new[] { ("/api/v1/trips/id%20with%20space/readiness", "GET") }, requests);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue" or "Travel.forgetTrip" or "Travel.clearPrivate"));
         response = HttpStatusCode.NotFound;
-        Assert.AreEqual(404, (await api.ReadinessAsync("missing")).Status);
+        var endpointOnly = await api.ReadinessAsync("missing");
+        Assert.AreEqual(404, endpointOnly.Status);
+        Assert.IsNull(endpointOnly.AccessStatus);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
         tripStatus = HttpStatusCode.NotFound;
-        Assert.AreEqual(404, (await api.ReadinessAsync("missing")).Status);
+        var denied = await api.ReadinessAsync("missing");
+        Assert.AreEqual(404, denied.Status);
+        Assert.AreEqual(404, denied.AccessStatus);
         Assert.AreEqual("missing", js.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
         response = HttpStatusCode.Unauthorized;
         Assert.AreEqual(401, (await api.ReadinessAsync("revoked")).Status);

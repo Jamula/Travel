@@ -162,7 +162,7 @@ test("staggered expiry schedules the future deadline and hides booking while ref
 });
 
 test("a readiness 404 clears opted-in data only when trip access is also denied", async ({ page, baseURL }) => {
-  const state = await setup(page, "viewer", readiness, baseURL);
+  const state = await setup(page, "editor", readiness, baseURL);
   state.itinerary = [{ title: "Synthetic itinerary sentinel", kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
   state.expiryDelay = 8_000;
   await page.goto(`/trips/${trip}`);
@@ -170,18 +170,26 @@ test("a readiness 404 clears opted-in data only when trip access is also denied"
   await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
   await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
   await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
+  await page.getByText("Edit trip title with revision protection", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
   state.expiryDelay = 0;
   state.status = 404;
   await expect(section.getByRole("alert")).toContainText("unavailable for this session");
   expect(await page.evaluate(trip => window.Travel.itinerary(trip), trip)).not.toBeNull();
+  await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
+  await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toBeVisible();
   state.status = 200;
   state.expiryDelay = 8_000;
   await page.reload();
   await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  await page.getByText("Edit trip title with revision protection", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
   state.expiryDelay = 0;
   state.status = 404;
   state.tripStatus = 404;
-  await expect(section.getByRole("alert")).toContainText("unavailable for this session");
+  await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save title" })).toHaveCount(0);
+  await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toHaveCount(0);
   await expect.poll(() => page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, trip)).toBeNull();
   state.allOffline = true;
   await page.reload();

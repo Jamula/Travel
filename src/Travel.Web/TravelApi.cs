@@ -62,7 +62,11 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         var result = await GetAsync<TripReadiness>($"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness");
         if (result.Status == 401) await ClearPrivateAsync();
-        if (result.Status == 404) await TripAsync(trip);
+        if (result.Status == 404)
+        {
+            var access = await TripAsync(trip);
+            if (access.Status is 401 or 404) return new(result.Status, result.Value, result.Error, access.Status);
+        }
         return result;
     }
     public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) =>
@@ -252,7 +256,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
 }
 
-public sealed record ApiResult<T>(int Status, T? Value, string? Error)
+public sealed record ApiResult<T>(int Status, T? Value, string? Error, int? AccessStatus = null)
 {
     public bool IsSuccess => Status >= 200 && Status <= 299;
 }
