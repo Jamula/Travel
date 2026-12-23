@@ -18,7 +18,7 @@
                         <span> · @(item.Confirmed ? "Confirmed" : item.Status switch { "conflicted" => "Conflicted", "optional" => "Optional", "unverified" => "Unverified", _ => "Not confirmed" })</span>
                         @if (item.StartsAtUtc is not null) { <span> · @item.StartsAtUtc @(item.EndsAtUtc is null ? "" : "to " + item.EndsAtUtc) (@item.TimeZone)</span> }
                         <p class="muted">Source: @item.SourceReference · @(item.SourceStale ? "Stale" : item.SourceStatus) · @(item.SourceCheckedAt is null ? "Freshness not recorded" : "Checked " + item.SourceCheckedAt)</p>
-                        @if (item.SourceUrl is { } url && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
+                        @if (ManualReservation.SafeSourceUrl(item.SourceUrl) is { } url)
                         { <a href="@url" target="_blank" rel="noopener noreferrer">Open source (new tab)</a> }
                         @if (item.Original is { } original)
                         {

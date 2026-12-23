@@ -88,6 +88,12 @@ public sealed class ManualReservationTests
         Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
         var before = (await Body(await factory.Send("GET", path, editor))).GetProperty("reservations");
         Assert.AreEqual("confirmed", before[1].Get("status"));
+        await factory.Gateway.Query("UPDATE sources SET url=? WHERE trip_id=? AND key='hotel'", ["https://user:secret@example.test/path?token=private", owner.Trip], default);
+        var unsafeUrl = (await Body(await factory.Send("GET", path, editor))).GetProperty("reservations")[1];
+        Assert.AreEqual(JsonValueKind.Null, unsafeUrl.GetProperty("sourceUrl").ValueKind);
+        await factory.Gateway.Query("UPDATE sources SET url=? WHERE trip_id=? AND key='hotel'", ["https://example.test/source", owner.Trip], default);
+        var safeUrl = (await Body(await factory.Send("GET", path, editor))).GetProperty("reservations")[1];
+        Assert.AreEqual("https://example.test/source", safeUrl.Get("sourceUrl"));
         var changed = await factory.Send("PATCH", path + "/hotel", editor, new { title = "Synthetic hotel edit", category = "hotel", revision = 1 });
         Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, await changed.Content.ReadAsStringAsync());
         var hotel = await Body(changed);

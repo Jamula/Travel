@@ -108,13 +108,18 @@ public static class ManualReservations
             id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), category = row.Text("category"),
             status = status == "confirmed" && revision > 1 ? "unverified" : status, sourceId = row.Text("source_id"),
             sourceReference = row.Text("source_reference"), sourceStatus = freshness.Status, sourceCheckedAt = checkedAt,
-            sourceStale = freshness.Stale, sourceUrl = row.OptionalText("source_url"), startsAtUtc = row.OptionalText("starts_at_utc"),
+            sourceStale = freshness.Stale, sourceUrl = SafeSourceUrl(row.OptionalText("source_url")), startsAtUtc = row.OptionalText("starts_at_utc"),
             endsAtUtc = row.OptionalText("ends_at_utc"), timeZone = row.OptionalText("time_zone"), revision,
             editableStatus = key == SourceKey, confirmed, original
         };
     }
 
     internal static string SourceId(string trip) => new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(trip + ":" + SourceKey)).AsSpan(0, 16)).ToString("D");
+    internal static string? SafeSourceUrl(string? value) =>
+        value is { Length: > 0 and <= 2048 } && Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
+        uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
+        Uri.CheckHostName(uri.Host) == UriHostNameType.Dns && !Private.IsMatch(Uri.UnescapeDataString(uri.AbsolutePath))
+            ? uri.AbsoluteUri : null;
     private static bool Text(string? value, int max) => value is not null && value.Trim().Length is >= 1 && value.Trim().Length <= max && !Private.IsMatch(value);
     private static bool Times(string? starts, string? ends, string? zone)
     {

@@ -39,7 +39,7 @@ internal static class CosmosManualReservations
             row["source_checked_at"] = source.GetValueOrDefault("checked_at");
             row["source_stale"] = source.GetValueOrDefault("freshness_stale");
             row["source_max_age_seconds"] = source.GetValueOrDefault("freshness_max_age_seconds");
-            row["source_url"] = source.GetValueOrDefault("url");
+            row["source_url"] = ManualReservations.SafeSourceUrl(S(source.GetValueOrDefault("url")));
         }
         return merged.Values.Where(row => key is null || S(row.GetValueOrDefault("key")) == key)
             .OrderBy(row => S(row.GetValueOrDefault("key")), StringComparer.Ordinal).Cast<object?>().ToArray();
