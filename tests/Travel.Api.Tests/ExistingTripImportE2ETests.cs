@@ -107,6 +107,18 @@ public sealed class ExistingTripImportE2ETests
         Assert.IsTrue(replayDraft.IsSuccessStatusCode, await replayDraft.Content.ReadAsStringAsync());
         var repeated = await Body(replayDraft);
         Assert.IsTrue(repeated.GetProperty("duplicateKeys").EnumerateArray().Any(item => item.GetString() == eventKey));
+        Assert.IsTrue(repeated.GetProperty("conflicts").EnumerateArray().Any(item => item.Get("id") == $"duplicate:{eventKey}"));
+        var repeatedId = repeated.Get("draftId");
+        var repeatedRevision = repeated.GetProperty("revision").GetInt64();
+        var repeatConfirmed = await host.Send("POST", $"{basePath}/{repeatedId}/confirm", owner, new
+        {
+            revision = repeatedRevision,
+            selections = new[] { new { conflictId = $"duplicate:{eventKey}", choice = "keep-existing" } }
+        });
+        Assert.IsTrue(repeatConfirmed.IsSuccessStatusCode, await repeatConfirmed.Content.ReadAsStringAsync());
+        repeatedRevision = (await Body(repeatConfirmed)).GetProperty("revision").GetInt64();
+        var repeatCommit = await host.Send("POST", $"{basePath}/{repeatedId}/commit", owner, new { revision = repeatedRevision });
+        Assert.IsTrue(repeatCommit.IsSuccessStatusCode, await repeatCommit.Content.ReadAsStringAsync());
         var replayItinerary = await Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/itinerary", owner));
         Assert.AreEqual(1, replayItinerary.GetProperty("itinerary").GetArrayLength());
         Assert.AreEqual(storedId, replayItinerary.GetProperty("itinerary")[0].Get("id"));
