@@ -58,7 +58,7 @@ else if (trip is not null)
                     <option value="unverified">Unverified</option><option value="optional">Optional</option><option value="conflicted">Conflicted</option>
                     @if (selectedItinerary?.SourceStatus == "confirmed" || selectedItinerary?.Status == "confirmed") { <option value="confirmed">Confirmed</option> }
                 </select>
-                <label for="itinerary-timing">Itinerary timing</label><select id="itinerary-timing" @bind="itineraryDateOnly"><option value="true">Date only</option><option value="false">Timed (explicit offset)</option></select>
+                <label for="itinerary-timing">Itinerary timing</label><select id="itinerary-timing" value="@(itineraryDateOnly ? "date" : "timed")" @onchange="SetItineraryTiming"><option value="date">Date only</option><option value="timed">Timed (explicit offset)</option></select>
                 @if (itineraryDateOnly)
                 {
                     <label for="itinerary-date">Local date</label><input id="itinerary-date" type="date" @bind="itineraryDate" required />
@@ -305,6 +305,7 @@ else if (trip is not null)
         itineraryDateOnly = true; itineraryLocalDate = null; itineraryStart = null; itineraryEnd = null; itineraryZone = null; itineraryPosition = null; itineraryError = null;
     }
     private void CancelItinerary() => ResetItinerary();
+    private void SetItineraryTiming(ChangeEventArgs args) => itineraryDateOnly = args.Value as string != "timed";
     private async Task RefreshItinerary()
     {
         await Refresh();

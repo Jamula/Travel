@@ -72,7 +72,7 @@ test("editor can add and edit safe itinerary fields and explicitly recover from 
 test("timed itinerary controls preserve offsets and the explicit time zone", async ({ page }) => {
   const state = await setup(page);
   await page.getByLabel("Itinerary title").fill("Synthetic timed walk");
-  await page.getByLabel("Itinerary timing").selectOption("false");
+  await page.getByLabel("Itinerary timing").selectOption("timed");
   await page.getByLabel("Starts at (with offset)").fill("2027-04-04T09:30:00+08:00");
   await page.getByLabel("Ends at (with offset, optional)").fill("2027-04-04T10:30:00+08:00");
   await page.getByLabel("IANA time zone").fill("Asia/Singapore");
