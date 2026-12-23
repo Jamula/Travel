@@ -122,7 +122,7 @@ The immediate priority is a secure, usable traveler experience for the first tri
 The chart shows planned work, not a delivery commitment. GitHub milestones M01–M08 are now real; their links and open issue links are generated below. The roadmap updater recognizes milestone titles, issue titles and labels. An explicitly closed GitHub milestone is authoritative; without a linked milestone, an item is marked closed only when all mapped issues are closed. M06 is closed/manual-only; live provider access is not part of that milestone. The table uses issue numbers, not private issue titles or data.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-23 14:09 UTC**. 0 issue(s) are not mapped to M01-M08.
+Last GitHub refresh: **2026-12-23 15:02 UTC**. 1 issue(s) are not mapped to M01-M08: [#172](https://github.com/Jamula/Travel/issues/172).
 
 | Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- | --- |
