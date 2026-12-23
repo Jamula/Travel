@@ -508,7 +508,8 @@ async function main() {
     await writeFile(env.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
     if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, content);
     if (evidence) await writeFile(env.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
-    if (warnings.length) process.exitCode = 1;
+    if (env.GITHUB_OUTPUT) await appendFile(env.GITHUB_OUTPUT, "evidence_ready=true\n");
+    if (evidence.status !== "passed") process.exitCode = 1;
     return;
   }
   if (mode === "notify") {
