@@ -147,7 +147,8 @@ test("desktop keyboard follows landmarks and exposes focus and live status", asy
   await expect(page.getByRole("heading", { level: 1, name: tripTitle })).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: "Offline access" })).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: "Trip messages and suggestions" })).toBeVisible();
-  await page.keyboard.press("Tab");
+  await page.getByRole("link", { name: "Jamula Travel home" }).focus();
+  await page.keyboard.press("Shift+Tab");
   const skip = page.getByRole("link", { name: "Skip to main content" });
   await visibleFocus(skip);
   await page.keyboard.press("Enter");
@@ -249,7 +250,8 @@ test("desktop message revision conflict cannot overwrite and keyboard cancel res
   await expect(page.getByRole("status")).toHaveText("Conflict: refresh to see the latest revision. No change was overwritten.");
   expect(state.messages[0]).toMatchObject({ body: "Synthetic message winner", revision: 2 });
   const cancel = page.getByRole("button", { name: "Cancel edit" });
-  await cancel.focus();
+  await page.getByRole("button", { name: "Save edit" }).focus();
+  await page.keyboard.press("Tab");
   await visibleFocus(cancel);
   await page.keyboard.press("Enter");
   await expect(page.getByRole("button", { name: "Save edit" })).toHaveCount(0);
