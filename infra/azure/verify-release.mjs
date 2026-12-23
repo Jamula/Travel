@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 const buildPattern = /^[0-9a-f]{64}$/i;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
+const tripPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function verify({
   origin, previewOrigin, productionOrigin, session, csrf, tripId, mcpToken, buildId, environment, preflight = false,
@@ -35,16 +36,20 @@ export async function verify({
   if (initialBootstrap && baselineAvailable)
     throw new Error("Initial owner bootstrap is only available when no verified production baseline exists");
   const credentials = [session, csrf, tripId];
+  const absent = value => typeof value !== "string" || value.trim() === "";
   const emptyBootstrap = initialBootstrap && credentials.every(value => !value) && !mcpToken;
-  if (initialBootstrap && !emptyBootstrap && credentials.some(value => !value))
+  if (initialBootstrap && !emptyBootstrap && credentials.some(absent))
     throw new Error("Initial owner bootstrap requires either no release credentials or all of RELEASE_SESSION, RELEASE_CSRF and RELEASE_TRIP_ID");
   if (emptyBootstrap) requireApi = false;
   if (requireApi) {
     const missing = [
       ["RELEASE_SESSION", session], ["RELEASE_CSRF", csrf], ["RELEASE_TRIP_ID", tripId],
       ...(!preflight || !mintToken ? [["RELEASE_MCP_TOKEN", mcpToken]] : []),
-    ].filter(([, value]) => !value).map(([name]) => name);
+    ].filter(([, value]) => absent(value)).map(([name]) => name);
     if (missing.length) throw new Error(`Authenticated Azure verification requires ${missing.join(", ")}`);
+    if (!tripPattern.test(tripId))
+      throw new Error("RELEASE_TRIP_ID must be a UUID for the dedicated synthetic release trip");
+    tripId = tripId.toLowerCase();
   }
   if (preflight && requireApi && mintToken && !tokenFile)
     throw new Error("Preflight token acquisition requires a private token file");
@@ -78,20 +83,23 @@ export async function verify({
   const releaseSession = async () => {
     const sessionResult = await call("/api/v1/auth/session", { headers: auth });
     status(sessionResult, 200, "Authenticated session");
-    expected(typeof sessionResult.body?.userId === "string" && typeof sessionResult.body?.sessionId === "string" &&
+    expected(typeof sessionResult.body?.userId === "string" && sessionResult.body.userId.length > 0 &&
+      typeof sessionResult.body?.sessionId === "string" && sessionResult.body.sessionId.length > 0 &&
       sessionResult.body.csrfToken === csrf, "Authenticated session: expected matching session and CSRF");
-    expected(sessionResult.body.isOwner === false, "Release account: must not have global-owner privilege");
+    expected(sessionResult.body.isOwner === false, "Authenticated session: release account must not have global-owner privilege");
   };
-  const releaseTrip = async () => {
-    const trips = await call("/api/v1/trips", { headers: auth });
-    status(trips, 200, "Release account trips");
-    expected(Array.isArray(trips.body?.trips) && trips.body.trips.length === 1 &&
-      trips.body.trips[0]?.id === tripId && trips.body.trips[0].role === "viewer",
-      "Release account: must have viewer access to only the configured synthetic trip");
+  const releaseTrips = async () => {
+    const dashboard = await call("/api/v1/trips", { headers: auth });
+    status(dashboard, 200, "Release account trips");
+    const trips = dashboard.body?.trips;
+    expected(Array.isArray(trips), "Release account trips: expected a trips list");
+    expected(trips.length === 1 && typeof trips[0]?.id === "string" && trips[0].id.toLowerCase() === tripId,
+      "Release account trips: account must have access only to the configured dedicated synthetic trip");
+    expected(trips[0].role === "viewer", "Release account trips: dedicated synthetic trip requires viewer access");
   };
-  const authenticated = async (token, checkedTrips = false) => {
+  const authenticated = async (token, tripsVerified = false) => {
     await releaseSession();
-    if (!checkedTrips) await releaseTrip();
+    if (!tripsVerified) await releaseTrips();
     const readiness = await call("/api/v1/health", { headers: auth });
     status(readiness, 200, "Persistence readiness");
     expected(readiness.body?.status === "ok", "Persistence readiness: expected status ok");
@@ -129,7 +137,7 @@ export async function verify({
     await anonymous();
     if (mintToken && preflight) {
       await releaseSession();
-      await releaseTrip();
+      await releaseTrips();
       const grant = await call("/api/v1/mcp/authorizations", { method: "POST",
         headers: { ...auth, "Content-Type": "application/json", Origin: root, "X-Travel-CSRF": csrf },
         body: JSON.stringify({ tripId, scope: "read" }) });
