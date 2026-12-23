@@ -58,6 +58,7 @@ jobs:
       issues: write
     steps:
       - name: Initialize SHA-256 checkout
+        id: checkout
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_SHA: ${{ github.sha }}
@@ -73,6 +74,23 @@ jobs:
           git fetch --no-tags origin "$EVENT_SHA"
           git checkout --detach "$EVENT_SHA"
           test "$(git rev-parse HEAD)" = "$EVENT_SHA"
+      - name: Notify owner when checkout fails without repository scripts
+        if: ${{ failure() && steps.checkout.outcome == 'failure' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MONITORING_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ || ! "$GITHUB_RUN_ID" =~ ^[0-9]+$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid monitoring owner or workflow identity"; exit 1
+          fi
+          export MARKER="<!-- travel-monitoring-checkout-failure:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT} -->"
+          existing=$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/issues/109/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains(env.MARKER))) | .id')
+          if [[ -n "$existing" ]]; then exit 0; fi
+          printf '%s\n@%s: Monitoring checkout failed before repository scripts could run. [Run %s, attempt %s](%s/%s/actions/runs/%s/attempts/%s). Public and authenticated evidence was not collected. No credentials or trip data are included.\n' \
+            "$MARKER" "$MONITORING_OWNER" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" |
+            gh api --method POST "/repos/${GITHUB_REPOSITORY}/issues/109/comments" -F body=@-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -96,7 +114,7 @@ jobs:
         run: node .github/scripts/monitoring.mjs check
       - name: Publish dashboard and sanitized evidence
         id: report
-        if: always()
+        if: always() && steps.checkout.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json

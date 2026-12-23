@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicGate, publicOrigin, releaseBaseline } from "./monitoring.mjs";
+import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicGate, publicOrigin, releaseBaseline, runnerPath } from "./monitoring.mjs";
 
 const repository = "Jamula/Travel";
 const origin = "https://travel.jamula.net";
@@ -17,7 +17,7 @@ const csrf = "c".repeat(43);
 const bearer = "t".repeat(43);
 const grant = "d6e38115-6ef3-4cbd-abd3-89be7d0c63ba";
 const now = "2026-12-22T20:00:00Z";
-const options = { origin, workflowRevision: revision, runId: 123, runAttempt: 1, event: "schedule", now };
+const options = { origin, workflowRevision: revision, runId: 123, runAttempt: 1, event: "schedule", now, actor: "cyrusjamula" };
 const bot = { login: "github-actions[bot]", type: "Bot" };
 const untrusted = { login: "untrusted-user", type: "User" };
 
@@ -25,7 +25,7 @@ function response(status, body) {
   return new Response(body === undefined ? undefined : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-function fixture({ staticBuild = revision, apiBuild = revision, anonymous = 401, health = 200, trip = tripId, revoke = 200 } = {}) {
+function fixture({ staticBuild = revision, apiBuild = revision, anonymous = 401, health = 200, trip = tripId, revoke = 200, owner = false } = {}) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     const path = new URL(url).pathname;
@@ -35,7 +35,7 @@ function fixture({ staticBuild = revision, apiBuild = revision, anonymous = 401,
     if (path === "/build.json") return response(200, { buildId: staticBuild, privateField: "private static sentinel" });
     if (path === "/api/live") return response(200, { status: "alive", buildId: apiBuild, privateField: "private live sentinel" });
     if (path === "/api/v1/auth/session") return init.headers.Cookie ?
-      response(200, { userId: "private user sentinel", sessionId: "private session sentinel", csrfToken: csrf, privateField: "private session sentinel" }) :
+      response(200, { userId: "private user sentinel", sessionId: "private session sentinel", csrfToken: csrf, ...(owner === "missing" ? {} : { isOwner: owner }), privateField: "private session sentinel" }) :
       response(anonymous, { privateField: "private anonymous sentinel" });
     if (path === "/api/v1/health") return response(health, { status: health === 200 ? "ok" : "unavailable", privateField: "private health sentinel" });
     if (path === "/api/v1/mcp/authorizations") return response(201, { id: grant, token: bearer, tripId, scope: "read", privateField: "private grant sentinel" });
@@ -139,6 +139,16 @@ test("partial or invalid owner-approved configuration fails closed and cleanup f
   assert.equal(persistence.gates.authenticated, "failed");
 });
 
+test("authenticated probes reject a global owner or missing ownership flag before health or grants", async () => {
+  for (const owner of [true, "missing", null, "false"]) {
+    const { calls, fetchImpl } = fixture({ owner });
+    const evidence = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl });
+    assert.equal(evidence.checks.authenticated.status, "failed");
+    assert.match(evidence.checks.authenticated.reason, /must not be the global owner/);
+    assert.equal(calls.some(call => call.path === "/api/v1/health" || call.path === "/api/v1/mcp/authorizations"), false);
+  }
+});
+
 test("synthetic failure occurs only on attempt one and a successful rerun clears it", async () => {
   const { fetchImpl } = fixture();
   const failed = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl });
@@ -171,6 +181,9 @@ test("synthetic failure is explicitly owner-approved and #109 receives idempoten
   assert.equal(denied.syntheticFailureTriggered, false);
   assert.match(denied.checks.synthetic.reason, /owner dispatch approval/);
   assert.deepEqual(await notifyTrackingIssue(github, denied), { action: "none" });
+  const absent = await collectEvidence({ ...options, actor: undefined, syntheticFailure: true, fetchImpl });
+  assert.equal(absent.syntheticFailureTriggered, false);
+  assert.match(absent.checks.synthetic.reason, /owner dispatch approval/);
   const failed = await collectEvidence({ ...options, syntheticFailure: true, owner: "cyrusjamula", actor: "CyrusJamula", fetchImpl });
   assert.equal(failed.syntheticFailureTriggered, true);
   assert.deepEqual(await notifyTrackingIssue(github, failed), { action: "failure-commented", number: 109 });
@@ -352,11 +365,13 @@ test("a discovered production baseline mismatch fails the workflow, and an inval
 test("report CLI writes dashboard, summary and evidence before failing for a discovered baseline mismatch or skipped checks", async t => {
   const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const evidenceFile = join(directory, "evidence.json");
-  const reportFile = join(directory, "report.md");
-  const reportJson = join(directory, "report.json");
-  const summary = join(directory, "summary.md");
-  const output = join(directory, "output.txt");
+  const commandDirectory = join(directory, "_runner_file_commands");
+  await mkdir(commandDirectory);
+  const evidenceFile = join(directory, "monitoring-evidence.json");
+  const reportFile = join(directory, "monitoring-report.md");
+  const reportJson = join(directory, "monitoring-report.json");
+  const summary = join(commandDirectory, `step_summary_${"a".repeat(32)}`);
+  const output = join(commandDirectory, `set_output_${"b".repeat(32)}_${"c".repeat(32)}`);
   const preload = `
     globalThis.fetch = async (url) => {
       const path = new URL(url).pathname;
@@ -374,7 +389,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
   const cli = (checks, tests, baseline) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
-      GITHUB_SHA: revision, GITHUB_REF_NAME: "main", EVIDENCE_FILE: evidenceFile, REPORT_FILE: reportFile, REPORT_JSON: reportJson,
+      GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidenceFile, REPORT_FILE: reportFile, REPORT_JSON: reportJson,
       GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline },
     encoding: "utf8",
   });
@@ -413,6 +428,38 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   assert.match(fallback.checks.workflow.reason, /monitoring tests failed; public checks did not run/);
   assert.match(await readFile(summary, "utf8"), /monitoring tests failed; public checks did not run/);
   assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
+});
+
+test("runner paths accept only fixed artifacts and exact GitHub files and reject traversal or symlink escape", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-paths-"));
+  const outside = await mkdtemp(join(tmpdir(), "travel-monitoring-outside-"));
+  t.after(async () => { await rm(directory, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); });
+  const commandDirectory = join(directory, "_runner_file_commands");
+  await mkdir(commandDirectory);
+  const evidence = join(directory, "monitoring-evidence.json");
+  const summary = join(commandDirectory, `step_summary_${"d".repeat(32)}`);
+  const output = join(commandDirectory, `set_output_${"e".repeat(32)}_${"f".repeat(32)}`);
+  assert.equal(await runnerPath({ RUNNER_TEMP: directory, EVIDENCE_FILE: evidence }, "EVIDENCE_FILE"), evidence);
+  assert.equal(await runnerPath({ RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: summary }, "GITHUB_STEP_SUMMARY"), summary);
+  assert.equal(await runnerPath({ RUNNER_TEMP: directory, GITHUB_OUTPUT: output }, "GITHUB_OUTPUT"), output);
+  assert.equal(await runnerPath({ RUNNER_TEMP: directory }, "REPORT_JSON"), null);
+  for (const path of [join(outside, "monitoring-evidence.json"), join(directory, "evil.json"), join(directory, "..", "outside.json")])
+    await assert.rejects(runnerPath({ RUNNER_TEMP: directory, EVIDENCE_FILE: path }, "EVIDENCE_FILE"), /trusted runner location/);
+  await assert.rejects(runnerPath({ RUNNER_TEMP: directory, GITHUB_OUTPUT: join(commandDirectory, "set_output_evil") }, "GITHUB_OUTPUT"), /Invalid GitHub command file/);
+  await assert.rejects(runnerPath({ RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: join(directory, `step_summary_${"a".repeat(32)}`) }, "GITHUB_STEP_SUMMARY"), /trusted runner location/);
+  const target = join(outside, "private.json");
+  await writeFile(target, "private");
+  const simulated = path => async current => current === path ? { isSymbolicLink: () => true } : lstat(current);
+  await assert.rejects(runnerPath({ RUNNER_TEMP: directory, EVIDENCE_FILE: evidence }, "EVIDENCE_FILE", { stat: simulated(evidence) }), /symlinks/);
+  await assert.rejects(runnerPath({ RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: summary }, "GITHUB_STEP_SUMMARY", { stat: simulated(commandDirectory) }), /symlinks/);
+  if (process.platform !== "win32") {
+    await symlink(target, evidence, "file");
+    await assert.rejects(runnerPath({ RUNNER_TEMP: directory, EVIDENCE_FILE: evidence }, "EVIDENCE_FILE"), /symlinks/);
+    await rm(evidence);
+    await rm(commandDirectory, { recursive: true });
+    await symlink(outside, commandDirectory, "dir");
+    await assert.rejects(runnerPath({ RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: summary }, "GITHUB_STEP_SUMMARY"), /symlinks/);
+  }
 });
 
 test("native owner alert is created, retained for repeated failures and closed on recovery", async () => {
@@ -482,7 +529,7 @@ test("missing public probes never imply observed and a failed tests fallback sta
   assert.equal(partial.gates.public, "failed");
   const workflow = await readFile(new URL("../workflows/monitoring.yml", import.meta.url), "utf8");
   assert.match(workflow, /steps\.report\.outputs\.evidence_ready == 'true'/);
-  assert.match(workflow, /id: report[\s\S]*?if: always\(\)/);
+  assert.match(workflow, /id: report[\s\S]*?if: always\(\) && steps\.checkout\.outcome == 'success'/);
 });
 
 test("workflow keeps native Actions, evidence and alerts scoped to main live runs", async () => {
@@ -497,5 +544,10 @@ test("workflow keeps native Actions, evidence and alerts scoped to main live run
   assert.match(workflow, /id: notify/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY|REPORT_FILE/);
   assert.match(workflow, /SYNTHETIC_ACTOR: \$\{\{ github\.actor \}\}/);
+  assert.match(workflow, /id: checkout/);
+  assert.match(workflow, /if: \$\{\{ failure\(\) && steps\.checkout\.outcome == 'failure' \}\}/);
+  assert.match(workflow, /gh api --paginate "\/repos\/\$\{GITHUB_REPOSITORY\}\/issues\/109\/comments/);
+  assert.match(workflow, /github-actions\[bot\]/);
+  assert.match(workflow, /@%s: Monitoring checkout failed/);
   assert.doesNotMatch(workflow, /azure\/login|OTEL_EXPORTER|monitoring\.azure|application-insights/);
 });
