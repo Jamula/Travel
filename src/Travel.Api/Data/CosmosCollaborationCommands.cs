@@ -104,8 +104,7 @@ internal static class CosmosCollaborationCommands
                 var continuationSession = await c.Session(S(a[8]));
                 if (continuationSession is null || continuationSession.Text("user_id") != S(a[9]) || continuationSession.Text("revoked_at") is not null ||
                     !CosmosCommands.Active(continuationSession.Text("expires_at"), S(a[10])) || await c.Read("oidc-continuation", S(a[0])!) is not null) return [];
-                foreach (var expired in (await c.List("oidc-continuation")).Where(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]) &&
-                    !CosmosCommands.Active(row.Text("expires_at"), S(a[5]))).Take(98))
+                foreach (var expired in await c.ExpiredContinuations(S(a[1])!, S(a[2])!, S(a[5])!, 98))
                     c.Delete(expired);
                 var currentGeneration = await c.Read("oidc-generation", S(a[6])!, S(a[7])!);
                 c.New("oidc-continuation", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("session_id", a[3]),
