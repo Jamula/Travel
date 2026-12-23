@@ -11,6 +11,8 @@ namespace Travel.Api;
 public static class Observability
 {
     public const string Source = "Travel.Api";
+    public const string WorkerOtelEndpoint = "http://travel-otel.internal";
+    public const string CosmosOperationSource = "Azure.Cosmos.Operation";
     public static readonly ActivitySource Activities = new(Source);
     public static readonly Meter Meter = new(Source);
     public static readonly Counter<long> Requests = Meter.CreateCounter<long>("travel.request.count");
@@ -47,14 +49,33 @@ public static class Observability
                 activity.SetTag("http.request.method", context.Request.Method);
                 activity.TraceStateString = null;
             }
-            try { await next(); }
-            finally
+            try
             {
+                await next();
                 var status = context.Response.StatusCode;
                 activity?.SetTag("http.response.status_code", status);
                 activity?.SetTag("outcome", StatusOutcome(status));
             }
+            catch (OperationCanceledException exception) when (context.RequestAborted.IsCancellationRequested || exception.CancellationToken.IsCancellationRequested)
+            {
+                Escaped(activity, context, "cancelled");
+                throw;
+            }
+            catch (Exception)
+            {
+                Escaped(activity, context, "failure");
+                throw;
+            }
         }
+    }
+
+    private static void Escaped(Activity? activity, HttpContext context, string outcome)
+    {
+        if (activity is null) return;
+        activity.SetTag("outcome", outcome);
+        if (context.Response.StatusCode is >= 400 and <= 599)
+            activity.SetTag("http.response.status_code", context.Response.StatusCode);
+        if (outcome == "failure") activity.SetStatus(ActivityStatusCode.Error);
     }
 
     public static Activity? Data(string operation)
@@ -78,6 +99,7 @@ public static class Observability
 
     public static void Configure(IServiceCollection services, ILoggingBuilder logging, TravelOptions options)
     {
+        EnableCosmosTracing();
         var endpoint = ResolveEndpoint(options.OtelEndpoint, Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT"));
         logging.ClearProviders();
         logging.AddFilter("Microsoft", LogLevel.None);
@@ -86,7 +108,7 @@ public static class Observability
         services.AddOpenTelemetry().ConfigureResource(resource => resource.AddService("travel-api", serviceVersion: "1.0.0"))
             .WithTracing(tracing =>
             {
-                tracing.AddSource(Source, "Azure.Cosmos.Operation").AddAspNetCoreInstrumentation(o => o.RecordException = false)
+                tracing.AddSource(Source, CosmosOperationSource).AddAspNetCoreInstrumentation(o => o.RecordException = false)
                     .AddHttpClientInstrumentation(o => o.RecordException = false)
                     .AddProcessor(new SafeActivityProcessor());
                 if (endpoint is not null)
@@ -109,24 +131,29 @@ public static class Observability
         });
     }
 
+    internal static void EnableCosmosTracing() => AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", true);
+
     public static Uri? ResolveEndpoint(string? configured, string? ambient)
     {
         if (!string.IsNullOrWhiteSpace(configured))
         {
             if (!TryEndpoint(configured, out var uri))
-                throw new InvalidOperationException("Travel:OtelEndpoint must be an HTTPS endpoint or a loopback HTTP endpoint without credentials, query or fragment.");
+                throw new InvalidOperationException("Travel:OtelEndpoint must be an HTTPS endpoint, a loopback HTTP endpoint, or the fixed Worker collector without credentials, query or fragment.");
             return uri;
         }
         // Aspire may provide a loopback dashboard; platform-provided remote endpoints are not owner approval.
-        return TryEndpoint(ambient, out var local) && local!.IsLoopback ? local : null;
+        return TryEndpoint(ambient, out var local) && (local!.IsLoopback || IsWorkerEndpoint(local)) ? local : null;
     }
+
+    private static bool IsWorkerEndpoint(Uri uri) => uri.Scheme == "http" && uri.Host == "travel-otel.internal" &&
+        uri.Port == 80 && uri.AbsolutePath == "/" && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0;
 
     private static bool TryEndpoint(string? value, out Uri? uri)
     {
         uri = null;
         if (!Uri.TryCreate(value, UriKind.Absolute, out var candidate) || candidate.Host.Length == 0 || candidate.UserInfo.Length != 0 ||
             candidate.Query.Length != 0 || candidate.Fragment.Length != 0 || candidate.AbsolutePath.Contains('\\') ||
-            candidate.Scheme != "https" && (candidate.Scheme != "http" || !candidate.IsLoopback))
+            candidate.Scheme != "https" && (candidate.Scheme != "http" || !candidate.IsLoopback && !IsWorkerEndpoint(candidate)))
             return false;
         uri = candidate;
         return true;
@@ -208,7 +235,7 @@ public sealed class SafeActivityProcessor : BaseProcessor<Activity>
         {
             activity.DisplayName = OwnNames.Contains(activity.OperationName) ? activity.OperationName : "request";
         }
-        else if (activity.Source.Name == "Azure.Cosmos.Operation")
+        else if (activity.Source.Name == Observability.CosmosOperationSource)
         {
             activity.DisplayName = "cosmos.operation";
             activity.SetTag("data.system", "cosmos");
@@ -222,6 +249,7 @@ public sealed class SafeLogProcessor : BaseProcessor<OpenTelemetry.Logs.LogRecor
 {
     public override void OnEnd(OpenTelemetry.Logs.LogRecord data)
     {
+        data.FormattedMessage = null;
         if (data.CategoryName is null || data.CategoryName != "Travel.Api" &&
             !data.CategoryName.StartsWith("Travel.Api.", StringComparison.Ordinal))
         {

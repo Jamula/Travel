@@ -407,6 +407,7 @@ public static class CosmosRegistration
             return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
         services.AddSingleton<CosmosClient>(_ =>
         {
+            Observability.EnableCosmosTracing();
             var clientOptions = CreateClientOptions();
             if (emulator)
             {
@@ -425,7 +426,8 @@ public static class CosmosRegistration
     }
 
     internal static CosmosClientOptions CreateClientOptions() =>
-        new() { ApplicationName = "Travel", ConsistencyLevel = ConsistencyLevel.Session };
+        new() { ApplicationName = "Travel", ConsistencyLevel = ConsistencyLevel.Session,
+            CosmosClientTelemetryOptions = new() { DisableDistributedTracing = false } };
 
     public static string? ResolveConnectionString(IConfiguration configuration, TravelOptions options) =>
         options.CosmosConnectionString ?? configuration.GetConnectionString("cosmos");

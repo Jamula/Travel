@@ -7,6 +7,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
 using Travel.Api;
 using Travel.Api.Data;
 
@@ -57,6 +59,8 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         builder.Services.AddMcp();
         configureServices?.Invoke(builder.Services);
         app = builder.Build();
+        _ = app.Services.GetRequiredService<TracerProvider>();
+        _ = app.Services.GetRequiredService<MeterProvider>();
         app.UseTravelApi();
         app.MapMcp();
         app.UseEndpoints(_ => { });
