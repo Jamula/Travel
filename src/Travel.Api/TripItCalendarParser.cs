@@ -679,7 +679,7 @@ public static class TripItCalendarParser
                 !int.TryParse(value.AsSpan(3, 2), out var minutes) || hours > 14 || hours == 14 && minutes > 0 || minutes > 59) return null;
             var seconds = value.Length == 7 && int.TryParse(value.AsSpan(5, 2), out var parsed) && parsed < 60 ? parsed : 0;
             if (value.Length == 7 && (value[5] < '0' || value[5] > '9' || value[6] < '0' || value[6] > '9')) return null;
-            if (hours == 14 && seconds != 0) return null;
+            if (seconds != 0) return null;
             var offset = new TimeSpan(hours, minutes, seconds);
             return value[0] == '-' ? -offset : offset;
         }
