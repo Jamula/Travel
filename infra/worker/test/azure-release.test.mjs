@@ -381,7 +381,7 @@ const mock = (failure = "", mintedToken) => {
         csrfToken: failure === "wrong-csrf" ? "wrong" : "csrf-secret",
         isOwner: failure === "global-owner" ? true : failure === "missing-owner" ? undefined : failure === "string-owner" ? "false" : false });
     }
-    if (path === "/api/v1/trips") {
+    if (path === "/api/v1/auth/session/trips") {
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
       if (failure === "dashboard-unauthorized") return response(403);
       if (failure === "dashboard-unavailable") return response(503);
@@ -437,7 +437,7 @@ test("Azure verification allows explicit foundation preview but blocks missing A
   const success = mock();
   await verify({ ...credentials, fetchImpl: success.fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(success.requests.map(item => item.path), ["/", "/build.json", "/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/health", "/api/mcp", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/auth/session/trips", "/api/v1/health", "/api/mcp", "/api/mcp", "/api/mcp"]);
   await assert.rejects(verify({ origin, buildId: sha, requireApi: true, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_SESSION/);
   await assert.rejects(verify({ ...credentials, previewOrigin: origin, fetchImpl, sleep: noDelay, log: quiet }), /distinct/);
 });
@@ -500,7 +500,7 @@ test("Azure release accounts must explicitly lack global privilege and expose on
   for (const failure of ["global-owner", "missing-owner", "string-owner"]) {
     const { requests, fetchImpl } = mock(failure);
     await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /global-owner privilege/);
-    assert.ok(requests.every(({ path }) => path !== "/api/v1/trips" && path !== "/api/v1/mcp/authorizations"));
+    assert.ok(requests.every(({ path }) => path !== "/api/v1/auth/session/trips" && path !== "/api/v1/mcp/authorizations"));
   }
   for (const failure of ["wrong-csrf", "empty-user", "empty-session"]) {
     const { fetchImpl } = mock(failure);

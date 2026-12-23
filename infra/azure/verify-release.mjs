@@ -89,7 +89,9 @@ export async function verify({
     expected(sessionResult.body.isOwner === false, "Authenticated session: release account must not have global-owner privilege");
   };
   const releaseTrips = async () => {
-    const dashboard = await call("/api/v1/trips", { headers: auth });
+    const dashboard = await call("/api/v1/auth/session/trips", { headers: auth });
+    if (dashboard.status === 404)
+      throw new Error("Release account trips: minimal membership endpoint is unavailable; deploy this API revision with an explicit preview-only foundation run, then rerun the normal gate");
     status(dashboard, 200, "Release account trips");
     const trips = dashboard.body?.trips;
     expected(Array.isArray(trips), "Release account trips: expected a trips list");

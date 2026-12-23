@@ -64,6 +64,7 @@ public static class Sql
         SELECT t.id, t.slug, t.title, t.revision, m.role FROM trips t
         JOIN trip_members m ON m.trip_id=t.id WHERE m.user_id=? ORDER BY t.slug
         """;
+    public const string Memberships = "SELECT trip_id AS id,role FROM trip_members WHERE user_id=? ORDER BY trip_id";
     public const string Trip = """
         SELECT t.id, t.slug, t.title, t.revision, m.role FROM trips t
         JOIN trip_members m ON m.trip_id=t.id WHERE m.user_id=? AND t.id=?
