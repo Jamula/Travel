@@ -28,7 +28,7 @@ internal static class CosmosCommands
         (TemplateItinerarySql.Copy, new("template-copy", false, 3)), (TemplateItinerarySql.CleanupEntries, new("template-cleanup-entries", false, 2)),
         (TemplateItinerarySql.CleanupSource, new("template-cleanup-source", false, 2)),
         (ImportSql.Import, new("import", false, 6)), (ImportSql.Itinerary, new("itinerary", true, 1)),
-        (ImportSql.ItineraryEntry, new("itinerary-entry", true, 3)), (ImportSql.ItineraryCommand, new("itinerary-command", true, 3)),
+        (ImportSql.ItineraryEntry, new("itinerary-entry", true, 4)), (ImportSql.ItineraryCommand, new("itinerary-command", true, 3)),
         (ImportSql.ItineraryCreate, new("itinerary-create", false, 20)), (ImportSql.ItineraryEdit, new("itinerary-edit", false, 18)),
         (ImportSql.Reservations, new("reservations", true, 1)), (ImportSql.Sources, new("sources", true, 1)),
         (ImportSql.Source, new("source", true, 2)), (ImportSql.UpdateSource, new("update-source", false, 6)),

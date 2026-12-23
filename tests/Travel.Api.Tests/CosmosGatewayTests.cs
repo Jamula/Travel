@@ -320,7 +320,7 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "another", TokenService.NewId()), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "id-collision", TokenService.NewId(), entry), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "key-collision", TokenService.NewId(), "manual-key"), default)).Rows.Count);
-        var row = (await gateway.Query(single, [trip, entry, "manual-key"], default)).First!.Value;
+        var row = (await gateway.Query(single, [trip, entry, "manual-key", entry], default)).First!.Value;
         Assert.AreEqual(1, row.Number("revision"));
         Assert.AreEqual("unverified", row.Text("source_status"));
         Assert.AreEqual("manual", row.Text("source_reference"));
@@ -329,6 +329,10 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(source, sourceView.Text("id"));
         var import = SqlText("ImportSql", "Import", "Travel.Api.Data");
         var collision = JsonSerializer.Serialize(new { itinerary = new[] { new { id = TokenService.NewId(), key = "manual-key" } } });
+        Assert.AreEqual(0, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, collision], default)).Rows.Count);
+        collision = JsonSerializer.Serialize(new { itinerary = new[] { new { id = "manual-key", key = "other" } } });
+        Assert.AreEqual(0, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, collision], default)).Rows.Count);
+        collision = JsonSerializer.Serialize(new { itinerary = new[] { new { id = TokenService.NewId(), key = entry } } });
         Assert.AreEqual(0, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, collision], default)).Rows.Count);
         Assert.IsFalse(store.Snapshot().Any(item => item.Type == "import"));
         var editPayload = JsonSerializer.Serialize(new { title = "Edited", kind = "activity", status = "unverified", dateOnly = true, localDate = "2027-04-03", timeZone = "Asia/Singapore", position = 1 });

@@ -30,3 +30,5 @@ If a mutation loses its response, the PWA keeps the draft and retries with the s
 - `PATCH /api/v1/trips/{tripId}/itinerary/{entryIdOrKey}` edits supplied fields (`200`). `PUT` is also accepted as a revision-protected edit; omitted fields are preserved.
 
 The editor displays source status and time zone alongside entries. Freshness can change independently of an entry's saved status; a source that is stale or unverified cannot be used to explicitly confirm an entry. The synthetic `SG-TEST` import is separate and remains owner-only; manual edits survive repeated fixture imports.
+
+When an existing entry collides with a fixture ID or key, the import returns `409 itinerary_collision` without overwriting any data. Entry lookups prefer an exact ID over a key fallback.

@@ -9,6 +9,15 @@ BEGIN
 END;
 INSERT INTO m02_itinerary_revisions(entry_id,trip_id,revision)
   SELECT id,trip_id,1 FROM itinerary_entries WHERE 1 ON CONFLICT(entry_id) DO NOTHING;
+CREATE TRIGGER IF NOT EXISTS m02_itinerary_import_collision BEFORE INSERT ON trip_imports
+WHEN NOT EXISTS(SELECT 1 FROM trip_imports WHERE trip_id=NEW.trip_id AND fixture=NEW.fixture)
+  AND EXISTS(SELECT 1 FROM json_each(NEW.payload,'$.itinerary') p JOIN itinerary_entries i ON i.trip_id=NEW.trip_id
+    WHERE (i.key=json_extract(p.value,'$.key') OR i.id=json_extract(p.value,'$.id') OR
+      i.id=json_extract(p.value,'$.key') OR i.key=json_extract(p.value,'$.id'))
+      AND (i.id<>json_extract(p.value,'$.id') OR i.key<>json_extract(p.value,'$.key')))
+BEGIN
+  SELECT RAISE(IGNORE);
+END;
 CREATE TABLE IF NOT EXISTS m02_itinerary_commands (
   id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id), actor_id TEXT NOT NULL REFERENCES users(id),
   idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL, entry_id TEXT NOT NULL, entry_key TEXT NOT NULL,

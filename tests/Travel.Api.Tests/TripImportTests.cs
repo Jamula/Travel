@@ -1,6 +1,8 @@
 ﻿using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Builder;
@@ -29,6 +31,8 @@ public sealed class TripImportTests
         ("travel_documents", "id", 1), ("documents", "key", 1), ("conflicts", "id", 1),
         ("transportation_legs", "id", 1), ("travel_readiness", "trip_id", 1)
     ];
+    private static readonly string ImportSql = (string)typeof(TripImport).Assembly.GetType("Travel.Api.Data.ImportSql")!
+        .GetField("Import", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
     [TestMethod]
     public async Task Synthetic_fixture_reconciles_exact_counts_relationships_and_stable_retries()
@@ -965,6 +969,37 @@ public sealed class TripImportTests
         Assert.AreEqual(entry.Get("id"), rows[0].Get("id"));
         Assert.AreEqual("Synthetic manual", rows[0].Get("title"));
         Assert.AreEqual(0, await factory.Count("trip_imports"));
+    }
+
+    [TestMethod]
+    public async Task Legacy_cross_collisions_prefer_exact_ids_and_atomic_import_rejects_both_directions()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var manual = await Body(await factory.Send("POST", path, owner, new { title = "Synthetic key", key = "first", localDate = "2027-04-02" }));
+        var source = manual.Get("sourceId");
+        await factory.Gateway.Query("INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,local_date,date_only,position) VALUES(?,?,'second','Synthetic exact','activity','unverified',?,'manual','2027-04-02',1,2)",
+            ["first", owner.Trip, source], default);
+        var exact = await Body(await factory.Send("GET", path + "/first", owner));
+        Assert.AreEqual("first", exact.Get("id"));
+        Assert.AreEqual("second", exact.Get("key"));
+        Assert.AreEqual("Synthetic exact", exact.Get("title"));
+        var edit = await factory.Send("PATCH", path + "/first", owner, new { title = "Synthetic exact edit", revision = 1 });
+        Assert.AreEqual(HttpStatusCode.OK, edit.StatusCode, await edit.Content.ReadAsStringAsync());
+        Assert.AreEqual("second", (await Body(edit)).Get("key"));
+        var fixtureId = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{owner.Trip}:SG-TEST:itinerary:arrival")).AsSpan(0, 16)).ToString("D");
+        await factory.Send("POST", path, owner, new { title = "Synthetic cross", key = fixtureId, localDate = "2027-04-02" });
+        var import = await factory.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" });
+        Assert.AreEqual(HttpStatusCode.Conflict, import.StatusCode, await import.Content.ReadAsStringAsync());
+        StringAssert.Contains(await import.Content.ReadAsStringAsync(), "itinerary_collision");
+        var rawPayload = JsonSerializer.Serialize(new { itinerary = new[] { new { id = fixtureId, key = "arrival" } } });
+        var raw = await factory.Gateway.Query(ImportSql, [Guid.NewGuid().ToString(), owner.Trip, "SG-TEST", owner.UserId, "2026-12-21T00:00:00Z", rawPayload], default);
+        Assert.AreEqual(0, raw.Rows.Count);
+        Assert.AreEqual(0, await factory.Count("trip_imports"));
+        var otherPayload = JsonSerializer.Serialize(new { itinerary = new[] { new { id = "first", key = "unused" } } });
+        raw = await factory.Gateway.Query(ImportSql, [Guid.NewGuid().ToString(), owner.Trip, "SG-TEST", owner.UserId, "2026-12-21T00:00:00Z", otherPayload], default);
+        Assert.AreEqual(0, raw.Rows.Count);
     }
 
     [TestMethod]

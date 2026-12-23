@@ -117,15 +117,13 @@ public static class TripImport
         if (body.Scenario == "missing-trip")
             return Invalid("missing_reference", "Missing synthetic trip reference: a target trip is required.");
         if (!Validate(payload, out var error)) return Invalid(error!.Value.Code, error.Value.Message);
-        var itinerary = (await data.Query(ImportSql.Itinerary, [tripId], token)).Rows;
-        if (itinerary.Any(row => payload.Itinerary.Any(item => (item.Key == row.Text("key") || item.Id == row.Text("id")) &&
-            (item.Id != row.Text("id") || item.Key != row.Text("key")))))
-            return Http.Error(new ApiError(409, "itinerary_collision", "An existing itinerary key conflicts with the synthetic fixture; no entries were overwritten."));
+        if (await ItineraryCollision(tripId, payload, data, token))
+            return ItineraryCollisionError();
         using var activity = Observability.Activities.StartActivity("import.reconcile");
         activity?.SetTag("operation", "trip.import");
         var row = (await data.Query(ImportSql.Import, [TokenService.NewId(), tripId, Fixture, Http.Principal(context).UserId,
             Http.Stamp(clock.GetUtcNow()), JsonSerializer.Serialize(payload, JsonOptions)], token)).First;
-        if (row is null) return Http.Error(Http.Conflict);
+        if (row is null) return await ItineraryCollision(tripId, payload, data, token) ? ItineraryCollisionError() : Http.Error(Http.Conflict);
         var runs = row.Value.Number("runs");
         var conflicts = payload.Conflicts.Length;
         Imports.Add(1, new KeyValuePair<string, object?>("outcome", runs == 1 ? "imported" : "duplicate"));
@@ -232,6 +230,17 @@ public static class TripImport
         Imports.Add(1, new KeyValuePair<string, object?>("outcome", "invalid"));
         return Http.Error(new ApiError(400, code, message));
     }
+
+    private static async Task<bool> ItineraryCollision(string trip, FixtureData payload, IWorkerGateway data, CancellationToken token)
+    {
+        var itinerary = (await data.Query(ImportSql.Itinerary, [trip], token)).Rows;
+        return itinerary.Any(row => payload.Itinerary.Any(item =>
+            (item.Key == row.Text("key") || item.Id == row.Text("id") || item.Key == row.Text("id") || item.Id == row.Text("key")) &&
+            (item.Id != row.Text("id") || item.Key != row.Text("key"))));
+    }
+
+    private static IResult ItineraryCollisionError() =>
+        Http.Error(new ApiError(409, "itinerary_collision", "An existing itinerary key conflicts with the synthetic fixture; no entries were overwritten."));
 
     private static TimeProvider Clock(HttpContext context) => context.RequestServices.GetRequiredService<TimeProvider>();
 
