@@ -822,10 +822,10 @@ internal static class McpSql
         WITH filters(trip,source,prompt) AS (VALUES(?,?,?))
         SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds FROM itinerary_entries i
+        JOIN filters p ON i.trip_id=p.trip
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
-        CROSS JOIN filters p
-        WHERE i.trip_id=p.trip AND (p.source IS NULL OR s.key=p.source) AND i.reservation_id IS NULL
+        WHERE (p.source IS NULL OR s.key=p.source) AND i.reservation_id IS NULL
           AND length(trim(i.source_reference))>0 AND i.source_reference=s.reference
         ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE -1 END FROM filters)
         """;

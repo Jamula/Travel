@@ -972,17 +972,26 @@ public sealed class McpTests
         Assert.AreEqual(0, await host.Count("audits", owner.Trip));
         Assert.AreEqual(1, (await host.Tool(grant, "travel.get_trip", new { tripId = owner.Trip })).Structured.GetProperty("revision").GetInt32());
 
-        var exact = new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = "winner" };
+        host.Cosmos?.HoldApprovalReads(id, 4);
         var race = await Task.WhenAll(Enumerable.Range(0, 4).Select(index => host.Tool(grant, "travel.external_action",
             new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = "race-" + index })));
         Assert.AreEqual(1, race.Count(result => result.Status == HttpStatusCode.OK));
         Assert.AreEqual(3, race.Count(result => result.Status == HttpStatusCode.Forbidden));
+        if (host.Cosmos is not null) Assert.IsTrue(host.Cosmos.ApprovalReadsOverlapped);
         var winner = race.Single(result => result.Status == HttpStatusCode.OK);
+        var winningKey = "race-" + Array.FindIndex(race, result => result.Status == HttpStatusCode.OK);
         var effect = winner.Structured.GetProperty("effectId").GetString();
         Assert.AreEqual(1, host.Fake.Calls);
         Assert.AreEqual((owner.Trip, "booking", "hotel-A", effect), host.Fake.Effects.Single());
         Assert.IsTrue(winner.Structured.GetProperty("simulated").GetBoolean());
-        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(grant, "travel.external_action", exact)).Status);
+        var replay = await host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = winningKey });
+        Assert.AreEqual(HttpStatusCode.OK, replay.Status);
+        Assert.AreEqual(effect, replay.Structured.GetProperty("effectId").GetString());
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel-B", approvalId = id, idempotencyKey = winningKey })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = "reuse" })).Status);
         Assert.AreEqual(1, host.Fake.Calls);
         Assert.AreEqual(1, await host.Count("commands", owner.Trip, "travel.external_action"));
         Assert.AreEqual(1, await host.Count("effects", owner.Trip));
@@ -1000,6 +1009,19 @@ public sealed class McpTests
         Assert.AreEqual(1, await host.Count("commands", owner.Trip, "travel.external_action"));
         Assert.AreEqual(1, await host.Count("effects", owner.Trip));
         Assert.AreEqual(1, await host.Count("audits", owner.Trip));
+    }
+
+    [TestMethod]
+    public async Task Suggestion_query_uses_the_trip_index_before_limiting_results()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        foreach (var prompt in new string?[] { null, "optional" })
+        {
+            var plan = await host.Gateway.Query("EXPLAIN QUERY PLAN " + McpSqlText("Suggestions"), [owner.Trip, null, prompt], default);
+            Assert.IsTrue(plan.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip (trip_id=?)", StringComparison.Ordinal)),
+                string.Join(Environment.NewLine, plan.Rows.Select(row => row.Text("detail"))));
+        }
     }
 
     [TestMethod]
