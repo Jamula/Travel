@@ -44,8 +44,10 @@ public sealed class ExistingTripImportE2ETests
             body: Calendar, mediaType: "text/calendar")).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"{basePath}/icalendar/preview", viewer,
             Calendar, "text/calendar")).StatusCode);
-        var malformed = await host.Send("POST", $"{basePath}/preview", owner, new { source = "icalendar", content = "not a calendar" });
+        const string sentinel = "synthetic-private-data-sentinel";
+        var malformed = await host.Send("POST", $"{basePath}/preview", owner, new { source = "icalendar", content = "not a calendar\n" + sentinel });
         Assert.AreEqual(HttpStatusCode.BadRequest, malformed.StatusCode, await malformed.Content.ReadAsStringAsync());
+        Assert.IsFalse((await malformed.Content.ReadAsStringAsync()).Contains(sentinel, StringComparison.Ordinal));
         Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
 
         var parsed = await host.Send("POST", $"{basePath}/icalendar/preview", owner, Calendar, "text/calendar");
@@ -96,6 +98,8 @@ public sealed class ExistingTripImportE2ETests
         Assert.AreEqual(1, itinerary.GetProperty("itinerary").GetArrayLength());
         var stored = itinerary.GetProperty("itinerary")[0];
         Assert.AreEqual("Synthetic E2E arrival", stored.Get("title"));
+        Assert.AreEqual("2027-04-02T01:30:00Z", stored.Get("startsAtUtc"));
+        Assert.AreEqual("Asia/Singapore", stored.Get("timeZone"));
         var storedId = stored.Get("id");
 
         var replay = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision });
