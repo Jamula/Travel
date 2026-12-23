@@ -92,8 +92,9 @@ internal static class CosmosCollaborationCommands
                 var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]));
                 if (await c.Read("oidc-unlink", S(a[0])!) is not null) return [];
                 c.New("oidc-unlink", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("created_at", a[3])));
-                foreach (var pending in (await c.List("oidc-continuation")).Where(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2])))
-                    c.Delete(pending);
+                var generation = await c.Read("oidc-generation", S(a[1])!, S(a[2])!);
+                if (generation is null) c.New("oidc-generation", [S(a[1])!, S(a[2])!], CosmosRow.Map(("user_id", a[1]), ("provider", a[2]), ("generation", a[0]), ("updated_at", a[3])));
+                else { generation.Values["generation"] = a[0]; generation.Values["updated_at"] = a[3]; c.Put(generation); }
                 if (identity is not null)
                 {
                     c.Delete(identity);
@@ -105,19 +106,31 @@ internal static class CosmosCollaborationCommands
                 if (continuationSession is null || continuationSession.Text("user_id") != S(a[9]) || continuationSession.Text("revoked_at") is not null ||
                     !CosmosCommands.Active(continuationSession.Text("expires_at"), S(a[10])) || await c.Read("oidc-continuation", S(a[0])!) is not null) return [];
                 foreach (var expired in (await c.List("oidc-continuation")).Where(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]) &&
-                    !CosmosCommands.Active(row.Text("expires_at"), S(a[7]))))
+                    !CosmosCommands.Active(row.Text("expires_at"), S(a[5]))).Take(98))
                     c.Delete(expired);
+                var currentGeneration = await c.Read("oidc-generation", S(a[6])!, S(a[7])!);
                 c.New("oidc-continuation", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("session_id", a[3]),
-                    ("subject_hash", a[4]), ("link_id", a[5]), ("expires_at", a[6]), ("created_at", a[7]), ("consumed_at", null), ("result", null)));
+                    ("subject_hash", null), ("link_id", null), ("expires_at", a[4]), ("created_at", a[5]), ("consumed_at", null), ("result", null),
+                    ("generation", currentGeneration?.Text("generation") ?? "initial")));
                 return [CosmosRow.Map(("id", a[0]))];
+            case "identity-continuation-bind":
+                var continuationBinding = await c.Read("oidc-continuation", S(a[3])!);
+                var bindingGeneration = await c.Read("oidc-generation", S(a[8])!, S(a[9])!);
+                if (continuationBinding is null || continuationBinding.Text("user_id") != S(a[4]) || continuationBinding.Text("provider") != S(a[5]) || continuationBinding.Text("session_id") != S(a[6]) ||
+                    continuationBinding.Text("subject_hash") is not null || continuationBinding.Text("consumed_at") is not null || !CosmosCommands.Active(continuationBinding.Text("expires_at"), S(a[7])) ||
+                    continuationBinding.Text("generation") != (bindingGeneration?.Text("generation") ?? "initial")) return [];
+                continuationBinding.Values["subject_hash"] = a[0]; continuationBinding.Values["link_id"] = a[1]; continuationBinding.Values["expires_at"] = a[2]; c.Put(continuationBinding);
+                return [CosmosRow.Map(("id", a[3]))];
             case "identity-continuation-complete":
                 var continuation = await c.Read("oidc-continuation", S(a[8])!);
                 var completingSession = await c.Session(S(a[14]));
+                var completionGeneration = await c.Read("oidc-generation", S(a[17])!, S(a[18])!);
                 if (continuation is null || continuation.Text("user_id") != S(a[9]) || continuation.Text("provider") != S(a[10]) ||
                     continuation.Text("session_id") != S(a[11]) || continuation.Text("subject_hash") != S(a[12]) ||
                     !CosmosCommands.Active(continuation.Text("expires_at"), S(a[13])) || continuation.Text("consumed_at") is not null ||
                     completingSession is null || completingSession.Text("user_id") != S(a[15]) || completingSession.Text("revoked_at") is not null ||
-                    !CosmosCommands.Active(completingSession.Text("expires_at"), S(a[16]))) return [];
+                    !CosmosCommands.Active(completingSession.Text("expires_at"), S(a[16])) ||
+                    continuation.Text("generation") != (completionGeneration?.Text("generation") ?? "initial")) return [];
                 var identities = await c.List("identity");
                 var ownIdentity = identities.FirstOrDefault(row => row.Text("provider") == S(a[10]) && row.Text("subject_hash") == S(a[12]) && row.Text("user_id") == S(a[9]));
                 var conflict = identities.Any(row => row.Text("provider") == S(a[10]) && row.Text("subject_hash") == S(a[12]) ||
