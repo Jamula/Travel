@@ -845,7 +845,14 @@ public sealed class TripImportTests
         var bad = await factory.Send("POST", path, owner, Content("private-sentinel"));
         Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode);
         Assert.IsFalse((await bad.Content.ReadAsStringAsync()).Contains("private-sentinel", StringComparison.Ordinal));
-        Assert.AreEqual(HttpStatusCode.UnsupportedMediaType, (await factory.Send("POST", path, owner, Content(calendar, "application/json"))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.UnsupportedMediaType, (await factory.Send("POST", path, owner, Content(calendar, "application/xml"))).StatusCode);
+        var knownKeys = Enumerable.Range(0, 999).Select(index => index.ToString("D64", System.Globalization.CultureInfo.InvariantCulture)).Append(key).ToArray();
+        var envelope = await factory.Send("POST", path, owner, new { content = calendar, knownKeys });
+        Assert.AreEqual(HttpStatusCode.OK, envelope.StatusCode, await envelope.Content.ReadAsStringAsync());
+        var envelopeBody = await Body(envelope);
+        Assert.AreEqual(key, envelopeBody.GetProperty("knownDuplicates")[0].GetString());
+        var notChecked = await Body(await factory.Send("POST", path, owner, Content(calendar)));
+        Assert.AreEqual(JsonValueKind.Null, notChecked.GetProperty("knownDuplicates").ValueKind);
         Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, (await factory.Send("POST", path, owner, Content(new string(' ', TripItCalendarParser.MaximumBytes + 1)))).StatusCode);
     }
 

@@ -79,7 +79,9 @@ public sealed record ImportItem(string Key, ImportItemKind Kind, ImportField<str
     string? RecurrenceRule = null, IReadOnlyList<string>? RecurrenceDates = null,
     IReadOnlyList<string>? ExcludedDates = null, int? Sequence = null,
     IReadOnlyDictionary<string, string[]>? UnknownValues = null, string? RecurrenceTimeZone = null,
-    string? RecurrenceRange = null);
+    string? RecurrenceRange = null, IReadOnlyList<ImportRecurrenceDate>? RecurrenceDateDetails = null);
+
+public sealed record ImportRecurrenceDate(string Field, string Value, IReadOnlyDictionary<string, string> Parameters);
 
 public sealed record ImportDraft(ImportSource Source, IReadOnlyList<ImportItem> Items, IReadOnlyList<string> Warnings,
     IReadOnlyList<ImportDuplicate>? Duplicates = null, IReadOnlyList<string>? KnownDuplicates = null,
