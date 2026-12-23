@@ -31,6 +31,7 @@ else if (trip is not null)
 {
     @if (trip.Slug is not null) { <p>@trip.Slug</p> }
     @if (trip.Role is not null) { <p>Your trip role: @trip.Role</p> }
+    <ReservationEditor Trip="@Id" Role="@trip.Role" />
     <section aria-labelledby="offline-heading">
         <h2 id="offline-heading">Offline access</h2>
         <p>Private data is not cached by default. Opt in to save only itinerary titles, dates and status on this device and queue your changes while offline. Protected documents and shared messages are never cached.</p>

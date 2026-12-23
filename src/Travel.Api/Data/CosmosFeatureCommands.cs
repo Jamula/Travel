@@ -50,6 +50,8 @@ internal static class CosmosFeatureCommands
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
             case "itinerary" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "archive-itinerary" or "archive-reservations" or "freshness-sources" or "freshness-source":
                 return await CosmosImportCommands.Read(n, a, c);
+            case "manual-reservations" or "manual-reservation":
+                return await CosmosManualReservations.Read(n, a, c);
             default: return await CosmosCollaborationCommands.Read(n, a, c);
         }
     }
@@ -58,6 +60,8 @@ internal static class CosmosFeatureCommands
     {
         switch (n)
         {
+            case "manual-reservation-command":
+                return await CosmosManualReservations.Write(a, c);
             case "m03-create" or "clone":
                 var clone = n == "clone";
                 var template = clone ? await c.Read("template", S(a[3])!) : null;

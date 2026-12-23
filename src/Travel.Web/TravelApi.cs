@@ -7,7 +7,7 @@ using Microsoft.JSInterop;
 
 namespace Travel.Web;
 
-public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
+public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
 {
     private string? csrfToken;
     public string McpEndpoint

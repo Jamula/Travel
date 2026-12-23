@@ -1,0 +1,135 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Travel.Api.Data;
+
+namespace Travel.Api;
+
+public static class ManualReservations
+{
+    internal const string SourceKey = "manual-reservation";
+    internal const string SourceReference = "manual:reservation";
+    private static readonly Regex KeyPattern = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
+    private static readonly Regex Private = new(@"\b(?:passport|booking\s*(?:reference|number|code)|confirmation\s*(?:number|code)|record\s*locator|private\s*document)\b|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    public static RouteGroupBuilder MapManualReservations(this RouteGroupBuilder api)
+    {
+        api.MapPost("/trips/{tripId}/reservations", (string tripId, ManualReservationRequest body, HttpContext context,
+            IWorkerGateway data, CancellationToken token) => Change(tripId, null, body, context, data, token))
+            .WithMetadata(new OperationName("trip.reservation.create"));
+        api.MapPatch("/trips/{tripId}/reservations/{key}", (string tripId, string key, ManualReservationRequest body, HttpContext context,
+            IWorkerGateway data, CancellationToken token) => Change(tripId, key, body, context, data, token))
+            .WithMetadata(new OperationName("trip.reservation.edit"));
+        api.MapGet("/trips/{tripId}/reservations/{key}", (string tripId, string key, HttpContext context,
+            IWorkerGateway data, CancellationToken token) => Read(tripId, key, context, data, token))
+            .WithMetadata(new OperationName("trip.reservation.read"));
+        return api;
+    }
+
+    internal static async Task<IResult> List(string tripId, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Role(tripId, context, data, token) is null) return Http.Error(Http.NotFound);
+        var rows = (await data.Query(ManualReservationSql.List, [tripId], token)).Rows;
+        var conflicts = (await data.Query(ImportSql.Conflicts, [tripId], token)).Rows.Select(row => new
+        {
+            id = row.Text("id"), targetType = row.Text("target_type"), targetId = row.Text("target_id"),
+            sourceId = row.Text("source_id"), otherSourceId = row.Text("other_source_id"), detail = row.Text("detail")
+        }).ToArray();
+        return Http.Json(new { reservations = rows.Select(row => View(row, context)).ToArray(), conflicts });
+    }
+
+    private static async Task<IResult> Read(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Role(tripId, context, data, token) is null || !KeyPattern.IsMatch(key)) return Http.Error(Http.NotFound);
+        var row = (await data.Query(ManualReservationSql.Read, [tripId, key], token)).First;
+        return row is { } current ? Http.Json(View(current, context)) : Http.Error(Http.NotFound);
+    }
+
+    private static async Task<IResult> Change(string tripId, string? key, ManualReservationRequest body, HttpContext context,
+        IWorkerGateway data, CancellationToken token)
+    {
+        var role = await Role(tripId, context, data, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role == "viewer") { Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "reservation")); return Http.Error(Http.Forbidden); }
+        var create = key is null;
+        if (create) key = body.Key ?? "manual-" + Guid.NewGuid().ToString("N")[..12];
+        if (!KeyPattern.IsMatch(key!) || create && body.Key is not null && body.Key.Length > 64 || body.Extra is { Count: > 0 } ||
+            !Text(body.Title, 120) || !Text(body.Category, 40) || body.Status is not (null or "optional" or "unverified") ||
+            body.Revision is < 1 || !create && body.Revision is null || !Times(body.StartsAtUtc, body.EndsAtUtc, body.TimeZone))
+            return Http.Error(Http.Invalid);
+        var current = (await data.Query(ManualReservationSql.Read, [tripId, key!], token)).First;
+        if (create && current is not null) return Http.Error(Http.Conflict);
+        if (!create && current is null) return Http.Error(Http.NotFound);
+        if (!create && body.Status is not null && current!.Value.OptionalText("source_key") != SourceKey &&
+            body.Status != current.Value.Text("status")) return Http.Error(Http.Invalid);
+        if (body.Key is not null && !create && body.Key != key) return Http.Error(Http.Invalid);
+        if (create && body.Revision is not (null or 1)) return Http.Error(Http.Invalid);
+        var id = current?.Text("id") ?? TokenService.NewId();
+        var revision = current is { } existing ? existing.Number("revision") : 0;
+        if (!create && revision != body.Revision) return Http.Error(Http.Conflict);
+        var expected = create ? 0 : revision;
+        var source = SourceId(tripId);
+        var status = body.Status ?? (create ? "unverified" : null);
+        var now = Http.Stamp(context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow());
+        var command = await data.Query(ManualReservationSql.Command, [TokenService.NewId(), create ? "create" : "edit", tripId,
+            Http.Principal(context).UserId, id, key, body.Title!.Trim(), body.Category!.Trim(), status, Utc(body.StartsAtUtc),
+            Utc(body.EndsAtUtc), body.TimeZone, source, expected, now, tripId, Http.Principal(context).UserId, create ? "create" : "edit",
+            tripId, key, create ? "create" : "edit", tripId, key, expected], token);
+        if (command.First is null) return Http.Error(Http.Conflict);
+        var updated = (await data.Query(ManualReservationSql.Read, [tripId, key!], token)).First;
+        return updated is { } result ? Http.Json(View(result, context), create ? 201 : 200) : Http.Error(Http.NotFound);
+    }
+
+    private static async Task<string?> Role(string trip, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+        Guid.TryParseExact(trip, "D", out _) ? (await data.Query(Sql.Member, [trip, Http.Principal(context).UserId], token)).First?.Text("role") : null;
+
+    private static object View(JsonElement row, HttpContext context)
+    {
+        var source = row.Text("source_status");
+        var checkedAt = row.OptionalText("source_checked_at");
+        var freshness = ReliabilityService.SourceState(source, checkedAt, row, "source_stale", "source_max_age_seconds",
+            context.RequestServices.GetRequiredService<TimeProvider>());
+        var key = row.OptionalText("source_key");
+        return new
+        {
+            id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), category = row.Text("category"),
+            reference = row.OptionalText("reference"), status = row.Text("status"), sourceId = row.Text("source_id"),
+            sourceReference = row.Text("source_reference"), sourceStatus = freshness.Status, sourceCheckedAt = checkedAt,
+            sourceStale = freshness.Stale, sourceUrl = row.OptionalText("source_url"), startsAtUtc = row.OptionalText("starts_at_utc"),
+            endsAtUtc = row.OptionalText("ends_at_utc"), timeZone = row.OptionalText("time_zone"), revision = row.Number("revision"),
+            editableStatus = key == SourceKey, confirmed = row.Text("status") == "confirmed" && freshness.Status == "confirmed"
+        };
+    }
+
+    internal static string SourceId(string trip) => new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(trip + ":" + SourceKey)).AsSpan(0, 16)).ToString("D");
+    private static bool Text(string? value, int max) => value is not null && value.Trim().Length is >= 1 && value.Trim().Length <= max && !Private.IsMatch(value);
+    private static bool Times(string? starts, string? ends, string? zone)
+    {
+        if (starts is null) return ends is null && zone is null;
+        if (zone is null || zone.Length > 100) return false;
+        try
+        {
+            _ = TimeZoneInfo.FindSystemTimeZoneById(zone);
+            var start = TripImport.ToUtc(starts);
+            return ends is null || TripImport.ToUtc(ends) >= start;
+        }
+        catch (Exception exception) when (exception is FormatException or InvalidTimeZoneException or TimeZoneNotFoundException) { return false; }
+    }
+    private static string? Utc(string? value)
+    {
+        if (value is null) return null;
+        var utc = TripImport.ToUtc(value);
+        return utc.Ticks % TimeSpan.TicksPerSecond == 0 ? TripImport.UtcText(utc) :
+            utc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+    }
+}
+
+public sealed record ManualReservationRequest(string? Title, string? Category, string? Key = null, string? Status = null,
+    string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, long? Revision = null)
+{
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}

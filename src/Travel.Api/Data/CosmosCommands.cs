@@ -33,6 +33,8 @@ internal static class CosmosCommands
         (ImportSql.Documents, new("import-documents", true, 1)), (ImportSql.Document, new("import-document", true, 2)),
         (ImportSql.Conflicts, new("import-conflicts", true, 1)), (ImportSql.Transportation, new("transportation", true, 1)),
         (ImportSql.Readiness, new("readiness", true, 1)),
+        (ManualReservationSql.List, new("manual-reservations", true, 1)), (ManualReservationSql.Read, new("manual-reservation", true, 2)),
+        (ManualReservationSql.Command, new("manual-reservation-command", false, 24)),
         (M04Sql.Messages, new("messages", true, 3)), (M04Sql.Message, new("message", true, 2)),
         (M04Sql.Trip, new("m04-trip", true, 1)), (M04Sql.Command, new("collaboration-command", true, 3)),
         (M04Sql.Conflicts, new("conflicts", true, 1)), (M04Sql.Conflict, new("conflict", true, 1)),
