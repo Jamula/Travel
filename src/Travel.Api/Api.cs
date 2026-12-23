@@ -171,6 +171,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
             TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now)], token);
         if (result.First is not { } row) return Http.Error(Http.Forbidden);
+        if (invite.Value.OptionalText("target_user_id") is { } target && invite.Value.Text("role") != "owner")
+            await TripItService.CleanupOwnership(data, invite.Value.Text("trip_id"), target, token);
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }
 

@@ -1,6 +1,7 @@
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -53,6 +54,12 @@ public sealed class TripItTests
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", path + "/drafts", owner, new { providerTripId = "100" })).StatusCode);
         var start = await factory.Send("POST", path + "/authorization", owner);
         Assert.AreEqual(HttpStatusCode.Created, start.StatusCode, await start.Content.ReadAsStringAsync());
+        var bindingCookie = start.Headers.GetValues("Set-Cookie").Single(header => header.StartsWith(TripItRegistration.CookiePrefix, StringComparison.Ordinal));
+        StringAssert.Contains(bindingCookie, "path=" + TripItRegistration.CallbackPath);
+        StringAssert.Contains(bindingCookie, "max-age=600");
+        StringAssert.Contains(bindingCookie, "samesite=lax");
+        StringAssert.Contains(bindingCookie, "secure");
+        StringAssert.Contains(bindingCookie, "httponly");
         var authorization = await Body(start);
         var uri = new Uri(authorization.Get("authorizationUrl"));
         Assert.AreEqual("www.tripit.com", uri.Host);
@@ -67,6 +74,8 @@ public sealed class TripItTests
         var complete = await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "");
         Assert.AreEqual(HttpStatusCode.OK, complete.StatusCode, await complete.Content.ReadAsStringAsync());
         Assert.IsTrue((await Body(complete)).GetProperty("authorized").GetBoolean());
+        var clearedCookie = complete.Headers.GetValues("Set-Cookie").Single(header => header.StartsWith(TripItRegistration.CookiePrefix, StringComparison.Ordinal));
+        StringAssert.Contains(clearedCookie, "expires=Thu, 01 Jan 1970");
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "")).StatusCode);
         var status = await Body(await factory.Send("GET", path + "/status", owner));
         Assert.IsTrue(status.GetProperty("authorized").GetBoolean());
@@ -131,6 +140,17 @@ public sealed class TripItTests
         Assert.IsTrue(handler.Calls.All(call => call.Method is "GET" or "POST" && (call.Method != "POST" || call.Path.StartsWith("/oauth/", StringComparison.Ordinal))));
         Assert.IsTrue(handler.Calls.Where(call => call.Path.StartsWith("/v1/", StringComparison.Ordinal)).All(call => call.Header.Contains("oauth_token=\"access-token\"", StringComparison.Ordinal)));
         Assert.IsTrue(handler.Calls.All(call => !call.Header.Contains("access-secret", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Public_callback_is_rate_limited_before_validation()
+    {
+        await using var factory = await Factory.Start(new Handler());
+        for (var index = 0; index < 30; index++)
+            Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("GET", TripItRegistration.CallbackPath, origin: "")).StatusCode);
+        var rejected = await factory.Send("GET", TripItRegistration.CallbackPath, origin: "");
+        Assert.AreEqual(HttpStatusCode.TooManyRequests, rejected.StatusCode);
+        Assert.AreEqual("too_many_requests", (await Body(rejected)).GetProperty("error").Get("code"));
     }
 
     [TestMethod]
@@ -286,6 +306,95 @@ public sealed class TripItTests
     }
 
     [TestMethod]
+    [DataRow(2_000_000, false)]
+    [DataRow(2_000_100, true)]
+    public async Task Unknown_length_stream_rejects_only_after_the_byte_cap(int length, bool overflow)
+    {
+        var stream = new StreamingBody(length);
+        var content = new StreamContent(stream);
+        using var http = new HttpClient(new ResponseHandler(() => new(HttpStatusCode.OK) { Content = content }));
+        var client = Provider(http);
+        Assert.IsNull(content.Headers.ContentLength);
+
+        if (overflow)
+        {
+            var exception = await Assert.ThrowsExactlyAsync<TripItException>(() =>
+                client.GetTrip("100", new("synthetic-token", "synthetic-secret"), default));
+            Assert.AreEqual(HttpStatusCode.BadGateway, exception.Status);
+            Assert.AreEqual("tripit_invalid_response", exception.Code);
+            Assert.AreEqual(2_000_001, stream.BytesRead);
+        }
+        else
+        {
+            var result = await client.GetTrip("100", new("synthetic-token", "synthetic-secret"), default);
+            Assert.AreEqual("100", result.GetProperty("Trip").Get("id"));
+            Assert.AreEqual(2_000_000, stream.BytesRead);
+        }
+    }
+
+    [TestMethod]
+    public async Task Stalled_stream_observes_the_explicit_body_deadline()
+    {
+        var stream = new StreamingBody(21, stallAtEnd: true);
+        var content = new StreamContent(stream);
+        using var http = new HttpClient(new ResponseHandler(() => new(HttpStatusCode.OK) { Content = content }))
+        { Timeout = TimeSpan.FromMilliseconds(500) };
+        var client = Provider(http);
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.IsNull(content.Headers.ContentLength);
+
+        var operation = client.GetTrip("100", new("synthetic-token", "synthetic-secret"), guard.Token);
+        await stream.Stalled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var exception = await Assert.ThrowsExactlyAsync<TripItException>(() => operation);
+
+        Assert.AreEqual(HttpStatusCode.GatewayTimeout, exception.Status);
+        Assert.AreEqual("tripit_timeout", exception.Code);
+        Assert.AreEqual(21, stream.BytesRead);
+        Assert.IsTrue(stream.CancellationObserved);
+        Assert.IsFalse(guard.IsCancellationRequested);
+    }
+
+    [TestMethod]
+    [DataRow(false, "oauth_token_secret=synthetic-secret")]
+    [DataRow(true, "oauth_token_secret=synthetic-secret")]
+    [DataRow(false, "oauth_token=synthetic-token")]
+    [DataRow(true, "oauth_token=synthetic-token")]
+    [DataRow(false, "oauth_token=&oauth_token_secret=synthetic-secret")]
+    [DataRow(true, "oauth_token=synthetic-token&oauth_token_secret=%20")]
+    [DataRow(false, "")]
+    [DataRow(true, "")]
+    public async Task OAuth_token_validation_rejects_missing_fields_without_success_telemetry(bool access, string body)
+    {
+        using var http = new HttpClient(new ResponseHandler(() => new(HttpStatusCode.OK) { Content = new StringContent(body) }));
+        var client = Provider(http);
+        var values = new List<(string Operation, string Outcome)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Meter.Name == Observability.Source && instrument.Name == "travel.tripit.count")
+                meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            var fields = tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value?.ToString());
+            if (fields.TryGetValue("operation", out var operation) && operation == "oauth")
+                values.Add((operation, fields["outcome"]!));
+        });
+        listener.Start();
+
+        var exception = await Assert.ThrowsExactlyAsync<TripItException>(async () =>
+        {
+            if (access) await client.AccessToken(new("synthetic-request", "synthetic-secret"), default);
+            else await client.RequestToken(default);
+        });
+
+        Assert.AreEqual(HttpStatusCode.BadGateway, exception.Status);
+        Assert.AreEqual("tripit_invalid_response", exception.Code);
+        Assert.HasCount(1, values);
+        Assert.AreEqual(("oauth", "failure"), values[0]);
+    }
+
+    [TestMethod]
     public async Task Demoting_owner_clears_credentials_and_drafts()
     {
         var handler = new Handler();
@@ -302,10 +411,57 @@ public sealed class TripItTests
         Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, await changed.Content.ReadAsStringAsync());
         Assert.AreEqual(0, await factory.Count("tripit_state"));
         Assert.AreEqual(0, await factory.Count("tripit_drafts"));
+        Assert.AreEqual(0, (await factory.Gateway.Query(TripItStatement("Revoke"),
+            ["generation", "access", owner.Trip, member, "2026-12-21T00:00:00Z", owner.Trip, member], default)).Rows.Count);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", path + "/status", owner)).StatusCode);
         var restored = await factory.Send("PUT", $"/api/v1/trips/{owner.Trip}/members/{member}", next, new { role = "owner" });
         Assert.AreEqual(HttpStatusCode.OK, restored.StatusCode);
         Assert.IsFalse((await Body(await factory.Send("GET", path + "/status", owner))).GetProperty("authorized").GetBoolean());
+    }
+
+    [TestMethod]
+    public async Task Ownership_loss_during_draft_selection_does_not_reactivate_a_stale_draft()
+    {
+        var handler = new Handler { PauseDraft = true };
+        await using var factory = await Factory.Start(handler);
+        var owner = await factory.Bootstrap();
+        var next = await factory.Member(owner, "owner");
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        var start = await Body(await factory.Send("POST", path + "/authorization", owner));
+        var callback = new Uri(Query(new Uri(start.Get("authorizationUrl")).Query, "oauth_callback"));
+        await factory.Send("GET", callback.PathAndQuery + "&oauth_token=request-token", origin: "");
+        var pending = factory.Send("POST", path + "/drafts", owner, new { providerTripId = "100" });
+        await handler.DraftStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var member = (await Body(await factory.Send("GET", "/api/v1/auth/session", owner))).Get("userId");
+        var change = $"/api/v1/trips/{owner.Trip}/members/{member}";
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("PUT", change, next, new { role = "viewer" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("PUT", change, next, new { role = "owner" })).StatusCode);
+        handler.DraftRelease.SetResult();
+        var selected = await pending;
+        Assert.AreEqual(HttpStatusCode.Conflict, selected.StatusCode, await selected.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, await factory.Count("tripit_drafts"));
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", path + "/drafts/100", owner)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Targeted_invite_demotion_clears_remaining_private_state()
+    {
+        await using var factory = await Factory.Start(new Handler());
+        var owner = await factory.Bootstrap();
+        await factory.Member(owner, "owner");
+        var member = (await Body(await factory.Send("GET", "/api/v1/auth/session", owner))).Get("userId");
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        for (var index = 0; index < 80; index++)
+            await factory.Gateway.Query("INSERT INTO tripit_state(id,trip_id,owner_id,kind,token,secret,expires_at,created_at,generation) VALUES(?,?,?,?,?,?,?,?,?)",
+                ["pending-" + index, owner.Trip, member, "request", "synthetic", "synthetic", "2027-01-01T00:00:00Z", "2026-12-21T00:00:00Z", 0], default);
+        var invitation = await factory.Send("POST", "/api/v1/auth/invites", owner, new { tripId = owner.Trip, role = "viewer", targetUserId = member });
+        Assert.AreEqual(HttpStatusCode.Created, invitation.StatusCode, await invitation.Content.ReadAsStringAsync());
+        var accepted = await factory.Send("POST", "/api/v1/auth/accept-invite", body: new { token = (await Body(invitation)).Get("token") });
+        Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, await factory.Count("tripit_state"));
+        CollectionAssert.Contains(factory.Gateway.Statements, TripItStatement("DeleteOwnerState"));
+        CollectionAssert.Contains(factory.Gateway.Statements, TripItStatement("DeleteOwnerDrafts"));
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", path + "/status", owner)).StatusCode);
     }
 
     [TestMethod]
@@ -349,6 +505,10 @@ public sealed class TripItTests
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
     private static JsonElement Item(JsonElement draft, string reference) => draft.GetProperty("items").EnumerateArray()
         .Single(item => item.GetProperty("reference").Get("value") == reference);
+    private static string TripItStatement(string name) => (string)typeof(TripItClient).Assembly.GetType("Travel.Api.Data.TripItSql")!
+        .GetField(name, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
+    private static TripItClient Provider(HttpClient http) => new(http, Options.Create(new TravelOptions
+    { TripIt = new() { Enabled = true, ConsumerKey = "consumer", ConsumerSecret = "consumer-secret" } }), TimeProvider.System);
 
     private sealed class Factory(WebApplication app, TestGateway gateway, HttpClient client) : IAsyncDisposable
     {
@@ -436,6 +596,56 @@ public sealed class TripItTests
 
     private sealed record Session(string Trip, string Token, string Csrf);
 
+    private sealed class ResponseHandler(Func<HttpResponseMessage> response) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(response());
+    }
+
+    private sealed class StreamingBody(int length, bool stallAtEnd = false) : Stream
+    {
+        private static readonly byte[] Prefix = Encoding.UTF8.GetBytes("""{"Trip":{"id":"100"}}""");
+        public int BytesRead { get; private set; }
+        public bool CancellationObserved { get; private set; }
+        public TaskCompletionSource Stalled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            var count = Math.Min(buffer.Length, length - BytesRead);
+            for (var index = 0; index < count; index++)
+            {
+                var position = BytesRead + index;
+                buffer[index] = position < Prefix.Length ? Prefix[position] : (byte)' ';
+            }
+            BytesRead += count;
+            return count;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (BytesRead < length) return Read(buffer.Span);
+            if (!stallAtEnd) return 0;
+            Stalled.TrySetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                CancellationObserved = true;
+                throw;
+            }
+            return 0;
+        }
+    }
+
     private sealed class Handler : HttpMessageHandler
     {
         public List<(string Method, string Path, string Header)> Calls { get; } = [];
@@ -444,8 +654,11 @@ public sealed class TripItTests
         public bool Invalid { get; set; }
         public bool Oversized { get; set; }
         public bool PauseAccess { get; set; }
+        public bool PauseDraft { get; set; }
         public TaskCompletionSource AccessStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource AccessRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource DraftStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource DraftRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var path = request.RequestUri!.AbsolutePath;
@@ -470,6 +683,7 @@ public sealed class TripItTests
             if (path.StartsWith("/v1/list/trip/", StringComparison.Ordinal)) return Text("""{"Trip":[{"id":"100","display_name":"Synthetic trip","start_date":"2027-04-02","end_date":"2027-04-04"}],"page_num":1,"max_page":2}""");
             if (path.StartsWith("/v1/get/trip/", StringComparison.Ordinal))
             {
+                if (PauseDraft) { DraftStarted.SetResult(); await DraftRelease.Task.WaitAsync(cancellationToken); }
                 if (request.RequestUri!.AbsolutePath.Contains("/include_objects/true", StringComparison.Ordinal)) return Text("""{"Error":{"description":"unexpected inline objects"}}""");
                 return Text("""
                     {"Trip":{"id":"100","display_name":"Synthetic trip","start_date":"2027-04-02","end_date":"2027-04-04","primary_location":"Synthetic location"},
