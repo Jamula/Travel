@@ -59,6 +59,7 @@ function mock(failure) {
       assert.equal(options.method, "POST");
       assert.equal(options.headers["Content-Type"], "application/json");
       assert.equal(options.headers.Accept, "application/json");
+      const bearerOnly = !options.headers.Cookie;
       if (options.headers.Cookie) {
         assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
         assert.equal(options.headers.Origin, origin);
@@ -69,13 +70,13 @@ function mock(failure) {
         assert.equal(options.headers["X-Travel-CSRF"], undefined);
       }
       if (!options.headers.Authorization) return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
-      if (failure === "wrong-token" || options.headers.Authorization !== `Bearer ${mcpToken}`)
+      if (bearerOnly && failure === "wrong-token" || options.headers.Authorization !== `Bearer ${mcpToken}`)
         return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
-      if (failure === "missing-handler") return response(404);
-      if (failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32003 } });
-      if (failure === "wrong-rpc-id") return response(200, rpc(body.id + 1, {}));
+      if (bearerOnly && failure === "missing-handler") return response(404);
+      if (bearerOnly && failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32003 } });
+      if (bearerOnly && failure === "wrong-rpc-id") return response(200, rpc(body.id + 1, {}));
       if (body.method === "tools/list")
-        return response(200, rpc(body.id, { tools: failure === "missing-tool" ? [] : failure === "missing-feedback" ?
+        return response(200, rpc(body.id, { tools: bearerOnly && failure === "missing-tool" ? [] : bearerOnly && failure === "missing-feedback" ?
           [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] }));
       assert.equal(body.method, "tools/call");
       assert.equal(body.params.name, "travel.get_trip");
