@@ -10,10 +10,8 @@ public sealed class PdfImportPrivacyTests
     [TestMethod]
     public void Limits_are_explicit_for_uploads_candidates_and_retention()
     {
-        Assert.AreEqual(1_048_576, PdfImportPolicy.MaxBytes);
-        Assert.AreEqual(25, PdfImportPolicy.MaxPages);
-        Assert.AreEqual(100, PdfImportPolicy.MaxCandidates);
-        Assert.AreEqual(15, PdfImportPolicy.RetentionMinutes);
+        CollectionAssert.AreEqual(new[] { 1_048_576, 25, 100, 15 },
+            new[] { PdfImportPolicy.MaxBytes, PdfImportPolicy.MaxPages, PdfImportPolicy.MaxCandidates, PdfImportPolicy.RetentionMinutes });
     }
 
     [TestMethod]
