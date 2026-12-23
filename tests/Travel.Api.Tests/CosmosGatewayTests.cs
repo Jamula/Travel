@@ -454,6 +454,8 @@ public sealed class CosmosGatewayTests
         var subject = TokenService.Hash("oidc:synthetic-subject");
         Assert.IsNotNull((await gateway.Query(create, [TokenService.Hash(flow), owner, "oidc", session, expiry, now, owner, "oidc", session, owner, now], default)).First);
         Assert.AreEqual(100, store.BatchSizes.Last());
+        Assert.AreEqual(1, store.ContinuationQueries);
+        Assert.AreEqual(0, store.ContinuationListReads);
         store.BatchSizes.Clear();
         var unlink = SqlText("M04Sql", "IdentityUnlink");
         Assert.IsFalse((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
@@ -529,6 +531,8 @@ public sealed class CosmosGatewayTests
         public bool HideGrantList { get; set; }
         public int Reads { get; private set; }
         public int GrantListReads { get; private set; }
+        public int ContinuationQueries { get; private set; }
+        public int ContinuationListReads { get; private set; }
         public int Commits { get; private set; }
         public List<int> BatchSizes { get; } = [];
 
@@ -543,8 +547,16 @@ public sealed class CosmosGatewayTests
         {
             if (!Available) throw new DataUnavailableException();
             if (type == "grant") GrantListReads++;
+            if (type == "oidc-continuation") ContinuationListReads++;
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+        }
+        public Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
+        {
+            ContinuationQueries++;
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "oidc-continuation" &&
+                item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
+                string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) < 0).Take(limit).ToArray());
         }
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
