@@ -188,7 +188,7 @@ The following are proposed testable requirements for owner approval; sources for
 | # | Decision | Rationale | Date | Decided by |
 | --- | --- | --- | --- | --- |
 | D01 | No coding before approval of architecture, design and test cases. | User explicitly requested the gate. | 2026-12-21 | @cyrusjamula `[Validated]` |
-| D02 | Use the README roadmap M01-M07 as baseline proposals. | The initial audit found no application; M01-M05 are now locally implemented. Azure Free is the active deployment target; Cloudflare is historical. | 2026-12-21 | Repository README and working tree `[Validated]` |
+| D02 | Use the README roadmap M01-M08 as the current milestone baseline. | The 2026-12-21 baseline covered M01-M07; M08 was added on 2026-12-22. M01-M05 are locally implemented; M06 is closed/manual-only, M07 has local foundations and M08 is planned. Azure Free is the active deployment target; Cloudflare is historical. | 2026-12-21; updated 2026-12-22 | Repository README and GitHub milestones `[Validated]` |
 | D03 | No real records/secrets in Git, least privilege, and explicit approval for consequential actions. | README security and ownership boundaries. | 2026-12-21 | Repository README `[Validated]` |
 | D04 | Travel is standalone; no other Jamula project owns its data, notifications or deployment resources. | Owner explicitly corrected the architecture boundary. | 2026-12-21 | @cyrusjamula `[Validated]` |
 | D05 | Prefer .NET for the application; implement ASP.NET Core API and Blazor WebAssembly PWA. | Owner explicitly stated preference; local implementation exists. | 2026-12-21 | @cyrusjamula and working tree `[Validated - preference; hosting split selected]` |
@@ -214,7 +214,7 @@ The following are proposed testable requirements for owner approval; sources for
 | # | Constraint | Type | Source |
 | --- | --- | --- | --- |
 | C01 | At the initial audit no application, test framework, CI or migrations existed. M01 foundation, tests and CI checks now exist in the working tree; no live deployment is verified. | Technical | Initial `HEAD` and current working tree, 2026-12-21 |
-| C02 | The README provides M01-M07. GitHub issue #2 is open and unmapped; no milestones were observed. | Planning | GitHub API inventory, 2026-12-21 |
+| C02 | GitHub milestones M01-M08 exist; issue #2 is open and assigned to M02. | Planning | GitHub API inventory, 2026-12-22; supersedes the 2026-12-21 no-milestone observation |
 | C03 | PWA, API-first, server-side authorization, Azure Free, MCP and low overhead are current direction; Cloudflare is the legacy/local reference. | Technical | [README proposed architecture](../README.md#proposed-architecture) |
 | C04 | No production data, booking references, PII or credentials in Git; use synthetic/redacted fixtures. | Privacy | [README privacy rules](../README.md#privacy-security-and-data-ownership) |
 | C05 | .NET is preferred; Azure managed Functions is the active host. The legacy Cloudflare Worker adapter is confined to local/legacy bindings. | Technical / cost | @cyrusjamula preference; [Azure hosting](azure-hosting.md) |
@@ -247,7 +247,7 @@ The following are proposed testable requirements for owner approval; sources for
 | # | Type | Question | Resolution | Confidence |
 | --- | --- | --- | --- | --- |
 | AMB01 | Ownership | Who approves and when can coding start? | @cyrusjamula approved all three docs on 2026-12-21; implementation may start, with phase-specific decisions still explicit. | H |
-| AMB02 | Definitional | Are M01-M07 GitHub milestones or implemented features? | M01-M07 are README roadmap labels; M01-M05 have local implementations. GitHub issue #2 is open and unmapped; no milestones were observed. | H |
+| AMB02 | Definitional | Are M01-M08 GitHub milestones or implemented features? | M01-M08 are real GitHub milestones; M01-M05 have local implementations, M06 is closed/manual-only, M07 has local foundations and M08 is planned. Issue #2 is open and assigned to M02. This supersedes the 2026-12-21 no-milestone observation. | H |
 | AMB03 | Behavioral | Can a trip member read all trips or share protected documents? | No by default; explicit per-trip roles and protected document access; identity/role proposals require A01. | M |
 | AMB04 | Temporal | When should real Singapore migration happen? | After M01 secure foundation and synthetic M02 reconciliation, plus owner source approval; no real data in Git. | H |
 | AMB05 | Precedence | Which proposal wins if privacy conflicts with offline convenience or provider action? | Privacy/explicit approval wins; A04 remains for owner decisions before each affected phase. | H |
