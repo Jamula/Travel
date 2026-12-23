@@ -12,6 +12,7 @@ const productionOrigins = new Set([defaultOrigin, "https://blue-flower-061bd8910
 const alertTitle = "M01 operational monitoring alert";
 const alertMarker = "<!-- travel-monitoring-alert:v1 -->";
 const syntheticMarker = "<!-- travel-monitoring-synthetic -->";
+const trackingIssue = 109;
 const failedConclusions = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
 const statusNames = new Set(["passed", "failed", "skipped", "not-configured", "unavailable"]);
 const publicCheckNames = new Set(["public", "pwa", "static-build", "api-live", "anonymous-auth", "anonymous-mcp", "build-match", "expected-revision"]);
@@ -149,7 +150,8 @@ async function authenticatedChecks(origin, credentials, fetchImpl) {
 
 export async function collectEvidence({
   origin = defaultOrigin, expectedRevision, authenticatedEnabled = false, session, csrf, tripId,
-  syntheticFailure = false, runAttempt = 1, workflowRevision, runId, event, now = new Date().toISOString(), fetchImpl = fetch,
+  syntheticFailure = false, runAttempt = 1, owner = "cyrusjamula", actor = owner, workflowRevision, runId, event,
+  now = new Date().toISOString(), fetchImpl = fetch,
 }) {
   const root = publicOrigin(origin);
   const expected = revision(expectedRevision);
@@ -158,7 +160,7 @@ export async function collectEvidence({
   const evidence = {
     schema: 1, workflowRevision: revision(workflowRevision), runId: positive(runId), attempt, event: event === "schedule" ? "schedule" : "workflow_dispatch",
     observedAt: timestamp(now), origin: root, staticBuild: null, apiBuild: null, expectedRevision: expected,
-    checks: {}, syntheticFailureRequested: requested, gates: {},
+    checks: {}, syntheticFailureRequested: requested, syntheticFailureTriggered: false, gates: {},
   };
   if (!root) {
     evidence.checks.public = result("failed", "public origin is not an approved HTTPS production origin");
@@ -179,9 +181,13 @@ export async function collectEvidence({
   else if (expected) evidence.checks["expected-revision"] = result("failed", "expected production revision cannot be compared");
   else if (expectedRevision) evidence.checks["expected-revision"] = result("failed", "configured expected revision is invalid");
   else evidence.checks["expected-revision"] = result("skipped", "no verified production baseline or explicit expected revision");
-  if (requested)
-    evidence.checks.synthetic = attempt === 1 ? result("failed", "intentional synthetic failure; rerun this same run to clear it") :
-      result("passed", "synthetic failure cleared by rerun");
+  if (requested && attempt === 1 && (!ownerPattern.test(owner) || typeof actor !== "string" || actor.toLowerCase() !== owner.toLowerCase()))
+    evidence.checks.synthetic = result("failed", "synthetic failure requires owner dispatch approval");
+  else if (requested && attempt === 1) {
+    evidence.syntheticFailureTriggered = true;
+    evidence.checks.synthetic = result("failed", "intentional synthetic failure; rerun this same run to clear it");
+  } else if (requested)
+    evidence.checks.synthetic = result("passed", "synthetic failure cleared by rerun");
   else evidence.checks.synthetic = result("skipped", "not requested");
   evidence.status = Object.values(evidence.checks).some(check => check.status === "failed") ? "failed" : "passed";
   evidence.gates = {
@@ -396,6 +402,26 @@ export async function notify(github, evidence, { owner = "cyrusjamula" } = {}) {
   return { action: "created", number: created.number };
 }
 
+export async function notifyTrackingIssue(github, evidence, owner = "cyrusjamula") {
+  if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
+  if (!evidence?.runId || !evidence.syntheticFailureRequested) return { action: "none" };
+  const failureMarker = `<!-- travel-monitoring-synthetic-run:${evidence.runId}:failure -->`;
+  const recoveryMarker = `<!-- travel-monitoring-synthetic-run:${evidence.runId}:recovery -->`;
+  const failure = evidence.attempt === 1 && evidence.syntheticFailureTriggered === true && evidence.checks?.synthetic?.status === "failed";
+  const recovery = evidence.attempt > 1 && evidence.status === "passed" && evidence.checks?.synthetic?.status === "passed";
+  if (!failure && !recovery) return { action: "none" };
+  const comments = await github.pages(`/issues/${trackingIssue}/comments`, "comments", 10);
+  if (failure && comments.some(comment => typeof comment.body === "string" && comment.body.includes(failureMarker))) return { action: "none" };
+  if (recovery && (!comments.some(comment => typeof comment.body === "string" && comment.body.includes(failureMarker)) ||
+    comments.some(comment => typeof comment.body === "string" && comment.body.includes(recoveryMarker)))) return { action: "none" };
+  const url = actionUrl(github.repository, evidence.runId, evidence.attempt);
+  const body = failure ?
+    `${failureMarker}\n@${owner}: owner-approved synthetic monitoring failure on [run ${evidence.runId}, attempt ${evidence.attempt}](${url}). The real checks are reported separately. Rerun this same workflow run to verify recovery. No credentials or trip data are included.` :
+    `${recoveryMarker}\n@${owner}: synthetic monitoring recovery verified on [run ${evidence.runId}, attempt ${evidence.attempt}](${url}). The real checks passed and the native monitoring alert is cleared if notification succeeds. No credentials or trip data are included.`;
+  await github.request(`/issues/${trackingIssue}/comments`, { method: "POST", body: { body } });
+  return { action: failure ? "failure-commented" : "recovery-commented", number: trackingIssue };
+}
+
 async function load(path) {
   if (!path) return null;
   try { return JSON.parse(await readFile(path, "utf8")); }
@@ -410,6 +436,7 @@ async function main() {
       origin: env.MONITORING_ORIGIN || defaultOrigin, expectedRevision: env.MONITORING_EXPECTED_REVISION,
       authenticatedEnabled: env.MONITORING_AUTHENTICATED_ENABLED, session: env.MONITORING_SESSION, csrf: env.MONITORING_CSRF,
       tripId: env.MONITORING_TRIP_ID, syntheticFailure: env.SYNTHETIC_FAILURE, runAttempt: env.GITHUB_RUN_ATTEMPT,
+      owner: env.MONITORING_OWNER || "cyrusjamula", actor: env.SYNTHETIC_ACTOR || env.MONITORING_OWNER || "cyrusjamula",
       workflowRevision: env.GITHUB_SHA, runId: env.GITHUB_RUN_ID, event: env.GITHUB_EVENT_NAME,
     });
     if (!env.EVIDENCE_FILE) throw new Error("EVIDENCE_FILE is required");
@@ -452,9 +479,20 @@ async function main() {
   if (mode === "notify") {
     const evidence = await load(env.EVIDENCE_FILE);
     if (!evidence) throw new Error("Monitoring evidence is unavailable");
-    const change = await notify(github, evidence, { owner: env.MONITORING_OWNER });
+    const owner = env.MONITORING_OWNER || "cyrusjamula";
+    const [alertResult, trackingResult] = await Promise.allSettled([
+      notify(github, evidence, { owner }),
+      notifyTrackingIssue(github, evidence, owner),
+    ]);
+    if (alertResult.status === "rejected" || trackingResult.status === "rejected") {
+      if (alertResult.status === "rejected") console.error(`Native alert: ${alertResult.reason.message}`);
+      if (trackingResult.status === "rejected") console.error(`Tracking issue: ${trackingResult.reason.message}`);
+      throw new Error("Monitoring owner notification failed");
+    }
+    const change = alertResult.value;
     console.log(`Monitoring owner alert: ${change.action}${change.number ? ` #${change.number}` : ""}`);
-    const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.\n`;
+    const tracking = trackingResult.value;
+    const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""}\n`;
     if (env.REPORT_FILE) await appendFile(env.REPORT_FILE, line);
     if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, line);
     if (env.REPORT_JSON) {
