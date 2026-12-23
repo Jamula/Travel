@@ -44,7 +44,7 @@ internal static class ItineraryEditor
     internal static async Task<IResult> Read(string trip, string entry, HttpContext context, IWorkerGateway data, CancellationToken token)
     {
         if (await Access(trip, context, data, token) is null || !Key.IsMatch(entry)) return Http.Error(Http.NotFound);
-        var row = (await data.Query(ImportSql.ItineraryEntry, [trip, entry, entry], token)).First;
+        var row = (await data.Query(ImportSql.ItineraryEntry, [trip, entry, entry, entry], token)).First;
         return row is { } current ? Http.Json(TripImport.ItineraryView(current, Clock(context))) : Http.Error(Http.NotFound);
     }
 
@@ -88,7 +88,7 @@ internal static class ItineraryEditor
         if (role is null) return Http.Error(Http.NotFound);
         if (role == "viewer") return Denied();
         if (!Key.IsMatch(entry)) return Http.Error(Http.NotFound);
-        var current = (await data.Query(ImportSql.ItineraryEntry, [trip, entry, entry], token)).First;
+        var current = (await data.Query(ImportSql.ItineraryEntry, [trip, entry, entry, entry], token)).First;
         if (current is null) return Http.Error(Http.NotFound);
         var row = current.Value;
         if (request.Extra is { Count: > 0 }) return Invalid("Only safe itinerary fields are supported; booking and private references are not accepted.");
@@ -112,7 +112,7 @@ internal static class ItineraryEditor
         {
             var raced = await Prior(trip, actor, key, data, token);
             if (raced is { } winner) return await Replay(winner, fingerprint, trip, context, data, token);
-            var latest = (await data.Query(ImportSql.ItineraryEntry, [trip, row.Text("id"), row.Text("key")], token)).First;
+            var latest = (await data.Query(ImportSql.ItineraryEntry, [trip, row.Text("id"), row.Text("key"), row.Text("id")], token)).First;
             if (latest is null) return Http.Error(await Access(trip, context, data, token) is null ? Http.NotFound : Http.Conflict);
             return Conflict(request.Revision.Value, latest.Value.Number("revision"));
         }
@@ -215,7 +215,7 @@ internal static class ItineraryEditor
     private static async Task<IResult> Saved(JsonElement command, string trip, HttpContext context, IWorkerGateway data, CancellationToken token, int status = 200)
     {
         var entry = command.Text("entry_id");
-        var row = (await data.Query(ImportSql.ItineraryEntry, [trip, entry, entry], token)).First;
+        var row = (await data.Query(ImportSql.ItineraryEntry, [trip, entry, entry, entry], token)).First;
         return row is { } current ? Http.Json(TripImport.ItineraryView(current, Clock(context)), status) : Http.Error(Http.NotFound);
     }
 

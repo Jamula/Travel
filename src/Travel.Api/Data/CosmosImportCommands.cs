@@ -188,7 +188,9 @@ internal static class CosmosImportCommands
             var manual = await c.Read("manual-itinerary", trip);
             var previous = CosmosTemplateItinerary.Items(template, "entries").Concat(CosmosTemplateItinerary.Items(manual, "entries")).ToArray();
             if (fields.GetValueOrDefault("itinerary") is object?[] proposed && proposed.Cast<Dictionary<string, object?>>().Any(item =>
-                previous.Any(old => Text(old, "key") == Text(item, "key") || Text(old, "id") == Text(item, "id")))) return [];
+                previous.Any(old => (Text(old, "key") == Text(item, "key") || Text(old, "id") == Text(item, "id") ||
+                    Text(old, "id") == Text(item, "key") || Text(old, "key") == Text(item, "id")) &&
+                    (Text(old, "id") != Text(item, "id") || Text(old, "key") != Text(item, "key"))))) return [];
             var data = new Dictionary<string, object?> { ["id"] = a[0], ["trip_id"] = trip, ["fixture"] = a[2], ["runs"] = 1, ["freshness"] = new Dictionary<string, object?>() };
             foreach (var section in Fields)
             {
