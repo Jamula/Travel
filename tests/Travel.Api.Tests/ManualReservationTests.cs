@@ -136,6 +136,15 @@ public sealed class ManualReservationTests
         Assert.AreEqual("unverified", manualSource.Text("status"));
         var freshness = (await gateway.Query(SqlText("M07Sql", "Source"), [trip, "manual-reservation"], default)).First!.Value;
         Assert.AreEqual("unverified", freshness.Text("status"));
+        await gateway.Query(SqlText("M07Sql", "Freshness"), [TokenService.NewId(), 1, 60, null, now, trip, "manual-reservation", owner], default);
+        row = (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, key], default)).First!.Value;
+        Assert.AreEqual(1L, row.Number("source_stale"));
+        var verified = "2026-12-21T01:00:00Z";
+        await gateway.Query(SqlText("ImportSql", "UpdateSource"), [verified, verified, trip, "manual-reservation", trip, owner], default);
+        row = (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, key], default)).First!.Value;
+        Assert.AreEqual(0L, row.Number("source_stale"));
+        Assert.AreEqual(verified, row.Text("source_checked_at"));
+        Assert.AreEqual("unverified", row.Text("source_status"));
         Assert.AreEqual(0, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, editor, key, id, 2), default)).Rows.Count);
         Assert.AreEqual(1, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, editor, key, id, 1), default)).Rows.Count);
         Assert.AreEqual(2L, (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, key], default)).First!.Value.Number("revision"));

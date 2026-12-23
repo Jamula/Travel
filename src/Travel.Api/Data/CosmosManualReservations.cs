@@ -14,9 +14,6 @@ internal static class CosmosManualReservations
         var merged = imported.Cast<Dictionary<string, object?>>().Select(row =>
         {
             var values = new Dictionary<string, object?>(row);
-            var source = sources.FirstOrDefault(item => S(item.GetValueOrDefault("id")) == S(values.GetValueOrDefault("source_id")));
-            values["source_key"] = source?.GetValueOrDefault("key");
-            values["source_url"] = source?.GetValueOrDefault("url");
             values["revision"] = 1L;
             return values;
         }).ToDictionary(row => S(row.GetValueOrDefault("key"))!, StringComparer.Ordinal);
@@ -32,6 +29,17 @@ internal static class CosmosManualReservations
                     importedRow[field] = values.GetValueOrDefault(field);
             }
             else merged[manualKey] = values;
+        }
+        foreach (var row in merged.Values)
+        {
+            var source = sources.FirstOrDefault(item => S(item.GetValueOrDefault("id")) == S(row.GetValueOrDefault("source_id")));
+            if (source is null) continue;
+            row["source_key"] = source.GetValueOrDefault("key");
+            row["source_status"] = source.GetValueOrDefault("status");
+            row["source_checked_at"] = source.GetValueOrDefault("checked_at");
+            row["source_stale"] = source.GetValueOrDefault("freshness_stale");
+            row["source_max_age_seconds"] = source.GetValueOrDefault("freshness_max_age_seconds");
+            row["source_url"] = source.GetValueOrDefault("url");
         }
         return merged.Values.Where(row => key is null || S(row.GetValueOrDefault("key")) == key)
             .OrderBy(row => S(row.GetValueOrDefault("key")), StringComparer.Ordinal).Cast<object?>().ToArray();
