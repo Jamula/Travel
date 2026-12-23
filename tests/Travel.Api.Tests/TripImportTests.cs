@@ -158,7 +158,7 @@ public sealed class TripImportTests
         await factory.Gateway.Query("""
             CREATE TRIGGER test_late_import_failure BEFORE INSERT ON audit_events
             WHEN NEW.action='import.synthetic'
-              AND (SELECT COUNT(*) FROM sources WHERE trip_id=NEW.trip_id)=6
+              AND (SELECT COUNT(*) FROM sources WHERE trip_id=NEW.trip_id)=7
               AND (SELECT COUNT(*) FROM reservations WHERE trip_id=NEW.trip_id)=2
               AND (SELECT COUNT(*) FROM itinerary_entries WHERE trip_id=NEW.trip_id)=3
               AND (SELECT COUNT(*) FROM travel_documents WHERE trip_id=NEW.trip_id)=1
@@ -183,7 +183,9 @@ public sealed class TripImportTests
         Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action IN ('document.write','import.synthetic')", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action='owner.bootstrap'", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner)).StatusCode);
+        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
+        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
 
         await factory.Gateway.Query("DROP TRIGGER test_late_import_failure", [], default);
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
@@ -211,7 +213,9 @@ public sealed class TripImportTests
         Assert.AreEqual("unavailable", (await Body(failed)).GetProperty("error").Get("code"));
         CollectionAssert.AreEqual(baseline, store.Snapshot().Select(item => item.Id).Order(StringComparer.Ordinal).ToArray());
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner)).StatusCode);
+        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
+        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
 
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
         Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
@@ -221,7 +225,7 @@ public sealed class TripImportTests
         var documents = store.Snapshot().Where(item => item.Type == "document" && item.TripId == trip).Select(item => item.Id).ToArray();
         Assert.AreEqual(1, documents.Length);
         var ids = ImportIds(import);
-        foreach (var section in new[] { ("sources", 6), ("reservations", 2), ("itinerary", 3), ("documents", 1), ("conflicts", 1), ("transportation", 1) })
+        foreach (var section in new[] { ("sources", 7), ("reservations", 2), ("itinerary", 3), ("documents", 1), ("conflicts", 1), ("transportation", 1) })
             Assert.AreEqual(section.Item2, ids[section.Item1].Length, section.Item1);
         var readiness = import.Data.GetProperty("readiness");
         CollectionAssert.Contains(ids["sources"], readiness.Get("source_id"));
