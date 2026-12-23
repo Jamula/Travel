@@ -16,6 +16,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     private CancellationTokenSource? readinessCancellation;
     private int readinessGeneration;
     private string? activeUser;
+    public event Action? SessionRevoked;
+    public void NotifySessionRevoked() => SessionRevoked?.Invoke();
     public string McpEndpoint
     {
         get
@@ -71,13 +73,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         ArchiveEntriesAsync(trip, (archived ? "archive/" : "") + "memories");
     public Task<ApiResult<ArchiveEntries>> ArchiveLessonsAsync(string trip, bool archived) =>
         ArchiveEntriesAsync(trip, (archived ? "archive/" : "") + "lessons");
-    private async Task<ApiResult<ArchiveEntries>> ArchiveEntriesAsync(string trip, string path)
-    {
-        var result = await GetAsync<ArchiveEntries>($"api/v1/trips/{Uri.EscapeDataString(trip)}/{path}");
-        // A missing entry endpoint does not revoke access to the parent trip or its opted-in offline data.
-        if (result.Status == 401) await ClearPrivateAsync();
-        return result;
-    }
+    private Task<ApiResult<ArchiveEntries>> ArchiveEntriesAsync(string trip, string path) =>
+        GetAsync<ArchiveEntries>($"api/v1/trips/{Uri.EscapeDataString(trip)}/{path}");
     public async Task<ApiResult<CollaborationMessages>> MessagesAsync(string trip)
     {
         var result = await GetAsync<CollaborationMessages>($"api/v1/trips/{Uri.EscapeDataString(trip)}/messages");

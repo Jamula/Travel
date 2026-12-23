@@ -119,7 +119,18 @@ public sealed class ArchivedMemberUiTests
         Assert.IsNull(lessons.Value);
         CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip%2Fwith%20space/archive/memories", "/api/v1/trips/trip%2Fwith%20space/lessons" }, fixture.ArchiveRequests);
         Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
-        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Archive_client_leaves_session_cleanup_to_the_current_page_for_both_entry_types()
+    {
+        var fixture = new Fixture { MemoryStatus = 401, LessonStatus = 401 };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        Assert.AreEqual(401, (await api.ArchiveMemoriesAsync("trip", true)).Status);
+        Assert.AreEqual(401, (await api.ArchiveLessonsAsync("trip", true)).Status);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
     }
 
     [TestMethod]
