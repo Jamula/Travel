@@ -30,6 +30,8 @@ async function collaboration(page) {
     secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [],
     holdMutation: false, mutationStarted: false, mutationReleased: false, releaseMutation: null, pendingMutationStatus: 200,
     itineraryReads: 0, denyItineraryOn: 0, denyItineraryStatus: 200,
+    holdSecondTrip: false, secondTripStarted: false, releaseSecondTrip: null,
+    holdArchiveKind: null, archiveStarted: false, archiveReleased: false, releaseArchive: null,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
@@ -49,9 +51,14 @@ async function collaboration(page) {
         ? json({ userId: state.sessionUser, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
         : denied(state.session);
     }
+    if (path === "/api/v1/trips/dashboard") return json({ trips: [], upcoming: [], active: [], archived: [], unscheduled: [], past: [] });
     if (path.startsWith(`/api/v1/trips/${secondTripId}`)) {
       if (path === `/api/v1/trips/${secondTripId}` && method === "GET") {
         state.secondTripRequests++;
+        if (state.holdSecondTrip) {
+          state.secondTripStarted = true;
+          await new Promise(resolve => { state.releaseSecondTrip = resolve; });
+        }
         if (state.secondAccess !== 200) return denied(state.secondAccess);
         return json({ id: secondTripId, slug: "synthetic-second", title: "Synthetic second trip", revision: 1, role: "editor", archivedAt: timestamp });
       }
@@ -101,6 +108,12 @@ async function collaboration(page) {
     if ([`/api/v1/trips/${tripId}/memories`, `/api/v1/trips/${tripId}/lessons`,
       `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`].includes(path)) {
       state.archiveRequests.push(path);
+      if (state.holdArchiveKind && path.endsWith("/" + state.holdArchiveKind)) {
+        state.archiveStarted = true;
+        await new Promise(resolve => { state.releaseArchive = resolve; });
+        state.archiveReleased = true;
+        return denied(401);
+      }
       if (state.tripUnavailable) return offline();
       if (state.archiveAccess !== 200) return denied(state.archiveAccess);
       if (state.access !== 200) return denied(state.access);
@@ -192,6 +205,12 @@ async function navigateTrip(page) {
   await expect(page.getByRole("heading", { name: "Synthetic second trip" })).toBeVisible();
   await expect(page.getByText("Second trip memory body", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.syntheticSameDocument)).toBe(true);
+}
+
+async function navigateList(page) {
+  await page.evaluate(() => Blazor.navigateTo("/trips"));
+  await expect(page.getByRole("heading", { name: "Your trips" })).toBeVisible();
+  await expect(page.getByText("No trips are shared with you yet.")).toBeVisible();
 }
 
 async function startMutation(page, action) {
@@ -471,7 +490,86 @@ for (const action of ["message", "title"]) {
       }
     });
   }
+  test(`a delayed ${action} 401 after leaving for the trip list preserves a renewed session in B`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    await optIn(page);
+    state.holdMutation = true;
+    state.pendingMutationStatus = 401;
+    await startMutation(page, action);
+    await expect.poll(() => state.mutationStarted).toBe(true);
+    await navigateList(page);
+    state.sessionUser = renewedUser;
+    await navigateTrip(page);
+    await seedSecondTrip(page, renewedUser);
+    const previousSessions = state.sessionRequests;
+    state.releaseMutation();
+    await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessions);
+    await assertSecondTrip(page, renewedUser);
+    await sendMessage(page, "Synthetic B message after disposed A");
+    await expect(page.getByText("Shared change saved.")).toBeVisible();
+    expect(state.sessionRequests).toBe(previousSessions + 1);
+  });
 }
+
+test("a disposed trip's delayed 401 clears B when the current session is still unauthorized", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  state.holdMutation = true;
+  state.pendingMutationStatus = 401;
+  await startMutation(page, "message");
+  await expect.poll(() => state.mutationStarted).toBe(true);
+  await navigateList(page);
+  await navigateTrip(page);
+  await seedSecondTrip(page);
+  state.session = 401;
+  state.releaseMutation();
+  await expect(page.getByText("You need to sign in to view this trip.")).toBeVisible();
+  await expect(page.getByText("Second trip memory body", { exact: true })).toHaveCount(0);
+  expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+});
+
+for (const kind of ["memories", "lessons"]) {
+  test(`a delayed archive ${kind} 401 preserves a renewed B session and CSRF token`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    state.holdArchiveKind = kind;
+    await sendMessage(page, "Synthetic refresh for delayed archive");
+    await expect.poll(() => state.archiveStarted).toBe(true);
+    state.sessionUser = renewedUser;
+    await navigateTrip(page);
+    await seedSecondTrip(page, renewedUser);
+    const previousSessions = state.sessionRequests;
+    state.releaseArchive();
+    await expect.poll(() => state.archiveReleased).toBe(true);
+    await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessions);
+    await assertSecondTrip(page, renewedUser);
+    await sendMessage(page, "Synthetic B message after stale archive");
+    await expect(page.getByText("Shared change saved.")).toBeVisible();
+    expect(state.sessionRequests).toBe(previousSessions + 1);
+  });
+}
+
+test("a stale 401 while B's parent trip request is pending ends loading and shows sign-in recovery", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  state.holdMutation = true;
+  state.pendingMutationStatus = 401;
+  await startMutation(page, "message");
+  await expect.poll(() => state.mutationStarted).toBe(true);
+  state.holdSecondTrip = true;
+  await page.evaluate(id => Blazor.navigateTo(`/trips/${id}`), secondTripId);
+  await expect.poll(() => state.secondTripStarted).toBe(true);
+  await expect(page.getByText("Loading trip…", { exact: true })).toBeVisible();
+  state.session = 401;
+  state.releaseMutation();
+  await expect(page.getByText("You need to sign in to view this trip.")).toBeVisible();
+  await expect(page.getByText("Loading trip…", { exact: true })).toHaveCount(0);
+  state.releaseSecondTrip();
+  await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
+  await expect(page.getByText("Loading trip…", { exact: true })).toHaveCount(0);
+});
 
 test("navigation during an asynchronous denied cleanup cannot clear the next trip", async ({ page }) => {
   const state = await collaboration(page);

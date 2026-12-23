@@ -115,6 +115,7 @@ else if (trip is not null)
     private string? archiveError;
     private int refreshVersion, navigationVersion;
     private string? activeTrip, editingTrip;
+    private bool disposed;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> offlineGates = new(StringComparer.Ordinal);
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
@@ -124,6 +125,20 @@ else if (trip is not null)
             else { <ul>@foreach (var entry in itinerary.Entries) { <li>@entry.Day — @entry.Title (@entry.Status)</li> }</ul> }
         }
     </div>;
+
+    protected override void OnInitialized() => Api.SessionRevoked += OnSessionRevoked;
+    private void OnSessionRevoked()
+    {
+        if (disposed) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (disposed) return;
+            var tripId = Id;
+            var navigation = navigationVersion;
+            await AccessDenied(tripId, 401, navigation, true);
+            if (Current(tripId, navigation)) StateHasChanged();
+        });
+    }
 
     protected override async Task OnParametersSetAsync()
     {
@@ -220,13 +235,19 @@ else if (trip is not null)
         var archived = trip?.ArchivedAt is not null;
         var navigation = navigationVersion;
         var memories = await Api.ArchiveMemoriesAsync(tripId, archived);
-        var lessons = await Api.ArchiveLessonsAsync(tripId, archived);
-        if (Id != tripId || version != refreshVersion) return false;
-        if (memories.Status == 401 || lessons.Status == 401)
+        if (memories.Status == 401)
         {
             await AccessDenied(tripId, 401, navigation);
             return false;
         }
+        if (Id != tripId || version != refreshVersion) return false;
+        var lessons = await Api.ArchiveLessonsAsync(tripId, archived);
+        if (lessons.Status == 401)
+        {
+            await AccessDenied(tripId, 401, navigation);
+            return false;
+        }
+        if (Id != tripId || version != refreshVersion) return false;
         if (archived && (memories.Status == 409 || lessons.Status == 409))
         {
             var current = await Api.TripAsync(tripId);
@@ -237,13 +258,19 @@ else if (trip is not null)
                 trip = restored;
                 title = restored.Title;
                 memories = await Api.ArchiveMemoriesAsync(tripId, false);
-                lessons = await Api.ArchiveLessonsAsync(tripId, false);
-                if (Id != tripId || version != refreshVersion) return false;
-                if (memories.Status == 401 || lessons.Status == 401)
+                if (memories.Status == 401)
                 {
                     await AccessDenied(tripId, 401, navigation);
                     return false;
                 }
+                if (Id != tripId || version != refreshVersion) return false;
+                lessons = await Api.ArchiveLessonsAsync(tripId, false);
+                if (lessons.Status == 401)
+                {
+                    await AccessDenied(tripId, 401, navigation);
+                    return false;
+                }
+                if (Id != tripId || version != refreshVersion) return false;
             }
         }
         if (memories.Status == 404 || lessons.Status == 404)
@@ -280,7 +307,7 @@ else if (trip is not null)
         message = null;
         refreshVersion++;
     }
-    private bool Current(string tripId, int navigation) => Id == tripId && navigation == navigationVersion;
+    private bool Current(string tripId, int navigation) => !disposed && Id == tripId && navigation == navigationVersion;
     private SemaphoreSlim OfflineGate(string tripId) => offlineGates.GetOrAdd(tripId, _ => new SemaphoreSlim(1, 1));
     private async Task<bool> AccessDenied(string tripId, int result, int navigation, bool cleaned = false)
     {
@@ -288,18 +315,31 @@ else if (trip is not null)
         var gate = OfflineGate(tripId);
         if (result == 401)
         {
+            if (disposed)
+            {
+                var session = await Api.SessionAsync(false);
+                if (session.Status == 401)
+                {
+                    await Api.ClearPrivateAsync();
+                    Api.NotifySessionRevoked();
+                }
+                return true;
+            }
             if (!Current(tripId, navigation))
             {
                 while (true)
                 {
+                    if (disposed) return await AccessDenied(tripId, 401, navigation);
                     var currentTrip = Id;
                     var currentNavigation = navigationVersion;
                     var currentGate = OfflineGate(currentTrip);
                     await currentGate.WaitAsync();
                     try
                     {
+                        if (disposed) return await AccessDenied(tripId, 401, navigation);
                         if (!Current(currentTrip, currentNavigation)) continue;
                         var session = await Api.SessionAsync(false);
+                        if (disposed) return await AccessDenied(tripId, 401, navigation);
                         if (!Current(currentTrip, currentNavigation)) continue;
                         if (session.Status != 401)
                         {
@@ -334,6 +374,7 @@ else if (trip is not null)
         }
         if (!Current(tripId, navigation)) return true;
         ClearTrip(result);
+        loading = false;
         title = null;
         body = null;
         editing = null;
@@ -527,6 +568,10 @@ else if (trip is not null)
     private void CancelEdit() { editing = null; editingTrip = null; editRevision = 0; body = null; kind = "message"; }
     public async ValueTask DisposeAsync()
     {
+        disposed = true;
+        navigationVersion++;
+        refreshVersion++;
+        Api.SessionRevoked -= OnSessionRevoked;
         if (reference is not null) { try { await JS.InvokeVoidAsync("Travel.stopReconnect"); } catch (JSException) { } reference.Dispose(); }
     }
 }
