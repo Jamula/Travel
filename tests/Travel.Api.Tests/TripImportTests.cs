@@ -1,4 +1,4 @@
-using System.Diagnostics.Metrics;
+﻿using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -291,6 +291,8 @@ public sealed class TripImportTests
         Assert.AreEqual("unverified", readiness.Get("entryEligibility"));
         Assert.AreEqual("https://www.ica.gov.sg/enter-transit-depart/entering-singapore", readiness.Get("sourceUrl"));
         Assert.IsFalse(string.IsNullOrWhiteSpace(readiness.Get("checkedAt")));
+        Assert.AreEqual("suggested", readiness.Get("sourceStatus"));
+        Assert.AreEqual("synthetic-official-link", readiness.Get("sourceType"));
         var transfer = readiness.GetProperty("transferBuffers")[0];
         Assert.AreEqual("unverified", readiness.Get("transferStatus"));
         Assert.AreEqual("unverified", transfer.Get("bufferStatus"));
@@ -497,6 +499,134 @@ public sealed class TripImportTests
         var restored = await Transfer();
         AssertTransfer(restored, "confirmed", "confirmed", "insufficient", true);
         Assert.IsFalse(restored.GetProperty("stale").GetBoolean());
+    }
+
+    [TestMethod]
+    public async Task Readiness_requires_verified_evidence_and_documents_remain_member_scoped()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var editor = await factory.Member(owner, "editor");
+        var viewer = await factory.Member(owner, "viewer");
+        var readinessPath = $"/api/v1/trips/{trip}/readiness";
+        var documentsPath = $"/api/v1/trips/{trip}/documents";
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("GET", readinessPath)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("GET", documentsPath)).StatusCode);
+        var absent = await factory.Send("GET", readinessPath, viewer);
+        Assert.AreEqual(HttpStatusCode.OK, absent.StatusCode);
+        var empty = await Body(absent);
+        Assert.AreEqual("unverified", empty.Get("entryStatus"));
+        Assert.AreEqual("unverified", empty.Get("entryEligibility"));
+        Assert.AreEqual("unverified", empty.Get("sourceStatus"));
+        Assert.AreEqual(JsonValueKind.Null, empty.GetProperty("entryRequirement").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, empty.GetProperty("sourceUrl").ValueKind);
+        Assert.AreEqual(0, empty.GetProperty("transferBuffers").GetArrayLength());
+        Assert.AreEqual(0, (await Body(await factory.Send("GET", documentsPath, viewer))).GetProperty("documents").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        var imported = await Body(await factory.Send("GET", readinessPath, viewer));
+        Assert.AreEqual("suggested", imported.Get("sourceStatus"));
+        Assert.AreEqual("unverified", imported.Get("entryEligibility"));
+        await factory.Gateway.Query("UPDATE travel_readiness SET entry_status='confirmed' WHERE trip_id=?", [trip], default);
+        var unverified = await Body(await factory.Send("GET", readinessPath, editor));
+        Assert.AreEqual("confirmed", unverified.Get("entryStatus"));
+        Assert.AreEqual("unverified", unverified.Get("entryEligibility"));
+        Assert.AreEqual("suggested", unverified.Get("sourceStatus"));
+        await factory.Gateway.Query("UPDATE sources SET status='confirmed',checked_at=NULL WHERE trip_id=? AND key='official'", [trip], default);
+        unverified = await Body(await factory.Send("GET", readinessPath, owner));
+        Assert.AreEqual("unverified", unverified.Get("sourceStatus"));
+        Assert.AreEqual("unverified", unverified.Get("entryEligibility"));
+        Assert.AreEqual(JsonValueKind.Null, unverified.GetProperty("checkedAt").ValueKind);
+        var verified = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/official", owner, new { checkedAt = "2026-12-21T11:59:01Z" });
+        Assert.AreEqual(HttpStatusCode.OK, verified.StatusCode);
+        var confirmed = await Body(await factory.Send("GET", readinessPath, viewer));
+        Assert.AreEqual("confirmed", confirmed.Get("sourceStatus"));
+        Assert.AreEqual("confirmed", confirmed.Get("entryEligibility"));
+        Assert.AreEqual("2026-12-21T11:59:01Z", confirmed.Get("checkedAt"));
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/official", owner, new { stale = true, maxAgeSeconds = 60 })).StatusCode);
+        var stale = await Body(await factory.Send("GET", readinessPath, viewer));
+        Assert.AreEqual("stale", stale.Get("sourceStatus"));
+        Assert.AreEqual("unverified", stale.Get("entryEligibility"));
+        Assert.AreEqual("2026-12-21T12:00:01Z", stale.Get("sourceExpiresAt"));
+        var documents = await Body(await factory.Send("GET", documentsPath, viewer));
+        var document = documents.GetProperty("documents")[0];
+        Assert.AreEqual("sg-test-itinerary", document.Get("key"));
+        Assert.AreEqual("unverified", document.Get("status"));
+        Assert.AreEqual("confirmed", document.Get("sourceStatus"));
+        Assert.AreEqual("synthetic-confirmation", document.Get("sourceType"));
+        Assert.AreEqual("2026-12-21T00:00:00Z", document.Get("sourceCheckedAt"));
+        Assert.AreEqual(JsonValueKind.Null, document.GetProperty("sourceExpiresAt").ValueKind);
+        Assert.IsFalse(document.GetProperty("contentAvailable").GetBoolean());
+        Assert.AreEqual(JsonValueKind.Null, document.GetProperty("sourceUrl").ValueKind);
+        Assert.IsFalse(document.TryGetProperty("objectKey", out _));
+        Assert.IsFalse(document.TryGetProperty("object_key", out _));
+        const string documentSource = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        await factory.Gateway.Query("UPDATE sources SET url=? WHERE trip_id=? AND key='hotel'", [documentSource, trip], default);
+        var metadata = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", editor));
+        Assert.AreEqual(documentSource, metadata.Get("sourceUrl"));
+        Assert.IsFalse(metadata.GetProperty("contentAvailable").GetBoolean());
+        await factory.Gateway.PutDocument($"{trip}.sg-test-itinerary", System.Text.Encoding.UTF8.GetBytes("synthetic document"), default);
+        metadata = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary/metadata", editor));
+        Assert.IsTrue(metadata.GetProperty("contentAvailable").GetBoolean());
+        var download = await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary", viewer);
+        Assert.AreEqual(HttpStatusCode.OK, download.StatusCode);
+        Assert.AreEqual("synthetic document", await download.Content.ReadAsStringAsync());
+        Assert.AreEqual("no-store", download.Headers.CacheControl!.ToString());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PUT", $"/api/v1/trips/{trip}/documents/sg-test-itinerary", viewer, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/members/{viewer.UserId}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", readinessPath, viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", documentsPath, viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/documents/sg-test-itinerary", viewer)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Uploaded_documents_without_import_metadata_are_listed_as_unverified()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var viewer = await factory.Member(owner, "viewer");
+        var path = $"/api/v1/trips/{trip}/documents";
+        var upload = await factory.Send("PUT", path + "/manual", owner, new { synthetic = true });
+        Assert.AreEqual(HttpStatusCode.OK, upload.StatusCode);
+        var list = await Body(await factory.Send("GET", path, viewer));
+        var document = list.GetProperty("documents")[0];
+        Assert.AreEqual("manual", document.Get("key"));
+        Assert.AreEqual("manual", document.Get("title"));
+        Assert.AreEqual("unverified", document.Get("status"));
+        Assert.AreEqual("unverified", document.Get("sourceStatus"));
+        Assert.IsTrue(document.GetProperty("contentAvailable").GetBoolean());
+        Assert.AreEqual(JsonValueKind.Null, document.GetProperty("sourceId").ValueKind);
+        Assert.IsFalse(document.TryGetProperty("objectKey", out _));
+        var metadata = await Body(await factory.Send("GET", path + "/manual/metadata", viewer));
+        Assert.AreEqual(document.Get("id"), metadata.Get("id"));
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", path + "/manual", viewer)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Document_availability_checks_are_bounded_and_preserve_list_order()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        for (var index = 0; index < 8; index++)
+            await factory.Gateway.Query(Sql.SaveDocument, [trip, $"doc-{index}", $"{trip}.doc-{index}", owner.UserId, "2026-12-21T00:00:00Z"], default);
+        var active = 0;
+        var peak = 0;
+        factory.Gateway.Availability = async (_, token) =>
+        {
+            var current = Interlocked.Increment(ref active);
+            int prior;
+            do { prior = peak; if (current <= prior) break; } while (Interlocked.CompareExchange(ref peak, current, prior) != prior);
+            await Task.Delay(75, token);
+            Interlocked.Decrement(ref active);
+            return true;
+        };
+        var result = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents", owner));
+        var documents = result.GetProperty("documents").EnumerateArray().ToArray();
+        CollectionAssert.AreEqual(Enumerable.Range(0, 8).Select(index => $"doc-{index}").ToArray(), documents.Select(row => row.Get("key")).ToArray());
+        Assert.IsTrue(documents.All(row => row.GetProperty("contentAvailable").GetBoolean()));
+        Assert.IsTrue(peak is >= 2 and <= 4, peak.ToString());
     }
 
     [TestMethod]

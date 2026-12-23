@@ -32,6 +32,13 @@ async function privateOperation(store, mode, action) {
 const tripKey = (user, trip) => `${user}:${trip}`;
 const queueKey = (user, trip, key) => `${tripKey(user, trip)}:${key}`;
 let reconnectReference;
+let readinessReference, readinessTimer;
+function revalidateReadiness() {
+  if (readinessReference) readinessReference.invokeMethodAsync("Revalidate").catch(() => {});
+}
+function pollReadiness() {
+  if (!globalThis.document?.hidden) revalidateReadiness();
+}
 async function clearPrivate() {
   if (globalThis.caches) for (const name of await caches.keys()) if (name.startsWith("travel-private-")) await caches.delete(name);
   for (const name of privateStores) await privateOperation(name, "readwrite", store => store.clear());
@@ -108,11 +115,25 @@ globalThis.Travel = {
     return { enabled: Boolean(itinerary), pending: queue.length, conflict: queue.some(item => item.conflict) };
   },
   listenReconnect(reference) { reconnectReference = reference; },
-  stopReconnect() { reconnectReference = null; }
+  stopReconnect() { reconnectReference = null; },
+  watchReadiness(reference, delay) {
+    readinessReference = reference;
+    if (readinessTimer) clearTimeout(readinessTimer);
+    readinessTimer = setTimeout(pollReadiness, delay);
+  },
+  stopReadiness(reference) {
+    if (readinessReference !== reference && !(readinessReference?._id != null && readinessReference._id === reference?._id)) return;
+    readinessReference = null;
+    if (readinessTimer) clearTimeout(readinessTimer);
+    readinessTimer = null;
+  }
 };
 if (globalThis.navigator?.serviceWorker && (location.protocol === "https:" || location.hostname === "localhost")) {
   globalThis.navigator.serviceWorker.register("service-worker.js", { updateViaCache: "none" }).catch(() => {});
 }
 globalThis.addEventListener("online", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}); });
 globalThis.addEventListener("offline", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Disconnected").catch(() => {}); });
+globalThis.addEventListener("online", revalidateReadiness);
+globalThis.addEventListener("focus", () => { if (!document.hidden) revalidateReadiness(); });
+globalThis.document?.addEventListener("visibilitychange", () => { if (!document.hidden) revalidateReadiness(); });
 Blazor.start();

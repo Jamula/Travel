@@ -43,6 +43,7 @@ else if (trip is not null)
         else { <button type="button" @onclick="OptIn" disabled="@busy">Save approved itinerary for offline use</button> }
         @Itinerary
     </section>
+    <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" />
     <section aria-labelledby="messages-heading">
         <h2 id="messages-heading">Trip messages and suggestions</h2>
         @if (messages is not null)
@@ -170,9 +171,9 @@ else if (trip is not null)
         await OnParametersSetAsync();
         StateHasChanged();
     }
-    private Task ReadinessAccessDenied(string id, int access)
+    private async Task ReadinessAccessDenied(string id, int access)
     {
-        if (id != Id) return Task.CompletedTask;
+        if (id != Id) return;
         status = access;
         trip = null;
         itinerary = null;
@@ -183,11 +184,12 @@ else if (trip is not null)
         body = null;
         editing = null;
         notice = null;
-        message = null;
+        message = access == 403 ? "You do not have permission to view this trip." : null;
         user = null;
+        if (access == 403) await Api.ForgetTripAsync(Id);
         offline = new(false, 0, false);
+        loading = false;
         StateHasChanged();
-        return Task.CompletedTask;
     }
     private async Task Refresh()
     {

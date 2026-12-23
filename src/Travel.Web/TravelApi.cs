@@ -52,6 +52,14 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         await ClearDeniedAsync(id, result.Status);
         return result;
     }
+    public async Task<ApiResult<TravelDocument[]>> DocumentsAsync(string trip)
+    {
+        var result = await GetAsync<TravelDocuments>($"api/v1/trips/{Uri.EscapeDataString(trip)}/documents");
+        await ClearDeniedAsync(trip, result.Status);
+        return new(result.Status, result.Value?.Documents, result.Error);
+    }
+    public string DocumentUrl(string trip, string key) =>
+        new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), $"api/v1/trips/{Uri.EscapeDataString(trip)}/documents/{Uri.EscapeDataString(key)}").AbsoluteUri;
     public async Task<ApiResult<CollaborationMessages>> MessagesAsync(string trip)
     {
         var result = await GetAsync<CollaborationMessages>($"api/v1/trips/{Uri.EscapeDataString(trip)}/messages");
@@ -281,6 +289,43 @@ public sealed record TripSummary(string Id, string? Slug, string? Title, long? R
 {
     public string? Name => Title ?? Slug;
 }
+public sealed record TripReadiness(string TripId, string? EntryRequirement, string? EntryStatus, string? EntryEligibility,
+    string? SourceId, string? SourceReference, string? SourceUrl, string? SourceStatus, string? CheckedAt, string? SourceExpiresAt = null, string? SourceType = null,
+    string? DisplayTimeZone = null, string? DietaryRequirement = null, string[]? SuitableOptions = null, string? DietaryStatus = null,
+    string? DietaryEvidenceStatus = null, string? DietaryEligibility = null, string? DietarySourceId = null, string? DietarySourceReference = null,
+    string? DietarySourceUrl = null, string? DietaryCheckedAt = null, string? TransferStatus = null, TransferBuffer[]? TransferBuffers = null, string? DietaryExpiresAt = null);
+public sealed record TravelDocuments(TravelDocument[] Documents);
+public sealed record TravelDocument(string Id, string Key, string Title, string? MediaType, string? Status, string? SourceId,
+    string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null, string? SourceType = null);
+
+public static class ReadinessEvidence
+{
+    public static string Label(string? status) => status switch
+    {
+        "confirmed" => "Confirmed", "suggested" => "Suggested", "optional" => "Optional",
+        "conflicted" => "Conflicted", "stale" => "Stale", _ => "Unverified"
+    };
+    public static string DocumentStatus(TravelDocument document) => document.Status switch
+    {
+        "confirmed" => Freshness(document.SourceStatus, document.SourceExpiresAt) switch
+        {
+            "confirmed" => "confirmed", "stale" => "stale", "conflicted" => "conflicted", _ => "unverified"
+        },
+        "optional" => "optional", "conflicted" => "conflicted", _ => "unverified"
+    };
+    public static string Freshness(string? status, string? expiry) => status == "confirmed" && DateTimeOffset.TryParse(expiry, out var time) && time <= DateTimeOffset.UtcNow ? "stale" : status ?? "unverified";
+    public static string EntryEligibility(TripReadiness readiness) => readiness.EntryEligibility == "confirmed" && Freshness(readiness.SourceStatus, readiness.SourceExpiresAt) == "confirmed" ? "confirmed" : "unverified";
+    public static TripReadiness Normalize(TripReadiness readiness) => readiness with
+    {
+        SourceStatus = Freshness(readiness.SourceStatus, readiness.SourceExpiresAt), EntryEligibility = EntryEligibility(readiness)
+    };
+    public static TravelDocument Normalize(TravelDocument document) => document with { SourceStatus = Freshness(document.SourceStatus, document.SourceExpiresAt) };
+    public static bool Official(string? type) => type is "official" or "synthetic-official-link";
+    public static string? SafeSourceUrl(string? value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType is UriHostNameType.Dns &&
+        string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
+}
+
 public sealed record ErrorEnvelope(string? Message, ErrorDetail? Error);
 public sealed record ErrorDetail(string? Code, string? Message);
 public sealed record CollaborationMessageView(string Id, string TripId, string AuthorId, string Kind, string Body, long Revision, string CreatedAt, string UpdatedAt);
@@ -303,9 +348,6 @@ public sealed record OfflineEntry(string Title, string? Kind, string? Status, st
 public sealed record OfflineItinerary(string Trip, OfflineEntry[] Entries);
 public sealed record OfflineState(bool Enabled, int Pending, bool Conflict);
 public sealed record QueuedMutation(string Key, string Operation, JsonElement Payload, bool Conflict);
-public sealed record TripReadiness(string TripId, string? DisplayTimeZone, string? DietaryRequirement, string[]? SuitableOptions,
-    string? DietaryStatus, string? DietaryEvidenceStatus, string? DietaryEligibility, string? DietarySourceId, string? DietarySourceReference,
-    string? DietarySourceUrl, string? DietaryCheckedAt, string? TransferStatus, TransferBuffer[]? TransferBuffers, string? DietaryExpiresAt = null);
 public sealed record TransferBuffer(string Id, string Key, string Title, string? SourceId, string? SourceReference, string? SourceUrl,
     string? ReservationId, string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone,
     long? BufferMinutes, long? RequiredBufferMinutes, string? BufferStatus, string? Status, string? EvidenceStatus, string? VerificationStatus,

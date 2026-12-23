@@ -132,28 +132,7 @@ public static class TripImport
             var readiness = (await data.Query(ImportSql.Readiness, [tripId], token)).First;
             var dietary = (await data.Query(ImportSql.Source, [tripId, DietarySource], token)).First;
             var legs = await data.Query(ImportSql.Transportation, [tripId], token);
-            var row = readiness ?? default;
-            var options = readiness is null ? [] : (JsonSerializer.Deserialize<string[]>(row.Text("suitable_options"), JsonOptions) ?? [])
-                .Where(option => !string.IsNullOrWhiteSpace(option)).ToArray();
-            var dietaryEvidence = Evidence(dietary, "status", "checked_at", "freshness_stale", "freshness_max_age_seconds", Clock(context));
-            var requirement = readiness is null ? null : row.OptionalText("dietary_requirement");
-            var dietaryStatus = dietaryEvidence.Status is "confirmed" or "suggested" && !string.IsNullOrWhiteSpace(requirement) && options.Length > 0 ? dietaryEvidence.Status : "unverified";
-            var transfers = legs.Rows.Select(leg => LegView(leg, Clock(context))).ToArray();
-            return Http.Json(new
-            {
-                tripId, displayTimeZone = readiness is null ? null : row.OptionalText("display_time_zone"), dietaryRequirement = requirement,
-                suitableOptions = dietaryStatus == "unverified" ? [] : options, dietaryStatus, dietaryEvidenceStatus = dietaryEvidence.Status,
-                dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
-                dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"),
-                dietaryExpiresAt = dietaryEvidence.ExpiresAt,
-                entryRequirement = readiness is null ? null : row.OptionalText("entry_requirement"), entryStatus = readiness is null ? "unverified" : row.Text("entry_status"),
-                entryEligibility = readiness is not null && row.Text("entry_status") == "confirmed" ? "confirmed" : "unverified",
-                sourceId = readiness is null ? null : row.OptionalText("source_id"), sourceReference = readiness is null ? null : row.OptionalText("source_reference"),
-                sourceUrl = readiness is null ? null : row.OptionalText("source_url"), checkedAt = readiness is null ? null : row.OptionalText("checked_at"),
-                transferStatus = transfers.Length == 0 || transfers.Any(transfer => transfer.VerificationStatus == "unverified") ? "unverified" :
-                    transfers.Any(transfer => transfer.VerificationStatus == "suggested") ? "suggested" : "confirmed",
-                transferBuffers = transfers
-            });
+            return Http.Json(ReadinessView(tripId, readiness, dietary, legs.Rows, Clock(context)));
         }
         if (kind == "itinerary")
         {
@@ -169,14 +148,19 @@ public static class TripImport
         }
         if (kind == "sources")
             return Http.Json(new { sources = (await data.Query(ImportSql.Sources, [tripId], token)).Rows.Select(row => SourceView(row, Clock(context))).ToArray() });
-        return Http.Json(new { documents = (await data.Query(ImportSql.Documents, [tripId], token)).Rows.Select(row => DocumentView(row, Clock(context))).ToArray() });
+        var rows = (await data.Query(ImportSql.Documents, [tripId], token)).Rows;
+        var documents = new object[rows.Count];
+        var clock = Clock(context);
+        await Parallel.ForEachAsync(Enumerable.Range(0, rows.Count), new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = token },
+            async (index, cancellationToken) => { documents[index] = await DocumentView(rows[index], clock, data, cancellationToken); });
+        return Http.Json(new { documents });
     }
 
     private static async Task<IResult> Document(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
     {
         if (await Access(tripId, context, data, token) is null || !Key.IsMatch(key)) return Http.Error(Http.NotFound);
         var row = (await data.Query(ImportSql.Document, [tripId, key], token)).First;
-        return row is { } result ? Http.Json(DocumentView(result, Clock(context))) : Http.Error(Http.NotFound);
+        return row is { } result ? Http.Json(await DocumentView(result, Clock(context), data, token)) : Http.Error(Http.NotFound);
     }
 
     private static async Task<IResult> Source(string tripId, string key, HttpContext context, IWorkerGateway data, CancellationToken token)
@@ -246,7 +230,7 @@ public static class TripImport
     }
 
     private static string NestedSource(JsonElement row, TimeProvider clock) =>
-        ReliabilityService.SourceState(row.Text("source_status"), row.OptionalText("source_checked_at"), row, "source_stale", "source_max_age_seconds", clock).Status;
+        ReliabilityService.SourceState(row.OptionalText("source_status") ?? "unverified", row.OptionalText("source_checked_at"), row, "source_stale", "source_max_age_seconds", clock).Status;
 
     private static object ReservationView(JsonElement row, TimeProvider clock) => new
     {
@@ -267,11 +251,52 @@ public static class TripImport
             row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
     }
 
-    private static object DocumentView(JsonElement row, TimeProvider clock) => new
+    private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token) => new
     {
         id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
-        sourceId = row.Text("source_id"), sourceReference = row.Text("source_reference"), sourceStatus = NestedSource(row, clock)
+        sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus = NestedSource(row, clock),
+        sourceUrl = row.OptionalText("source_url"), sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
+        sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
+        contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
     };
+
+    private static string? SourceExpiresAt(JsonElement row, string checkedField, string ageField) =>
+        row.OptionalText(checkedField) is { } verified && row.TryGetProperty(ageField, out var age) && age.ValueKind != JsonValueKind.Null
+            ? ExpiryText(ToUtc(verified).AddSeconds(age.GetInt64())) : null;
+
+    private static string ExpiryText(DateTimeOffset expiry) => expiry.Ticks % TimeSpan.TicksPerSecond == 0 ? UtcText(expiry) :
+        expiry.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+
+    private static object ReadinessView(string tripId, JsonElement? readiness, JsonElement? dietary, IReadOnlyList<JsonElement> legs, TimeProvider clock)
+    {
+        string? Field(string field) => readiness?.OptionalText(field);
+        var status = Field("entry_status") ?? "unverified";
+        var source = Field("source_id") is not null && Field("source_status") is { } sourceStatus
+            ? ReliabilityService.SourceState(sourceStatus, Field("source_checked_at"), readiness!.Value, "source_stale", "source_max_age_seconds", clock).Status
+            : "unverified";
+        var checkedAt = Field("source_id") is not null ? Field("source_checked_at") : Field("checked_at");
+        var options = Field("suitable_options") is { } encoded ? (JsonSerializer.Deserialize<string[]>(encoded, JsonOptions) ?? [])
+            .Where(option => !string.IsNullOrWhiteSpace(option)).ToArray() : [];
+        var dietaryEvidence = Evidence(dietary, "status", "checked_at", "freshness_stale", "freshness_max_age_seconds", clock);
+        var dietaryStatus = dietaryEvidence.Status is "confirmed" or "suggested" && !string.IsNullOrWhiteSpace(Field("dietary_requirement")) &&
+            options.Length > 0 ? dietaryEvidence.Status : "unverified";
+        var transfers = legs.Select(leg => LegView(leg, clock)).ToArray();
+        return new
+        {
+            tripId, displayTimeZone = Field("display_time_zone"), dietaryRequirement = Field("dietary_requirement"),
+            suitableOptions = dietaryStatus == "unverified" ? [] : options, dietaryStatus, dietaryEvidenceStatus = dietaryEvidence.Status,
+            dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
+            dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"), dietaryExpiresAt = dietaryEvidence.ExpiresAt,
+            entryRequirement = Field("entry_requirement"), entryStatus = status,
+            entryEligibility = status == "confirmed" && source == "confirmed" ? "confirmed" : "unverified",
+            sourceId = Field("source_id"), sourceReference = Field("source_reference"),
+            sourceUrl = Field("source_url") ?? Field("linked_source_url"), sourceStatus = source, sourceType = Field("source_type"), checkedAt,
+            sourceExpiresAt = readiness is { } row ? SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds") : null,
+            transferStatus = transfers.Length == 0 || transfers.Any(transfer => transfer.VerificationStatus == "unverified") ? "unverified" :
+                transfers.Any(transfer => transfer.VerificationStatus == "suggested") ? "suggested" : "confirmed",
+            transferBuffers = transfers
+        };
+    }
 
     private static object ConflictView(JsonElement row) => new
     {
@@ -318,9 +343,6 @@ public static class TripImport
         var label = isStale ? "stale" : ReliabilityService.SourceState(raw ?? "unverified", verified, value, stale, age, clock).Status;
         return (label, isStale, expiry is { } sourceExpiry ? ExpiryText(sourceExpiry) : null);
     }
-
-    private static string ExpiryText(DateTimeOffset value) => value.Ticks % TimeSpan.TicksPerSecond == 0 ? UtcText(value) :
-        value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
 
     private static string? SafeUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
         uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
