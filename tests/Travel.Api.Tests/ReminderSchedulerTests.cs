@@ -5,7 +5,9 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Azure.Cosmos;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -119,6 +121,156 @@ public sealed class ReminderSchedulerTests
         await scheduler.ExecuteTask!;
         Assert.IsTrue(scheduler.ExecuteTask.IsCompletedSuccessfully);
         Assert.IsTrue(logger.Entries.IsEmpty);
+    }
+
+    [TestMethod]
+    public async Task Scheduler_explicit_standalone_host_can_enable_the_timer()
+    {
+        var clock = new ManualClock();
+        var gateway = new SchedulerGateway();
+        var logger = new SchedulerLogger();
+        using var provider = Services(gateway, clock);
+        using var scheduler = new ReminderScheduler(provider.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new TravelOptions { ReminderSchedulingSeconds = 1, UnattendedRemindersEnabled = true,
+                ReminderSchedulingHost = TravelOptions.StandaloneSchedulingHost }), logger, clock);
+        await scheduler.StartAsync(default);
+        await clock.Created.WaitAsync(TimeSpan.FromSeconds(10));
+        for (var tick = 0; tick < 4; tick++)
+        {
+            clock.Tick();
+            await logger.Next();
+        }
+        clock.Tick();
+        await gateway.Due.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await scheduler.StopAsync(default);
+        Assert.IsTrue(scheduler.ExecuteTask!.IsCompletedSuccessfully);
+    }
+
+    [TestMethod]
+    public async Task Scheduler_zero_interval_disables_even_when_explicitly_enabled()
+    {
+        var clock = new ManualClock();
+        var gateway = new SchedulerGateway();
+        var logger = new SchedulerLogger();
+        using var provider = Services(gateway, clock);
+        using var scheduler = new ReminderScheduler(provider.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new TravelOptions { ReminderSchedulingSeconds = 0, UnattendedRemindersEnabled = true,
+                ReminderSchedulingHost = TravelOptions.StandaloneSchedulingHost }), logger, clock);
+        await scheduler.StartAsync(default);
+        await scheduler.ExecuteTask!;
+        Assert.IsTrue(scheduler.ExecuteTask.IsCompletedSuccessfully);
+        Assert.IsFalse(clock.Created.IsCompleted);
+        Assert.IsFalse(gateway.Due.Task.IsCompleted);
+        Assert.IsTrue(logger.Entries.IsEmpty);
+    }
+
+    [TestMethod]
+    public async Task Scheduler_fixture_dispatches_only_due_reminders_once_across_restarts_with_stable_keys()
+    {
+        var clock = new ManualClock();
+        var gateway = new TestGateway();
+        var delivery = new RecordingDelivery();
+        using var provider = Services(gateway, clock, delivery);
+        var firstTrip = "00000000-0000-0000-0000-000000000010";
+        var secondTrip = "00000000-0000-0000-0000-000000000020";
+        var before = "00000000-0000-0000-0000-000000000001";
+        var at = "00000000-0000-0000-0000-000000000002";
+        var after = "00000000-0000-0000-0000-000000000003";
+        foreach (var trip in new[] { firstTrip, secondTrip })
+            await gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES(?,?,?,?,?)",
+                [trip, trip, trip, "2026-12-21T12:00:00.0000000Z", "2026-12-21T12:00:00.0000000Z"], default);
+        foreach (var (id, trip, due) in new[]
+        {
+            (before, firstTrip, "2026-12-21T11:59:59.9999999Z"),
+            (at, secondTrip, "2026-12-21T12:00:00.0000000Z"),
+            (after, firstTrip, "2026-12-21T12:00:00.0000001Z")
+        })
+            await gateway.Query("INSERT INTO m07_reminders(id,trip_id,key,kind,message,due_at,idempotency_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                [id, trip, id, "deadline", "Synthetic scheduling fixture", due, $"travel-reminder:{id}", due, due], default);
+
+        using (var scheduler = StartScheduler(provider, clock))
+        {
+            await scheduler.StartAsync(default);
+            await clock.Created.WaitAsync(TimeSpan.FromSeconds(10));
+            clock.Tick();
+            await delivery.WaitFor(2);
+            await WaitForState(gateway, at, "accepted");
+            await scheduler.StopAsync(default);
+        }
+        CollectionAssert.AreEqual(new[] { (before, $"travel-reminder:{before}"), (at, $"travel-reminder:{at}") },
+            delivery.Requests.Select(request => (request.ReminderId, request.IdempotencyKey)).ToArray());
+        Assert.AreEqual(firstTrip, delivery.Requests[0].TripId);
+        Assert.AreEqual(secondTrip, delivery.Requests[1].TripId);
+        Assert.IsTrue(delivery.Requests.All(request => request.Kind == "deadline" && request.Message == "Synthetic scheduling fixture"));
+        Assert.AreEqual("pending", (await gateway.Query("SELECT state FROM m07_reminders WHERE id=?", [after], default)).First!.Value.Text("state"));
+
+        clock.Reset();
+        using (var scheduler = StartScheduler(provider, clock))
+        {
+            await scheduler.StartAsync(default);
+            await clock.Created.WaitAsync(TimeSpan.FromSeconds(10));
+            clock.Advance(TimeSpan.FromTicks(1));
+            clock.Tick();
+            await delivery.WaitFor(3);
+            await WaitForState(gateway, after, "accepted");
+            await scheduler.StopAsync(default);
+        }
+        CollectionAssert.AreEqual(new[] { (before, $"travel-reminder:{before}"), (at, $"travel-reminder:{at}"), (after, $"travel-reminder:{after}") },
+            delivery.Requests.Select(request => (request.ReminderId, request.IdempotencyKey)).ToArray());
+        var rows = await gateway.Query("SELECT state,attempts FROM m07_reminders ORDER BY id", [], default);
+        Assert.HasCount(3, rows.Rows);
+        Assert.IsTrue(rows.Rows.All(row => row.Text("state") == "accepted" && row.Number("attempts") == 1));
+    }
+
+    [TestMethod]
+    public void Scheduling_options_validate_interval_and_explicit_host_selection()
+    {
+        var validator = new TravelOptionsValidator(new TestEnvironment(), new ConfigurationBuilder().Build());
+        var options = new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001" };
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        Assert.AreEqual(30, options.ReminderSchedulingSeconds);
+        Assert.IsNull(options.UnattendedRemindersEnabled);
+        Assert.IsNull(options.ReminderSchedulingHost);
+        foreach (var host in new[] { TravelOptions.StandaloneSchedulingHost, TravelOptions.AzureFunctionsSchedulingHost })
+        {
+            options.ReminderSchedulingHost = host;
+            Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        }
+        foreach (var host in new[] { "", "managed", "AZURE-FUNCTIONS", "azure-functions " })
+        {
+            options.ReminderSchedulingHost = host;
+            var failure = validator.Validate(null, options);
+            Assert.IsTrue(failure.Failed);
+            Assert.IsTrue(failure.Failures!.Any(value => value.Contains("Travel:ReminderSchedulingHost", StringComparison.Ordinal)));
+        }
+        options.ReminderSchedulingHost = null;
+        foreach (var seconds in new[] { 0, 1, 3600 })
+        {
+            options.ReminderSchedulingSeconds = seconds;
+            Assert.IsTrue(System.ComponentModel.DataAnnotations.Validator.TryValidateObject(options,
+                new System.ComponentModel.DataAnnotations.ValidationContext(options), [], true));
+        }
+        foreach (var seconds in new[] { -1, 3601 })
+        {
+            options.ReminderSchedulingSeconds = seconds;
+            Assert.IsFalse(System.ComponentModel.DataAnnotations.Validator.TryValidateObject(options,
+                new System.ComponentModel.DataAnnotations.ValidationContext(options), [], true));
+        }
+    }
+
+    [TestMethod]
+    public void Standalone_api_rejects_an_explicit_functions_host_selection()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
+            ["Travel:ReminderSchedulingHost"] = TravelOptions.AzureFunctionsSchedulingHost
+        });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        using var provider = builder.Services.BuildServiceProvider();
+        var failure = Assert.ThrowsExactly<OptionsValidationException>(() => provider.GetRequiredService<IOptions<TravelOptions>>().Value);
+        Assert.IsTrue(failure.Failures.Any(value => value.Contains("standalone API", StringComparison.Ordinal)));
     }
 
     [TestMethod]
@@ -299,23 +451,63 @@ public sealed class ReminderSchedulerTests
         Assert.IsFalse(item.ContainsKey("reminderClaimedAt"));
     }
 
-    private static ServiceProvider Services(IWorkerGateway gateway, TimeProvider clock)
+    private static ServiceProvider Services(IWorkerGateway gateway, TimeProvider clock, ITravelNotificationDelivery? delivery = null)
     {
         var services = new ServiceCollection();
         services.AddSingleton(gateway);
         services.AddSingleton(clock);
-        services.AddSingleton<ITravelNotificationDelivery, AcceptedDelivery>();
+        services.AddSingleton<ITravelNotificationDelivery>(delivery ?? new AcceptedDelivery());
         services.AddScoped<ReliabilityService>();
         return services.BuildServiceProvider();
+    }
+
+    private static ReminderScheduler StartScheduler(ServiceProvider provider, TimeProvider clock) =>
+        new(provider.GetRequiredService<IServiceScopeFactory>(), Options.Create(new TravelOptions { ReminderSchedulingSeconds = 1 }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ReminderScheduler>.Instance, clock);
+
+    private static async Task WaitForState(TestGateway gateway, string id, string state)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while ((await gateway.Query("SELECT state FROM m07_reminders WHERE id=?", [id], timeout.Token)).First?.Text("state") != state)
+            await Task.Delay(10, timeout.Token);
     }
 
     private static string SqlText(string field) => (string)typeof(Reliability).Assembly.GetType("Travel.Api.M07Sql")!
         .GetField(field, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
 
+    private sealed class TestEnvironment : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = Environments.Production;
+        public string ApplicationName { get; set; } = "Travel";
+        public string ContentRootPath { get; set; } = ".";
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
+    }
+
     private sealed class AcceptedDelivery : ITravelNotificationDelivery
     {
         public Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token) =>
             Task.FromResult(new TravelNotificationResult(TravelNotificationStatus.Accepted));
+    }
+
+    private sealed class RecordingDelivery : ITravelNotificationDelivery
+    {
+        private readonly ConcurrentQueue<TravelNotificationRequest> requests = new();
+        private readonly ConcurrentDictionary<int, TaskCompletionSource> received = new();
+        public TravelNotificationRequest[] Requests => requests.ToArray();
+        public Task WaitFor(int count)
+        {
+            if (requests.Count >= count) return Task.CompletedTask;
+            var completion = received.GetOrAdd(count, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+            if (requests.Count >= count) completion.TrySetResult();
+            return completion.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        public Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token)
+        {
+            requests.Enqueue(request);
+            foreach (var (count, completion) in received)
+                if (requests.Count >= count) completion.TrySetResult();
+            return Task.FromResult(new TravelNotificationResult(TravelNotificationStatus.Accepted));
+        }
     }
 
     private sealed class SchedulerGateway : IWorkerGateway
@@ -370,10 +562,13 @@ public sealed class ReminderSchedulerTests
 
     private sealed class ManualClock : TimeProvider
     {
-        private readonly TaskCompletionSource created = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private TaskCompletionSource created = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private ManualTimer? timer;
+        private DateTimeOffset now = new(2026, 12, 21, 12, 0, 0, TimeSpan.Zero);
         public Task Created => created.Task;
-        public override DateTimeOffset GetUtcNow() => new(2026, 12, 21, 12, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => now;
+        public void Advance(TimeSpan duration) => now += duration;
+        public void Reset() { created = new(TaskCreationOptions.RunContinuationsAsynchronously); timer = null; }
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
             timer = new ManualTimer(callback, state);
