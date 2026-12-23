@@ -171,6 +171,7 @@ The [roadmap workflow](.github/workflows/roadmap.yml) refreshes this README and 
 - [Azure hosting and release](docs/azure-hosting.md) and [legacy Cloudflare deployment](docs/deployment.md).
 - [Security triage and remaining release blockers](docs/security-triage.md).
 - [M06 integration boundaries](docs/m06-integrations.md) and [M07 reliability and archive](docs/m07-reliability.md).
+- [M08 TripIt API live verification runbook and evidence template](docs/m08-tripit-live-verification.md).
 
 These planning documents were approved by @cyrusjamula on 2026-12-21. .NET is the owner preference and OpenTelemetry is required. Azure Free is the active deployment target; the original Cloudflare Containers / Workers Paid selection is historical. Invite-based traveler access comes first; external identity follows.
 
