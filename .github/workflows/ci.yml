@@ -39,6 +39,8 @@ jobs:
           cache-dependency-path: infra/worker/package-lock.json
       - name: Test roadmap updater
         run: node --test .github/scripts/update-roadmap.test.mjs
+      - name: Test ASF evidence gates
+        run: node --test .github/scripts/check-asf-evidence.test.mjs
       - name: Restore .NET
         run: dotnet restore Travel.sln
       - name: Build .NET
