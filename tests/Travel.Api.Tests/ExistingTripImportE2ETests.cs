@@ -170,7 +170,8 @@ public sealed class ExistingTripImportE2ETests
         Assert.AreEqual(1, conflicts.GetArrayLength());
         var conflictId = conflicts[0].Get("id");
         var missingSelection = await host.Send("POST", $"{basePath}/{draftId}/confirm", owner, new { revision });
-        Assert.AreEqual(HttpStatusCode.Conflict, missingSelection.StatusCode, await missingSelection.Content.ReadAsStringAsync());
+        Assert.AreEqual(HttpStatusCode.BadRequest, missingSelection.StatusCode, await missingSelection.Content.ReadAsStringAsync());
+        Assert.AreEqual("import_selection", (await Body(missingSelection)).GetProperty("error").Get("code"));
         Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
 
         var confirmedResponse = await host.Send("POST", $"{basePath}/{draftId}/confirm", owner,
