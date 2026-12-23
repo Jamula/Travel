@@ -37,7 +37,7 @@ internal static class ItineraryEditor
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly Regex Kind = new("^[a-z][a-z0-9_-]{0,39}$", RegexOptions.CultureInvariant);
     private static readonly Regex CommandKey = new("^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant);
-    private static readonly Regex PrivateText = new(@"\b(?:booking|reservation|confirmation|ticket)\s*(?:reference|number|code|no\.?)\s*[:#=]?\s*[A-Za-z0-9-]{3,}|\b(?:PNR|record\s+locator)\s*[:#=]?\s*[A-Za-z0-9-]{3,}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PrivateText = new(@"\b(?:booking|reservation|confirmation|ticket)[ _-]*(?:ref(?:erence)?|number|code|no\b\.?)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b|\b(?:booking|reservation|confirmation|ticket)\s*[:#=]\s*[A-Za-z0-9-]{3,}\b|\b(?:PNR|record\s+locator)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const string Manual = "manual";
 
@@ -67,12 +67,12 @@ internal static class ItineraryEditor
         if (fields.Status == "confirmed") return Invalid("A confirmed itinerary entry requires a confirmed, fresh source; manual entries remain unverified.");
         var entries = (await data.Query(ImportSql.Itinerary, [trip], token)).Rows;
         if (!request.Has(nameof(request.Position))) fields.Position = entries.Count == 0 ? 0 : (int)Math.Min(int.MaxValue, entries.Max(row => row.Number("position")) + 1);
-        if (entries.Any(row => row.Text("key") == (request.Key ?? ""))) return Http.Error(Http.Conflict);
         var entry = TokenService.NewId();
         var entryKey = request.Key ?? TokenService.NewId();
+        if (entries.Any(row => row.Text("key") == entryKey || row.Text("id") == entryKey || row.Text("key") == entry)) return Http.Error(Http.Conflict);
         var source = ManualId(trip);
         var row = (await data.Query(ImportSql.ItineraryCreate, [TokenService.NewId(), trip, actor, key, fingerprint, entry, entryKey, source,
-            JsonSerializer.Serialize(fields, Json), Http.Stamp(Clock(context).GetUtcNow()), trip, actor, trip, entry, entryKey, trip, actor, key], token)).First;
+            JsonSerializer.Serialize(fields, Json), Http.Stamp(Clock(context).GetUtcNow()), trip, actor, trip, entry, entryKey, entryKey, entry, trip, actor, key], token)).First;
         if (row is null)
         {
             var raced = await Prior(trip, actor, key, data, token);
@@ -152,15 +152,16 @@ internal static class ItineraryEditor
         {
             if (request.Has(nameof(request.DateOnly)) && request.DateOnly == false && current is not null && current.Value.Boolean("date_only") &&
                 !request.Has(nameof(request.LocalDate))) date = null;
-            if (request.Has(nameof(request.StartsAtUtc)) && !request.Has(nameof(request.LocalDate))) date = null;
+            if ((request.Has(nameof(request.StartsAtUtc)) || request.Has(nameof(request.TimeZone))) && !request.Has(nameof(request.LocalDate))) date = null;
             if (start is null || start.Length > 64 || !Timestamp(start) || end is not null && (end.Length > 64 || !Timestamp(end)) || zone is null) return null;
             var starts = TripImport.ToUtc(start);
             if (end is not null && TripImport.ToUtc(end) < starts) return null;
             var local = TripImport.LocalDate(starts, zone);
             if (date is not null && date != local) return null;
             date = local;
-            start = Stamp(starts);
-            end = end is null ? null : Stamp(TripImport.ToUtc(end));
+            var fractional = start.Contains('.') || end?.Contains('.') == true;
+            start = Stamp(starts, fractional);
+            end = end is null ? null : Stamp(TripImport.ToUtc(end), fractional);
         }
         return new(title.Trim(), kind, status, dateOnly == true, date, start, end, zone, position.Value);
     }
@@ -176,7 +177,7 @@ internal static class ItineraryEditor
         try { _ = TripImport.ToUtc(value); return true; } catch (FormatException) { return false; }
     }
 
-    private static string Stamp(DateTimeOffset value) => value.UtcDateTime.ToString(value.Ticks % TimeSpan.TicksPerSecond == 0 ?
+    private static string Stamp(DateTimeOffset value, bool fractional = false) => value.UtcDateTime.ToString(!fractional && value.Ticks % TimeSpan.TicksPerSecond == 0 ?
         "yyyy-MM-dd'T'HH:mm:ss'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
 
     private static string Fingerprint(string operation, string? entry, ItineraryRequest request) =>

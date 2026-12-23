@@ -18,7 +18,9 @@ The trip page lets owners and editors add and edit itinerary entries. Viewers ca
 | `revision` | Required for edits; starts at 1. A stale edit returns `409` with `expectedRevision` and `currentRevision`; refresh and retry explicitly. |
 | `idempotencyKey` | Optional 1–100 letters, digits, underscores or hyphens, scoped to trip and actor. Retrying an identical mutation returns the saved entry without a new revision; reusing it with a different mutation returns `409`. |
 
-Unknown fields are rejected, including `bookingReference`, `confirmationNumber`, `sourceId`, `sourceReference` and `reservationId`. Provenance, source status and reservation links are read-only and retained on edits. Manual entries use a reserved unverified `manual` source; editing an existing imported or template entry retains its original source. No private booking references, passenger details, passport information, credentials or protected documents belong in any field.
+Unknown fields are rejected, including `bookingReference`, `confirmationNumber`, `sourceId`, `sourceReference` and `reservationId`. Provenance, source status and reservation links are read-only and retained on edits. Manual entries use a reserved unverified `manual` source; editing an existing imported or template entry retains its original source. Keys cannot collide with an existing entry ID or key, including before a synthetic import. No private booking references, passenger details, passport information, credentials or protected documents belong in any field.
+
+If a mutation loses its response, the PWA keeps the draft and retries with the same key and payload; a reconnect does not discard that pending retry. The change may already have been saved. Refreshing after a conflict preserves the draft if fresh data cannot be loaded.
 
 ## API
 

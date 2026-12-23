@@ -117,6 +117,10 @@ public static class TripImport
         if (body.Scenario == "missing-trip")
             return Invalid("missing_reference", "Missing synthetic trip reference: a target trip is required.");
         if (!Validate(payload, out var error)) return Invalid(error!.Value.Code, error.Value.Message);
+        var itinerary = (await data.Query(ImportSql.Itinerary, [tripId], token)).Rows;
+        if (itinerary.Any(row => payload.Itinerary.Any(item => (item.Key == row.Text("key") || item.Id == row.Text("id")) &&
+            (item.Id != row.Text("id") || item.Key != row.Text("key")))))
+            return Http.Error(new ApiError(409, "itinerary_collision", "An existing itinerary key conflicts with the synthetic fixture; no entries were overwritten."));
         using var activity = Observability.Activities.StartActivity("import.reconcile");
         activity?.SetTag("operation", "trip.import");
         var row = (await data.Query(ImportSql.Import, [TokenService.NewId(), tripId, Fixture, Http.Principal(context).UserId,

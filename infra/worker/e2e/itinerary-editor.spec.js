@@ -9,21 +9,25 @@ const initial = { id: "entry", key: "entry", title: "Synthetic existing walk", k
 const failure = (code, message) => ({ error: { code, message } });
 
 async function setup(page, role = "editor") {
-  const state = { role, entries: [initial], requests: [], conflict: false };
+  const state = { role, entries: [initial], requests: [], conflict: false, itineraryUnavailable: false, loseCreateResponse: false, creates: [] };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: new URL(route.request().url()).origin + "/" } } }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
     const json = (value, status = 200) => route.fulfill({ status, json: value });
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic", csrfToken: "synthetic-csrf" });
     if (path === `/api/v1/trips/${trip}`) return json({ id: trip, title: "Synthetic itinerary trip", revision: 1, role: state.role });
-    if (path === `/api/v1/trips/${trip}/itinerary` && method === "GET") return json({ itinerary: state.entries });
+    if (path === `/api/v1/trips/${trip}/itinerary` && method === "GET") return state.itineraryUnavailable ? route.abort("internetdisconnected") : json({ itinerary: state.entries });
     if (path === `/api/v1/trips/${trip}/itinerary` && method === "POST") {
       const body = request.postDataJSON();
       state.requests.push({ path, method, body, csrf: request.headers()["x-travel-csrf"] });
+      const prior = state.creates.find(item => item.key === body.idempotencyKey);
+      if (prior) return json(prior.entry);
       const entry = { ...initial, id: "created", key: "created", title: body.title, kind: body.kind, status: "unverified", sourceStatus: "unverified",
         dateOnly: body.dateOnly ?? true, day: body.localDate ?? "2027-04-04", localDate: body.localDate ?? "2027-04-04",
         startsAtUtc: body.startsAtUtc, endsAtUtc: body.endsAtUtc, timeZone: body.timeZone, revision: 1 };
       state.entries.push(entry);
+      state.creates.push({ key: body.idempotencyKey, entry });
+      if (state.loseCreateResponse) { state.loseCreateResponse = false; return route.abort("internetdisconnected"); }
       return json(entry, 201);
     }
     if (path === `/api/v1/trips/${trip}/itinerary/entry` && method === "PATCH") {
@@ -61,12 +65,35 @@ test("editor can add and edit safe itinerary fields and explicitly recover from 
   await expect(page.getByRole("alert")).toHaveText("The itinerary revision changed. Refresh and explicitly retry with the current revision.");
   expect(state.requests[1]).toMatchObject({ method: "PATCH", csrf: "synthetic-csrf", body: { title: "Synthetic changed walk", revision: 1 } });
   state.conflict = false;
+  state.itineraryUnavailable = true;
+  await page.getByRole("button", { name: "Refresh itinerary" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Itinerary could not be refreshed. Your draft was kept; reconnect and try again.");
+  await expect(page.getByLabel("Itinerary title")).toHaveValue("Synthetic changed walk");
+  state.itineraryUnavailable = false;
   await page.getByRole("button", { name: "Refresh itinerary" }).click();
   await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
   await page.getByLabel("Itinerary title").fill("Synthetic changed walk");
   await page.getByRole("button", { name: "Save itinerary entry" }).click();
   await expect(page.getByText("Itinerary entry saved.")).toBeVisible();
   await expect(page.getByText("Synthetic changed walk", { exact: false })).toBeVisible();
+});
+
+test("an uncertain create keeps its key and payload so retry cannot duplicate a saved entry", async ({ page }) => {
+  const state = await setup(page);
+  state.loseCreateResponse = true;
+  await page.getByLabel("Itinerary title").fill("Synthetic uncertain walk");
+  await page.getByLabel("Local date").fill("2027-04-03");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByRole("alert")).toContainText("The change may already have been saved");
+  await expect(page.getByLabel("Itinerary title")).toHaveValue("Synthetic uncertain walk");
+  await Promise.all([page.waitForResponse(response => response.url().endsWith("/itinerary") && response.request().method() === "GET"),
+    page.evaluate(() => window.dispatchEvent(new Event("online")))]);
+  await expect(page.getByLabel("Itinerary title")).toHaveValue("Synthetic uncertain walk");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+  expect(state.requests).toHaveLength(2);
+  expect(state.requests[0].body).toEqual(state.requests[1].body);
+  expect(state.creates).toHaveLength(1);
 });
 
 test("timed itinerary controls preserve offsets and the explicit time zone", async ({ page }) => {
