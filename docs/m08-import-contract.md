@@ -11,7 +11,7 @@ confirmation is claimed.
 
 `ImportDraft` is always uncommitted. It contains a single `ImportSource`, a list
 of `ImportItem` candidates and safe, reviewable `Warnings`. `Source.Type` is
-`TripItCalendar`, `TripItApi`, `OwnerDocument` or `Synthetic`; `Reference` is
+`TripItCalendar`, `TripItApi`, `OwnerDocument`, `Pdf` or `Synthetic`; `Reference` is
 the source-specific identifier (for example an event UID, API object ID or
 owner-document ID), not a credential or URL with embedded credentials.
 `CheckedAt` is the time the source was retrieved or checked, including an
@@ -19,9 +19,15 @@ explicit offset; serialize UTC when possible. It is not a provider-verification
 timestamp, a booking guarantee or an expiry policy. Keep source and item
 identifiers in owner-only review data; do not echo them in logs or telemetry.
 
-`ImportField<T>(Value, Status)` gives confidence and evidence separately for
+`ImportField<T>(Value, Status, ConfidenceScore = null, Evidence = null)` gives confidence and evidence separately for
 each field. `T?` is unconstrained so a value type can also be used (for a
 nullable value type, supply `T = int?` etc.). Use these exact status names:
+`Confidence` is a read-only alias of `Status`, so callers can distinguish
+field confidence from an item's provider-reported reservation status without
+inventing a numeric score. An optional `ConfidenceScore` may express a source
+score from zero to one; `null` means unavailable, not zero. `Evidence` is an
+optional list of owner-review-only references such as a page and a bounded
+synthetic snippet; no raw evidence is logged or exposed to other members.
 
 | Status | Meaning |
 | --- | --- |
