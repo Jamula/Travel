@@ -89,7 +89,9 @@ jobs:
           MONITORING_SESSION: ${{ secrets.MONITORING_SESSION }}
           MONITORING_CSRF: ${{ secrets.MONITORING_CSRF }}
           MONITORING_TRIP_ID: ${{ vars.MONITORING_TRIP_ID }}
+          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
           SYNTHETIC_FAILURE: ${{ inputs.synthetic_failure }}
+          SYNTHETIC_ACTOR: ${{ github.actor }}
           EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
         run: node .github/scripts/monitoring.mjs check
       - name: Publish dashboard and sanitized evidence
