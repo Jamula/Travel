@@ -60,6 +60,7 @@ public static class Api
         api.MapPost("/feedback", (HttpContext context, FeedbackService service, CancellationToken token) =>
             service.Submit(context, token)).WithMetadata(new OperationName("feedback.submit")).RequireRateLimiting("public-feedback");
         api.MapTripImport();
+        api.MapTripItCalendarPreview();
         api.MapMultiTrip();
         api.MapCollaboration();
         api.MapOidc();
