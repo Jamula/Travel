@@ -68,7 +68,7 @@ public sealed class ArchivedMemberUiTests
         Assert.IsFalse(html.Contains("Synthetic private fixture", StringComparison.Ordinal));
         Assert.IsFalse(html.Contains("No memories yet.", StringComparison.Ordinal));
         if (status == 401) Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
-        if (status == 404) Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && (string)call.Arguments[0]! == "trip"));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
     [TestMethod]
@@ -98,8 +98,21 @@ public sealed class ArchivedMemberUiTests
         Assert.AreEqual(401, lessons.Status);
         Assert.IsNull(lessons.Value);
         CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip%2Fwith%20space/archive/memories", "/api/v1/trips/trip%2Fwith%20space/lessons" }, fixture.ArchiveRequests);
-        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && (string)call.Arguments[0]! == "trip/with space"));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
         Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Archive_entry_not_found_does_not_clear_trip_offline_data_but_parent_not_found_does()
+    {
+        var fixture = new Fixture { MemoryStatus = 404, LessonStatus = 404, TripStatus = 404 };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        Assert.AreEqual(404, (await api.ArchiveMemoriesAsync("trip", true)).Status);
+        Assert.AreEqual(404, (await api.ArchiveLessonsAsync("trip", true)).Status);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+        Assert.AreEqual(404, (await api.TripAsync("trip")).Status);
+        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && (string)call.Arguments[0]! == "trip"));
     }
 
     private static async Task<string> Render(Fixture fixture)
@@ -123,6 +136,7 @@ public sealed class ArchivedMemberUiTests
         public string Lessons { get; set; } = "[]";
         public int MemoryStatus { get; set; } = 200;
         public int LessonStatus { get; set; } = 200;
+        public int TripStatus { get; set; } = 200;
         public List<string> ArchiveRequests { get; } = [];
         public Runtime Runtime { get; } = new();
 
@@ -135,6 +149,7 @@ public sealed class ArchivedMemberUiTests
                 var memory = path.EndsWith("/memories", StringComparison.Ordinal);
                 return Task.FromResult(Response(memory ? MemoryStatus : LessonStatus, memory ? "{\"memories\":" + Memories + "}" : "{\"lessons\":" + Lessons + "}"));
             }
+            if (path == "/api/v1/trips/trip" && TripStatus != 200) return Task.FromResult(Response(TripStatus, "{}"));
             var body = path switch
             {
                 "/api/v1/auth/session" => """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""",

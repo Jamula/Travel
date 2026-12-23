@@ -18,11 +18,11 @@ const messageView = (id, body, revision = 1) => ({
 
 async function collaboration(page) {
   const state = {
-    network: true, tripUnavailable: false, access: 200, session: 200, revision: 1,
+    network: true, tripUnavailable: false, access: 200, session: 200, revision: 1, archiveAccess: 200,
     messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
-    json: { Travel: { ApiUrl: `${new URL(test.info().project.use.baseURL).origin}/` } },
+    json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
   }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request();
@@ -56,6 +56,12 @@ async function collaboration(page) {
     if (path === `/api/v1/trips/${tripId}/documents`) {
       state.documentReads++;
       return !state.network ? offline() : state.access === 200 ? json({ documents: [] }) : denied(state.access);
+    }
+    if (path === `/api/v1/trips/${tripId}/memories` || path === `/api/v1/trips/${tripId}/lessons`) {
+      if (state.tripUnavailable) return offline();
+      if (state.archiveAccess !== 200) return denied(state.archiveAccess);
+      if (state.access !== 200) return denied(state.access);
+      return path.endsWith("/memories") ? json({ memories: [] }) : json({ lessons: [] });
     }
     if (path === `/api/v1/trips/${tripId}/messages` && method === "GET") {
       if (state.tripUnavailable) return offline();
@@ -178,6 +184,24 @@ test("only an opted-in itinerary is shown when trip data is offline", async ({ p
   await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Trip messages and suggestions" })).toHaveCount(0);
   expect(JSON.stringify(await privateContents(page))).not.toContain(sharedMessage);
+});
+
+test("missing archive entries do not clear opted-in itinerary or queued changes", async ({ page, context }) => {
+  const state = await collaboration(page);
+  await openTrip(page);
+  await optIn(page);
+  state.archiveAccess = 404;
+  await page.reload();
+  await expect(page.getByText("Memories and lessons are unavailable for this trip.")).toBeVisible();
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+  state.network = false;
+  await context.setOffline(true);
+  await queueMessage(page);
+  state.network = true;
+  await context.setOffline(false);
+  await expect(page.getByText(offlineMessage, { exact: false })).toHaveCount(1);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+  expect(state.committed).toHaveLength(1);
 });
 
 test("a queued revision conflict stays explicit and can be discarded without a new edit", async ({ page, context }) => {

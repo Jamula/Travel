@@ -66,16 +66,15 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     public string DocumentUrl(string trip, string key) =>
         new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), $"api/v1/trips/{Uri.EscapeDataString(trip)}/documents/{Uri.EscapeDataString(key)}").AbsoluteUri;
-    public async Task<ApiResult<ArchiveEntries>> ArchiveMemoriesAsync(string trip, bool archived)
+    public Task<ApiResult<ArchiveEntries>> ArchiveMemoriesAsync(string trip, bool archived) =>
+        ArchiveEntriesAsync(trip, (archived ? "archive/" : "") + "memories");
+    public Task<ApiResult<ArchiveEntries>> ArchiveLessonsAsync(string trip, bool archived) =>
+        ArchiveEntriesAsync(trip, (archived ? "archive/" : "") + "lessons");
+    private async Task<ApiResult<ArchiveEntries>> ArchiveEntriesAsync(string trip, string path)
     {
-        var result = await GetAsync<ArchiveEntries>($"api/v1/trips/{Uri.EscapeDataString(trip)}/{(archived ? "archive/" : "")}memories");
-        await ClearDeniedAsync(trip, result.Status);
-        return result;
-    }
-    public async Task<ApiResult<ArchiveEntries>> ArchiveLessonsAsync(string trip, bool archived)
-    {
-        var result = await GetAsync<ArchiveEntries>($"api/v1/trips/{Uri.EscapeDataString(trip)}/{(archived ? "archive/" : "")}lessons");
-        await ClearDeniedAsync(trip, result.Status);
+        var result = await GetAsync<ArchiveEntries>($"api/v1/trips/{Uri.EscapeDataString(trip)}/{path}");
+        // A missing entry endpoint does not revoke access to the parent trip or its opted-in offline data.
+        if (result.Status == 401) await ClearPrivateAsync();
         return result;
     }
     public async Task<ApiResult<CollaborationMessages>> MessagesAsync(string trip)
