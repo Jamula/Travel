@@ -63,8 +63,9 @@ public sealed class GoogleOidcTests
         Assert.AreEqual(Api + CallbackPath, query["redirect_uri"].ToString());
 
         host.Google.IdToken = host.Google.Token(query["nonce"].ToString(), Subject, "first@example.test");
-        var linked = await host.Callback(start, query["state"].ToString(), member);
-        Assert.AreEqual(Origin + "/login?oidc=linked", linked.Headers.Location?.AbsoluteUri, host.Google.LastFailure);
+        var callback = await host.Callback(start, query["state"].ToString());
+        Assert.AreEqual("linked", await host.CompleteLink(callback, member), host.Google.LastFailure);
+        Assert.IsEmpty((await Host.Json(await host.Send("GET", "/api/v1/auth/external-identities", owner))).GetProperty("identities").EnumerateArray());
         Assert.AreEqual(1, host.Google.DiscoveryCalls);
         Assert.AreEqual(1, host.Google.JwksCalls);
         Assert.AreEqual(1, host.Google.TokenCalls);
@@ -102,7 +103,8 @@ public sealed class GoogleOidcTests
         var link = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
         var linkQuery = QueryHelpers.ParseQuery(new Uri((await Host.Json(link)).GetProperty("url").GetString()!).Query);
         host.Google.IdToken = host.Google.Token(linkQuery["nonce"].ToString(), Subject, "shared@example.test");
-        Assert.AreEqual(Origin + "/login?oidc=linked", (await host.Callback(link, linkQuery["state"].ToString(), member)).Headers.Location?.AbsoluteUri, host.Google.LastFailure);
+        var callback = await host.Callback(link, linkQuery["state"].ToString());
+        Assert.AreEqual("linked", await host.CompleteLink(callback, member), host.Google.LastFailure);
         var baseline = host.Google.TokenCalls;
 
         foreach (var failure in new[] { "state", "nonce", "issuer", "audience" })
@@ -132,6 +134,44 @@ public sealed class GoogleOidcTests
         var afterDenied = await host.Callback(afterUnlink, afterQuery["state"].ToString());
         Assert.AreEqual(Origin + "/login?oidc=unlinked", afterDenied.Headers.Location?.AbsoluteUri);
         Assert.IsFalse(Host.HasSessionCookie(afterDenied));
+    }
+
+    [TestMethod]
+    public async Task Google_cross_site_callback_omits_strict_travel_session_and_keeps_oidc_cookies()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var member = await host.InviteViewer(owner);
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Json(start)).GetProperty("url").GetString()!).Query);
+        host.Google.IdToken = host.Google.Token(query["nonce"].ToString(), Subject, "browser@example.test");
+        var result = await host.Callback(start, query["state"].ToString());
+        Host.Continuation(result);
+        var identities = await Host.Json(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        Assert.IsEmpty(identities.GetProperty("identities").EnumerateArray());
+        Assert.AreEqual(1, host.Google.TokenCalls);
+        Assert.AreEqual("viewer", (await Host.Json(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
+        Assert.IsFalse(Host.HasSessionCookie(result));
+    }
+
+    [TestMethod]
+    public async Task Google_link_continuation_rejects_another_invited_session_without_reassigning_identity()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var member = await host.InviteViewer(owner);
+        var another = await host.InviteViewer(owner);
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Json(start)).GetProperty("url").GetString()!).Query);
+        host.Google.IdToken = host.Google.Token(query["nonce"].ToString(), Subject, "browser@example.test");
+        var callback = await host.Callback(start, query["state"].ToString());
+        Host.Continuation(callback);
+        var wrong = await host.Complete(callback, another);
+        Assert.AreEqual(HttpStatusCode.Forbidden, wrong.StatusCode);
+        var memberIdentities = await Host.Json(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        var anotherIdentities = await Host.Json(await host.Send("GET", "/api/v1/auth/external-identities", another));
+        Assert.IsEmpty(memberIdentities.GetProperty("identities").EnumerateArray());
+        Assert.IsEmpty(anotherIdentities.GetProperty("identities").EnumerateArray());
     }
 
     private static string Pkce(string verifier) => Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -218,15 +258,53 @@ public sealed class GoogleOidcTests
             return await client.SendAsync(request);
         }
 
-        public async Task<HttpResponseMessage> Callback(HttpResponseMessage start, string state, Session? session = null)
+        public async Task<HttpResponseMessage> Callback(HttpResponseMessage start, string state)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, CallbackPath);
-            var cookies = start.Headers.GetValues("Set-Cookie").Select(value => value.Split(';')[0]).ToList();
-            if (session is not null) cookies.AddRange([$"{Http.SessionCookie}={session.Token}", $"{Http.CsrfCookie}={session.Csrf}"]);
+            var cookies = start.Headers.GetValues("Set-Cookie").Where(value => value.Split(';').Any(part =>
+                part.Trim().Equals("samesite=none", StringComparison.OrdinalIgnoreCase))).Select(value => value.Split(';')[0]).ToArray();
+            Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Correlation.", StringComparison.Ordinal)));
+            Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Nonce.", StringComparison.Ordinal)));
+            Assert.IsFalse(cookies.Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)));
             request.Headers.Add("Cookie", string.Join("; ", cookies));
             request.Headers.Add("Origin", Authority);
+            request.Headers.Add("Sec-Fetch-Site", "cross-site");
             request.Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["state"] = state, ["code"] = "synthetic-code" });
             return await client.SendAsync(request);
+        }
+
+        public static string Continuation(HttpResponseMessage callback)
+        {
+            Assert.AreEqual(HttpStatusCode.Redirect, callback.StatusCode);
+            Assert.AreEqual(Origin + "/login", callback.Headers.Location?.GetLeftPart(UriPartial.Path));
+            var query = QueryHelpers.ParseQuery(callback.Headers.Location!.Query);
+            Assert.AreEqual("continue", query["oidc"].ToString());
+            Assert.AreEqual("google", query["provider"].ToString());
+            var cookie = callback.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(".Travel.Oidc.Link.google=", StringComparison.Ordinal));
+            var attributes = cookie.Split(';').Select(value => value.Trim()).ToArray();
+            Assert.IsTrue(attributes.Any(value => value.Equals("httponly", StringComparison.OrdinalIgnoreCase)));
+            Assert.IsTrue(attributes.Any(value => value.Equals("samesite=strict", StringComparison.OrdinalIgnoreCase)));
+            Assert.IsTrue(attributes.Any(value => value.Equals("secure", StringComparison.OrdinalIgnoreCase)));
+            return attributes[0];
+        }
+
+        public async Task<HttpResponseMessage> Complete(HttpResponseMessage callback, Session session)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/oidc/complete/google");
+            request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}; {Continuation(callback)}");
+            request.Headers.Add(Http.CsrfHeader, session.Csrf);
+            request.Headers.Add("Origin", Origin);
+            request.Headers.Add("Sec-Fetch-Site", "same-site");
+            return await client.SendAsync(request);
+        }
+
+        public async Task<string?> CompleteLink(HttpResponseMessage callback, Session session)
+        {
+            var completed = await Complete(callback, session);
+            Assert.AreEqual(HttpStatusCode.OK, completed.StatusCode, await completed.Content.ReadAsStringAsync());
+            var cookie = completed.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(".Travel.Oidc.Link.google=", StringComparison.Ordinal));
+            Assert.StartsWith(".Travel.Oidc.Link.google=;", cookie);
+            return (await Json(completed)).GetProperty("outcome").GetString();
         }
 
         public static bool HasSessionCookie(HttpResponseMessage response) => response.Headers.TryGetValues("Set-Cookie", out var cookies) &&
