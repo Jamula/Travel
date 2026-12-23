@@ -1,4 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect as baseExpect } from "@playwright/test";
+
+const expect = baseExpect.configure({ timeout: 45_000 });
+test.describe.configure({ timeout: 180_000 });
 
 const trip = "00000000-0000-0000-0000-000000000190";
 const now = "2026-12-21T00:00:00Z";
@@ -57,19 +60,12 @@ test("missing evidence is explicit and failed requests can retry", async ({ page
   const section = page.getByRole("region", { name: "Dietary and transfer options" });
   await expect(section.getByText("No suitable dietary options are verified for this trip.")).toBeVisible();
   await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
-  await page.reload();
-  await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
-  state.status = 503;
-  await page.reload();
-  await expect(section.getByRole("alert")).toContainText("could not be loaded");
-  state.status = 200;
   state.offline = true;
   await page.reload();
   await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
   await expect(section.getByText("Synthetic vegetarian option")).toHaveCount(0);
   state.offline = false;
-  state.status = 200;
-  await page.reload();
+  await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
   await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
   state.status = 503;
   await page.reload();

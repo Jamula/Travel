@@ -10,6 +10,7 @@
     else if (status == 0)
     {
         <p role="status">Dietary and transfer options are unavailable offline. Reconnect to check their evidence.</p>
+        <button type="button" @onclick="Load">Retry dietary and transfer options</button>
     }
     else if (status is 401 or 403 or 404)
     {
