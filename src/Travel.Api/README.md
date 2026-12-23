@@ -55,6 +55,7 @@ The separate public `GET /healthz` readiness route checks D1 and returns `200` o
 | `POST /trips/{tripId}/import` | Trip owner; `{fixture:"SG-TEST"}` | `201` first import; `200` repeat with no duplicates; returns reconciliation counts |
 | `GET /trips/{tripId}/itinerary` | Member | `200`: itinerary entries and provenance |
 | `GET /trips/{tripId}/reservations` | Member | `200`: reservations and explicit source status |
+| `GET /trips/{tripId}/reservation-editor` | Member | `200`: redacted editor projection with revision and freshness; excludes imported booking references |
 | `GET /trips/{tripId}/sources` | Member | `200`: source inventory; owner-only mutations are available |
 | `GET /trips/{tripId}/readiness` | Member | `200`: dietary options, transfer buffers and sourced entry readiness |
 

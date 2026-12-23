@@ -17,10 +17,10 @@ async function setup(page, role) {
     const json = (value, status = 200) => route.fulfill({ status, json: value });
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic", csrfToken: "synthetic-csrf" });
     if (path === `/api/v1/trips/${id}`) return json({ id, title: "Synthetic trip", role });
-    if (path === `/api/v1/trips/${id}/reservations`) {
-      if (request.method() === "GET") return json({ reservations: [{ ...row, revision: state.revision }, imported], conflicts: [] });
-      if (request.method() === "POST") return json({ ...row, revision: ++state.revision }, 201);
-    }
+    if (path === `/api/v1/trips/${id}/reservation-editor` && request.method() === "GET")
+      return json({ reservations: [{ ...row, revision: state.revision }, imported], conflicts: [] });
+    if (path === `/api/v1/trips/${id}/reservations` && request.method() === "POST")
+      return json({ ...row, revision: ++state.revision }, 201);
     if (path === `/api/v1/trips/${id}/reservations/manual-synthetic` && request.method() === "PATCH") {
       if (request.postDataJSON().revision !== state.revision) return json({ error: { message: "Conflict" } }, 409);
       return json({ ...row, revision: ++state.revision });

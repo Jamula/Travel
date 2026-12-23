@@ -29,6 +29,17 @@ internal static class CosmosImportCommands
             "import-conflicts" => "conflicts", "transportation" => "transportation", _ => ""
         };
         var list = Items(import, section);
+        if (n == "reservations")
+        {
+            var importedKeys = list.Select(item => Text(item, "key")).ToHashSet(StringComparer.Ordinal);
+            list = list.Concat((await c.List("manual-reservation", trip)).Where(row => !importedKeys.Contains(row.Text("key")) &&
+                row.Text("source_key") == ManualReservations.SourceKey).Select(row =>
+                {
+                    var values = new Dictionary<string, object?>(row.Values);
+                    values["reference"] = "";
+                    return values;
+                })).ToArray();
+        }
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
             list = list.Concat(section == "sources" ? CosmosTemplateItinerary.Sources(state) : CosmosTemplateItinerary.Items(state, "entries")).ToArray();
@@ -72,6 +83,8 @@ internal static class CosmosImportCommands
         if (n is "itinerary" or "reservations" or "suggestions" or "import-documents" or "import-document")
         {
             var sources = Items(import, "sources").Concat(CosmosTemplateItinerary.Sources(state)).ToArray();
+            if (n == "reservations" && await c.Read("manual-reservation-source", trip) is { } manualSourceRecord)
+                sources = sources.Append(manualSourceRecord.Values).ToArray();
             list = list.Where(item => n != "suggestions" || a[1] is null || sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "key") == S(a[1]))).Select(item =>
             {
                 var values = new Dictionary<string, object?>(item);
