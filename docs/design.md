@@ -21,7 +21,7 @@
 
 - `[Validated]`: verified from repository/GitHub evidence; source is named. `[Assumed: verify]`: proposed decision requiring owner sign-off before the relevant implementation. `[Unknown: TBD]`: missing evidence with an owner and deadline below.
 - Confidence: **H** >70%, **M** 40-70%, **L** <40%; L assumptions are explicitly called out. AC quality: **3** = binary-testable using an explicit observable condition or automated assertion; **2** = outsider-testable; **0-1** would need rewriting.
-- M01-M07 are [GitHub milestones](https://github.com/Jamula/Travel/milestones) as well as product roadmap labels; they were created on 2026-12-22. The requirement IDs below are proposed traceability IDs, not GitHub issues. The generated status links the real milestones and open issues.
+- M01-M08 are [GitHub milestones](https://github.com/Jamula/Travel/milestones) as well as product roadmap labels; they were created on 2026-12-22. The requirement IDs below are proposed traceability IDs, not GitHub issues. The generated status links the real milestones and open issues.
 - Numbered planning identifiers use two digits (for example `S01`, `X01`, `DEP01`, `A01`, `P00`); GitHub issue/PR numbers and external framework names are not changed.
 
 ## 1. Outcome Statement
@@ -30,7 +30,7 @@
 
 **Verification method:** For each milestone, run its mapped cases in [test-cases.md](test-cases.md); M02 must reconcile a synthetic Singapore fixture and separately obtain owner sign-off for real data, and M03 must prove cross-trip isolation and template independence. Later milestone completion is not implied by M01-M03 completion.
 
-**Outcome rubric score:** 3; the first deliverable is observable, its boundary is explicit, and each milestone has pass/fail criteria. M01-M05 have local implementations; M06/M07 have local foundations. Live provider, Travel notification and rollout gates remain separate.
+**Outcome rubric score:** 3; the first deliverable is observable, its boundary is explicit, and each milestone has pass/fail criteria. M01-M05 have local implementations; M06 is closed/manual-only, M07 has local foundations and M08 is planned. Live provider, Travel notification and rollout gates remain separate.
 
 ## 2. Scope
 
@@ -45,6 +45,7 @@
 | S05 | M05 MCP | Authenticated, narrowly scoped read/write tools, sourced AI suggestions and explicit approval for consequential actions; reuse M01/M03 auth without a separate bypass. | M05-01 to M05-05 |
 | S06 | M06 integrations | Email, calendar, travel, loyalty and credit-card adapters, benefit/credit eligibility and spending suggestions; provider fallback with provenance and credential boundaries. | M06-01 to M06-05 |
 | S07 | M07 reminders and archive | Proactive reminders, source freshness, reliability and archive/export, including authorized memories and lessons. | M07-01 to M07-04 |
+| S08 | M08 existing-trip import | Import TripIt calendar exports or owner-provided booking PDFs into reviewable drafts; qualify the optional read-only TripIt API separately. | M08-01 to M08-05 |
 
 ### OUT of Scope
 
@@ -59,7 +60,7 @@
 
 ### Scope Dependencies
 
-M01 is a prerequisite for M02-M07. M02 real-data import depends on an owner-provided source inventory and explicit approval, not an assumed artifact in Git. M03 can use synthetic data before real sources are available. M04-M07 are sequenced as roadmap proposals; they may not be marked complete without their own gates. No OUT item is required to implement M01 itself; the hosting account and domain are external prerequisites, not delegated implementation work.
+M01 is a prerequisite for M02-M08 live verification; bounded M08 implementation can start independently using synthetic fixtures. M02 real-data import depends on an owner-provided source inventory and explicit approval, not an assumed artifact in Git. M03 can use synthetic data before real sources are available. M04-M08 may not be marked complete without their own gates. No OUT item is required to implement M01 itself; the hosting account and domain are external prerequisites, not delegated implementation work.
 
 ### Open Scope Tensions
 
@@ -149,6 +150,16 @@ The following are proposed testable requirements for owner approval; sources for
 | M07-03 | Behavioral / negative | Archive/export/restore preserves expected authorized records and excludes secrets; another trip's or another traveler group's data is absent. | 3 | `[Validated - README audit/export/recovery and authorization; export format proposed]` |
 | M07-04 | Behavioral | An authorized trip member can view archived trip memories and lessons; a user outside the trip cannot view or export them. | 3 | `[Assumed: verify - @cyrusjamula, before M07; exact archive UX proposed]` |
 
+### M08: Existing-trip import
+
+| # | Type | Criterion | Score | Annotation |
+| --- | --- | --- | --- | --- |
+| M08-01 | Behavioral | A TripIt `.ics` export or owner-provided booking PDF creates a reviewable draft, not a committed trip; source, freshness and unknown fields remain visible. | 3 | `[Owner requested - 2026-12-22; use synthetic fixtures by default]` |
+| M08-02 | Negative | Unsupported, unsafe or malformed input fails visibly; AI suggestions never become confirmed bookings without owner review. | 3 | `[Owner requested - 2026-12-22; preserve source status and privacy]` |
+| M08-03 | Edge case | Repeating an approved import yields zero duplicate records; conflicting IDs require owner selection and failed writes roll back atomically. | 3 | `[Owner requested - 2026-12-22; M02 import safety remains applicable]` |
+| M08-04 | Security | Only a trip owner can commit; private uploads, drafts and tokens are never exposed to another trip, editor/viewer or telemetry. | 3 | `[Owner requested - 2026-12-22; M01 roles remain authoritative]` |
+| M08-05 | Dependency | Live TripIt API access requires separate owner-approved qualification and credentials; if unavailable, the owner explicitly decides whether to use the `.ics`/PDF fallback. | 3 | `[Owner requested - 2026-12-22; live access is not assumed]` |
+
 **Definition of done:** All criteria for the selected milestone pass, required dependency gates are met, and all applicable P00 test cases pass. An approval of these planning documents alone does not mark any milestone complete.
 
 ## 4. Context and Decisions
@@ -177,7 +188,7 @@ The following are proposed testable requirements for owner approval; sources for
 | # | Decision | Rationale | Date | Decided by |
 | --- | --- | --- | --- | --- |
 | D01 | No coding before approval of architecture, design and test cases. | User explicitly requested the gate. | 2026-12-21 | @cyrusjamula `[Validated]` |
-| D02 | Use the README roadmap M01-M07 as baseline proposals. | The initial audit found no application; M01-M05 are now locally implemented. Azure Free is the active deployment target; Cloudflare is historical. | 2026-12-21 | Repository README and working tree `[Validated]` |
+| D02 | Use the README roadmap M01-M08 as the current milestone baseline. | The 2026-12-21 baseline covered M01-M07; M08 was added on 2026-12-22. M01-M05 are locally implemented; M06 is closed/manual-only, M07 has local foundations and M08 is planned. Azure Free is the active deployment target; Cloudflare is historical. | 2026-12-21; updated 2026-12-22 | Repository README and GitHub milestones `[Validated]` |
 | D03 | No real records/secrets in Git, least privilege, and explicit approval for consequential actions. | README security and ownership boundaries. | 2026-12-21 | Repository README `[Validated]` |
 | D04 | Travel is standalone; no other Jamula project owns its data, notifications or deployment resources. | Owner explicitly corrected the architecture boundary. | 2026-12-21 | @cyrusjamula `[Validated]` |
 | D05 | Prefer .NET for the application; implement ASP.NET Core API and Blazor WebAssembly PWA. | Owner explicitly stated preference; local implementation exists. | 2026-12-21 | @cyrusjamula and working tree `[Validated - preference; hosting split selected]` |
@@ -203,7 +214,7 @@ The following are proposed testable requirements for owner approval; sources for
 | # | Constraint | Type | Source |
 | --- | --- | --- | --- |
 | C01 | At the initial audit no application, test framework, CI or migrations existed. M01 foundation, tests and CI checks now exist in the working tree; no live deployment is verified. | Technical | Initial `HEAD` and current working tree, 2026-12-21 |
-| C02 | The README provides M01-M07. GitHub issue #2 is open and unmapped; no milestones were observed. | Planning | GitHub API inventory, 2026-12-21 |
+| C02 | GitHub milestones M01-M08 exist; issue #2 is open and assigned to M02. | Planning | GitHub API inventory, 2026-12-22; supersedes the 2026-12-21 no-milestone observation |
 | C03 | PWA, API-first, server-side authorization, Azure Free, MCP and low overhead are current direction; Cloudflare is the legacy/local reference. | Technical | [README proposed architecture](../README.md#proposed-architecture) |
 | C04 | No production data, booking references, PII or credentials in Git; use synthetic/redacted fixtures. | Privacy | [README privacy rules](../README.md#privacy-security-and-data-ownership) |
 | C05 | .NET is preferred; Azure managed Functions is the active host. The legacy Cloudflare Worker adapter is confined to local/legacy bindings. | Technical / cost | @cyrusjamula preference; [Azure hosting](azure-hosting.md) |
@@ -236,7 +247,7 @@ The following are proposed testable requirements for owner approval; sources for
 | # | Type | Question | Resolution | Confidence |
 | --- | --- | --- | --- | --- |
 | AMB01 | Ownership | Who approves and when can coding start? | @cyrusjamula approved all three docs on 2026-12-21; implementation may start, with phase-specific decisions still explicit. | H |
-| AMB02 | Definitional | Are M01-M07 GitHub milestones or implemented features? | M01-M07 are README roadmap labels; M01-M05 have local implementations. GitHub issue #2 is open and unmapped; no milestones were observed. | H |
+| AMB02 | Definitional | Are M01-M08 GitHub milestones or implemented features? | M01-M08 are real GitHub milestones; M01-M05 have local implementations, M06 is closed/manual-only, M07 has local foundations and M08 is planned. Issue #2 is open and assigned to M02. This supersedes the 2026-12-21 no-milestone observation. | H |
 | AMB03 | Behavioral | Can a trip member read all trips or share protected documents? | No by default; explicit per-trip roles and protected document access; identity/role proposals require A01. | M |
 | AMB04 | Temporal | When should real Singapore migration happen? | After M01 secure foundation and synthetic M02 reconciliation, plus owner source approval; no real data in Git. | H |
 | AMB05 | Precedence | Which proposal wins if privacy conflicts with offline convenience or provider action? | Privacy/explicit approval wins; A04 remains for owner decisions before each affected phase. | H |
@@ -273,6 +284,7 @@ The following are proposed testable requirements for owner approval; sources for
 | M05 | MCP | Authenticated scopes, consequential approval and reuse of M01/M03 authorization pass. | 2-4 |
 | M06 | Integrations | Provider availability, sandbox/fixture and fallback gates per adapter. | 7-18; up to five broad provider categories |
 | M07 | Reminders/archive | Travel delivery contract, reminder failures, source freshness and restoration pass. | 3-5 |
+| M08 | Existing-trip import | Calendar/PDF fixture paths, owner confirmation and rollback pass; optional TripIt API has its own live gate. | To estimate after contract and source qualification |
 
 **Planning estimate:** 23-45 engineer-weeks total (one experienced full-time engineer, including tests, reviews and deployment); about **6-12 calendar months** with one engineer and prompt decisions. With **two experienced engineers plus part-time QA/security** and owner/provider responsiveness, plan **14-24 calendar weeks** (roughly **3.5-6 months**) for overlapping independent work and integration/review buffers. The ranges are estimates, not commitments; agent parallelism helps bounded work but not provider access, owner decisions or auth integration. Source access, Azure account/DNS and external providers remain unverified; allow **2-6+ additional weeks** if they are delayed, with no fixed upper bound for unavailable providers. M01-M02 is the early secure traveler/first-trip milestone; do not promise a real Singapore migration before source access.
 
@@ -281,7 +293,7 @@ The following are proposed testable requirements for owner approval; sources for
 **AI-agent scenario:** 4-6 concurrent agents plus owner review, integration/QA gates and prompt responses. **8-14 calendar weeks** is the planning range; **6-10 weeks** is an optimistic scenario, not a delivery commitment. The repository has no application baseline or measured agent velocity. M01 is the 1-2 week critical-path pilot; reforecast after accepted M01 work and observed QA/rework. External Singapore data, live provider credentials/scopes and Travel notification delivery are unverified; they can add **2-6+ weeks**, with no fixed upper bound if unavailable. The chart shows an illustrative **8-9 week** path, not a promised kickoff or completion date.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-23 06:18 UTC**. 13 issue(s) are not mapped to M01-M07: [#80](https://github.com/Jamula/Travel/issues/80), [#81](https://github.com/Jamula/Travel/issues/81), [#82](https://github.com/Jamula/Travel/issues/82), [#83](https://github.com/Jamula/Travel/issues/83), [#84](https://github.com/Jamula/Travel/issues/84), [#85](https://github.com/Jamula/Travel/issues/85), [#86](https://github.com/Jamula/Travel/issues/86), [#87](https://github.com/Jamula/Travel/issues/87), [#88](https://github.com/Jamula/Travel/issues/88), [#89](https://github.com/Jamula/Travel/issues/89), [#95](https://github.com/Jamula/Travel/issues/95), [#99](https://github.com/Jamula/Travel/issues/99), [#111](https://github.com/Jamula/Travel/issues/111).
+Last GitHub refresh: **2026-12-23 07:23 UTC**. 0 issue(s) are not mapped to M01-M08.
 
 | Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- | --- |
@@ -292,6 +304,7 @@ Last GitHub refresh: **2026-12-23 06:18 UTC**. 13 issue(s) are not mapped to M01
 | M05 | [#5](https://github.com/Jamula/Travel/milestone/5) (open) | 0/7 | [#24](https://github.com/Jamula/Travel/issues/24), [#66](https://github.com/Jamula/Travel/issues/66), [#67](https://github.com/Jamula/Travel/issues/67), [#76](https://github.com/Jamula/Travel/issues/76), [#77](https://github.com/Jamula/Travel/issues/77), [#92](https://github.com/Jamula/Travel/issues/92), [#93](https://github.com/Jamula/Travel/issues/93) | Local MCP; ChatGPT integration gate | — |
 | M06 | [#6](https://github.com/Jamula/Travel/milestone/6) (closed) | 1/1 | — | Closed | 2026-12-22 |
 | M07 | [#7](https://github.com/Jamula/Travel/milestone/7) (open) | 0/6 | [#23](https://github.com/Jamula/Travel/issues/23), [#68](https://github.com/Jamula/Travel/issues/68), [#69](https://github.com/Jamula/Travel/issues/69), [#78](https://github.com/Jamula/Travel/issues/78), [#79](https://github.com/Jamula/Travel/issues/79), [#94](https://github.com/Jamula/Travel/issues/94) | Local foundations; notification delivery gate | — |
+| M08 | [#8](https://github.com/Jamula/Travel/milestone/8) (open) | 0/13 | [#80](https://github.com/Jamula/Travel/issues/80), [#81](https://github.com/Jamula/Travel/issues/81), [#82](https://github.com/Jamula/Travel/issues/82), [#83](https://github.com/Jamula/Travel/issues/83), [#84](https://github.com/Jamula/Travel/issues/84), [#85](https://github.com/Jamula/Travel/issues/85), [#86](https://github.com/Jamula/Travel/issues/86), [#87](https://github.com/Jamula/Travel/issues/87), [#88](https://github.com/Jamula/Travel/issues/88), [#89](https://github.com/Jamula/Travel/issues/89), [#95](https://github.com/Jamula/Travel/issues/95), [#99](https://github.com/Jamula/Travel/issues/99), [#111](https://github.com/Jamula/Travel/issues/111) | Planned; calendar/PDF import and optional TripIt API qualification | — |
 <!-- roadmap:status:end -->
 
 <!-- roadmap:gantt:start -->
@@ -310,11 +323,12 @@ gantt
     M05 MCP and ChatGPT :active, m05, after m03, 10d
     M06 Five fixture-tested adapters in parallel :done, m06, after m03, 21d
     M07 Reminders and archive :active, m07, after m03, 14d
+    M08 TripIt calendar and PDF import :active, m08, after m01, 14d
     section External gates
     Singapore real-data approval and import :sg, after m02, 7d
     Travel notification delivery and live gate :notify, after m07, 7d
     section Release
-    End-to-end integration, QA and release :crit, qa, after m06 notify, 10d
+    End-to-end integration, QA and release :crit, qa, after m06 notify m08, 10d
 ```
 <!-- roadmap:gantt:end -->
 
@@ -325,6 +339,7 @@ gantt
 | M04/M05 | PWA/collaboration and MCP can overlap after M02/M03; external identity (B) follows A and its provider remains open. | B must preserve existing trip membership; MCP reuses auth and approval scopes. |
 | M06 | Five adapter lanes: email, calendar, travel, loyalty and credit cards; common contract and fakes first. | Fixture completion is distinct from live provider credentials/scopes; import-only fallback if no API exists. |
 | M07 | Scheduling, freshness and archive can overlap M06; Travel owns actual delivery. | Interface, idempotency/retry and live delivery gate. |
+| M08 | Import contract first; calendar/PDF adapters, preview/commit and optional API qualification can overlap afterward. | A real sanitized export is separate from fixture tests; API access and real PDF processing require explicit owner approval. |
 
 The chart uses an illustrative kickoff date; shift it when work starts. No agent throughput has yet been measured, and 4-6 concurrent agents are a proposed capacity, not a guarantee of actual completion speed.
 
@@ -362,7 +377,7 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 
 ### Weakness 2: Roadmap labels may be mistaken for issue tracking
 
-- **Assumption:** M01-M07 are linked to GitHub milestones and issues.
+- **Assumption:** M01-M08 are linked to GitHub milestones and issues.
 - **If wrong:** Work could be assigned to nonexistent issue IDs or milestones.
 - **Watch:** Use the generated milestone/issue links in this design and README; do not invent GitHub objects.
 
@@ -394,4 +409,4 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 ## Appendix
 
 - [Architecture](architecture.md), [test cases](test-cases.md), and the [project README](../README.md) are the planning sources.
-- GitHub inventory refreshed 2026-12-22: [issue #2](https://github.com/Jamula/Travel/issues/2) is mapped to M02; [milestones](https://github.com/Jamula/Travel/milestones) M01-M07 exist. [PR #1](https://github.com/Jamula/Travel/pull/1) is merged documentation work.
+- GitHub inventory refreshed 2026-12-22: [issue #2](https://github.com/Jamula/Travel/issues/2) is mapped to M02; [milestones](https://github.com/Jamula/Travel/milestones) M01-M08 exist. [PR #1](https://github.com/Jamula/Travel/pull/1) is merged documentation work.
