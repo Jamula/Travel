@@ -37,6 +37,14 @@ public sealed class TravelOptions
     public string? McpOAuthAudience { get; set; }
     public McpOAuthIssuerOptions[] McpOAuthIssuers { get; set; } = [];
     public string? McpOAuthGatewayUrl { get; set; }
+    public PdfImportOptions PdfImport { get; set; } = new();
+}
+
+public sealed class PdfImportOptions
+{
+    public bool AzureEnabled { get; set; }
+    public bool AllowOwnerApprovedRealDocuments { get; set; }
+    public string? AzureEndpoint { get; set; }
 }
 
 public sealed class McpOAuthIssuerOptions
@@ -259,6 +267,12 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                 oauth.Scheme == "http" && oauth.IsLoopback && oauth.UserInfo.Length == 0 && oauth.AbsolutePath == "/" &&
                 oauth.Query.Length == 0 && oauth.Fragment.Length == 0)))
             errors.Add("Travel:McpOAuthGatewayUrl must be the private OAuth gateway in production or an explicit development localhost.");
+        if (options.PdfImport.AzureEnabled && (!Uri.TryCreate(options.PdfImport.AzureEndpoint, UriKind.Absolute, out var pdf) ||
+            pdf.Scheme != "https" || pdf.Host.Length == 0 || pdf.UserInfo.Length != 0 || pdf.AbsolutePath != "/" ||
+            pdf.Query.Length != 0 || pdf.Fragment.Length != 0))
+            errors.Add("Travel:PdfImport:AzureEndpoint must be an explicit HTTPS origin without credentials, query or fragment.");
+        if (options.PdfImport.AllowOwnerApprovedRealDocuments && !options.PdfImport.AzureEnabled)
+            errors.Add("Travel:PdfImport:AllowOwnerApprovedRealDocuments requires Azure to be explicitly enabled.");
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
 

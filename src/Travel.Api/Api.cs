@@ -22,6 +22,7 @@ public static class Api
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
         services.AddIntegrations();
         services.AddReliability();
+        services.AddPdfImport();
         services.AddTravelOidc(options.Oidc, environment);
         services.AddHostedService<ReminderScheduler>();
         if (environment.IsDevelopment())
@@ -60,6 +61,7 @@ public static class Api
         api.MapPost("/feedback", (HttpContext context, FeedbackService service, CancellationToken token) =>
             service.Submit(context, token)).WithMetadata(new OperationName("feedback.submit")).RequireRateLimiting("public-feedback");
         api.MapTripImport();
+        api.MapPdfImport();
         api.MapMultiTrip();
         api.MapCollaboration();
         api.MapOidc();

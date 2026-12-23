@@ -4,7 +4,7 @@ This is the owner-safe contract for [#85](https://github.com/Jamula/Travel/issue
 booking PDF import must not expose private trip data or silently keep it. It
 is a boundary for [#80 PDF extraction](https://github.com/Jamula/Travel/issues/80)
 and [#87 normalization](https://github.com/Jamula/Travel/issues/87), not a claim
-that an endpoint, storage cleanup, or live Azure processing has been verified.
+that live Azure processing has been verified.
 M01 trip membership and M02 owner-only import remain separate from the PDF
 draft lifecycle. Real documents and provider credentials are not development
 fixtures; use synthetic sentinels only.
@@ -104,12 +104,30 @@ Use fixed safe error categories; do not serialize requests, responses or
 provider payloads for diagnostics. No raw content in Git, chat, CI artifacts
 or issue comments; sanitized operational evidence is sufficient.
 
-`PdfImportPrivacyTests` covers the public policy constants, media type and
-header rejection, mode allowlist, Azure owner/approval gating, and owner-only
-read/delete decisions. These standalone tests do not prove HTTP authorization,
-actual expiry/purge, provider deletion or OTel redaction. The integration gates
-for [#85](https://github.com/Jamula/Travel/issues/85) still require synthetic
-HTTP checks for owner/editor/viewer/cross-trip denial, expiry and explicit
-deletion (including failed and rejected uploads), evidence that no raw content
-or tokens reach logs/OTel, and separate owner-approved Azure configuration
-evidence before processing any real document.
+`PdfImportPrivacyTests` covers public policy constants, media type and header
+rejection, mode allowlist, Azure owner/approval gating, and owner-only
+read/delete decisions. `PdfImportTests` adds synthetic HTTP owner/editor/viewer
+and cross-trip denial, explicit deletion, fixed-clock expiry, raw storage
+non-persistence, redacted failures, a fake Azure provider and allowlisted OTel
+metrics. Local results do not establish live provider deletion/retention or
+owner-approved Azure configuration evidence; those gates remain open.
+
+The implemented routes are `POST /api/v1/trips/{tripId}/imports/pdf`,
+`GET /api/v1/trips/{tripId}/imports/pdf/{draftId}` and
+`DELETE /api/v1/trips/{tripId}/imports/pdf/{draftId}`. They are trip-owner only
+and require origin/CSRF for mutations. `POST` takes an `application/pdf` body;
+it defaults to local mode. Azure mode requires `?mode=azure&ownerApproved=true&dataClassification=synthetic`
+or `dataClassification=owner-approved`, plus runtime `Travel:PdfImport:AzureEnabled=true`
+and an explicit HTTPS origin. Real documents additionally require runtime
+`Travel:PdfImport:AllowOwnerApprovedRealDocuments=true`, which is disabled by
+default; the service/allowance and document approval are separate owner gates.
+The Azure SDK uses `DefaultAzureCredential`; no key is configured here.
+
+Drafts live in an instance-local bounded memory cache (maximum 1,000 entries);
+they are not persisted across restarts or available across other instances.
+Only supported fields and bounded page evidence are kept; the raw upload and
+full text are not stored. `DELETE` returns only a receipt with opaque IDs,
+state and time. It does not delete committed trip records. The application does
+not issue trip deletion or write import-specific generated documents. Durable
+drafts, import receipts, or generated documents require the separate #81/#82
+scope and another owner-approved retention design before being introduced.

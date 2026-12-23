@@ -1,0 +1,497 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Azure.Core;
+using Azure.Identity;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
+using Travel.Api.Data;
+using UglyToad.PdfPig;
+using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.Exceptions;
+
+namespace Travel.Api;
+
+public static class PdfImportPolicy
+{
+    public const int MaxBytes = 1_048_576;
+    public const int MaxPages = 25;
+    public const int MaxCandidates = 100;
+    public const int RetentionMinutes = 15;
+
+    public static bool AllowsContentType(string? contentType) => contentType is not null &&
+        MediaTypeHeaderValue.TryParse(contentType, out var value) && value.MediaType?.Equals("application/pdf", StringComparison.OrdinalIgnoreCase) == true;
+    public static bool AllowsMode(string? mode) => mode is null or "local" or "azure";
+    public static bool HasPdfHeader(ReadOnlySpan<byte> header) => header.StartsWith("%PDF-"u8);
+    public static bool AllowsProvider(string? mode, bool approved, bool owner) => mode is null or "local" || mode == "azure" && owner && approved;
+    public static bool CanRead(string? role) => role == "owner";
+    public static bool CanDelete(string? role) => role == "owner";
+}
+
+public sealed record PdfPage(int Page, string[] Lines);
+public sealed record PdfEvidence(int Page, string Text);
+public sealed record PdfField(string Name, string? Value, double? Confidence, PdfEvidence? Evidence);
+public sealed record PdfCandidate(string Key, string Type, string Status, PdfField[] Fields, string[] Unknowns);
+public sealed record PdfDraft(string Id, string TripId, string SourceType, string SourceReference, DateTimeOffset CheckedAt,
+    DateTimeOffset ExpiresAt, string State, PdfCandidate[] Candidates, string[] Warnings);
+public sealed record PdfReceipt(string Id, string DraftId, string State, DateTimeOffset ExpiresAt);
+
+public interface IPdfLayoutProvider
+{
+    Task<PdfPage[]> Read(byte[] bytes, CancellationToken token);
+}
+
+public static class PdfImport
+{
+    private static readonly Counter<long> Operations = Observability.Meter.CreateCounter<long>("travel.pdf_import.count");
+    private static readonly Histogram<double> Duration = Observability.Meter.CreateHistogram<double>("travel.pdf_import.duration", "ms");
+    private static readonly Regex DraftId = new(@"\A[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
+
+    public static IServiceCollection AddPdfImport(this IServiceCollection services)
+    {
+        services.AddMemoryCache(options => options.SizeLimit = 1000);
+        services.AddSingleton<PdfDraftStore>();
+        services.AddSingleton<LocalPdfLayoutProvider>();
+        services.AddHttpClient("pdf-azure", client => client.Timeout = TimeSpan.FromSeconds(20));
+        services.AddSingleton(provider => new AzurePdfLayoutProvider(provider.GetRequiredService<IHttpClientFactory>().CreateClient("pdf-azure"),
+            provider.GetRequiredService<IOptions<TravelOptions>>()));
+        return services;
+    }
+
+    public static RouteGroupBuilder MapPdfImport(this RouteGroupBuilder api)
+    {
+        api.MapPost("/trips/{tripId}/imports/pdf", (string tripId, HttpContext context, IWorkerGateway data,
+            IOptions<TravelOptions> options, LocalPdfLayoutProvider local, AzurePdfLayoutProvider azure, PdfDraftStore drafts,
+            TimeProvider clock, CancellationToken token) => Upload(tripId, context, data, options.Value.PdfImport, local, azure, drafts, clock, token))
+            .WithMetadata(new OperationName("trip.pdf_import"));
+        api.MapGet("/trips/{tripId}/imports/pdf/{draftId}", (string tripId, string draftId, HttpContext context, IWorkerGateway data,
+            PdfDraftStore drafts, CancellationToken token) => Read(tripId, draftId, context, data, drafts, token))
+            .WithMetadata(new OperationName("trip.pdf_import.read"));
+        api.MapDelete("/trips/{tripId}/imports/pdf/{draftId}", (string tripId, string draftId, HttpContext context, IWorkerGateway data,
+            PdfDraftStore drafts, CancellationToken token) => Delete(tripId, draftId, context, data, drafts, token))
+            .WithMetadata(new OperationName("trip.pdf_import.delete"));
+        return api;
+    }
+
+    private static async Task<IResult> Upload(string tripId, HttpContext context, IWorkerGateway data, PdfImportOptions options,
+        LocalPdfLayoutProvider local, AzurePdfLayoutProvider azure, PdfDraftStore drafts, TimeProvider clock, CancellationToken token)
+    {
+        var timer = Stopwatch.StartNew();
+        var outcome = "invalid";
+        var operation = "local";
+        try
+        {
+            var access = await Access(tripId, context, data, token);
+            if (access is null) return NotFound();
+            if (!PdfImportPolicy.CanRead(access)) return Denied();
+            if (!PdfImportPolicy.AllowsContentType(context.Request.ContentType)) return Invalid("invalid_pdf_type", "Only application/pdf is supported.");
+            var mode = context.Request.Query["mode"].ToString();
+            if (string.IsNullOrEmpty(mode)) mode = "local";
+            if (!PdfImportPolicy.AllowsMode(mode)) return Invalid("invalid_pdf_mode", "Only local and explicitly approved Azure modes are supported.");
+            operation = mode;
+            var approved = context.Request.Query["ownerApproved"].ToString();
+            var classification = context.Request.Query["dataClassification"].ToString();
+            if (mode == "azure" && (!PdfImportPolicy.AllowsProvider(mode, approved == "true", PdfImportPolicy.CanRead(access)) ||
+                !options.AzureEnabled || !string.IsNullOrEmpty(classification) && classification is not ("synthetic" or "owner-approved") ||
+                string.IsNullOrEmpty(classification) || classification == "owner-approved" && !options.AllowOwnerApprovedRealDocuments))
+                return Invalid("pdf_provider_disabled", "Azure processing is disabled or requires explicit owner approval and data classification.");
+            if (mode == "local" && (approved.Length != 0 || classification.Length != 0))
+                return Invalid("invalid_pdf_mode", "Approval and data classification are only accepted in Azure mode.");
+            if (context.Request.ContentLength is > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
+            using var buffer = new MemoryStream();
+            var bytes = new byte[8192];
+            int read;
+            while ((read = await context.Request.Body.ReadAsync(bytes, token)) != 0)
+            {
+                if (buffer.Length + read > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
+                buffer.Write(bytes, 0, read);
+            }
+            var content = buffer.ToArray();
+            if (content.Length == 0 || !PdfImportPolicy.HasPdfHeader(content))
+            {
+                CryptographicOperations.ZeroMemory(content);
+                return Invalid("invalid_pdf", "A valid PDF header is required.");
+            }
+            try
+            {
+                var localPages = await local.Read(content, token);
+                var pages = mode == "azure" ? await azure.Read(content, token) : localPages;
+                if (pages.Length == 0) return Invalid("pdf_no_pages", "The PDF contains no supported pages.");
+                if (pages.Length > PdfImportPolicy.MaxPages) return Invalid("pdf_too_many_pages", "The PDF exceeds 25 pages.");
+                var candidates = PdfCandidates.Extract(pages);
+                if (candidates.Length > PdfImportPolicy.MaxCandidates) return Invalid("pdf_too_many_candidates", "The PDF exceeds 100 candidates.");
+                if (candidates.Length == 0)
+                {
+                    outcome = "pdf_no_supported_fields";
+                    return Http.Error(new ApiError(422, outcome, "No supported booking fields were found; scanned PDFs need an approved OCR path."));
+                }
+                var warnings = Array.Empty<string>();
+                var draft = drafts.Create(tripId, candidates, warnings, clock.GetUtcNow());
+                outcome = "extracted";
+                return Http.Json(draft, 201);
+            }
+            catch (PdfDocumentEncryptedException) { return Invalid("pdf_encrypted", "Encrypted PDFs are not supported."); }
+            catch (PdfImportException exception) { outcome = exception.Code; return Http.Error(new ApiError(exception.Status, exception.Code, exception.Message)); }
+            catch (Exception exception) when (exception is HttpRequestException or AuthenticationFailedException ||
+                exception is TaskCanceledException && !token.IsCancellationRequested)
+            {
+                outcome = "pdf_provider_unavailable";
+                return Http.Error(new ApiError(503, outcome, "The approved Azure layout service could not process this PDF."));
+            }
+            catch (JsonException) when (mode == "azure")
+            {
+                outcome = "pdf_provider_unavailable";
+                return Http.Error(new ApiError(503, outcome, "The approved Azure layout service returned an invalid result."));
+            }
+            catch (Exception exception) when (exception is PdfDocumentFormatException or FormatException or InvalidOperationException or NotSupportedException or
+                IOException or OverflowException or ArgumentException or IndexOutOfRangeException or JsonException)
+            {
+                return Invalid("invalid_pdf", "The PDF cannot be parsed safely.");
+            }
+            finally { CryptographicOperations.ZeroMemory(content); }
+        }
+        finally
+        {
+            Operations.Add(1, new KeyValuePair<string, object?>("operation", operation), new KeyValuePair<string, object?>("outcome", outcome));
+            Duration.Record(timer.Elapsed.TotalMilliseconds, new("operation", operation), new("outcome", outcome));
+        }
+
+        IResult NotFound() { outcome = "not_found"; return Http.Error(Http.NotFound); }
+        IResult Denied() { outcome = "forbidden"; Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import")); return Http.Error(Http.Forbidden); }
+        IResult Invalid(string code, string message) { outcome = code; return Http.Error(new ApiError(400, code, message)); }
+    }
+
+    private static async Task<IResult> Read(string tripId, string draftId, HttpContext context, IWorkerGateway data, PdfDraftStore drafts, CancellationToken token)
+    {
+        var access = await Access(tripId, context, data, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (!PdfImportPolicy.CanRead(access)) return Denied();
+        if (!DraftId.IsMatch(draftId)) return Http.Error(Http.NotFound);
+        return drafts.Get(tripId, draftId) is { } draft ? Http.Json(draft) : Http.Error(Http.NotFound);
+    }
+
+    private static async Task<IResult> Delete(string tripId, string draftId, HttpContext context, IWorkerGateway data, PdfDraftStore drafts, CancellationToken token)
+    {
+        var access = await Access(tripId, context, data, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (!PdfImportPolicy.CanDelete(access)) return Denied();
+        if (!DraftId.IsMatch(draftId)) return Http.Error(Http.NotFound);
+        return drafts.Delete(tripId, draftId) is { } receipt ? Http.Json(receipt) : Http.Error(Http.NotFound);
+    }
+
+    private static async Task<string?> Access(string tripId, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (!Guid.TryParseExact(tripId, "D", out _)) return null;
+        return (await data.Query(Sql.Member, [tripId, Http.Principal(context).UserId], token)).First?.Text("role");
+    }
+
+    private static IResult Denied()
+    {
+        Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import"));
+        return Http.Error(Http.Forbidden);
+    }
+}
+
+public sealed class PdfImportException(string code, string message, int status = 400) : Exception(message)
+{
+    public string Code { get; } = code;
+    public int Status { get; } = status;
+}
+
+public sealed class LocalPdfLayoutProvider : IPdfLayoutProvider
+{
+    public Task<PdfPage[]> Read(byte[] bytes, CancellationToken token)
+    {
+        using var document = PdfDocument.Open(bytes, ParsingOptions.LenientParsingOff);
+        if (document.IsEncrypted) throw new PdfDocumentEncryptedException("Encrypted PDFs are not supported.");
+        if (document.NumberOfPages > PdfImportPolicy.MaxPages) throw new PdfImportException("pdf_too_many_pages", "The PDF exceeds 25 pages.");
+        var pages = new List<PdfPage>();
+        foreach (var page in document.GetPages())
+        {
+            token.ThrowIfCancellationRequested();
+            if (pages.Count >= PdfImportPolicy.MaxPages) throw new PdfImportException("pdf_too_many_pages", "The PDF exceeds 25 pages.");
+            var lines = new List<string>();
+            var grouped = new List<(double Bottom, List<(double Left, string Text)> Words)>();
+            var wordCount = 0;
+            foreach (var word in page.GetWords())
+            {
+                if (++wordCount > 10_000) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+                if (grouped.Count >= 400 && grouped.All(group => Math.Abs(group.Bottom - word.BoundingBox.Bottom) >= 3))
+                    throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+                var row = grouped.FindIndex(group => Math.Abs(group.Bottom - word.BoundingBox.Bottom) < 3);
+                if (row < 0)
+                {
+                    grouped.Add((word.BoundingBox.Bottom, [(word.BoundingBox.Left, word.Text)]));
+                }
+                else grouped[row].Words.Add((word.BoundingBox.Left, word.Text));
+            }
+            var text = grouped.Count == 0 ? page.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries) :
+                grouped.OrderByDescending(group => group.Bottom).Select(group => string.Join(" ", group.Words.OrderBy(word => word.Left).Select(word => word.Text))).ToArray();
+            foreach (var line in text)
+            {
+                if (lines.Count >= 400) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+                var value = line.Trim();
+                if (value.Length > 512) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+                if (value.Length != 0) lines.Add(value);
+            }
+            pages.Add(new(page.Number, lines.ToArray()));
+        }
+        return Task.FromResult(pages.ToArray());
+    }
+}
+
+public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOptions> options, TokenCredential? credential = null) : IPdfLayoutProvider
+{
+    private static readonly TokenCredential Credential = new DefaultAzureCredential();
+    private readonly TokenCredential identity = credential ?? Credential;
+
+    public async Task<PdfPage[]> Read(byte[] bytes, CancellationToken token)
+    {
+        var endpoint = options.Value.PdfImport.AzureEndpoint;
+        if (!options.Value.PdfImport.AzureEnabled || endpoint is null)
+            throw new PdfImportException("pdf_provider_disabled", "Azure PDF processing is disabled.");
+        var uri = new Uri(new Uri(endpoint), "/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30");
+        using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = new ByteArrayContent(bytes) };
+        request.Content.Headers.ContentType = new("application/pdf");
+        request.Headers.Authorization = new("Bearer", (await identity.GetTokenAsync(new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]), token)).Token);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if (!response.IsSuccessStatusCode)
+            throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service could not process this PDF.", 503);
+        if (response.Headers.Location is null && !response.Headers.TryGetValues("Operation-Location", out _))
+            throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service did not return an operation.", 503);
+        var operation = response.Headers.Location ?? new Uri(response.Headers.GetValues("Operation-Location").Single(), UriKind.Absolute);
+        if (operation.Scheme != uri.Scheme || operation.Host != uri.Host || operation.Port != uri.Port || operation.UserInfo.Length != 0)
+            throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an unsafe operation.", 503);
+        var started = Stopwatch.StartNew();
+        while (started.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            await Task.Delay(250, token);
+            using var poll = new HttpRequestMessage(HttpMethod.Get, operation);
+            poll.Headers.Authorization = new("Bearer", (await identity.GetTokenAsync(new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]), token)).Token);
+            using var result = await client.SendAsync(poll, HttpCompletionOption.ResponseHeadersRead, token);
+            if (!result.IsSuccessStatusCode) throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service could not return a result.", 503);
+            if (result.Content.Headers.ContentLength > 2_097_152)
+                throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an oversized result.", 503);
+            await using var stream = await result.Content.ReadAsStreamAsync(token);
+            using var buffer = new MemoryStream();
+            var chunk = new byte[8192];
+            int read;
+            while ((read = await stream.ReadAsync(chunk, token)) != 0)
+            {
+                if (buffer.Length + read > 2_097_152)
+                    throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an oversized result.", 503);
+                buffer.Write(chunk, 0, read);
+            }
+            buffer.Position = 0;
+            using var json = await JsonDocument.ParseAsync(buffer, cancellationToken: token);
+            if (!json.RootElement.TryGetProperty("status", out var state)) throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid result.", 503);
+            if (state.GetString() == "succeeded")
+            {
+                if (!json.RootElement.TryGetProperty("analyzeResult", out var analysis) || !analysis.TryGetProperty("pages", out var pageList) || pageList.ValueKind != JsonValueKind.Array)
+                    throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid result.", 503);
+                var pages = new List<PdfPage>();
+                foreach (var page in pageList.EnumerateArray())
+                {
+                    if (pages.Count >= PdfImportPolicy.MaxPages) throw new PdfImportException("pdf_too_many_pages", "The PDF exceeds 25 pages.");
+                    if (!page.TryGetProperty("pageNumber", out var number) || !number.TryGetInt32(out var pageNumber) || pageNumber < 1 || !page.TryGetProperty("lines", out var lines) ||
+                        lines.ValueKind != JsonValueKind.Array) throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid page.", 503);
+                    var values = new List<string>();
+                    foreach (var line in lines.EnumerateArray())
+                    {
+                        if (values.Count >= 400 || !line.TryGetProperty("content", out var value) || value.ValueKind != JsonValueKind.String ||
+                            value.GetString() is not { Length: > 0 and <= 512 } text) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+                        values.Add(text);
+                    }
+                    pages.Add(new(pageNumber, values.ToArray()));
+                }
+                return pages.ToArray();
+            }
+            if (state.GetString() is "failed" or "canceled") throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service could not process this PDF.", 503);
+        }
+        throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service timed out.", 503);
+    }
+}
+
+public sealed class PdfDraftStore(IMemoryCache cache, TimeProvider clock)
+{
+    public PdfDraft Create(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now)
+    {
+        var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        var expires = now.AddMinutes(PdfImportPolicy.RetentionMinutes);
+        var draft = new PdfDraft(id, tripId, "pdf", $"pdf:{id}", now, expires, "draft", candidates, warnings);
+        cache.Set(Key(tripId, id), draft, new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(PdfImportPolicy.RetentionMinutes), Size = 1 });
+        return draft;
+    }
+
+    public PdfDraft? Get(string tripId, string id)
+    {
+        var key = Key(tripId, id);
+        if (!cache.TryGetValue(key, out PdfDraft? draft)) return null;
+        if (draft is not null && draft.ExpiresAt <= clock.GetUtcNow())
+        {
+            cache.Remove(key);
+            return null;
+        }
+        return draft;
+    }
+
+    public PdfReceipt? Delete(string tripId, string id)
+    {
+        var key = Key(tripId, id);
+        if (Get(tripId, id) is not { } draft) return null;
+        cache.Remove(key);
+        return new(draft.Id, draft.Id, "deleted", clock.GetUtcNow());
+    }
+
+    private static string Key(string tripId, string id) => $"pdf-draft:{tripId}:{id}";
+}
+
+public static class PdfCandidates
+{
+    private const int MaxEvidence = 180;
+    private static readonly Regex Separator = new(@"^\s*(?<key>.+?)\s*(?::|\||\t)\s*(?<value>.*)$", RegexOptions.CultureInvariant);
+    private static readonly Regex Offset = new(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$", RegexOptions.CultureInvariant);
+    private static readonly Regex Code = new(@"^[A-Z]{3}$", RegexOptions.CultureInvariant);
+    private static readonly Regex Number = new(@"^[A-Z0-9]{2,3}\s?\d{1,4}[A-Z]?$", RegexOptions.CultureInvariant);
+    private static readonly string[] Fields = ["category", "origin", "destination", "flightNumber", "startsAtUtc", "endsAtUtc", "timeZone", "property", "checkInDate", "checkOutDate"];
+
+    public static PdfCandidate[] Extract(PdfPage[] pages)
+    {
+        var candidates = new List<PdfCandidate>();
+        var current = new List<PdfField>();
+        var currentType = "";
+        var currentPage = 0;
+        var pending = "";
+        foreach (var page in pages)
+        {
+            if (page.Page < 1 || page.Lines.Length > 400) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+            foreach (var raw in page.Lines)
+            {
+                if (raw.Length > 512) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+                var match = Separator.Match(raw);
+                if (!match.Success)
+                {
+                    if (pending.Length != 0 && Normalize(raw).Length == 0 && raw.Length <= 180)
+                    {
+                        Add(pending, raw.Trim(), page.Page, $"{pending}: {raw.Trim()}");
+                        pending = "";
+                    }
+                    else pending = Normalize(raw);
+                    continue;
+                }
+                var key = Normalize(match.Groups["key"].Value);
+                var value = match.Groups["value"].Value.Trim();
+                pending = key.Length != 0 && value.Length == 0 ? key : "";
+                if (key == "category" && value.Length > 0)
+                {
+                    var type = value.ToLowerInvariant() switch { "flight" => "flight", "lodging" or "hotel" => "lodging", "ground" or "ground transport" => "ground", _ => "" };
+                    if (current.Count != 0) Finish();
+                    currentType = type;
+                    currentPage = page.Page;
+                    if (type.Length == 0) continue;
+                    current.Add(new("category", type, 0.95, Evidence(page.Page, raw)));
+                    continue;
+                }
+                Add(key, value, page.Page, raw);
+            }
+        }
+        if (current.Count != 0) Finish();
+        return candidates.ToArray();
+
+        void Add(string key, string value, int page, string raw)
+        {
+            if (currentType.Length == 0 || !Fields.Contains(key) || key == "category") return;
+            var field = current.FindIndex(item => item.Name == key);
+            if (field >= 0)
+            {
+                if (current[field].Value != value) current[field] = current[field] with { Value = null, Confidence = null };
+                return;
+            }
+            if (Supported(key, value))
+                current.Add(new(key, value, key == "property" ? 0.75 : 0.9, Evidence(page, raw)));
+            else if (value.Length > 0)
+                current.Add(new(key, null, null, new(page, $"{key}: [unparsed]")));
+        }
+
+        void Finish()
+        {
+            if (currentType.Length != 0)
+            {
+                var required = currentType switch
+                {
+                    "flight" => new[] { "origin", "destination", "flightNumber", "startsAtUtc" },
+                    "lodging" => ["property", "checkInDate", "checkOutDate"],
+                    _ => ["origin", "destination", "startsAtUtc"]
+                };
+                var unknowns = required.Where(field => current.All(item => item.Name != field || item.Value is null))
+                    .Concat(current.Where(field => field.Value is null).Select(field => field.Name)).Distinct(StringComparer.Ordinal).ToArray();
+                var identity = current.Where(item => item.Name is "flightNumber" or "property" or "startsAtUtc" or "checkInDate" && item.Value is not null)
+                    .OrderBy(item => item.Name, StringComparer.Ordinal).Select(item => item.Name + "=" + item.Value).ToArray();
+                var valueKey = identity.Length != 0 ? string.Join("|", identity) : $"{currentPage}:{string.Join("|", current.Where(item => item.Value is not null).Select(item => item.Name + "=" + item.Value))}";
+                var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(currentType + ":" + valueKey)).AsSpan(0, 8)).ToLowerInvariant();
+                if (candidates.FindIndex(item => item.Key == id) is var existing && existing >= 0)
+                {
+                    var prior = candidates[existing];
+                    if (prior.Fields.Length != current.Count || prior.Fields.Any(field => current.All(item => item.Name != field.Name || item.Value != field.Value)))
+                    {
+                        var merged = prior.Fields.Select(field => current.FirstOrDefault(item => item.Name == field.Name) is { } next && next.Value != field.Value ?
+                            field with { Value = null, Confidence = null } : field).ToList();
+                        merged.AddRange(current.Where(field => merged.All(item => item.Name != field.Name)));
+                        var conflicts = required.Where(field => merged.All(item => item.Name != field || item.Value is null))
+                            .Concat(merged.Where(field => field.Value is null).Select(field => field.Name)).Distinct(StringComparer.Ordinal).ToArray();
+                        candidates[existing] = prior with { Fields = merged.ToArray(), Unknowns = conflicts };
+                    }
+                }
+                else
+                {
+                    if (candidates.Count >= PdfImportPolicy.MaxCandidates) throw new PdfImportException("pdf_too_many_candidates", "The PDF exceeds 100 candidates.");
+                    candidates.Add(new(id, currentType, "unverified", current.ToArray(), unknowns));
+                }
+            }
+            current.Clear();
+        }
+    }
+
+    private static PdfEvidence Evidence(int page, string raw)
+    {
+        var separator = raw.IndexOfAny([':', '|', '\t']);
+        var key = separator >= 0 ? raw[..separator].Trim() : "";
+        var value = separator >= 0 ? raw[(separator + 1)..].Trim() : raw.Trim();
+        if (value.Length > MaxEvidence) value = value[..MaxEvidence];
+        return new(page, $"{key}: {value}".Trim());
+    }
+
+    private static string Normalize(string value) => value.Trim().ToLowerInvariant().Replace(" ", "").Replace("-", "") switch
+    {
+        "category" or "type" => "category",
+        "origin" or "from" => "origin",
+        "destination" or "to" => "destination",
+        "flightnumber" or "flight" => "flightNumber",
+        "startsatutc" or "departure" => "startsAtUtc",
+        "endsatutc" or "arrival" => "endsAtUtc",
+        "timezone" => "timeZone",
+        "property" or "hotel" => "property",
+        "checkindate" or "checkin" => "checkInDate",
+        "checkoutdate" or "checkout" => "checkOutDate",
+        _ => ""
+    };
+
+    private static bool Supported(string key, string value)
+    {
+        if (value.Length is 0 or > 180) return false;
+        if (key is "startsAtUtc" or "endsAtUtc") return Offset.IsMatch(value) && DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
+        if (key is "checkInDate" or "checkOutDate") return DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
+        if (key is "origin" or "destination") return Code.IsMatch(value);
+        if (key == "flightNumber") return Number.IsMatch(value);
+        if (key == "timeZone")
+        {
+            try { _ = TimeZoneInfo.FindSystemTimeZoneById(value); return true; } catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException) { return false; }
+        }
+        return key == "property" && value.All(character => char.IsLetterOrDigit(character) || char.IsWhiteSpace(character) || character is '-' or '.' or '\'');
+    }
+}
