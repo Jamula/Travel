@@ -124,13 +124,14 @@ else
         status = result.Status;
         dashboard = result.Value;
         message = result.Error;
+        if (!result.IsSuccess) { selected = null; members = null; }
         loading = false;
         if (selected is not null) await Select(selected.Id);
     }
 
     private RenderFragment Group(string name, ManagedTrip[] trips) => @<section class="trip-group">
         <h2>@name (@trips.Length)</h2>
-        @if (trips.Length == 0) { <p class="muted">None.</p> }
+        @if (trips.Length == 0) { <p class="muted">No @name.ToLowerInvariant() trips.</p> }
         else
         {
             <ul class="trip-list">
@@ -149,13 +150,33 @@ else
     {
         var trip = await Client.TripAsync(id);
         selected = trip.Value;
-        message = trip.Error;
         preferenceError = null;
-        if (selected is null) return;
+        members = null;
+        message = trip.Status == 404 ? "This trip is unavailable or is no longer shared with you." : trip.Error;
+        if (selected is null) { await ClearUnavailable(trip.Status); return; }
         editTitle = selected.Title; editStart = selected.StartDate; editEnd = selected.EndDate;
         budget = selected.Budget; currency = selected.Currency; zone = selected.TimeZone;
         preferences = TripPreferences.Format(selected.Preferences);
-        members = selected.Role == "owner" ? (await Client.MembersAsync(id)).Value?.Members : null;
+        if (selected.Role == "owner")
+        {
+            var access = await Client.MembersAsync(id);
+            if (await ClearUnavailable(access.Status)) return;
+            members = access.Value?.Members;
+        }
+    }
+
+    private async Task<bool> ClearUnavailable(int code)
+    {
+        if (code == 401)
+        {
+            status = 401; dashboard = null; selected = null; members = null; message = null;
+            return true;
+        }
+        if (code != 404) return false;
+        selected = null; members = null;
+        await Load();
+        message = "This trip is unavailable or is no longer shared with you.";
+        return true;
     }
 
     private async Task Create()
@@ -176,6 +197,7 @@ else
             budget, currency = string.IsNullOrWhiteSpace(currency) ? null : currency, timeZone = string.IsNullOrWhiteSpace(zone) ? null : zone,
             preferences = preference, revision = selected.Revision });
         message = result.Error;
+        if (await ClearUnavailable(result.Status)) { busy = false; return; }
         if (result.IsSuccess) await Load();
         busy = false;
     }
@@ -184,9 +206,15 @@ else
     {
         if (selected is null) return;
         busy = true;
-        var result = await Client.LifecycleAsync(selected.Id, selected.State != "archived");
+        var result = await Client.LifecycleAsync(selected.Id, selected.State != "archived", selected.Revision);
         message = result.Error;
+        if (await ClearUnavailable(result.Status)) { busy = false; return; }
         if (result.IsSuccess) await Load();
+        else if (result.Status == 409)
+        {
+            await Load();
+            message = "This trip changed. Review its current state before trying again.";
+        }
         busy = false;
     }
 
@@ -196,6 +224,7 @@ else
         busy = true;
         var result = await Client.SnapshotAsync(selected.Id, templateName);
         message = result.IsSuccess ? "Template saved." : result.Error;
+        if (await ClearUnavailable(result.Status)) { busy = false; return; }
         if (result.IsSuccess) templateName = "";
         busy = false;
     }
@@ -206,6 +235,7 @@ else
         busy = true;
         var result = await Client.AddMemberAsync(selected.Id, memberId, memberRole);
         message = result.Error;
+        if (await ClearUnavailable(result.Status)) { busy = false; return; }
         if (result.IsSuccess) { memberId = ""; await Select(selected.Id); }
         busy = false;
     }
@@ -216,6 +246,7 @@ else
         busy = true;
         var result = await Client.MemberAsync(selected.Id, member.UserId, role);
         message = result.Error;
+        if (await ClearUnavailable(result.Status)) { busy = false; return; }
         if (result.IsSuccess) await Select(selected.Id);
         busy = false;
     }
@@ -226,6 +257,7 @@ else
         busy = true;
         var result = await Client.RemoveMemberAsync(selected.Id, member.UserId);
         message = result.Error;
+        if (await ClearUnavailable(result.Status)) { busy = false; return; }
         if (result.IsSuccess) await Select(selected.Id);
         busy = false;
     }

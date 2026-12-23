@@ -10,7 +10,7 @@ public sealed class TemplateApi(HttpClient http)
     public Task<ApiResult<ManagedTrip>> TripAsync(string id) => Get<ManagedTrip>($"api/v1/trips/{Uri.EscapeDataString(id)}");
     public Task<ApiResult<ManagedTrip>> CreateTripAsync(object body) => Send<ManagedTrip>(HttpMethod.Post, "api/v1/trips", body);
     public Task<ApiResult<ManagedTrip>> SettingsAsync(string id, object body) => Send<ManagedTrip>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(id)}/settings", body);
-    public Task<ApiResult<ManagedTrip>> LifecycleAsync(string id, bool archive) => Send<ManagedTrip>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(id)}/{(archive ? "archive" : "restore")}", new { });
+    public Task<ApiResult<ManagedTrip>> LifecycleAsync(string id, bool archive, long revision) => Send<ManagedTrip>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(id)}/{(archive ? "archive" : "restore")}", new { revision });
     public Task<ApiResult<MembersResult>> MembersAsync(string id) => Get<MembersResult>($"api/v1/trips/{Uri.EscapeDataString(id)}/members");
     public Task<ApiResult<JsonElement>> AddMemberAsync(string id, string userId, string role) => Send<JsonElement>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(id)}/members", new { userId, role });
     public Task<ApiResult<JsonElement>> MemberAsync(string id, string userId, string role) => Send<JsonElement>(HttpMethod.Put, $"api/v1/trips/{Uri.EscapeDataString(id)}/members/{Uri.EscapeDataString(userId)}", new { role });
