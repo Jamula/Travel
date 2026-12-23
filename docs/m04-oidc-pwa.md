@@ -4,7 +4,7 @@ The API's optional OIDC flow links an already invited Travel account to an exter
 
 ## Owner configuration checklist
 
-Use protected runtime configuration for each environment; preview and production must have separate registrations and secrets. The PWA origin and API origin can differ in development or when explicitly configured.
+Use protected runtime configuration for each environment; preview and production must have separate registrations and secrets. The PWA and API must share the exact public origin in production, with `/api/v1/*` routed to the API; credentialed cross-origin CORS is development-only. Local development may use separate localhost ports on the same site.
 
 | Setting | Requirement |
 | --- | --- |
@@ -20,7 +20,7 @@ Use protected runtime configuration for each environment; preview and production
 | `Travel__Oidc__Providers__{id}__ResponseMode` | `form_post` (default) or `query`; select `query` for Meta's manual code flow. |
 | `Travel__Oidc__Providers__{id}__TokenEndpointMethod`, `__SendClientSecret` | `post` (default) or `get`; `get` requires an explicit token endpoint (and therefore the authorization endpoint/JWKS together) and supports providers whose documented token exchange uses query parameters. Set `ClientAuthenticationMethod=query` and `SendClientSecret=true` to send a secret on the exact endpoint, or `SendClientSecret=false` to rely on PKCE alone without sending the configured secret. Redirects are disabled; secrets are sent only to the configured exact endpoint. |
 | `Travel__Oidc__Providers__{id}__RedirectUri` | Exact unique public API callback per provider, e.g. `https://travel.jamula.net/api/v1/auth/oidc/callback/google`; register it with that provider. |
-| `Travel__Oidc__UiOrigin` | Exact browser origin, e.g. `https://travel.jamula.net`; must also be in `Travel__AllowedOrigins__0`, `__1`, etc. No arbitrary return URL is accepted. |
+| `Travel__Oidc__UiOrigin` | Exact browser origin, e.g. `https://travel.jamula.net`; must also be in `Travel__AllowedOrigins__0`, `__1`, etc. Production provider callbacks must use this same public origin. No arbitrary return URL is accepted. |
 
 The previous single-provider `Travel__Oidc__Authority/Issuer/ClientId/ClientSecret/RedirectUri/ClientAuthenticationMethod` fields remain compatible when no named `Providers` entries exist. The legacy `oidc` provider can use `/api/v1/auth/oidc/callback`; named providers have distinct callbacks and cookies. The owner must select provider registrations and tenant/account policy (for example personal Microsoft accounts vs. an organization); those decisions do not change the generic contract. The API validates issuer, audience, signing key and lifetime, requires `sub` and nonce, uses authorization code + PKCE, and requests only `openid`. It does not use user-info claims, persist provider tokens or auto-provision accounts. Each provider must expose standard discovery, an authorization endpoint, token endpoint and signing keys. Cookies are secure in production; use persistent/shared ASP.NET Data Protection keys if the API runs across instances or restarts without a stable key ring. Keep preview and production registrations, secrets and key rings isolated.
 
