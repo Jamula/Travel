@@ -8,11 +8,14 @@ namespace Travel.Api;
 
 public static class Api
 {
-    public static void AddTravelApi(this IServiceCollection services, IConfiguration configuration, IHostEnvironment environment)
+    public static void AddTravelApi(this IServiceCollection services, IConfiguration configuration, IHostEnvironment environment, bool azureFunctions = false)
     {
         var section = configuration.GetSection(TravelOptions.SectionName);
         services.AddSingleton<IValidateOptions<TravelOptions>, TravelOptionsValidator>();
         services.AddOptions<TravelOptions>().Bind(section).ValidateDataAnnotations().ValidateOnStart();
+        if (!azureFunctions)
+            services.AddOptions<TravelOptions>().Validate(options => options.ReminderSchedulingHost is null or TravelOptions.StandaloneSchedulingHost,
+                "Travel:ReminderSchedulingHost must be standalone when set in the standalone API.");
         var options = section.Get<TravelOptions>() ?? new TravelOptions();
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<AccessService>();

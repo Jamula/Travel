@@ -7,6 +7,8 @@ public sealed class TravelOptions
 {
     public const string SectionName = "Travel";
     public const string DefaultGateway = "http://travel-data.internal";
+    public const string StandaloneSchedulingHost = "standalone";
+    public const string AzureFunctionsSchedulingHost = "azure-functions";
 
     [Required, MinLength(32)] public string BootstrapSecret { get; set; } = "";
     public string DataProvider { get; set; } = "cosmos";
@@ -22,6 +24,7 @@ public sealed class TravelOptions
     [Range(1, 3650)] public int RecoveryDays { get; set; } = 365;
     [Range(0, 3600)] public int ReminderSchedulingSeconds { get; set; } = 30;
     public bool? UnattendedRemindersEnabled { get; set; }
+    public string? ReminderSchedulingHost { get; set; }
     public string? OtelEndpoint { get; set; }
     public string? FeedbackTurnstileSiteKey { get; set; }
     public string? FeedbackTurnstileSecret { get; set; }
@@ -130,6 +133,9 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             errors.Add("Travel:BootstrapSecret must contain at least 32 characters.");
         if (options.DataProvider is not ("cosmos" or "worker"))
             errors.Add("Travel:DataProvider must be cosmos or worker.");
+        if (options.ReminderSchedulingHost is not null && options.ReminderSchedulingHost is not
+            (TravelOptions.StandaloneSchedulingHost or TravelOptions.AzureFunctionsSchedulingHost))
+            errors.Add("Travel:ReminderSchedulingHost must be standalone or azure-functions when set.");
         if (options.DataProvider == "worker" && (!Uri.TryCreate(options.GatewayUrl, UriKind.Absolute, out var gateway) ||
             (gateway.Scheme != "http" && gateway.Scheme != "https") || gateway.Host.Length == 0 ||
             (environment.IsProduction() && !string.Equals(options.GatewayUrl, TravelOptions.DefaultGateway, StringComparison.Ordinal)) ||
