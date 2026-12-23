@@ -30,8 +30,9 @@ test("maps milestone and issue identifiers without exposing issue titles", () =>
   assert.equal(summary.rows[2].status, "Closed");
   assert.equal(summary.rows[3].status, "Local implementation; OIDC and device E2E gates");
   assert.equal(summary.rows[4].status, "Local MCP; ChatGPT integration gate");
-  assert.equal(summary.rows[5].status, "Local foundations; live provider access gate");
+  assert.equal(summary.rows[5].status, "Manual-only; live provider access is separately out of scope");
   assert.equal(summary.rows[6].status, "Local foundations; notification delivery gate");
+  assert.equal(summary.rows[7].status, "Planned; calendar/PDF import and optional TripIt API qualification");
   assert.equal(summary.unmapped, 1);
   const status = statusBlock(summary);
   assert.match(status, /\[#10\]\(https:\/\/github.com\/Jamula\/Travel\/milestone\/10\)/);
@@ -75,7 +76,29 @@ test("Gantt distinguishes completed and active work and preserves external gates
   assert.match(chart, /:active, m04, after m03/);
   assert.match(chart, /:active, m06, after m03/);
   assert.match(chart, /:active, m07, after m03/);
-  assert.match(chart, /after m06 notify/);
+  assert.match(chart, /:active, m08, after m01/);
+  assert.match(chart, /after m06 notify m08/);
+});
+
+test("M08 is mapped by its native milestone, title or label and exposes only numeric links", () => {
+  const summary = summarize({
+    ...fixture,
+    milestones: [{ number: 8, title: "M08: Import existing trips", state: "open" }],
+    issues: [
+      { number: 80, title: "Private PDF title", state: "open", milestone: { title: "M08: Import existing trips" } },
+      { number: 81, title: "M08 private preview title", state: "open" },
+      { number: 82, title: "Private iCalendar title", state: "closed", labels: [{ name: "M08" }] },
+      { number: 83, title: "M99 unrelated future milestone", state: "open" },
+    ],
+  });
+  assert.deepEqual(summary.rows[7].linkedIssues.map(issue => issue.number), [80, 81, 82]);
+  assert.equal(summary.rows[7].closed.length, 1);
+  assert.equal(summary.unmapped, 1);
+  const status = statusBlock(summary);
+  assert.match(status, /1 issue\(s\) are not mapped to M01-M08/);
+  assert.match(status, /\[#8\]\(https:\/\/github.com\/Jamula\/Travel\/milestone\/8\)/);
+  assert.match(status, /\[#80\].* \[#81\]/);
+  assert.doesNotMatch(status, /Private PDF title|private preview title|Private iCalendar title|issues\/82/);
 });
 
 test("replacement is bounded and duplicate markers fail", () => {

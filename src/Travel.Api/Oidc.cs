@@ -64,7 +64,7 @@ public static class OidcRegistration
                     provider.Authority! + "/.well-known/openid-configuration", new OidcConfigurationRetriever(oidc.Configuration));
             }
             oidc.Scope.Clear();
-            oidc.Scope.Add("openid");
+            foreach (var scope in provider.Scopes ?? ["openid"]) oidc.Scope.Add(scope);
             oidc.TokenValidationParameters.ValidIssuer = provider.Issuer ?? provider.Authority;
             oidc.TokenValidationParameters.ValidateIssuer = true;
             if (provider.Issuer is { } issuer && issuer != provider.Authority)
