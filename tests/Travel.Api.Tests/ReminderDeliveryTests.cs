@@ -608,6 +608,7 @@ public sealed class ReminderDeliveryTests
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token) =>
             sql == Finish && suppressFinish ? Task.FromResult(new QueryResult([])) : gateway.Query(sql, parameters, token);
         public Task<bool> Health(CancellationToken token) => gateway.Health(token);
+        public Task<bool> DocumentExists(string key, CancellationToken token) => gateway.DocumentExists(key, token);
         public Task<byte[]?> GetDocument(string key, CancellationToken token) => gateway.GetDocument(key, token);
         public Task PutDocument(string key, byte[] content, CancellationToken token) => gateway.PutDocument(key, content, token);
     }
