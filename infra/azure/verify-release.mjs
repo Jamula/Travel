@@ -100,6 +100,11 @@ export async function verify({
     status(memberships, 200, "Release account trips");
     const trips = memberships.body?.trips;
     expected(Array.isArray(trips), "Release account trips: expected a trips list");
+    expected(Object.keys(memberships.body).every(key => key === "trips"),
+      "Release account trips: membership must expose only trip IDs and roles");
+    expected(trips.every(trip => trip !== null && typeof trip === "object" && !Array.isArray(trip) &&
+      Object.keys(trip).every(key => key === "id" || key === "role")),
+      "Release account trips: membership must expose only trip IDs and roles");
     expected(trips.length === 1 && typeof trips[0]?.id === "string" && trips[0].id.toLowerCase() === tripId,
       "Release account trips: account must have access only to the configured dedicated synthetic trip");
     expected(trips[0].role === "viewer", "Release account trips: dedicated synthetic trip requires viewer access");

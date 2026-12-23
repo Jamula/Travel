@@ -33,6 +33,7 @@ function mock(failure) {
         ...(failure === "missing-owner" ? {} : { isOwner: failure === "global-owner" }) });
     }
     if (path === "/api/v1/auth/bootstrap") return response(403);
+    if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, title: "private fixture title" }] });
     if (path === "/api/v1/auth/session/trips") {
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
       if (failure === "trips-unavailable") return response(503);
