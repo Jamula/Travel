@@ -171,23 +171,19 @@ else if (trip is not null)
         var version = refreshVersion;
         var navigation = navigationVersion;
         var session = await Api.SessionAsync(false);
+        if (await AccessDenied(tripId, session.Status, navigation, false, version)) return;
         if (Id != tripId || version != refreshVersion) return;
         user = session.Value?.UserId;
-        if (await AccessDenied(tripId, session.Status, navigation))
-        {
-            if (Current(tripId, navigation)) loading = false;
-            return;
-        }
         var currentOffline = await Api.OfflineStateAsync(tripId);
         if (!Current(tripId, navigation)) return;
         offline = currentOffline;
         var result = await Api.TripAsync(tripId, false);
+        if (await AccessDenied(tripId, result.Status, navigation, false, version)) return;
         if (Id != tripId || version != refreshVersion) return;
         status = result.Status;
         trip = result.Value;
         message = result.Error;
         title = trip?.Title;
-        if (await AccessDenied(tripId, result.Status, navigation)) { if (Current(tripId, navigation)) loading = false; return; }
         if (trip is not null) await Refresh();
         if (status == 0 && offline.Enabled)
         {
@@ -330,6 +326,13 @@ else if (trip is not null)
     {
         if (result is not (401 or 404)) return false;
         var gate = OfflineGate(tripId);
+        if (result == 404 && refresh is not null && !CurrentRequest(tripId, navigation, refresh))
+        {
+            if (Id != tripId || navigation != navigationVersion) return true;
+            var parent = await Api.TripAsync(tripId, false);
+            if (parent.Status is 401 or 404) return await AccessDenied(tripId, parent.Status, navigation, false, refreshVersion);
+            return true;
+        }
         if (result == 401)
         {
             if (disposed)
@@ -396,10 +399,13 @@ else if (trip is not null)
         else if (!cleaned)
         {
             await gate.WaitAsync();
-            try { await Api.ForgetTripAsync(tripId); }
+            try
+            {
+                if (CurrentRequest(tripId, navigation, refresh) || refresh is null && !disposed && Id != tripId) await Api.ForgetTripAsync(tripId);
+            }
             finally { gate.Release(); }
         }
-        if (!Current(tripId, navigation)) return true;
+        if (!CurrentRequest(tripId, navigation, refresh)) return true;
         ClearTrip(result);
         loading = false;
         title = null;
@@ -415,6 +421,7 @@ else if (trip is not null)
     {
         var tripId = Id;
         var navigation = navigationVersion;
+        var version = refreshVersion;
         var currentUser = user;
         busy = true;
         ApiResult<bool> saved;
@@ -422,15 +429,15 @@ else if (trip is not null)
         await gate.WaitAsync();
         try { saved = currentUser is not null ? await Api.OptInAsync(currentUser, tripId, false) : new(0, false, null); }
         finally { gate.Release(); }
+        if (await AccessDenied(tripId, saved.Status, navigation, false, version)) { if (Current(tripId, navigation)) busy = false; return; }
         if (!Current(tripId, navigation)) return;
-        if (await AccessDenied(tripId, saved.Status, navigation, false)) { if (Current(tripId, navigation)) busy = false; return; }
         if (saved.Value)
         {
             var currentOffline = await Api.OfflineStateAsync(tripId);
             if (!Current(tripId, navigation)) return;
             offline = currentOffline;
             var current = await Api.ItineraryAsync(tripId, false);
-            if (await AccessDenied(tripId, current.Status, navigation)) { if (Current(tripId, navigation)) busy = false; return; }
+            if (await AccessDenied(tripId, current.Status, navigation, false, version)) { if (Current(tripId, navigation)) busy = false; return; }
             if (!Current(tripId, navigation)) return;
             itinerary = current.Value;
             notice = current.IsSuccess ? "Itinerary saved for offline use." : "Offline storage is unavailable or the itinerary could not be loaded.";

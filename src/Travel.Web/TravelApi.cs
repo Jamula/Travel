@@ -35,10 +35,23 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         var result = await GetAsync<SessionInfo>("api/v1/auth/session");
         if (clearDenied && result.Status == 401) await ClearPrivateAsync();
-        if (result.Value?.UserId is { } currentUser && observedUser is not null && observedUser != currentUser)
-            SessionUserChanged?.Invoke(currentUser);
-        if (result.Value?.UserId is { } observed) observedUser = observed;
         return result;
+    }
+    private async Task<bool> SetUser(string user, string? csrf)
+    {
+        bool changed;
+        await authorizationGate.WaitAsync();
+        try
+        {
+            changed = observedUser is not null && observedUser != user;
+            if (changed) Interlocked.Increment(ref authorizationGeneration);
+            observedUser = user;
+            csrfToken = csrf;
+            await PrivateAsync<object?>("setUser", user);
+        }
+        finally { authorizationGate.Release(); }
+        if (changed) SessionUserChanged?.Invoke(user);
+        return true;
     }
     public Task<ApiResult<AccessResult>> BootstrapAsync(string displayName, string secret) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/bootstrap", new { displayName }, secret);
     public Task<ApiResult<InviteResult>> InviteAsync(string tripId, string role) => SendAsync<InviteResult>(HttpMethod.Post, "api/v1/auth/invites", new { tripId, role });
@@ -258,13 +271,13 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
                     var value = await response.Content.ReadFromJsonAsync<T>();
                     if (value is SessionInfo session)
                     {
-                        csrfToken = session.CsrfToken;
-                        if (session.UserId is { } user) await PrivateAsync<object?>("setUser", user);
+                        if (session.UserId is { } user) await SetUser(user, session.CsrfToken);
+                        else csrfToken = session.CsrfToken;
                     }
                     if (value is AccessResult access)
                     {
-                        csrfToken = access.CsrfToken;
-                        if (access.UserId is { } user) await PrivateAsync<object?>("setUser", user);
+                        if (access.UserId is { } user) await SetUser(user, access.CsrfToken);
+                        else csrfToken = access.CsrfToken;
                     }
                     if (path == "api/v1/auth/logout") csrfToken = null;
                     return Complete(path, (int)response.StatusCode, value, null, start);

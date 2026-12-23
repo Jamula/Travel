@@ -225,6 +225,28 @@ public sealed class ArchivedMemberUiTests
         Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary"));
     }
 
+    [TestMethod]
+    public async Task Account_transition_invalidates_pending_opt_in_before_switching_storage_user()
+    {
+        var fixture = new Fixture { HoldItinerary = true };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var generation = api.AuthorizationGeneration;
+        var pending = api.OptInAsync("synthetic-user", "trip", false);
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.SessionUser = "renewed-user";
+        await api.SessionAsync(false);
+        Assert.AreEqual(generation + 1, api.AuthorizationGeneration);
+        fixture.ReleaseItinerary.SetResult();
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, result.Status);
+        Assert.IsFalse(result.Value);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary"));
+        var userCalls = fixture.Runtime.Calls.Where(call => call.Identifier == "Travel.setUser").Select(call => (string)call.Arguments[0]!).ToArray();
+        CollectionAssert.AreEqual(new[] { "synthetic-user", "renewed-user" }, userCalls);
+    }
+
     private static async Task<string> Render(Fixture fixture)
     {
         using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
@@ -249,6 +271,7 @@ public sealed class ArchivedMemberUiTests
         public int TripStatus { get; set; } = 200;
         public int ItineraryStatus { get; set; } = 200;
         public int SessionStatus { get; set; } = 200;
+        public string SessionUser { get; set; } = "synthetic-user";
         public int CollaborationStatus { get; set; } = 200;
         public int TripRequests { get; private set; }
         public bool RestoreAfterArchiveRead { get; set; }
@@ -284,7 +307,7 @@ public sealed class ArchivedMemberUiTests
             if (path == "/api/v1/auth/session" && SessionStatus != 200) return Response(SessionStatus, "{}");
             var body = path switch
             {
-                "/api/v1/auth/session" => """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""",
+                "/api/v1/auth/session" => JsonSerializer.Serialize(new { userId = SessionUser, csrfToken = "synthetic-csrf" }),
                 "/api/v1/trips/trip" => JsonSerializer.Serialize(new { id = "trip", title = "Synthetic trip", role = Role, revision = 1, archivedAt = Archived ? "2026-12-21T00:00:00Z" : null }),
                 _ when path.EndsWith("/itinerary", StringComparison.Ordinal) => """{"itinerary":[]}""",
                 _ when path.EndsWith("/messages", StringComparison.Ordinal) => """{"messages":[],"suggestions":[]}""",
