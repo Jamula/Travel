@@ -402,10 +402,16 @@ const mock = (failure = "", mintedToken) => {
     if (path === "/api/mcp") {
       if (!options.headers?.Authorization) return response(failure === "anonymous-mcp" ? 404 : 401);
       assert.equal(options.headers.Authorization, `Bearer ${mintedToken ?? "mcp-secret"}`);
-      assert.equal(options.headers.Cookie, undefined);
-      assert.equal(options.headers["X-Travel-CSRF"], undefined);
-      assert.equal(options.headers.Origin, undefined);
       const body = JSON.parse(options.body);
+      if (options.headers.Cookie) {
+        assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
+        assert.equal(options.headers["X-Travel-CSRF"], "csrf-secret");
+        assert.equal(options.headers.Origin, origin);
+        if (failure === "mismatched-session") return response(401);
+      } else {
+        assert.equal(options.headers["X-Travel-CSRF"], undefined);
+        assert.equal(options.headers.Origin, undefined);
+      }
       if (failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32000 } });
       if (failure === "wrong-rpc-id") return response(200, { jsonrpc: "2.0", id: body.id + 1, result: {} });
       if (body.method === "tools/list") return failure === "missing-handler" ? response(404) : response(200,
@@ -430,7 +436,7 @@ test("Azure verification allows explicit foundation preview but blocks missing A
   const success = mock();
   await verify({ ...credentials, fetchImpl: success.fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(success.requests.map(item => item.path), ["/", "/build.json", "/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/health", "/api/mcp", "/api/mcp", "/api/mcp"]);
   await assert.rejects(verify({ origin, buildId: sha, requireApi: true, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_SESSION/);
   await assert.rejects(verify({ ...credentials, previewOrigin: origin, fetchImpl, sleep: noDelay, log: quiet }), /distinct/);
 });
@@ -458,7 +464,7 @@ test("Azure preflight reports only missing mandatory inputs and treats the MCP t
   assert.equal(grant.options.headers["X-Travel-CSRF"], credentials.csrf);
   assert.equal(grant.options.headers.Origin, origin);
   assert.deepEqual(JSON.parse(grant.options.body), { tripId, scope: "read" });
-  assert.equal(requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization).length, 2);
+  assert.equal(requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization).length, 3);
 });
 
 test("Azure verification reports the static MCP token only when required and missing", async () => {

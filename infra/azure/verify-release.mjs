@@ -109,6 +109,11 @@ export async function verify({
     const trip = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token),
       body: JSON.stringify(mcp(3, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 3, "Authenticated MCP trip");
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");
+    const bound = rpc(await call("/api/mcp", { method: "POST",
+      headers: { ...bearer(token), ...auth, Origin: root, "X-Travel-CSRF": csrf },
+      body: JSON.stringify(mcp(4, "tools/list")) }), 4, "Release session MCP binding");
+    expected(Array.isArray(bound.tools) && bound.tools.some(tool => tool.name === "travel.get_trip"),
+      "Release session MCP binding: travel.get_trip missing");
   };
   const once = async () => {
     if (preflight && emptyBootstrap) {
