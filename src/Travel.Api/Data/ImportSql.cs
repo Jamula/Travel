@@ -2,6 +2,35 @@ namespace Travel.Api.Data;
 
 internal static class ImportSql
 {
+    internal const string Draft = """
+        SELECT id,trip_id,fixture,source,revision,state,payload,selections,import_id,created_import FROM m08_import_drafts WHERE trip_id=? AND id=?
+        """;
+
+    internal const string Preview = """
+        INSERT INTO m08_import_drafts(id,trip_id,actor_id,fixture,source,created_at,updated_at,revision,state,payload)
+        SELECT ?,?,?,?, ?,?,?,1,'draft',?
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        RETURNING id
+        """;
+
+    internal const string Existing = "SELECT id FROM trip_imports WHERE trip_id=? AND fixture='SG-TEST'";
+    internal const string Known = "SELECT record_key,draft_id FROM m08_import_records WHERE trip_id=?";
+
+    internal const string Confirm = """
+        UPDATE m08_import_drafts SET state='confirmed',selections=?,revision=revision+1,updated_at=?,payload=?
+        WHERE trip_id=? AND id=? AND revision=? AND state='draft'
+          AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        RETURNING id
+        """;
+
+    internal const string Command = """
+        INSERT INTO m08_import_commands(id,trip_id,draft_id,actor_id,revision,kind,created_at)
+        SELECT ?,?,?,?, ?,?,?
+        WHERE EXISTS(SELECT 1 FROM m08_import_drafts WHERE id=? AND trip_id=? AND revision=? AND state=?)
+          AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        ON CONFLICT(trip_id,draft_id,kind) DO NOTHING RETURNING id
+        """;
+
     internal const string Import = """
         INSERT INTO trip_imports(id,trip_id,fixture,actor_id,created_at,runs,payload) VALUES(?,?,?,?,?,1,?)
         ON CONFLICT(trip_id,fixture) DO UPDATE SET runs=trip_imports.runs+1
