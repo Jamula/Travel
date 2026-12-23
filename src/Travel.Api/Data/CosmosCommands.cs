@@ -37,6 +37,8 @@ internal static class CosmosCommands
         (M04Sql.Trip, new("m04-trip", true, 1)), (M04Sql.Command, new("collaboration-command", true, 3)),
         (M04Sql.Conflicts, new("conflicts", true, 1)), (M04Sql.Conflict, new("conflict", true, 1)),
         (M04Sql.History, new("history", true, 1)), (M04Sql.Identities, new("identities", true, 1)),
+        (M04Sql.PurgeTarget, new("purge-target", true, 3)), (M04Sql.Purge, new("purge", false, 9)),
+        (M04Sql.PurgeRemaining, new("purge-remaining", true, 7)),
         (M04Sql.Identity, new("identity", true, 4)), (M04Sql.IdentityLink, new("identity-link", false, 9)),
         (M04Sql.IdentitySignIn, new("identity-signin", false, 9)),
         (M04Sql.IdentityUnlink, new("identity-unlink", false, 4)), (M04Sql.ContinuationCreate, new("identity-continuation-create", false, 11)),

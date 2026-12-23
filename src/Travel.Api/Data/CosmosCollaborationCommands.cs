@@ -27,6 +27,11 @@ internal static class CosmosCollaborationCommands
             case "history":
                 return (await c.List("audit", S(a[0]))).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "actor_id", "action", "revision", "created_at")).ToArray();
+            case "purge-target":
+                return [CosmosRow.Map(("exists_user", await c.User(S(a[0])) is not null), ("member", await c.Member(S(a[1]), S(a[2])) is not null))];
+            case "purge-remaining":
+                if (!await c.Owner(S(a[2]), S(a[3])) || await c.User(S(a[4])) is null || await c.Member(S(a[5]), S(a[6])) is not null) return [];
+                return [CosmosRow.Map(("remaining", (await c.List("collaboration", S(a[0]))).Any(row => row.Text("actor_id") == S(a[1]))))];
             case "identities":
                 return (await c.List("identity")).Where(row => row.Text("user_id") == S(a[0])).OrderBy(row => row.Text("provider"), StringComparer.Ordinal)
                     .Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "provider", "linked_at")).ToArray();
@@ -145,6 +150,17 @@ internal static class CosmosCollaborationCommands
                 return [CosmosRow.Map(("id", a[8]), ("result", outcome))];
             case "message-create" or "message-edit" or "m04-edit":
                 return await Collaboration(n, a, c);
+            case "purge":
+                if (!await c.Owner(S(a[4]), S(a[5])) || await c.User(S(a[6])) is null || await c.Member(S(a[7]), S(a[8])) is not null) return [];
+                var commands = (await c.List("collaboration", S(a[0]))).Where(row => row.Text("actor_id") == S(a[1]))
+                    .OrderBy(row => row.Text("created_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal).Take(40).ToArray();
+                if (commands.Length == 0) return [];
+                var commandIds = commands.Select(row => row.Text("id")).ToHashSet(StringComparer.Ordinal);
+                foreach (var dependent in await c.List("conflict", S(a[0])))
+                    if (commandIds.Contains(dependent.Text("command_id")) && dependent.Text("actor_id") == S(a[1]))
+                        c.Delete(dependent);
+                foreach (var derived in commands) c.Delete(derived);
+                return commands.Select(row => (object?)CosmosRow.Map(("id", row.Text("id")))).ToArray();
             case "grant" or "grant-bound":
                 var session = await c.Session(S(a[3]));
                 if (session is null || session.Text("user_id") != S(a[1]) || session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), S(a[12])) ||

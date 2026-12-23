@@ -102,7 +102,7 @@ public static class Api
 
 public sealed record BootstrapRequest(string DisplayName, string? TripTitle, string? TripSlug);
 public sealed record InviteRequest(string TripId, string Role, string? TargetUserId);
-public sealed record RedeemRequest(string Token, string? DisplayName);
+public sealed record RedeemRequest(string Token, string? DisplayName, bool? Consent = null);
 public sealed record RecoveryRequest(string Token);
 public sealed record EditRequest(string Title, long Revision);
 public sealed record MemberRequest(string Role);
@@ -112,6 +112,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     private static readonly Regex Slug = new("^[a-z0-9]+(?:-[a-z0-9]+)*$", RegexOptions.CultureInvariant);
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly string[] Roles = ["owner", "editor", "viewer"];
+    private static readonly ApiError ConsentRequired = new(400, "consent_required", "Explicit consent is required to accept the invitation.");
     private string Now => Http.Stamp(clock.GetUtcNow());
 
     public async Task<IResult> Bootstrap(BootstrapRequest body, HttpContext context, CancellationToken token)
@@ -156,6 +157,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     public async Task<IResult> Redeem(RedeemRequest body, HttpContext context, CancellationToken token)
     {
         if (!TokenService.IsToken(body.Token) || body.DisplayName is not null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
+        if (body.Consent is false) return Http.Error(ConsentRequired);
         var hash = TokenService.Hash(body.Token);
         var now = clock.GetUtcNow();
         var invite = (await data.Query(Sql.InviteTarget, [hash, Http.Stamp(now)], token)).First;

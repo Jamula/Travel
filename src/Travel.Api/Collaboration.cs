@@ -42,6 +42,8 @@ public static class Collaboration
             new CollaborationService(data, clock).History(tripId, context, token)).WithMetadata(new OperationName("collaboration.history"));
         api.MapGet("/trips/{tripId}/collaboration/conflicts", (string tripId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
             new CollaborationService(data, clock).Conflicts(tripId, context, token)).WithMetadata(new OperationName("collaboration.conflicts"));
+        api.MapDelete("/trips/{tripId}/collaboration/derived-data/{userId}", (string tripId, string userId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
+            new CollaborationService(data, clock).Purge(tripId, userId, context, token)).WithMetadata(new OperationName("collaboration.purge"));
         api.MapGet("/auth/external-identities", (HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
             new CollaborationService(data, clock).Identities(context, token)).WithMetadata(new OperationName("identity.list"));
         api.MapPost("/auth/external-identities/link", (ExternalIdentityLink body, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
@@ -139,6 +141,21 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
         if (await Access(tripId, context, token) is null) return Http.Error(Http.NotFound);
         var rows = await data.Query(M04Sql.Conflicts, [tripId], token);
         return Http.Json(new { conflicts = rows.Rows.Select(Conflict).ToArray() });
+    }
+
+    public async Task<IResult> Purge(string tripId, string userId, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("collaboration.purge");
+        if (!Id(userId)) return Http.Error(Http.NotFound);
+        var target = (await data.Query(M04Sql.PurgeTarget, [userId, tripId, userId], token)).First;
+        if (target is null || !target.Value.Boolean("exists_user")) return Http.Error(Http.NotFound);
+        if (target.Value.Boolean("member")) return Http.Error(Http.Conflict);
+        var actor = Actor(context);
+        var purged = (await data.Query(M04Sql.Purge, [tripId, userId, tripId, userId, tripId, actor, userId, tripId, userId], token)).Rows.Count;
+        var remaining = (await data.Query(M04Sql.PurgeRemaining, [tripId, userId, tripId, actor, userId, tripId, userId], token)).First;
+        return remaining is { } row ? Http.Json(new { userId, purged, remaining = row.Boolean("remaining") }) : Http.Error(Http.NotFound);
     }
 
     public async Task<IResult> Identities(HttpContext context, CancellationToken token)
@@ -282,6 +299,25 @@ internal static class M04Sql
     public const string Conflicts = "SELECT * FROM collaboration_conflicts WHERE trip_id=? ORDER BY created_at,id";
     public const string Conflict = "SELECT * FROM collaboration_conflicts WHERE command_id=?";
     public const string History = "SELECT id,actor_id,action,revision,created_at FROM audit_events WHERE trip_id=? ORDER BY created_at,id";
+    public const string PurgeTarget = """
+        SELECT EXISTS(SELECT 1 FROM users WHERE id=?) AS exists_user,
+          EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?) AS member
+        """;
+    public const string Purge = """
+        DELETE FROM collaboration_commands
+        WHERE trip_id=? AND actor_id=? AND id IN (
+          SELECT id FROM collaboration_commands WHERE trip_id=? AND actor_id=? ORDER BY created_at,id LIMIT 40)
+          AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+          AND EXISTS (SELECT 1 FROM users WHERE id=?)
+          AND NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?)
+        RETURNING id
+        """;
+    public const string PurgeRemaining = """
+        SELECT EXISTS(SELECT 1 FROM collaboration_commands WHERE trip_id=? AND actor_id=?) AS remaining
+        WHERE EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+          AND EXISTS (SELECT 1 FROM users WHERE id=?)
+          AND NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?)
+        """;
     public const string Identities = "SELECT id,provider,linked_at FROM external_identity_links WHERE user_id=? ORDER BY provider";
     public const string Identity = "SELECT id,user_id,provider,subject_hash FROM external_identity_links WHERE (provider=? AND subject_hash=?) OR (user_id=? AND provider=?)";
     public const string IdentitySignIn = """
