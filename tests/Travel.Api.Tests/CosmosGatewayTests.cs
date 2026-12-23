@@ -370,7 +370,8 @@ public sealed class CosmosGatewayTests
     [TestMethod]
     public async Task Oidc_sign_in_creates_only_sessions_for_existing_linked_users()
     {
-        var gateway = new CosmosGateway(new FakeCosmosStore());
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
         var owner = TokenService.NewId();
         var trip = TokenService.NewId();
         var now = "2026-12-21T00:00:00Z";
@@ -392,6 +393,8 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "second"), default)).Rows.Count);
         var unlink = SqlText("M04Sql", "IdentityUnlink");
         Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
+        Assert.IsFalse((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "oidc-unlink"));
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "fourth"), default)).Rows.Count);
     }
 

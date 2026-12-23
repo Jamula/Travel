@@ -323,6 +323,8 @@ public sealed class OidcTests
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/oidc", member)).StatusCode);
         Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending, flow)).StatusCode);
         Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("DELETE", "/api/v1/auth/external-identities/oidc", member)).StatusCode);
+        Assert.AreEqual(0, await host.UnlinkCommands());
     }
 
     [TestMethod]
@@ -557,6 +559,8 @@ public sealed class OidcTests
                 DateTime.UtcNow.AddMinutes(expired ? -1 : 5), unsigned ? null : new SigningCredentials(new RsaSecurityKey(rsa.ExportParameters(true)) { KeyId = "synthetic" }, SecurityAlgorithms.RsaSha256)));
         }
         public DelegatingHandler BasicHandler() => (DelegatingHandler)app.Services.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>().Get(OidcRegistration.SchemeName("oidc")).BackchannelHttpHandler!;
+        public async Task<long> UnlinkCommands() => (await app.Services.GetRequiredService<IWorkerGateway>()
+            .Query("SELECT COUNT(*) AS count FROM oidc_continuations WHERE kind='unlink'", [], default)).First!.Value.Number("count");
         public async Task<Session> Bootstrap()
         {
             var response = await Send("POST", "/api/v1/auth/bootstrap", body: new { displayName = "Owner", tripSlug = "owner", tripTitle = "Owner trip" }, bootstrap: true);
