@@ -362,6 +362,67 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    public async Task ChatGPT_synthetic_connection_discovers_tools_and_reads_the_bound_trip_over_Azure_MCP()
+    {
+        const string endpoint = "/api/mcp";
+        const string resource = "https://travel.test/api/mcp";
+        await using var host = await Host.Start(oauth: true, external: true, audience: resource, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var trip = await host.Create(owner, "m05-synthetic-chatgpt");
+        await host.Grant(owner, trip, "read", subject: "synthetic-chatgpt-subject");
+        var token = host.OAuth.Jwt("synthetic-chatgpt-subject", "travel:read", audience: resource);
+
+        using var discovery = await host.Send("GET", "/api/mcp/.well-known/oauth-protected-resource", null);
+        Assert.AreEqual(HttpStatusCode.OK, discovery.StatusCode);
+        var metadata = await discovery.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual(resource, metadata.GetProperty("resource").GetString());
+        CollectionAssert.AreEqual(new[] { "https://issuer.test/tenant" }, metadata.GetProperty("authorization_servers").EnumerateArray().Select(value => value.GetString()).ToArray());
+        CollectionAssert.AreEqual(new[] { "header" }, metadata.GetProperty("bearer_methods_supported").EnumerateArray().Select(value => value.GetString()).ToArray());
+        CollectionAssert.AreEqual(new[] { "travel:read", "travel:write" }, metadata.GetProperty("scopes_supported").EnumerateArray().Select(value => value.GetString()).ToArray());
+
+        using var anonymous = await host.Send("POST", endpoint, null, new { jsonrpc = "2.0", id = 1, method = "initialize",
+            @params = new { protocolVersion = "2025-11-25", capabilities = new { }, clientInfo = new { name = "synthetic-chatgpt", version = "1" } } });
+        Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\", scope=\"travel:read travel:write\"",
+            anonymous.Headers.WwwAuthenticate.ToString());
+        var anonymousBody = await anonymous.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual(-32001, anonymousBody.GetProperty("error").GetProperty("code").GetInt32());
+
+        var init = await host.Rpc(token, "initialize", new { protocolVersion = "2025-11-25", capabilities = new { },
+            clientInfo = new { name = "synthetic-chatgpt", version = "1" } }, endpoint);
+        Assert.AreEqual(HttpStatusCode.OK, init.Status);
+        Assert.AreEqual("2.0", init.Body.GetProperty("jsonrpc").GetString());
+        Assert.AreEqual("2025-11-25", init.Body.GetProperty("result").GetProperty("protocolVersion").GetString());
+        Assert.AreEqual("Travel", init.Body.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString());
+        Assert.AreEqual("1.0.0", init.Body.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
+        Assert.AreEqual(HttpStatusCode.Accepted, (await host.Rpc(token, "notifications/initialized", new { }, endpoint, notification: true)).Status);
+
+        var list = await host.Rpc(token, "tools/list", new { }, endpoint);
+        Assert.AreEqual(HttpStatusCode.OK, list.Status);
+        var tools = list.Body.GetProperty("result").GetProperty("tools").EnumerateArray().ToArray();
+        CollectionAssert.AreEquivalent(new[] { "travel.get_trip", "travel.update_trip", "travel.suggest_itinerary",
+            "travel.approve_action", "travel.external_action", "travel.send_feedback" }, tools.Select(tool => tool.GetProperty("name").GetString()).ToArray());
+        var read = tools.Single(tool => tool.GetProperty("name").GetString() == "travel.get_trip");
+        Assert.IsTrue(read.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
+        CollectionAssert.AreEqual(new[] { "tripId" }, read.GetProperty("inputSchema").GetProperty("required").EnumerateArray().Select(value => value.GetString()).ToArray());
+
+        var result = await host.Tool(token, "travel.get_trip", new { tripId = trip }, endpoint);
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        Assert.IsFalse(result.Body.GetProperty("result").GetProperty("isError").GetBoolean());
+        Assert.AreEqual(trip, result.Structured.GetProperty("tripId").GetString());
+        Assert.AreEqual("m05-synthetic-chatgpt", result.Structured.GetProperty("slug").GetString());
+        Assert.AreEqual("m05-synthetic-chatgpt", result.Structured.GetProperty("title").GetString());
+        Assert.AreEqual("owner", result.Structured.GetProperty("role").GetString());
+        Assert.AreEqual(1, result.Structured.GetProperty("revision").GetInt32());
+        var content = result.Body.GetProperty("result").GetProperty("content")[0];
+        Assert.AreEqual("text", content.GetProperty("type").GetString());
+        using var text = JsonDocument.Parse(content.GetProperty("text").GetString()!);
+        Assert.AreEqual("m05-synthetic-chatgpt", text.RootElement.GetProperty("slug").GetString());
+        Assert.AreEqual(trip, text.RootElement.GetProperty("tripId").GetString());
+        Assert.IsFalse(result.Body.GetRawText().Contains(token, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task OAuth_discovery_is_opt_in_public_and_bound_to_the_explicit_origin()
     {
         await using var host = await Host.Start(oauth: true);
