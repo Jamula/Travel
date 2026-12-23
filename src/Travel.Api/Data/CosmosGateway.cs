@@ -466,23 +466,19 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
         {
             var context = new CosmosContext(store, token);
             var coordinator = await context.Read("coordinator", "global");
-            var created = false;
             if (coordinator is null)
             {
-                created = true;
                 coordinator = context.New("coordinator", ["global"], CosmosRow.Map(("revision", 0L)));
             }
             var rows = await CosmosCommands.Write(command, args, context);
-            if (context.Writes.Count == 0 || command.Name == "identity-unlink" && created && context.Writes.Count == 1 &&
-                context.Writes[0].Item.Id == coordinator.Key)
+            if (command.Name == "identity-unlink" && rows.Count == 0)
             {
-                if (command.Name == "identity-unlink")
-                {
-                    var latest = await store.Get(coordinator.Key, token);
-                    if (latest?.ETag != coordinator.ETag) continue;
-                }
-                return CosmosRow.Result(rows);
+                // A conditional write fences concurrent continuation creation even when a Session-consistency query misses it.
+                context.Put(coordinator);
+                if (await store.Commit(context.Writes, token)) return CosmosRow.Result(rows);
+                continue;
             }
+            if (context.Writes.Count == 0) return CosmosRow.Result(rows);
             coordinator.Values["revision"] = CosmosRow.Number(coordinator, "revision") + 1;
             context.Put(coordinator);
             if (await store.Commit(context.Writes, token)) return CosmosRow.Result(rows);
