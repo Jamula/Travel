@@ -48,4 +48,4 @@ BEGIN
       (SELECT revision FROM m02_itinerary_revisions WHERE entry_id=NEW.entry_id),NEW.created_at);
   UPDATE m02_itinerary_commands SET payload=NULL WHERE id=NEW.id;
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(10,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(12,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
