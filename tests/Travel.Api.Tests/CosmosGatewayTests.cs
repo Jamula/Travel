@@ -397,9 +397,10 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).Rows.Count);
         Assert.IsFalse(store.Snapshot().Any(item => item.Type == "oidc-unlink"));
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "fourth"), default)).Rows.Count);
-        var commits = store.Commits;
+        var revision = store.Snapshot().Single(item => item.Type == "coordinator").Data.GetProperty("revision").GetInt64();
         Assert.AreEqual(0, (await gateway.Query(unlink, [TokenService.NewId(), owner, "unknown", now], default)).Rows.Count);
-        Assert.AreEqual(commits, store.Commits);
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "oidc-generation" && item.Data.GetProperty("provider").GetString() == "unknown"));
+        Assert.AreEqual(revision, store.Snapshot().Single(item => item.Type == "coordinator").Data.GetProperty("revision").GetInt64());
     }
 
     [TestMethod]
@@ -538,6 +539,35 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Oidc_noop_unlink_retries_when_a_stale_query_misses_a_concurrent_continuation()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, TokenService.NewId(), session, TokenService.Hash("recovery"), now, expiry);
+        var stale = store.Snapshot().Single(item => item.Type == "coordinator");
+        var flow = TokenService.NewToken();
+        var create = SqlText("M04Sql", "ContinuationCreate");
+        store.HideActiveContinuationOnce = true;
+        store.OnActiveContinuation = async () =>
+        {
+            var result = await gateway.Query(create, [TokenService.Hash(flow), owner, "oidc", session, expiry, now, owner, "oidc", session, owner, now], default);
+            Assert.IsNotNull(result.First);
+            store.StaleCoordinatorOnce = stale;
+        };
+        var unlink = SqlText("M04Sql", "IdentityUnlink");
+        var result = (await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First;
+        Assert.IsFalse(result!.Value.Boolean("linked"));
+        var generation = store.Snapshot().Single(item => item.Type == "oidc-generation");
+        Assert.AreNotEqual("initial", generation.Data.GetProperty("generation").GetString());
+        Assert.AreEqual(0, (await gateway.Query(SqlText("M04Sql", "ContinuationBind"),
+            [TokenService.Hash("oidc:synthetic-subject"), TokenService.NewId(), expiry, TokenService.Hash(flow), owner, "oidc", session, now, owner, "oidc"], default)).Rows.Count);
+    }
+
+    [TestMethod]
     public async Task Cosmos_template_adapter_copy_is_atomic_and_uses_the_existing_source()
     {
         var store = new FakeCosmosStore();
@@ -609,6 +639,8 @@ public sealed class CosmosGatewayTests
         public int ContinuationListReads { get; private set; }
         public int ActiveContinuationQueries { get; private set; }
         public Func<Task>? OnActiveContinuation { get; set; }
+        public bool HideActiveContinuationOnce { get; set; }
+        public CosmosItem? StaleCoordinatorOnce { get; set; }
         public int Commits { get; private set; }
         public List<int> BatchSizes { get; } = [];
 
@@ -617,6 +649,11 @@ public sealed class CosmosGatewayTests
         {
             if (!Available) throw new DataUnavailableException();
             Reads++;
+            if (id.StartsWith("coordinator-", StringComparison.Ordinal) && StaleCoordinatorOnce is { } stale)
+            {
+                StaleCoordinatorOnce = null;
+                return Task.FromResult<CosmosItem?>(stale);
+            }
             return Task.FromResult(items.GetValueOrDefault(id));
         }
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
@@ -638,6 +675,7 @@ public sealed class CosmosGatewayTests
         {
             ActiveContinuationQueries++;
             if (OnActiveContinuation is { } hook) { OnActiveContinuation = null; await hook(); }
+            if (HideActiveContinuationOnce) { HideActiveContinuationOnce = false; return false; }
             return items.Values.Any(item => item.Type == "oidc-continuation" && item.Data.GetProperty("user_id").GetString() == user &&
                 item.Data.GetProperty("provider").GetString() == provider && item.Data.GetProperty("generation").GetString() == generation &&
                 string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) > 0 &&
