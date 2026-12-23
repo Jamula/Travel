@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -327,6 +329,186 @@ public sealed class ReminderDeliveryTests
         finally { release.TrySetResult(); await dispatch; }
     }
 
+    [TestMethod]
+    public async Task Cosmos_retry_backfills_all_legacy_attempt_keys()
+    {
+        using var fixture = new Fixture("cosmos");
+        var contract = new Contract();
+        var delivery = new Delivery(contract) { Plan = _ => Task.FromResult(TravelNotificationStatus.Rejected) };
+        await using var host = await Host.Start(fixture.Gateway, fixture.Clock, delivery);
+        var owner = await host.Bootstrap();
+        var id = (await host.Schedule(owner)).Text("id");
+        var key = "travel-reminder:" + id;
+        Assert.AreEqual("rejected", (await host.Dispatch(owner)).Single().Text("failure"));
+        var retry = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner, new { attempt = 1 }));
+        Assert.AreEqual("rejected", retry.Text("failure"));
+        Assert.AreEqual(2L, retry.Number("attempts"));
+        var item = fixture.Cosmos!.Snapshot().Single(row => row.Type == "reminder" && row.Data.Text("id") == id);
+        var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
+        var history = data["attempt_history"]!.AsObject();
+        Assert.IsTrue(history["1"]!.AsObject().Remove("idempotency_key"));
+        history["2"]!["idempotency_key"] = "legacy-key";
+        Assert.IsTrue(await fixture.Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        delivery.Plan = _ => Task.FromResult(TravelNotificationStatus.Accepted);
+        var repaired = await host.Body(await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner, new { attempt = 2 }));
+        Assert.AreEqual("accepted", repaired.Text("state"));
+        Assert.AreEqual(3L, repaired.Number("attempts"));
+        await AssertAttempts(fixture, id, key, ("failed", "rejected"), ("failed", "rejected"), ("accepted", null));
+    }
+
+    [TestMethod]
+    [DataRow("sqlite")]
+    [DataRow("cosmos")]
+    public async Task Late_handoff_returns_a_newer_retry_still_submitting_and_only_then_records_superseded(string provider)
+    {
+        using var fixture = new Fixture(provider);
+        using var metrics = new DeliveryMetrics();
+        var contract = new Contract();
+        var oldEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retryRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var delivery = new Delivery(contract) { Plan = async _ =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                oldEntered.TrySetResult();
+                await oldRelease.Task;
+                return TravelNotificationStatus.Rejected;
+            }
+            retryEntered.TrySetResult();
+            await retryRelease.Task;
+            return TravelNotificationStatus.Accepted;
+        } };
+        await using var host = await Host.Start(fixture.Gateway, fixture.Clock, delivery);
+        var owner = await host.Bootstrap();
+        var id = (await host.Schedule(owner)).Text("id");
+        var key = "travel-reminder:" + id;
+        var old = new ReliabilityService(fixture.Gateway, fixture.Clock, delivery).DispatchDueAsync(owner.Trip, 1, default);
+        Task<HttpResponseMessage>? retry = null;
+        try
+        {
+            await oldEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            fixture.Clock.Advance(TimeSpan.FromMinutes(5));
+            Assert.HasCount(0, await host.Dispatch(owner));
+            retry = host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner, new { attempt = 1 });
+            await retryEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(0, metrics.Count("superseded"));
+            oldRelease.SetResult();
+            var stale = (await old.WaitAsync(TimeSpan.FromSeconds(10))).Single();
+            Assert.AreEqual("submitting", stale.Text("state"));
+            Assert.AreEqual(2L, stale.Number("attempts"));
+            Assert.AreEqual("interrupted", stale.OptionalText("last_failure"));
+            Assert.AreEqual(1, metrics.Count("superseded"));
+            var current = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reminders/{id}", owner));
+            Assert.AreEqual("submitting", current.Text("state"));
+            Assert.AreEqual(2L, current.Number("attempts"));
+            Assert.AreEqual("interrupted", current.Text("failure"));
+            await AssertAttempts(fixture, id, key, ("failed", "interrupted"), ("submitting", null));
+            retryRelease.SetResult();
+            var response = await retry.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("accepted", (await host.Body(response)).Text("state"));
+            Assert.AreEqual(1, metrics.Count("superseded"));
+            Assert.AreEqual(1, metrics.Count("accepted"));
+            Assert.AreEqual(0, metrics.Count("rejected"));
+            await AssertAttempts(fixture, id, key, ("failed", "interrupted"), ("accepted", null));
+            CollectionAssert.AreEqual(new[] { key }, contract.Effects);
+        }
+        finally
+        {
+            oldRelease.TrySetResult(); retryRelease.TrySetResult();
+            await old;
+            if (retry is not null) await retry;
+        }
+    }
+
+    [TestMethod]
+    [DataRow("sqlite", "missing")]
+    [DataRow("cosmos", "missing")]
+    [DataRow("sqlite", "lower")]
+    [DataRow("cosmos", "lower")]
+    [DataRow("sqlite", "same")]
+    [DataRow("cosmos", "same")]
+    [DataRow("sqlite", "pending")]
+    [DataRow("cosmos", "pending")]
+    public async Task Late_handoff_gateway_faults_fail_closed_without_superseded_metric(string provider, string fault)
+    {
+        using var fixture = new Fixture(provider);
+        var gateway = new FaultGateway(fixture.Gateway);
+        using var metrics = new DeliveryMetrics();
+        var contract = new Contract();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivery = new Delivery(contract) { Plan = _ => Task.FromResult(TravelNotificationStatus.Rejected) };
+        await using var host = await Host.Start(gateway, fixture.Clock, delivery);
+        var owner = await host.Bootstrap();
+        var id = (await host.Schedule(owner)).Text("id");
+        var attempt = fault == "lower" ? 2L : 1L;
+        if (fault == "lower") Assert.AreEqual("rejected", (await host.Dispatch(owner)).Single().Text("failure"));
+        delivery.Plan = async _ =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return TravelNotificationStatus.Accepted;
+        };
+        var service = new ReliabilityService(gateway, fixture.Clock, delivery);
+        var old = fault == "lower" ? service.Retry(owner.Trip, id, new(attempt - 1), Principal(owner), default) :
+            Dispatch(service, owner.Trip);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (fault == "missing") await fixture.RemoveReminder(id);
+            if (fault == "lower") await fixture.SetReminder(id, 1, "submitting");
+            if (fault == "pending") await fixture.SetReminder(id, 2, "pending");
+            gateway.SuppressFinish = true;
+            release.SetResult();
+            await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => old.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.AreEqual(0, metrics.Count("superseded"));
+            Assert.AreEqual(0, metrics.Count("accepted"));
+            Assert.AreEqual(fault == "lower" ? 1 : 0, metrics.Count("rejected"));
+        }
+        finally { release.TrySetResult(); try { await old; } catch (DataUnavailableException) { } }
+    }
+
+    private static async Task<IResult> Dispatch(ReliabilityService service, string trip) =>
+        Http.Json(await service.DispatchDueAsync(trip, 1, default));
+
+    private static DefaultHttpContext Principal(Session owner)
+    {
+        var context = new DefaultHttpContext();
+        context.Items[typeof(Principal)] = new Principal(owner.UserId, "", "", true);
+        return context;
+    }
+
+    private sealed class DeliveryMetrics : IDisposable
+    {
+        private readonly ConcurrentDictionary<string, int> counts = new(StringComparer.Ordinal);
+        private readonly MeterListener listener = new();
+        public DeliveryMetrics()
+        {
+            listener.InstrumentPublished = (instrument, meterListener) =>
+            {
+                if (instrument.Meter.Name == Observability.Source && instrument.Name == "travel.reminder.count")
+                    meterListener.EnableMeasurementEvents(instrument);
+            };
+            listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+            {
+                var labels = tags.ToArray();
+                if (instrument.Name == "travel.reminder.count" && labels.SingleOrDefault(tag => tag.Key == "operation").Value as string == "delivery")
+                {
+                    Assert.IsTrue(labels.All(tag => tag.Key is "operation" or "outcome"));
+                    if (labels.SingleOrDefault(tag => tag.Key == "outcome").Value is string outcome)
+                        counts.AddOrUpdate(outcome, (int)value, (_, count) => count + (int)value);
+                }
+            });
+            listener.Start();
+        }
+        public int Count(string outcome) => counts.GetValueOrDefault(outcome);
+        public void Dispose() => listener.Dispose();
+    }
+
     private static async Task AssertAttempts(Fixture fixture, string id, string key, params (string State, string? Failure)[] expected)
     {
         if (fixture.Sqlite is { } sqlite)
@@ -389,7 +571,45 @@ public sealed class ReminderDeliveryTests
             if (provider == "sqlite") { Sqlite = new(); Gateway = Sqlite; }
             else { Cosmos = new(); Gateway = new CosmosGateway(Cosmos); }
         }
+        public async Task RemoveReminder(string id)
+        {
+            if (Sqlite is { } sqlite)
+            {
+                await sqlite.Query("DELETE FROM m07_reminder_attempts WHERE reminder_id=?", [id], default);
+                await sqlite.Query("DELETE FROM m07_reminders WHERE id=?", [id], default);
+            }
+            else
+            {
+                var item = Cosmos!.Snapshot().Single(row => row.Type == "reminder" && row.Data.Text("id") == id);
+                Assert.IsTrue(await Cosmos.Commit([new(item, true)], default));
+            }
+        }
+        public async Task SetReminder(string id, long attempt, string state)
+        {
+            if (Sqlite is { } sqlite)
+                await sqlite.Query("UPDATE m07_reminders SET attempts=?,state=? WHERE id=?", [attempt, state, id], default);
+            else
+            {
+                var item = Cosmos!.Snapshot().Single(row => row.Type == "reminder" && row.Data.Text("id") == id);
+                var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
+                data["attempts"] = attempt; data["state"] = state;
+                Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+            }
+        }
         public void Dispose() => Sqlite?.Dispose();
+    }
+
+    private sealed class FaultGateway(IWorkerGateway gateway) : IWorkerGateway
+    {
+        private static readonly string Finish = (string)typeof(Reliability).Assembly.GetType("Travel.Api.M07Sql")!
+            .GetField("Finish", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
+        private volatile bool suppressFinish;
+        public bool SuppressFinish { get => suppressFinish; set => suppressFinish = value; }
+        public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token) =>
+            sql == Finish && suppressFinish ? Task.FromResult(new QueryResult([])) : gateway.Query(sql, parameters, token);
+        public Task<bool> Health(CancellationToken token) => gateway.Health(token);
+        public Task<byte[]?> GetDocument(string key, CancellationToken token) => gateway.GetDocument(key, token);
+        public Task PutDocument(string key, byte[] content, CancellationToken token) => gateway.PutDocument(key, content, token);
     }
 
     private sealed class Host(WebApplication app, HttpClient client) : IAsyncDisposable

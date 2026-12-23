@@ -198,9 +198,9 @@ internal static class CosmosFeatureCommands
             foreach (var item in await c.Reminders(CosmosReminderQuery.Interrupted, S(a[1])!, S(a[2]), M07Sql.InterruptedBatchSize))
             {
                 item.Values["state"] = "failed"; item.Values["last_failure"] = "interrupted"; item.Values["claimed_at"] = null; item.Values["updated_at"] = a[0];
-                if (item.Values.GetValueOrDefault("attempt_history") is Dictionary<string, object?> history &&
-                    history.GetValueOrDefault(item.Number("attempts").ToString()) is Dictionary<string, object?> failed)
-                { failed["idempotency_key"] = item.Text("idempotency_key"); failed["state"] = "failed"; failed["failure"] = "interrupted"; failed["finished_at"] = a[0]; }
+                var history = ReminderAttempts(item);
+                if (history.GetValueOrDefault(item.Number("attempts").ToString()) is Dictionary<string, object?> failed)
+                { failed["state"] = "failed"; failed["failure"] = "interrupted"; failed["finished_at"] = a[0]; }
                 c.Put(item); rows.Add(CosmosRow.Map(("id", item.Text("id"))));
             }
             return rows;
@@ -213,14 +213,16 @@ internal static class CosmosFeatureCommands
         if (n == "finish")
         {
             if (row.Text("state") != "submitting" || row.Number("attempts") != N(a[5])) return [];
+            ReminderAttempts(row);
             row.Values["state"] = a[0]; row.Values["last_failure"] = a[1]; row.Values["claimed_at"] = null; row.Values["updated_at"] = a[2];
             if (attempts.GetValueOrDefault(row.Number("attempts").ToString()) is Dictionary<string, object?> finished)
-            { finished["idempotency_key"] = row.Text("idempotency_key"); finished["state"] = a[0]; finished["failure"] = a[1]; finished["finished_at"] = a[2]; }
+            { finished["state"] = a[0]; finished["failure"] = a[1]; finished["finished_at"] = a[2]; }
         }
         else
         {
             if (row.Text("state") != (n == "claim" ? "pending" : "failed") || Compare(row.Text("due_at"), S(a[5])) > 0 ||
                 n == "retry" && (a[6] is not null && row.Number("attempts") != N(a[6]) || !await c.Owner(S(a[8]), S(a[9])))) return [];
+            ReminderAttempts(row);
             row.Values["state"] = "submitting"; row.Values["attempts"] = row.Number("attempts") + 1;
             row.Values["claimed_at"] = a[0]; row.Values["last_attempt_at"] = a[1]; row.Values["updated_at"] = a[2];
             attempts[row.Number("attempts").ToString()] = CosmosRow.Map(("idempotency_key", row.Text("idempotency_key")),
@@ -229,6 +231,14 @@ internal static class CosmosFeatureCommands
         row.Values["attempt_history"] = attempts;
         c.Put(row);
         return [ReminderOutput(row)];
+    }
+
+    private static Dictionary<string, object?> ReminderAttempts(CosmosRow row)
+    {
+        if (row.Values.GetValueOrDefault("attempt_history") is not Dictionary<string, object?> attempts) return new();
+        foreach (var attempt in attempts.Values.OfType<Dictionary<string, object?>>())
+            attempt["idempotency_key"] = row.Text("idempotency_key");
+        return attempts;
     }
 
     private static Dictionary<string, object?> ReminderOutput(CosmosRow row) => Project(row, "id", "trip_id", "key", "kind", "message", "due_at",

@@ -328,7 +328,8 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         {
             var latest = (await data.Query(M07Sql.Reminder, [trip, id], token)).First;
             if (latest is not { } current || current.Number("attempts") < attempt ||
-                current.Number("attempts") == attempt && current.Text("state") is not ("accepted" or "failed"))
+                current.Text("state") is not ("submitting" or "accepted" or "failed") ||
+                current.Number("attempts") == attempt && current.Text("state") == "submitting")
                 throw new DataUnavailableException();
             Record(RemindersCount, "delivery", "superseded");
             return current;
