@@ -41,6 +41,32 @@ test("external sign-in is opt-in and its controls are named and keyboard reachab
   await expect(page.getByRole("heading", { name: "Synthetic provider" })).toBeVisible();
 });
 
+test("signed-in travelers can accept a targeted invitation without losing the token on a wrong account", async ({ page }) => {
+  const origin = new URL(test.info().project.use.baseURL).origin;
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: origin + "/" } } }));
+  await page.route("**/api/v1/auth/session", route => route.fulfill({ json: { userId: "synthetic", csrfToken: "synthetic-csrf", isOwner: false } }));
+  await page.route("**/api/v1/auth/oidc", route => route.fulfill({ json: { enabled: false } }));
+  let denied = true;
+  const requests = [];
+  await page.route("**/api/v1/auth/accept-invite", route => {
+    requests.push({ body: route.request().postDataJSON(), csrf: route.request().headers()["x-travel-csrf"] });
+    return denied ? route.fulfill({ status: 403, json: { error: { code: "forbidden", message: "The operation is not permitted." } } }) :
+      route.fulfill({ json: { userId: "synthetic", tripId: "trip" } });
+  });
+  await page.goto("/login#token=synthetic-token");
+  await expect(page.getByRole("heading", { name: "Accept a trip invitation" })).toBeVisible();
+  await expect(page.getByLabel("Invitation token")).toHaveValue("synthetic-token");
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await expect(page.getByRole("alert")).toContainText("This invitation belongs to another Travel account");
+  await expect(page.getByLabel("Invitation token")).toHaveValue("synthetic-token");
+  expect(requests).toEqual([{ body: { token: "synthetic-token", displayName: null, consent: true }, csrf: "synthetic-csrf" }]);
+  denied = false;
+  const accepted = page.waitForResponse(response => response.url().endsWith("/api/v1/auth/accept-invite") && response.status() === 200);
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await accepted;
+  expect(requests).toHaveLength(2);
+});
+
 test("multiple external providers are selectable without exposing provider secrets", async ({ page }) => {
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5180/" } } }));
   await page.route("**/api/v1/auth/session", route => route.fulfill({ status: 200, json: { userId: "synthetic", csrfToken: "synthetic-csrf", isOwner: false } }));

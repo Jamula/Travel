@@ -104,7 +104,7 @@ public sealed class CollaborationTests
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/messages/{id}", editor, new { body = "changed", revision = 1, idempotencyKey = "edit" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}/messages", editor)).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}/messages/{id}", editor)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/members", owner, new { userId = editor.UserId, role = "viewer" })).StatusCode);
+        await host.Add(editor, owner, owner.Trip, "viewer");
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", editor, new { body = "queued", idempotencyKey = key })).StatusCode);
         var list = await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/messages", owner));
         Assert.AreEqual(1, list.GetProperty("messages").GetArrayLength());
@@ -277,8 +277,7 @@ public sealed class CollaborationTests
         var editor = await host.User("Revoked", "editor", owner, owner.Trip);
         var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
         await host.User("Outsider", "viewer", owner, other);
-        var add = await host.Send("POST", $"/api/v1/trips/{other}/members", owner, new { userId = editor.UserId, role = "editor" });
-        Assert.AreEqual(HttpStatusCode.OK, add.StatusCode);
+        await host.Add(editor, owner, other, "editor");
         var sent = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", editor, new { body = "synthetic-shared", idempotencyKey = "revocation-key" });
         Assert.AreEqual(HttpStatusCode.Created, sent.StatusCode);
         var id = (await Host.Body(sent)).GetProperty("id").GetString()!;
@@ -353,8 +352,7 @@ public sealed class CollaborationTests
         var owner = await host.Bootstrap();
         var secondTrip = await host.Create(owner, "second-trip");
         var target = await host.User("Target", "editor", owner, owner.Trip);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{secondTrip}/members", owner,
-            new { userId = target.UserId, role = "editor" })).StatusCode);
+        await host.Add(target, owner, secondTrip, "editor");
         var request = new { body = "synthetic-replay-sentinel", idempotencyKey = "old-key" };
         var original = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target, request);
         Assert.AreEqual(HttpStatusCode.Created, original.StatusCode);
@@ -370,8 +368,7 @@ public sealed class CollaborationTests
         Assert.AreEqual(HttpStatusCode.OK, purge.StatusCode);
         Assert.AreEqual(2, (await Host.Body(purge)).GetProperty("purged").GetInt32());
         Assert.AreEqual(0, (await host.Rows("collaboration_commands", owner.Trip, target.UserId)).Length);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/members", owner,
-            new { userId = target.UserId, role = "editor" })).StatusCode);
+        await host.Add(target, owner, owner.Trip, "editor");
         var stale = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target, request);
         Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode);
         Assert.AreEqual("conflict", (await Host.Body(stale)).GetProperty("error").GetProperty("code").GetString());
@@ -409,7 +406,7 @@ public sealed class CollaborationTests
         var secondTrip = await host.Create(owner, "second-trip");
         var target = await host.User("Target", "editor", owner, owner.Trip);
         var other = await host.User("Other", "editor", owner, owner.Trip);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{secondTrip}/members", owner, new { userId = target.UserId, role = "editor" })).StatusCode);
+        await host.Add(target, owner, secondTrip, "editor");
         var shared = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target, new { body = "shared-target-sentinel", idempotencyKey = "shared" });
         Assert.AreEqual(HttpStatusCode.Created, shared.StatusCode);
         var sharedId = (await Host.Body(shared)).GetProperty("id").GetString()!;
@@ -541,10 +538,8 @@ public sealed class CollaborationTests
         var secondTrip = await host.Create(owner, "second-trip");
         var target = await host.User("Target", "editor", owner, owner.Trip);
         var other = await host.User("Other", "editor", owner, owner.Trip);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{secondTrip}/members", owner,
-            new { userId = target.UserId, role = "editor" })).StatusCode);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{secondTrip}/members", owner,
-            new { userId = other.UserId, role = "editor" })).StatusCode);
+        await host.Add(target, owner, secondTrip, "editor");
+        await host.Add(other, owner, secondTrip, "editor");
         async Task<string> Conflict(Session actor, string trip, string key)
         {
             var response = await host.Send("POST", $"/api/v1/trips/{trip}/messages", actor,
@@ -628,6 +623,16 @@ public sealed class CollaborationTests
         }
         public Task<HttpResponseMessage> Redeem(string token, string? name = null, bool? consent = null, Session? viewer = null) =>
             Send("POST", "/api/v1/auth/accept-invite", viewer, consent is null ? new { token, displayName = name } : (object)new { token, displayName = name, consent });
+        public async Task Add(Session target, Session owner, string trip, string role)
+        {
+            var pending = await Send("POST", $"/api/v1/trips/{trip}/members", owner, new { userId = target.UserId, role });
+            Assert.AreEqual(HttpStatusCode.Accepted, pending.StatusCode);
+            var invitation = (await Body(pending)).GetProperty("token").GetString()!;
+            Assert.AreEqual(HttpStatusCode.NotFound, (await Send("GET", $"/api/v1/trips/{trip}", target)).StatusCode);
+            var accepted = await Redeem(invitation, null, true, target);
+            Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
+            Assert.AreEqual(target.UserId, (await Body(accepted)).GetProperty("userId").GetString());
+        }
         public async Task<string> Create(Session owner, string slug = "other-trip")
         {
             var response = await Send("POST", "/api/v1/trips", owner, new { title = slug, slug });

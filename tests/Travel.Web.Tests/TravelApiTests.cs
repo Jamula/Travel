@@ -47,6 +47,28 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Targeted_invitation_acceptance_sends_explicit_consent_and_existing_csrf()
+    {
+        var requests = new List<(string Path, string? Csrf, string? Body)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add((path, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null, request.Content?.ReadAsStringAsync().Result));
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" : """{"userId":"synthetic","tripId":"trip"}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.AcceptInviteAsync("synthetic-token", null);
+        Assert.IsTrue(result.IsSuccess);
+        Assert.AreEqual("trip", result.Value!.TripId);
+        Assert.AreEqual("synthetic-csrf", requests[1].Csrf);
+        var payload = JsonDocument.Parse(requests[1].Body!).RootElement;
+        Assert.AreEqual("synthetic-token", payload.GetProperty("token").GetString());
+        Assert.IsTrue(payload.GetProperty("consent").GetBoolean());
+        Assert.AreEqual(JsonValueKind.Null, payload.GetProperty("displayName").ValueKind);
+    }
+
+    [TestMethod]
     public async Task MalformedErrorDoesNotLeakResponseContent()
     {
         var handler = new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("private sentinel", Encoding.UTF8, "text/plain") });

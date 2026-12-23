@@ -192,6 +192,12 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
         var access = await Access(tripId, context, token);
         if (access is null) return Http.Error(Http.NotFound);
         if (access != "owner") return Denied("membership");
+        if (operation == "add")
+        {
+            if ((await data.Query(Sql.Member, [tripId, userId], token)).First is not null) return Http.Error(Http.Conflict);
+            var accessService = context.RequestServices.GetRequiredService<AccessService>();
+            return await accessService.Invite(new(tripId, role!, userId), context, token, 202);
+        }
         var result = await data.Query(M03Sql.Member, [TokenService.NewId(), operation == "add" ? "member_add" : operation == "change" ? "member_change" : "member_remove",
             Actor(context), tripId, userId, role, Now, tripId, Actor(context), userId, operation, tripId, userId, operation, tripId, userId,
             operation, role, tripId, userId, tripId], token);

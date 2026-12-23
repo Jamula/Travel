@@ -229,7 +229,7 @@ public sealed class MultiTripTests
         var owner = await host.Bootstrap();
         var second = await host.Create(owner, "second");
         var member = await host.User("Member", "editor", owner, owner.Trip);
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{second}/members", owner, new { userId = member.UserId, role = "viewer" })).StatusCode);
+        await host.Add(member, owner, second, "viewer");
         Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{second}/members", owner, new { userId = member.UserId, role = "viewer" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"/api/v1/trips/{second}/settings", member, new { revision = 1, budget = 1 })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", $"/api/v1/trips/{second}/members/{member.UserId}", owner, new { role = "editor" })).StatusCode);
@@ -255,8 +255,7 @@ public sealed class MultiTripTests
         var pathA = $"/api/v1/trips/{tripA}";
         var pathB = $"/api/v1/trips/{tripB}";
 
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{tripB}/members", ownerA,
-            new { userId = ownerB.UserId, role = "owner" })).StatusCode);
+        await host.Add(ownerB, ownerA, tripB, "owner");
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{tripB}/members/{ownerA.UserId}", ownerA)).StatusCode);
         Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathB, ownerB))).GetProperty("role").GetString());
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", pathA, ownerB)).StatusCode);
@@ -271,8 +270,7 @@ public sealed class MultiTripTests
         Assert.DoesNotContain(tripA, idsB);
         Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("DELETE", $"/api/v1/trips/{tripB}/members/{ownerB.UserId}", ownerB)).StatusCode);
 
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{tripA}/members", ownerA,
-            new { userId = ownerB.UserId, role = "viewer" })).StatusCode);
+        await host.Add(ownerB, ownerA, tripA, "viewer");
         var viewer = await host.Body(await host.Send("GET", pathA, ownerB));
         Assert.AreEqual("viewer", viewer.GetProperty("role").GetString());
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"{pathA}/settings", ownerB,
@@ -364,6 +362,16 @@ public sealed class MultiTripTests
             var response = await Send("POST", $"/api/v1/templates/{template}/trips", owner, new { title = slug, slug });
             Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
             return (await Body(response)).GetProperty("id").GetString()!;
+        }
+
+        public async Task Add(Session target, Session owner, string trip, string role)
+        {
+            var pending = await Send("POST", $"/api/v1/trips/{trip}/members", owner, new { userId = target.UserId, role });
+            Assert.AreEqual(HttpStatusCode.Accepted, pending.StatusCode);
+            var invitation = (await Body(pending)).GetProperty("token").GetString()!;
+            Assert.AreEqual(HttpStatusCode.NotFound, (await Send("GET", $"/api/v1/trips/{trip}", target)).StatusCode);
+            var accepted = await Send("POST", "/api/v1/auth/accept-invite", target, new { token = invitation, consent = true });
+            Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
         }
 
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)

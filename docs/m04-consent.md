@@ -30,6 +30,11 @@ synthetic users, trips and message sentinels only.
   a session. Untargeted invitations still support anonymous onboarding.
   Successful redemption creates a session and returns the trip; replaying
   the same invitation is denied.
+- An owner adding an existing account through `POST /api/v1/trips/{tripId}/members`
+  receives `202 Accepted` and a privately shareable invitation token, not
+  membership. The same flow applies when re-adding a removed member. The
+  traveler can accept from the signed-in `/login` page; duplicate additions
+  for current members return `409`.
 
 ## Revocation and isolation
 
@@ -90,7 +95,11 @@ an inconsistent actor or trip cannot orphan a conflict. Only conflicts
 referencing selected command IDs are deleted. Cosmos also targets the first
 40 trip/actor commands and a single-row remaining check rather than
 materializing full collections; a composite index supports the ordered
-command query and legacy documents receive index fields without private data.
+command query. Legacy documents from an old writer remain visible through
+trip-scoped or command-ID fallback reads, even if that writer runs alongside
+the new version. A resumable background task backfills at most 40 documents
+per minute without blocking requests; it does not write private data to index
+fields.
 
 ## Synthetic verification
 

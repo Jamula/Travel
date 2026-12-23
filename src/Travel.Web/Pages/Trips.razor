@@ -96,8 +96,14 @@ else
                 <label for="member">Existing user ID</label><input id="member" @bind="memberId" required />
                 <label for="member-role">Role</label>
                 <select id="member-role" @bind="memberRole"><option value="viewer">Viewer</option><option value="editor">Editor</option><option value="owner">Owner</option></select>
-                <button type="submit" disabled="@busy">Add member</button>
+                <button type="submit" disabled="@busy">Invite member</button>
             </form>
+            @if (memberInvite is not null)
+            {
+                <p role="status">Share this invitation privately with the intended traveler. They must accept it while signed in to their Travel account.</p>
+                <code>@memberInvite</code>
+                <p><a href="@($"/login#token={Uri.EscapeDataString(memberInvite)}")">Invitation link</a></p>
+            }
         }
     }
 }
@@ -109,7 +115,7 @@ else
     private ManagedMember[]? members;
     private bool loading = true, busy;
     private int status;
-    private string? message, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, templateName;
+    private string? message, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, memberInvite, templateName;
     private string memberRole = "viewer";
     private DateOnly? start, end, editStart, editEnd;
     private decimal? budget;
@@ -206,7 +212,12 @@ else
         busy = true;
         var result = await Client.AddMemberAsync(selected.Id, memberId, memberRole);
         message = result.Error;
-        if (result.IsSuccess) { memberId = ""; await Select(selected.Id); }
+        if (result.IsSuccess)
+        {
+            memberInvite = result.Value is { ValueKind: System.Text.Json.JsonValueKind.Object } value && value.TryGetProperty("token", out var token) ? token.GetString() : null;
+            memberId = "";
+            await Select(selected.Id);
+        }
         busy = false;
     }
 

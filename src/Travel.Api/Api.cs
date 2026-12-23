@@ -137,7 +137,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             now.AddDays(options.Value.RecoveryDays), 201);
     }
 
-    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token)
+    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token, int status = 201)
     {
         if (!Id(body.TripId) || !Role(body.Role) || body.TargetUserId is not null && !Id(body.TargetUserId)) return Http.Error(Http.Invalid);
         var access = await TripAccess(body.TripId, context, token);
@@ -151,7 +151,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             TokenService.Hash(invite), Http.Stamp(expires), Now, body.TripId, principal.UserId, body.TargetUserId, body.TargetUserId,
             body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId], token);
         if (result.First is null) return Http.Error(Http.Conflict);
-        return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, 201);
+        return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, status);
     }
 
     public async Task<IResult> Redeem(RedeemRequest body, HttpContext context, CancellationToken token)

@@ -61,7 +61,11 @@ public sealed class CosmosEmulatorIndexingTests
             CollectionAssert.AreEqual(new[] { "conflict-a" }, (await store.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, ["cmd-a", "cmd-b"], 40, token.Token))
                 .Select(item => item.Id).ToArray());
             var repaired = await current.Container.ReadItemAsync<Dictionary<string, string>>("cmd-a", new PartitionKey(CosmosStore.Partition), cancellationToken: token.Token);
+            Assert.IsFalse(repaired.Resource.ContainsKey("collaborationActor"));
+            Assert.AreEqual(1, await store.BackfillCollaboration(40, token.Token));
+            repaired = await current.Container.ReadItemAsync<Dictionary<string, string>>("cmd-a", new PartitionKey(CosmosStore.Partition), cancellationToken: token.Token);
             Assert.AreEqual("editor", repaired.Resource["collaborationActor"]);
+            Assert.AreEqual(0, await store.BackfillCollaboration(40, token.Token));
         }
         finally
         {
