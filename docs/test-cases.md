@@ -11,7 +11,7 @@
 ## 1. Baseline and execution policy
 
 - Repository baseline: only `README.md`, `LICENSE` and `.gitignore` were tracked at the initial audit. M01-M05 now have local implementations and tests; no live deployment or production test result is claimed.
-- GitHub baseline (2026-12-21): the initial audit found no issues or milestones; [issue #2](https://github.com/Jamula/Travel/issues/2) was subsequently observed open and unmapped. On 2026-12-22 M01-M07 became [GitHub milestones](https://github.com/Jamula/Travel/milestones); issue #2 and the remaining work are mapped to them.
+- GitHub baseline (2026-12-21): the initial audit found no issues or milestones; [issue #2](https://github.com/Jamula/Travel/issues/2) was subsequently observed open and unmapped. On 2026-12-22 M01-M08 became [GitHub milestones](https://github.com/Jamula/Travel/milestones); issue #2 and the remaining work are mapped to them.
 - These case IDs are proposed traceability identifiers, not GitHub issue IDs. The tables describe expected behavior; the local verification summary below is separate.
 - **P00**: release-blocking privacy, authorization, data integrity, or explicitly requested approval gate. **P01**: milestone gate. **P02**: later regression/operational depth, not a substitute for P00/P01.
 - Proposed gates: unit/contract plus relevant integration/security tests on every PR; E2E for user-facing flows; synthetic data and fakes for default CI; live-provider tests opt-in only. Local .NET, Worker and roadmap checks exist; GitHub CI has not been observed as green.
@@ -55,6 +55,7 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M01-S04 | P00 / security | Reuse a valid session, then logout and revoke another session; try recovery without owner verification. | Valid session is reusable until expiry/revocation; logout/revocation affect the next protected request; unverified recovery is denied. | M01-08 |
 | M01-S05 | P00 / security | Run owner/editor/viewer/nonmember operations against API/PWA for membership, content and document reads. | Only owner manages membership; editor writes content; viewer reads; nonmember denied; API/PWA share the same policy. | M01-09 |
 | M01-I03 | P00 / integration | Through deployed Azure Functions -> Cosmos/private storage, commit and roll back a synthetic transaction, then request a private document without access. | Commit/rollback and private document denial are proven through the real Azure binding path; errors surface without PII. | M01-01, M01-06, M02-02 |
+| M01-O04 | P01 / operational | Trigger a synthetic failed release/health probe and a recovery; inspect the owner-visible alert and no-cost reporting dashboard. | Failure and recovery are distinguishable; the dashboard reports exact revision and evidence state without secrets or private trip data; no paid monitoring is required. | M01-05 |
 
 ### M02: Singapore migration and reconciliation
 
@@ -110,6 +111,7 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M05-I03 | P01 / integration | Request a sourced AI itinerary suggestion; attempt a trip write outside granted scope and an external booking without approval. | Suggestion remains distinct from confirmation, references source and causes no unauthorized mutation or external booking. | M05-04, M05-02 |
 | M05-O01 | P01 / observability | Exercise read/write tool calls, denied scope and consequential approval/denial. | OTel emits operation and outcome counts without tool arguments, trip IDs, tokens or assistant content. | M05-01, M05-02 |
 | M05-S02 | P00 / security | Remove a trip member or downgrade to viewer; replay MCP write and attempt a broader scope. | MCP uses M01/M03 authorization; no write or elevation is allowed; there is no separate account bypass. | M05-05 |
+| M05-I04 | P00 / integration | Immediately use a freshly minted bearer token while Cosmos grant lists are stale; revoke it, then immediately retry. | The new token works without a list refresh; revocation takes effect on the next request; legacy grants still work when their index is absent. | M05-01, M05-03 |
 
 ### M06: Email, calendar, travel, loyalty and credit-card integrations
 
@@ -134,6 +136,18 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M07-E02 | P01 / E2E | Authorized trip member views archived memories/lessons; another trip's viewer requests them. | Authorized member sees them; out-of-trip user cannot view or export them. | M07-04 |
 | M07-O01 | P01 / observability | Trigger a due reminder, failed/retried delivery, and archive/export/restore. | OTel records each operation/outcome and failure, not notification contents, trip IDs or exported data. | M07-01, M07-02, M07-03 |
 
+### M08: Existing-trip import
+
+| ID | Priority / layer | Setup and action | Pass condition | Design |
+| --- | --- | --- | --- | --- |
+| M08-C01 | P00 / contract | Parse synthetic TripIt iCalendar with timed, all-day, recurring and cancelled events; include malformed input and a duplicate UID. | Correct timezone and event state; unknowns remain explicit; malformed input fails visibly and duplicates are identified. | M08-01, M08-02 |
+| M08-C02 | P00 / contract | Extract synthetic flight/lodging PDF fixtures, including an ambiguous date and an unsupported/unsafe file. | Only supported fields are proposed with source-page evidence; ambiguity is unverified and unsafe input is rejected. | M08-01, M08-02 |
+| M08-I01 | P00 / integration | Preview, owner-confirm and commit a fixture; replay unchanged; inject conflict and a partially failed commit. | No write before confirmation; replay yields no duplicates; conflicts require selection; failed writes roll back atomically. | M08-03 |
+| M08-S01 | P00 / security | Editor, viewer and another trip's owner request uploads, drafts, commit and deletion; send synthetic private/token sentinels. | Owner-only access; cross-trip and role denials; no private data or tokens in logs, output or telemetry. | M08-04 |
+| M08-E01 | P01 / E2E | Run end-to-end import for at least one no-credential path (`.ics` or synthetic PDF), then replay. | Owner sees source/confidence/unknowns and confirms; one trip/record set persists without duplication. | M08-01, M08-03 |
+| M08-L01 | P01 / live gate | Owner provides a sanitized real TripIt calendar export or explicitly approves a protected path. | Actual export shape, event types and timezone limitations are recorded without private data; fixture success does not replace this gate. | M08-01, M08-05 |
+| M08-L02 | P01 / live gate | Owner approves real PDF processing or separately qualifies TripIt OAuth API access and credentials. | Verify the approved source with sanitized evidence; if API access is unavailable, record an explicit owner fallback decision and do not claim live sync. | M08-02, M08-05 |
+
 ## 4. Release gates and traceability
 
 | Gate | Required evidence |
@@ -146,5 +160,6 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M05 MCP | Authentication, scope, replay and exact consequential-approval P00 tests pass. |
 | M06 integrations | Default tests use synthetic adapters; each live provider needs owner-approved scope/credentials and separate opt-in verification. |
 | M07 reliability/archive | Reminder failure, restoration and authorization P00 tests pass; Travel's notification delivery contract is verified and no provider or access secrets appear in exports. |
+| M08 existing-trip import | M08 P00 local cases pass, E2E replay is verified, and each approved live source has its own evidence or explicit owner scope decision. |
 
 Coverage is a proposal: later milestones are not marked complete merely because earlier gates pass. Add/renumber cases when the owner changes requirements; use the linked GitHub issue/milestone inventory and do not invent GitHub IDs.

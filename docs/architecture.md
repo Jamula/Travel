@@ -124,10 +124,11 @@ Azure persistence must preserve the existing authorization and atomicity guarant
 | M03 | Multi-trip, templates, lifecycle and membership are implemented locally; live verification remains |
 | M04 | PWA/collaboration is implemented locally; physical-device E2E and real OIDC provider selection/verification remain |
 | M05 | Authenticated MCP is implemented locally; Azure-hosted compatibility and a real ChatGPT connection remain |
-| M06 | Provider-neutral adapters exist; live provider credentials and scopes remain separate gates |
+| M06 | Closed/manual-only; live provider credentials and scopes remain separate owner decisions |
 | M07 | Reminder/archive foundations exist; Travel-owned delivery and live retry/idempotency remain |
+| M08 | Existing-trip import: fixture-tested TripIt calendar/PDF paths, owner confirmation and rollback; live TripIt API qualification is separate |
 
-M01-M07 are [GitHub milestones](https://github.com/Jamula/Travel/milestones); see the README for linked open issues. ASF onboarding is tracked separately with [Jamula/SoftwareFactory](https://github.com/Jamula/SoftwareFactory/issues/316); it does not transfer ownership of Travel data, access, notifications or Azure resources.
+M01-M08 are [GitHub milestones](https://github.com/Jamula/Travel/milestones); see the README for linked open issues. ASF onboarding is tracked separately with [Jamula/SoftwareFactory](https://github.com/Jamula/SoftwareFactory/issues/316); it does not transfer ownership of Travel data, access, notifications or Azure resources.
 
 ## 7. Operational and security boundaries
 
