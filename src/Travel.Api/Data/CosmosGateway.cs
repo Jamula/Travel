@@ -111,7 +111,14 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             .WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider)
             .WithParameter("@generation", generation).WithParameter("@now", now);
         using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
-        return iterator.HasMoreResults && (await iterator.ReadNextAsync(token)).Count > 0;
+        return await HasAnyPage(() => iterator.HasMoreResults, async token => (await iterator.ReadNextAsync(token)).Count > 0, token);
+    }
+
+    internal static async Task<bool> HasAnyPage(Func<bool> hasMore, Func<CancellationToken, Task<bool>> readPage, CancellationToken token)
+    {
+        while (hasMore())
+            if (await readPage(token)) return true;
+        return false;
     }
 
     public async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
