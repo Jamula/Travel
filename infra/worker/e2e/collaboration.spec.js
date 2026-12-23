@@ -4,11 +4,14 @@ const expect = baseExpect.configure({ timeout: 30_000 });
 test.describe.configure({ timeout: 120_000 });
 
 const tripId = "00000000-0000-0000-0000-000000000104";
+const secondTripId = "00000000-0000-0000-0000-000000000105";
 const user = "synthetic-collaboration-user";
 const itineraryTitle = "Synthetic itinerary sentinel";
+const secondItineraryTitle = "Synthetic second itinerary";
 const sharedMessage = "Synthetic shared message sentinel";
 const offlineMessage = "Synthetic offline message sentinel";
 const itinerary = [{ title: itineraryTitle, kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
+const secondItinerary = [{ title: secondItineraryTitle, kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
 const timestamp = "2027-04-02T12:00:00Z";
 const memory = { id: "synthetic-memory", kind: "memory", title: "Synthetic archived memory", body: "Synthetic archived memory body" };
 const lesson = { id: "synthetic-lesson", kind: "lesson", title: "Synthetic archived lesson", body: "Synthetic archived lesson body" };
@@ -23,6 +26,7 @@ async function collaboration(page) {
     network: true, tripUnavailable: false, access: 200, session: 200, revision: 1, archiveAccess: 200,
     archived: false, title: "Synthetic collaboration trip", memories: [], lessons: [], archiveRequests: [], tripRequests: 0, sessionRequests: 0,
     messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
+    holdMutation: false, mutationStarted: false, mutationReleased: false, releaseMutation: null, pendingMutationStatus: 200,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
@@ -41,6 +45,17 @@ async function collaboration(page) {
       return state.session === 200
         ? json({ userId: user, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
         : denied(state.session);
+    }
+    if (path.startsWith(`/api/v1/trips/${secondTripId}`)) {
+      if (path === `/api/v1/trips/${secondTripId}` && method === "GET")
+        return json({ id: secondTripId, slug: "synthetic-second", title: "Synthetic second trip", revision: 1, role: "editor", archivedAt: timestamp });
+      if (path.endsWith("/itinerary")) return json({ itinerary: secondItinerary });
+      if (path.endsWith("/archive/memories")) return json({ memories: [{ ...memory, title: "Second trip memory", body: "Second trip memory body" }] });
+      if (path.endsWith("/archive/lessons")) return json({ lessons: [{ ...lesson, title: "Second trip lesson", body: "Second trip lesson body" }] });
+      if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
+      if (path.endsWith("/history")) return json({ history: [] });
+      if (path.endsWith("/conflicts")) return json({ conflicts: [] });
+      return denied(404);
     }
     if (path === `/api/v1/trips/${tripId}` && method === "GET") {
       state.tripRequests++;
@@ -80,6 +95,12 @@ async function collaboration(page) {
     if (path === `/api/v1/trips/${tripId}/messages` && method === "POST") {
       const body = request.postDataJSON();
       state.attempts.push({ path, body });
+      if (state.holdMutation) {
+        state.mutationStarted = true;
+        await new Promise(resolve => { state.releaseMutation = resolve; });
+        state.mutationReleased = true;
+        if (state.pendingMutationStatus !== 200) return denied(state.pendingMutationStatus);
+      }
       if (!state.network) return offline();
       if (state.access !== 200) return denied(state.access);
       if (state.mutationAccess !== 200) return denied(state.mutationAccess);
@@ -93,6 +114,12 @@ async function collaboration(page) {
     if (path === `/api/v1/trips/${tripId}/collaboration` && method === "PATCH") {
       const body = request.postDataJSON();
       state.attempts.push({ path, body });
+      if (state.holdMutation) {
+        state.mutationStarted = true;
+        await new Promise(resolve => { state.releaseMutation = resolve; });
+        state.mutationReleased = true;
+        if (state.pendingMutationStatus !== 200) return denied(state.pendingMutationStatus);
+      }
       if (!state.network) return offline();
       if (state.access !== 200) return denied(state.access);
       if (state.mutationAccess !== 200) return denied(state.mutationAccess);
@@ -126,6 +153,44 @@ async function openArchive(page, state) {
 async function sendMessage(page, body) {
   await page.getByLabel("Message", { exact: true }).fill(body);
   await page.getByRole("button", { name: "Send", exact: true }).click();
+}
+
+async function navigateTrip(page) {
+  await page.evaluate(id => {
+    window.syntheticSameDocument = true;
+    Blazor.navigateTo(`/trips/${id}`);
+  }, secondTripId);
+  await expect(page.getByRole("heading", { name: "Synthetic second trip" })).toBeVisible();
+  await expect(page.getByText("Second trip memory body", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.syntheticSameDocument)).toBe(true);
+}
+
+async function startMutation(page, action) {
+  if (action === "message") await sendMessage(page, "Synthetic pending first trip message");
+  else {
+    await page.getByText("Edit trip title with revision protection", { exact: true }).click();
+    await page.getByLabel("Trip title").fill("Synthetic pending first trip title");
+    await page.getByRole("button", { name: "Save title" }).click();
+  }
+}
+
+async function seedSecondTrip(page) {
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect(page.getByText(secondItineraryTitle, { exact: false })).toBeVisible();
+  await page.evaluate(({ user, trip }) => window.Travel.enqueue(user, trip, "second-trip-queued", "message", { kind: "message", body: "Second trip queued" }), { user, trip: secondTripId });
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: true, pending: 1, conflict: false });
+}
+
+async function assertSecondTrip(page) {
+  await expect(page.getByRole("heading", { name: "Synthetic second trip" })).toBeVisible();
+  await expect(page.getByText("Second trip memory body", { exact: true })).toBeVisible();
+  await expect(page.getByText("Second trip lesson body", { exact: true })).toBeVisible();
+  await expect(page.getByText(secondItineraryTitle, { exact: false })).toBeVisible();
+  await expect(page.getByText("Shared change saved.")).toHaveCount(0);
+  await expect(page.getByText("Trip title saved.")).toHaveCount(0);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: true, pending: 1, conflict: false });
+  expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: secondTripId })).toHaveLength(1);
+  expect(await page.evaluate(trip => window.Travel.itinerary(trip), secondTripId)).toEqual({ user, trip: secondTripId, entries: secondItinerary });
 }
 
 async function optIn(page) {
@@ -228,6 +293,62 @@ test("missing archive entries do not clear opted-in itinerary or queued changes"
   await expect(page.getByText(offlineMessage, { exact: false })).toHaveCount(1);
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
   expect(state.committed).toHaveLength(1);
+});
+
+for (const action of ["message", "title"]) {
+  for (const status of [404, 200]) {
+    test(`a pending ${action} ${status} from the previous trip cannot change the next trip`, async ({ page }) => {
+      const state = await collaboration(page);
+      await openArchive(page, state);
+      await optIn(page);
+      await page.evaluate(({ user, trip }) => window.Travel.enqueue(user, trip, "first-trip-queued", "message", { kind: "message", body: "First trip queued" }), { user, trip: tripId });
+      state.holdMutation = true;
+      state.pendingMutationStatus = status;
+      await startMutation(page, action);
+      await expect.poll(() => state.mutationStarted).toBe(true);
+      await navigateTrip(page);
+      await seedSecondTrip(page);
+      const response = page.waitForResponse(item => item.url().endsWith(action === "message" ? "/messages" : "/collaboration") &&
+        item.request().method() === (action === "message" ? "POST" : "PATCH"));
+      state.releaseMutation();
+      await response;
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect.poll(() => state.mutationReleased).toBe(true);
+      if (status === 404) {
+        await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+        expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
+      }
+      else {
+        await expect.poll(() => state.committed.length + (state.title === "Synthetic pending first trip title" ? 1 : 0)).toBe(1);
+        await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 1, conflict: false });
+      }
+      await assertSecondTrip(page);
+    });
+  }
+}
+
+test("navigation during an asynchronous denied cleanup cannot clear the next trip", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  await page.evaluate(trip => {
+    const original = window.Travel.forgetTrip;
+    window.Travel.forgetTrip = async id => {
+      if (id === trip) {
+        window.syntheticCleanupStarted = true;
+        await new Promise(resolve => { window.syntheticReleaseCleanup = resolve; });
+      }
+      return original.call(window.Travel, id);
+    };
+  }, tripId);
+  state.mutationAccess = 404;
+  await sendMessage(page, "Synthetic first trip denial");
+  await expect.poll(() => page.evaluate(() => window.syntheticCleanupStarted)).toBe(true);
+  await navigateTrip(page);
+  await seedSecondTrip(page);
+  await page.evaluate(() => window.syntheticReleaseCleanup());
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  await assertSecondTrip(page);
 });
 
 for (const status of [401, 404]) {
