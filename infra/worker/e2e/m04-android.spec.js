@@ -126,9 +126,12 @@ test("Android install metadata and service worker expose only a public shell", a
     manifest: document.querySelector('link[rel="manifest"]').getAttribute("href"),
     viewport: document.querySelector('meta[name="viewport"]').content,
     touch: navigator.maxTouchPoints,
+    userAgent: navigator.userAgent,
   }));
   expect(registration).toMatchObject({ scope: `${new URL(page.url()).origin}/`, active: `${new URL(page.url()).origin}/service-worker.js`, manifest: "manifest.webmanifest", viewport: "width=device-width, initial-scale=1" });
   expect(registration.touch).toBeGreaterThan(0);
+  expect(registration.userAgent).toContain("Android");
+  expect(page.viewportSize()).toEqual(devices["Pixel 7"].viewport);
   const manifest = await (await request.get(registration.manifest)).json();
   expect(manifest).toMatchObject({ name: "Jamula Travel", short_name: "Travel", start_url: "/", scope: "/", display: "standalone" });
   expect(manifest.icons).toEqual(expect.arrayContaining([
