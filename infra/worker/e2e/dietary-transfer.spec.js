@@ -108,6 +108,7 @@ test("all API requests offline still show readiness and retry the trip after a r
   await expect(section.getByText("Synthetic vegetarian option")).toHaveCount(0);
   await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
   await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
+  await expect(section.getByRole("button", { name: "Retry dietary and transfer options" })).toBeEnabled();
   state.allOffline = false;
   await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
   await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
