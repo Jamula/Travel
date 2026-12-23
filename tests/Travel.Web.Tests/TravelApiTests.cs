@@ -110,6 +110,19 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task OidcCompletionPreservesConflictOutcomeOnHttp409()
+    {
+        var handler = new StubHandler((request, _) => request.RequestUri!.AbsolutePath == "/api/v1/auth/session" ?
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"synthetic","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") } :
+            new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("""{"outcome":"conflict"}""", Encoding.UTF8, "application/json") });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.CompleteOidcAsync("google", "synthetic-flow");
+        Assert.AreEqual(409, result.Status);
+        Assert.IsFalse(result.IsSuccess);
+        Assert.AreEqual("conflict", result.Value!.Outcome);
+    }
+
+    [TestMethod]
     public void McpEndpointAdvertisesTheAzureManagedApiRoute()
     {
         foreach (var origin in new[] { "https://travel.jamula.net", "https://app.5.azurestaticapps.net", "https://app-preview.centralus.5.azurestaticapps.net" })

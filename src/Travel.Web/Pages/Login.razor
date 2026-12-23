@@ -143,7 +143,7 @@ else
             var flow = uri.Query.TrimStart('?').Split('&').Select(part => part.Split('=', 2))
                 .FirstOrDefault(pair => pair.Length == 2 && pair[0] == "flow");
             var completion = provider is null || flow is null ? null : await Api.CompleteOidcAsync(Uri.UnescapeDataString(provider[1]), Uri.UnescapeDataString(flow[1]));
-            var completed = completion?.IsSuccess == true ? completion.Value?.Outcome : null;
+            var completed = completion?.Status == 409 ? "conflict" : completion?.IsSuccess == true ? completion.Value?.Outcome : null;
             Navigation.NavigateTo("/login?oidc=" + (completed is "linked" or "conflict" ? completed : "failed"), forceLoad: true, replace: true);
             return;
         }
