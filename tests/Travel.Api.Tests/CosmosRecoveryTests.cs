@@ -166,7 +166,7 @@ public sealed class CosmosRecoveryTests
         var command = await gateway.Query(Sql.Invite, [Id(index), Trip, Owner, null, role, invite, Expiry, Now, Trip, Owner, null, null, null, role, Trip, null, Trip], token);
         Assert.AreEqual(1, command.Rows.Count);
         var redeemed = await gateway.Query(Sql.Redeem, [Id(index + 1), user, TokenService.Hash($"synthetic-{role}-session"), Id(index + 2),
-            TokenService.Hash($"synthetic-{role}-csrf"), $"Synthetic {role}", Now, Expiry, invite, Now], token);
+            TokenService.Hash($"synthetic-{role}-csrf"), $"Synthetic {role}", Now, Expiry, invite, Now, null], token);
         Assert.AreEqual(1, redeemed.Rows.Count);
     }
 
