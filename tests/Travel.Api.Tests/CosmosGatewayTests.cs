@@ -391,8 +391,37 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(session, "third"), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "second"), default)).Rows.Count);
         var unlink = SqlText("M04Sql", "IdentityUnlink");
-        Assert.IsNotNull((await gateway.Query(unlink, [owner, "oidc"], default)).First);
+        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "fourth"), default)).Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Oidc_continuations_are_consumed_once_and_unlink_invalidates_outstanding_flows()
+    {
+        var gateway = new CosmosGateway(new FakeCosmosStore());
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var flow = TokenService.NewToken();
+        var subject = TokenService.Hash("oidc:synthetic-subject");
+        var create = SqlText("M04Sql", "ContinuationCreate");
+        var complete = SqlText("M04Sql", "ContinuationComplete");
+        var unlink = SqlText("M04Sql", "IdentityUnlink");
+        object?[] Create(string value) => [TokenService.Hash(value), owner, "oidc", session, subject, TokenService.NewId(), expiry, now, session, owner, now];
+        object?[] Complete(string value) => [now, "oidc", subject, owner, "oidc", subject, owner, "oidc", TokenService.Hash(value), owner, "oidc", session, subject, now, session, owner, now];
+        Assert.IsNotNull((await gateway.Query(create, Create(flow), default)).First);
+        Assert.AreEqual("linked", (await gateway.Query(complete, Complete(flow), default)).First!.Value.Text("result"));
+        Assert.AreEqual(0, (await gateway.Query(complete, Complete(flow), default)).Rows.Count);
+        var pending = TokenService.NewToken();
+        Assert.IsNotNull((await gateway.Query(create, Create(pending), default)).First);
+        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
+        Assert.AreEqual(0, (await gateway.Query(complete, Complete(pending), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(complete, Complete(flow), default)).Rows.Count);
+        var identities = await gateway.Query(SqlText("M04Sql", "Identities"), [owner], default);
+        Assert.AreEqual(0, identities.Rows.Count);
     }
 
     [TestMethod]

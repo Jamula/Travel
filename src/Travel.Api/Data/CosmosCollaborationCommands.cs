@@ -89,11 +89,48 @@ internal static class CosmosCollaborationCommands
                 c.Audit(S(a[1])!, null, "identity.link", S(a[4])!);
                 return [CosmosRow.Map(("id", a[0]))];
             case "identity-unlink":
-                var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[0]) && row.Text("provider") == S(a[1]));
-                if (identity is null) return [];
-                c.Delete(identity);
-                c.Audit(S(a[0])!, null, "identity.unlink", Http.Stamp(TimeProvider.System.GetUtcNow()));
-                return [CosmosRow.Map(("id", identity.Text("id")))];
+                var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]));
+                if (await c.Read("oidc-unlink", S(a[0])!) is not null) return [];
+                c.New("oidc-unlink", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("created_at", a[3])));
+                foreach (var pending in (await c.List("oidc-continuation")).Where(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2])))
+                    c.Delete(pending);
+                if (identity is not null)
+                {
+                    c.Delete(identity);
+                    c.Audit(S(a[1])!, null, "identity.unlink", S(a[3])!);
+                }
+                return [CosmosRow.Map(("linked", identity is null ? 0 : 1))];
+            case "identity-continuation-create":
+                var continuationSession = await c.Session(S(a[8]));
+                if (continuationSession is null || continuationSession.Text("user_id") != S(a[9]) || continuationSession.Text("revoked_at") is not null ||
+                    !CosmosCommands.Active(continuationSession.Text("expires_at"), S(a[10])) || await c.Read("oidc-continuation", S(a[0])!) is not null) return [];
+                foreach (var expired in (await c.List("oidc-continuation")).Where(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]) &&
+                    !CosmosCommands.Active(row.Text("expires_at"), S(a[7]))))
+                    c.Delete(expired);
+                c.New("oidc-continuation", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("session_id", a[3]),
+                    ("subject_hash", a[4]), ("link_id", a[5]), ("expires_at", a[6]), ("created_at", a[7]), ("consumed_at", null), ("result", null)));
+                return [CosmosRow.Map(("id", a[0]))];
+            case "identity-continuation-complete":
+                var continuation = await c.Read("oidc-continuation", S(a[8])!);
+                var completingSession = await c.Session(S(a[14]));
+                if (continuation is null || continuation.Text("user_id") != S(a[9]) || continuation.Text("provider") != S(a[10]) ||
+                    continuation.Text("session_id") != S(a[11]) || continuation.Text("subject_hash") != S(a[12]) ||
+                    !CosmosCommands.Active(continuation.Text("expires_at"), S(a[13])) || continuation.Text("consumed_at") is not null ||
+                    completingSession is null || completingSession.Text("user_id") != S(a[15]) || completingSession.Text("revoked_at") is not null ||
+                    !CosmosCommands.Active(completingSession.Text("expires_at"), S(a[16]))) return [];
+                var identities = await c.List("identity");
+                var ownIdentity = identities.FirstOrDefault(row => row.Text("provider") == S(a[10]) && row.Text("subject_hash") == S(a[12]) && row.Text("user_id") == S(a[9]));
+                var conflict = identities.Any(row => row.Text("provider") == S(a[10]) && row.Text("subject_hash") == S(a[12]) ||
+                    row.Text("user_id") == S(a[9]) && row.Text("provider") == S(a[10]));
+                var outcome = ownIdentity is null && conflict ? "conflict" : "linked";
+                continuation.Values["consumed_at"] = a[0]; continuation.Values["result"] = outcome; c.Put(continuation);
+                if (outcome == "linked" && ownIdentity is null)
+                {
+                    c.New("identity", [continuation.Text("link_id")!], CosmosRow.Map(("id", continuation.Text("link_id")), ("user_id", a[9]),
+                        ("provider", a[10]), ("subject_hash", a[12]), ("linked_at", a[0])));
+                    c.Audit(S(a[9])!, null, "identity.link", S(a[0])!);
+                }
+                return [CosmosRow.Map(("id", a[8]), ("result", outcome))];
             case "message-create" or "message-edit" or "m04-edit":
                 return await Collaboration(n, a, c);
             case "grant" or "grant-bound":
