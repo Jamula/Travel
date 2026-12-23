@@ -83,7 +83,7 @@ public static class TripItCalendarParser
                 known = envelope.KnownKeys.ToHashSet(StringComparer.Ordinal);
                 text = envelope.Content;
             }
-            if (known?.Count > MaximumKnownKeys || known?.Any(key => key.Length != 64 || !key.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F')) == true)
+            if (known?.Count > MaximumKnownKeys || known?.Any(key => key is null || key.Length != 64 || !key.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F')) == true)
             {
                 Previews.Add(1, new KeyValuePair<string, object?>("outcome", "invalid"));
                 return Http.Error(new ApiError(400, "invalid_known_keys", "At most 1000 64-character uppercase hexadecimal known keys are supported."));
@@ -398,7 +398,9 @@ public static class TripItCalendarParser
     private static ParsedTime AddDuration(ParsedTime from, string value, CustomZone[] zones)
     {
         if (!DurationParts(value, from.AllDay, out var span)) throw Invalid("invalid_event_duration");
-        var days = span.Days; var hours = span.Hours; var minutes = span.Minutes; var seconds = span.Seconds;
+        var match = Duration.Match(value);
+        int Component(int index) => match.Groups[index].Success ? int.Parse(match.Groups[index].Value, CultureInfo.InvariantCulture) : 0;
+        var days = Component(1) * 7 + Component(2); var hours = Component(3); var minutes = Component(4); var seconds = Component(5);
         if (from.Local is null) throw Invalid("invalid_event_duration");
         System.DateTime local;
         try { local = from.Local.Value.Add(span); }
@@ -620,7 +622,7 @@ public static class TripItCalendarParser
                 occurrences.AddRange(Occurrences(current).Distinct().Order().Where(value => value.Year == current && !occurrences.Contains(value)));
                 current++;
             }
-            return occurrences.Distinct().Order().Take(maximum).Where(value => value.Year == year);
+            return occurrences.Distinct().Order().Take(maximum);
         }
     }
 
@@ -677,10 +679,8 @@ public static class TripItCalendarParser
         {
             if (value.Length is not (5 or 7) || value[0] is not ('+' or '-') || !int.TryParse(value.AsSpan(1, 2), out var hours) ||
                 !int.TryParse(value.AsSpan(3, 2), out var minutes) || hours > 14 || hours == 14 && minutes > 0 || minutes > 59) return null;
-            var seconds = value.Length == 7 && int.TryParse(value.AsSpan(5, 2), out var parsed) && parsed < 60 ? parsed : 0;
-            if (value.Length == 7 && (value[5] < '0' || value[5] > '9' || value[6] < '0' || value[6] > '9')) return null;
-            if (seconds != 0) return null;
-            var offset = new TimeSpan(hours, minutes, seconds);
+            if (value.Length == 7 && value[5..] != "00") return null;
+            var offset = new TimeSpan(hours, minutes, 0);
             return value[0] == '-' ? -offset : offset;
         }
     }
