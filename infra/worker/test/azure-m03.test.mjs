@@ -35,7 +35,19 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   if (["cross-dashboard-title-schema", "cross-dashboard-title-schema-leak", "cross-dashboard-title-nested-state-leak"].includes(fault)) b.title = "Archived";
   if (fault === "cross-dashboard-title-role-schema") b.title = "Owner";
   if (["cross-dashboard-short-title-leak", "cross-dashboard-short-title-boundary", "cross-dashboard-short-title-own",
-    "cross-dashboard-short-title-own-leak", "cross-dashboard-short-title-field-leak", "summary-short-title-leak"].includes(fault)) b.title = "Rome";
+    "cross-dashboard-short-title-own-leak", "cross-dashboard-short-title-field-leak", "summary-short-title-leak",
+    "short-title-own-slug", "short-title-own-time-zone", "short-title-nested-slug", "short-title-nested-time-zone",
+    "short-title-free-text", "short-title-unknown-slug", "short-title-unknown-time-zone", "short-title-foreign-slug",
+    "short-title-foreign-id", "short-title-details-nested-time-zone", "short-title-details-free-text"].includes(fault)) b.title = "Rome";
+  if (fault === "short-title-own-slug" || fault === "short-title-nested-slug" || fault === "short-title-free-text" ||
+    fault === "short-title-foreign-slug") a.slug = "m03-synthetic-rome";
+  if (fault === "short-title-own-time-zone" || fault === "short-title-nested-time-zone" || fault === "short-title-unknown-time-zone" ||
+    fault === "short-title-foreign-slug" || fault === "short-title-foreign-id" || fault === "short-title-details-nested-time-zone" ||
+    fault === "short-title-details-free-text")
+    a.timeZone = fault === "short-title-unknown-time-zone" ? "UTC" : "Europe/Rome";
+  if (fault === "short-title-reverse-slug" || fault === "short-title-reverse-time-zone") a.title = "Rome";
+  if (fault === "short-title-reverse-slug") b.slug = "m03-synthetic-rome";
+  if (fault === "short-title-reverse-time-zone") b.timeZone = "Europe/Rome";
   if (fault === "cross-dashboard-short-title-own" || fault === "cross-dashboard-short-title-own-leak") a.title = "M03 Rome itinerary";
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
   const trips = new Map([[tripA, a], [tripB, b]]); const templates = new Map();
@@ -85,6 +97,13 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "cross-dashboard-short-title-boundary" && user === userA) dashboard.upcoming[0].metadata = { reference: "Romeo Rome2 Rome_trip" };
       if (fault === "cross-dashboard-short-title-own-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: "Inaccessible trip: Rome" };
       if (fault === "cross-dashboard-short-title-field-leak" && user === userA) dashboard.upcoming[0].metadata = { title: b.title };
+      if (fault === "short-title-nested-slug" && user === userA) dashboard.upcoming[0].metadata = { slug: a.slug };
+      if (fault === "short-title-nested-time-zone" && user === userA) dashboard.upcoming[0].metadata = { timeZone: a.timeZone };
+      if (fault === "short-title-free-text" && user === userA) dashboard.upcoming[0].reference = a.slug;
+      if (fault === "short-title-unknown-slug" && user === userA) dashboard.upcoming[0].slug = "m03-synthetic-rome";
+      if (fault === "short-title-unknown-time-zone" && user === userA) dashboard.upcoming[0].timeZone = "Europe/Rome";
+      if (fault === "short-title-foreign-slug" && user === userA) dashboard.upcoming[0].timeZone = b.slug;
+      if (fault === "short-title-foreign-id" && user === userA) dashboard.upcoming[0].timeZone = tripB;
       if (fault === "cross-dashboard-private" && user === userA) dashboard.upcoming[0].metadata = { private_document: privateValues[1] };
       if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
       if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
@@ -131,6 +150,10 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
         if (fault === "summary-alias-cross" && target === a && user === userA && pathParts[4] === "details") summary.related = { id: tripB };
         if (fault === "summary-short-title-leak" && target === a && user === userA && pathParts[4] === "details")
           summary.metadata = { reference: "Inaccessible trip: Rome" };
+        if (fault === "short-title-details-nested-time-zone" && target === a && user === userA && pathParts[4] === "details")
+          summary.metadata = { timeZone: a.timeZone };
+        if (fault === "short-title-details-free-text" && target === a && user === userA && pathParts[4] === "details")
+          summary.reference = a.timeZone;
         if (fault === "summary-private" && target === b && user === userB) summary.preferences = { bookingReference: privateValues[0] };
         result = ok(summary);
       }
@@ -365,6 +388,28 @@ test("M03 rejects inaccessible IDs, slugs and titles anywhere in dashboard summa
       return true;
     });
     assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+});
+
+test("M03 exempts only known authorized slug and time zone values at actual summary paths when they collide with a foreign title", async () => {
+  for (const fault of ["short-title-own-slug", "short-title-own-time-zone", "short-title-reverse-slug", "short-title-reverse-time-zone"]) {
+    const fixture = mock(fault);
+    const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+  for (const [fault, label] of [
+    ["short-title-nested-slug", "A dashboard"], ["short-title-nested-time-zone", "A dashboard"],
+    ["short-title-free-text", "A dashboard"], ["short-title-unknown-slug", "A dashboard"],
+    ["short-title-unknown-time-zone", "A dashboard"], ["short-title-foreign-slug", "A dashboard"],
+    ["short-title-foreign-id", "A dashboard"], ["short-title-details-nested-time-zone", "Synthetic trip A details"],
+    ["short-title-details-free-text", "Synthetic trip A details"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.equal(error.message, `${label}: inaccessible trip disclosed`);
+      return true;
+    });
   }
 });
 
