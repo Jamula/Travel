@@ -55,3 +55,10 @@ The producer and hosted evidence must be independently verified, and an owner
 with settings authority must protect the exact `coverage` job if required. No
 ruleset or settings are changed by these scripts, and they do not authorize
 deployment or SoftwareFactory activation.
+
+PR checkout reads `pull_request.head.sha` from the saved event payload and
+compares it to the current PR head returned by GitHub before fetching. If the
+head changed (including on a rerun), the job fails closed rather than
+associating another commit with that event. It verifies both `FETCH_HEAD` and
+the checked-out `HEAD`. Run the shell fixture locally with
+`bash infra/coverage/exact-head.test.sh`.
