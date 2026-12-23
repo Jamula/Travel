@@ -132,6 +132,8 @@ function mock(fault) {
     const cloneTrip = trips.get(pathParts[3]);
     const editedClone = () => calls.some(call => call.method === "PATCH" && call.path.endsWith("/settings") &&
       call.data.title === "M03 synthetic changed");
+    const editedTemplate = () => calls.some(call => call.method === "PATCH" && call.path.startsWith("/api/v1/templates/") &&
+      call.data.name === "M03 synthetic updated");
     if (pathParts[4] === "settings" && method === "PATCH" && cloneTrip?.slug.endsWith("-one") &&
       data.title === "M03 synthetic changed") {
       if (fault === "clone-template-mutation") [...templates.values()][0].entries[0].title = "Changed through clone";
@@ -151,10 +153,15 @@ function mock(fault) {
       result.body.travelerName = privateValues[2];
     if (fault === "unsafe-template-update" && pathParts[2] === "templates" && !pathParts[4] && method === "PATCH")
       result.body.entries[0].metadata = { private_document: "not-the-sentinel" };
+    if (fault === "unsafe-sibling-after-template-update" && !pathParts[4] && method === "GET" &&
+      cloneTrip?.slug.endsWith("-two") && editedTemplate()) result.body.bookingReference = privateValues[0];
     if (pathParts[2] === "templates" && !pathParts[4] && method === "PATCH") {
       if (fault === "template-update-first-entries") [...trips.values()].find(item => item.slug.endsWith("-one")).entries[0].title = "Changed through template";
       if (fault === "template-update-first-itinerary") [...trips.values()].find(item => item.slug.endsWith("-one")).itinerary[0].title = "Changed through template";
       if (fault === "template-update-sibling-itinerary") [...trips.values()].find(item => item.slug.endsWith("-two")).itinerary[0].title = "Changed through template";
+      if (fault === "template-update-first-settings") [...trips.values()].find(item => item.slug.endsWith("-one")).budget = 1;
+      if (fault === "template-update-sibling-budget") [...trips.values()].find(item => item.slug.endsWith("-two")).budget = 1;
+      if (fault === "template-update-sibling-preferences") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { dietary: "changed" };
     }
     if (fault === "duplicate-itinerary-trip" && pathParts[4] === "itinerary" && method === "GET" &&
       cloneTrip?.slug.endsWith("-two")) result.body.itinerary[0].id = cloneTrip.id;
@@ -238,6 +245,7 @@ test("M03 re-reads the template and both clones around clone-specific and templa
     assert.ok(between(`/api/v1/trips/${id}/itinerary`, edit, templateUpdate));
     assert.ok(between(`/api/v1/trips/${id}/template-entries`, templateUpdate, archive));
     assert.ok(between(`/api/v1/trips/${id}/itinerary`, templateUpdate, archive));
+    assert.ok(between(`/api/v1/trips/${id}`, templateUpdate, archive));
   }
   assert.equal(fixture.trips.get(first).title, "M03 synthetic changed");
   assert.equal(fixture.trips.get(second).title, "M03 synthetic clone");
@@ -251,12 +259,16 @@ test("M03 rejects clone and template mutations that leak into each other or expo
     ["template-update-first-entries", /First clone after template update: cloned entries changed/],
     ["template-update-first-itinerary", /First clone after template update: itinerary changed/],
     ["template-update-sibling-itinerary", /Sibling after template update: itinerary changed/],
+    ["template-update-first-settings", /First clone after template update: trip settings changed/],
+    ["template-update-sibling-budget", /Sibling after template update: trip settings changed/],
+    ["template-update-sibling-preferences", /Sibling after template update: trip settings changed/],
     ["unsafe-clone", /Clone template: private sentinel leaked/],
     ["unsafe-clone-trip", /First clone after edit: private sentinel leaked/],
     ["unsafe-clone-entries", /First cloned entries: private sentinel leaked/],
     ["unsafe-clone-itinerary", /First itinerary: private sentinel leaked/],
     ["unsafe-snapshot", /Snapshot clone: private sentinel leaked/],
     ["unsafe-template-update", /Update template: private sentinel leaked/],
+    ["unsafe-sibling-after-template-update", /Sibling after template update: private sentinel leaked/],
     ["duplicate-itinerary-trip", /Template, trip, entry, itinerary and source IDs: expected distinct UUIDs/],
     ["duplicate-itinerary-sibling", /Itinerary IDs: expected distinct UUIDs/],
   ]) {
