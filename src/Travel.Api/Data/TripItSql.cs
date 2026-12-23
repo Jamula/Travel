@@ -20,7 +20,8 @@ internal static class TripItSql
         RETURNING id
         """;
     internal const string Revoke = """
-        INSERT INTO tripit_revoke_commands(id,access_id,trip_id,owner_id,created_at) VALUES(?,?,?,?,?)
+        INSERT INTO tripit_revoke_commands(id,access_id,trip_id,owner_id,created_at)
+        SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
         ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at
         RETURNING id
         """;
@@ -34,7 +35,9 @@ internal static class TripItSql
     internal const string Draft = "SELECT payload,generation FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND provider_trip_id=?";
     internal const string DeleteDraft = "DELETE FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND provider_trip_id=? RETURNING id";
     internal const string SaveDraft = """
-        INSERT INTO tripit_drafts(id,trip_id,owner_id,provider_trip_id,payload,created_at,updated_at,generation) VALUES(?,?,?,?,?,?,?,?)
+        INSERT INTO tripit_drafts(id,trip_id,owner_id,provider_trip_id,payload,created_at,updated_at,generation)
+        SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        AND COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=? AND owner_id=?),0)=?
         ON CONFLICT(trip_id,owner_id,provider_trip_id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at,generation=excluded.generation
         RETURNING id
         """;

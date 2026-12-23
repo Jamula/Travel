@@ -78,6 +78,7 @@ internal static class CosmosTripIt
             c.Delete(existing);
             return [CosmosRow.Map(("id", existing.Text("id")))];
         }
+        if (!await c.Owner(S(a[1]), S(a[2])) || await Generation(c, S(a[1])!, S(a[2])!) != N(a[7])) return [];
         var draft = await c.Read("tripit-draft", S(a[1])!, S(a[2])!, S(a[3])!);
         if (draft is null) draft = c.New("tripit-draft", [S(a[1])!, S(a[2])!, S(a[3])!],
             CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("owner_id", a[2]), ("provider_trip_id", a[3]), ("created_at", a[5])), S(a[1]));
