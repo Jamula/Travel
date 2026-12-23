@@ -45,17 +45,18 @@ function signingKey(key, allowed) {
   if (!key || typeof key !== "object" || Array.isArray(key) || typeof key.kid !== "string" || key.kid.length < 1 ||
     key.kid.length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(key.kid) ||
     key.use !== undefined && key.use !== "sig" || key.key_ops !== undefined &&
-    (!Array.isArray(key.key_ops) || key.key_ops.some(value => typeof value !== "string") || !key.key_ops.includes("verify"))) return false;
+    (!Array.isArray(key.key_ops) || key.key_ops.some(value => typeof value !== "string") || !key.key_ops.includes("verify"))) return [];
   if (key.kty === "RSA") {
     const n = base64url(key.n); const e = base64url(key.e);
-    return n?.length >= 256 && n.length <= 1024 && e?.length >= 3 && e.length <= 8 && (e[e.length - 1] & 1) === 1 &&
-      (key.alg === undefined ? allowed.some(value => ["RS256", "PS256"].includes(value)) : ["RS256", "PS256"].includes(key.alg) && allowed.includes(key.alg));
+    if (!(n?.length >= 256 && n.length <= 1024 && e?.length >= 3 && e.length <= 8 && (e[e.length - 1] & 1) === 1)) return [];
+    return key.alg === undefined ? allowed.filter(value => ["RS256", "PS256"].includes(value)) :
+      ["RS256", "PS256"].includes(key.alg) && allowed.includes(key.alg) ? [key.alg] : [];
   }
   if (key.kty === "EC") {
     return key.crv === "P-256" && base64url(key.x)?.length === 32 && base64url(key.y)?.length === 32 &&
-      (key.alg === undefined || key.alg === "ES256") && allowed.includes("ES256");
+      (key.alg === undefined || key.alg === "ES256") && allowed.includes("ES256") ? ["ES256"] : [];
   }
-  return false;
+  return [];
 }
 
 export function validateMcpOAuthConfiguration(value) {
@@ -67,6 +68,8 @@ export function validateMcpOAuthConfiguration(value) {
   if (!safeUrl(value.issuer)) throw new Error("issuer must be an exact HTTPS URL without credentials, query or fragment.");
   if (value.jwksUri !== undefined && !safeUrl(value.jwksUri)) throw new Error("jwksUri must be an exact HTTPS URL without credentials, query or fragment.");
   if (value.tokenAudience !== undefined && !tokenAudience(value.tokenAudience)) throw new Error("tokenAudience must be an exact GUID or safe absolute URI.");
+  if (value.discoveryUrl !== undefined && !value.jwksUri)
+    throw new Error("discoveryUrl requires an explicit jwksUri pin; the API does not use custom discovery URLs.");
   if (value.discoveryUrl !== undefined && (!safeUrl(value.discoveryUrl) ||
     ![new URL(value.issuer).origin, value.jwksUri && new URL(value.jwksUri).origin].includes(new URL(value.discoveryUrl).origin)))
     throw new Error("discoveryUrl must be HTTPS on the issuer or pinned JWKS origin.");
@@ -135,21 +138,29 @@ async function json(response, label) {
 
 async function discovery(fetchImpl, config) {
   const paths = config.discoveryUrl ? [config.discoveryUrl] : [...new Set(discoveryPaths(config.issuer))];
+  let lastError;
   for (const path of paths) {
-    const response = await request(fetchImpl, path, "Issuer discovery", { headers: { Accept: "application/json" } });
-    if (response.status === 404) continue;
-    if (response.status !== 200) throw new Error(`Issuer discovery: expected HTTP 200, got ${response.status}.`);
-    const document = await json(response, "Issuer discovery");
-    same(document?.issuer, config.issuer, "Issuer discovery: issuer");
-    if (!safeUrl(document.jwks_uri)) throw new Error("Issuer discovery: jwks_uri must be HTTPS without credentials, query or fragment.");
-    if (config.jwksUri) same(document.jwks_uri, config.jwksUri, "Issuer discovery: jwks_uri");
-    else if (new URL(document.jwks_uri).origin !== new URL(config.issuer).origin)
-      throw new Error("Issuer discovery: unpinned jwks_uri must be on the issuer origin.");
-    for (const key of ["authorization_endpoint", "token_endpoint"]) {
-      if (document[key] !== undefined && !safeUrl(document[key])) throw new Error(`Issuer discovery: ${key} must be safe HTTPS.`);
+    try {
+      const response = await request(fetchImpl, path, "Issuer discovery", { headers: { Accept: "application/json" } });
+      if (response.status === 404) continue;
+      if (response.status !== 200) throw new Error(`Issuer discovery: expected HTTP 200, got ${response.status}.`);
+      const document = await json(response, "Issuer discovery");
+      same(document?.issuer, config.issuer, "Issuer discovery: issuer");
+      if (!safeUrl(document.jwks_uri)) throw new Error("Issuer discovery: jwks_uri must be HTTPS without credentials, query or fragment.");
+      if (config.jwksUri) same(document.jwks_uri, config.jwksUri, "Issuer discovery: jwks_uri");
+      else if (new URL(document.jwks_uri).origin !== new URL(config.issuer).origin)
+        throw new Error("Issuer discovery: unpinned jwks_uri must be on the issuer origin.");
+      for (const key of ["authorization_endpoint", "token_endpoint"]) {
+        if (document[key] !== undefined && !safeUrl(document[key])) throw new Error(`Issuer discovery: ${key} must be safe HTTPS.`);
+      }
+      return document.jwks_uri;
+    } catch (error) {
+      if (config.discoveryUrl) throw error;
+      lastError = error;
     }
-    return document.jwks_uri;
   }
+  if (lastError) throw lastError;
+  if (config.discoveryUrl) throw new Error("Issuer discovery: explicit endpoint returned HTTP 404.");
   throw new Error("Issuer discovery: no configured or standard endpoint returned 200.");
 }
 
@@ -184,16 +195,24 @@ export async function verifyMcpOAuth(configuration, { fetchImpl = fetch } = {}) 
   const keysResponse = await request(fetchImpl, jwks, "Issuer JWKS", { headers: { Accept: "application/json" } });
   if (keysResponse.status !== 200) throw new Error(`Issuer JWKS: expected HTTP 200, got ${keysResponse.status}.`);
   const document = await json(keysResponse, "Issuer JWKS");
-  const allowed = config.algorithms ?? ["RS256", "ES256", "PS256"];
-  if (!Array.isArray(document?.keys) || document.keys.length > 100 || !document.keys.some(key => signingKey(key, allowed)))
-    throw new Error("Issuer JWKS: expected at least one usable approved signing key.");
+  const allowed = config.algorithms ?? ["RS256"];
+  const matching = new Map();
+  if (Array.isArray(document?.keys) && document.keys.length <= 100) {
+    for (const key of document.keys) {
+      for (const algorithm of signingKey(key, allowed)) {
+        const id = JSON.stringify([key.kid, algorithm]);
+        matching.set(id, (matching.get(id) ?? 0) + 1);
+      }
+    }
+  }
+  if (![...matching.values()].includes(1))
+    throw new Error("Issuer JWKS: expected at least one usable approved signing key with a unique key ID and algorithm pair.");
   return { resource: config.audience, issuer: config.issuer, jwksUri: jwks, tokenAudience: config.tokenAudience ?? null };
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  const args = process.argv.slice(2);
+export async function runMcpOAuthCli(args, { fetchImpl = fetch, read = readFile, log = console.log } = {}) {
   if (args.includes("--help")) {
-    console.log("node infra/azure/verify-mcp-oauth.mjs [configuration.json] [--origin <HTTPS origin>] [--audience <canonical resource>] [--discovery-url <approved HTTPS URL>]");
+    log("node infra/azure/verify-mcp-oauth.mjs [configuration.json] [--origin <HTTPS origin>] [--audience <canonical resource>] [--discovery-url <approved HTTPS URL>]");
   } else {
     let file = fileURLToPath(defaults);
     const overrides = {};
@@ -205,8 +224,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       } else if (index === 0 && !arg.startsWith("--")) file = resolve(arg);
       else throw new Error("Unknown argument; use --help.");
     }
-    const config = JSON.parse(await readFile(file, "utf8"));
-    const result = await verifyMcpOAuth({ ...config, ...overrides });
-    console.log(JSON.stringify({ ...result, tokenClaimVerified: false, chatgptConnectionVerified: false }));
+    const config = JSON.parse(await read(file, "utf8"));
+    const result = await verifyMcpOAuth({ ...config, ...overrides }, { fetchImpl });
+    log(JSON.stringify({ ...result, tokenClaimVerified: false, chatgptConnectionVerified: false }));
   }
 }
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]))
+  await runMcpOAuthCli(process.argv.slice(2));

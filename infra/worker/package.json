@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:mcp-oauth": "node --test --experimental-test-coverage --test-coverage-include=**/verify-mcp-oauth.mjs --test-coverage-lines=95 --test-coverage-branches=95 test/azure-mcp-config.test.mjs",
     "test:e2e": "playwright test --config playwright.config.js",
     "test:release": "playwright test --config playwright.config.js",
     "check": "wrangler deploy --dry-run --env preview --containers-rollout none",
