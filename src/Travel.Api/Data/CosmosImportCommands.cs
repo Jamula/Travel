@@ -97,7 +97,8 @@ internal static class CosmosImportCommands
         }
         if (n == "import-document") list = list.Where(item => Text(item, "key") == key).ToArray();
         if (n == "itinerary-entry") list = list.Where(item => Text(item, "id") == S(a[1]) || Text(item, "key") == S(a[2]))
-            .OrderBy(item => Text(item, "id") == S(a[1]) ? 0 : 1).ToArray();
+            .OrderBy(item => Text(item, "id") == S(a[1]) ? 0 : 1).ThenBy(item => Number(item, "position"))
+            .ThenBy(item => Text(item, "key"), StringComparer.Ordinal).Take(1).ToArray();
         if (n is "itinerary" or "itinerary-entry" or "reservations" or "suggestions" or "import-documents" or "import-document")
         {
             var sources = Items(import, "sources").Concat(CosmosTemplateItinerary.Sources(state)).Concat(ManualSources(manual)).ToArray();
@@ -138,7 +139,7 @@ internal static class CosmosImportCommands
                 return values;
             }).ToArray();
         }
-        if (n is "itinerary" or "itinerary-entry" or "suggestions" or "archive-itinerary")
+        if (n is "itinerary" or "suggestions" or "archive-itinerary")
             list = list.OrderBy(item => Number(item, "position")).ThenBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
         if (n == "suggestions") list = list.Take(20).ToArray();
         if (n is "reservations" or "archive-reservations" or "import-documents" or "transportation")
