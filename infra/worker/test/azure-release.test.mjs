@@ -381,19 +381,19 @@ const mock = (failure = "", mintedToken) => {
         csrfToken: failure === "wrong-csrf" ? "wrong" : "csrf-secret",
         isOwner: failure === "global-owner" ? true : failure === "missing-owner" ? undefined : failure === "string-owner" ? "false" : false });
     }
+    if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, title: "private fixture title", budget: 42, preferences: { private: true } }] });
     if (path === "/api/v1/auth/session/trips") {
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
       if (failure === "dashboard-unauthorized") return response(403);
       if (failure === "dashboard-unavailable") return response(503);
       if (failure === "missing-trips") return response(200, {});
       if (failure === "invalid-trips") return response(200, { trips: {} });
+      if (failure === "private-top-fields") return response(200, { trips: [{ id: tripId, role: "viewer" }], title: "private fixture title" });
       const row = { id: failure === "missing-trip-id" ? undefined : failure === "wrong-trip" ? otherTripId :
         failure === "uppercase-trip" ? tripId.toUpperCase() : tripId,
-        role: failure === "trip-owner" ? "owner" : failure === "trip-editor" ? "editor" : failure === "missing-role" ? undefined : "viewer",
-        slug: failure === "missing-slug" ? undefined : failure === "operator-slug" ? "operator-selected-synthetic" :
-          failure === "slug-suffix" ? "release-verification-preview" : "release-verification",
-        title: "private fixture title" };
-      const trips = failure === "no-trips" ? [] : failure === "multiple-trips" ? [row, { id: otherTripId, title: "private other trip" }] :
+        role: failure === "trip-owner" ? "owner" : failure === "trip-editor" ? "editor" : failure === "missing-role" ? undefined : "viewer" };
+      if (failure === "private-fields") Object.assign(row, { title: "private fixture title", budget: 42, preferences: { private: true } });
+      const trips = failure === "no-trips" ? [] : failure === "multiple-trips" ? [row, { id: otherTripId, role: "viewer" }] :
         failure === "duplicate-trip" ? [row, row] : [row];
       return response(200, { trips });
     }
@@ -419,7 +419,8 @@ const mock = (failure = "", mintedToken) => {
         { jsonrpc: "2.0", id: body.id, result: { tools: bearerOnly && failure === "missing-tool" ? [] :
           bearerOnly && failure === "missing-feedback-tool" ? [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] } });
       return response(200, { jsonrpc: "2.0", id: body.id, result: failure === "trip" ? { isError: true } :
-        { isError: false, structuredContent: { tripId } } });
+        { isError: false, structuredContent: { tripId, slug: failure === "operator-slug" ? "operator-selected-synthetic" :
+          failure === "slug-suffix" ? "release-verification-preview" : undefined } } });
     }
     return response(404);
   };
@@ -514,14 +515,16 @@ test("Azure release accounts must explicitly lack global privilege and expose on
     ["multiple-trips", /access only to the configured dedicated synthetic trip/],
     ["duplicate-trip", /access only to the configured dedicated synthetic trip/],
     ["missing-trip-id", /access only to the configured dedicated synthetic trip/],
+    ["private-fields", /membership must expose only trip IDs and roles/],
+    ["private-top-fields", /membership must expose only trip IDs and roles/],
     ["trip-owner", /requires viewer access/], ["trip-editor", /requires viewer access/], ["missing-role", /requires viewer access/]
   ]) {
     const { requests, fetchImpl } = mock(failure);
     const logs = [];
     await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: { log() {}, error: message => logs.push(message) } }), message);
-    assert.ok(requests.every(({ path }) => path !== "/api/v1/health" && path !== "/api/v1/mcp/authorizations"));
+    assert.ok(requests.every(({ path }) => path !== "/api/v1/trips" && path !== "/api/v1/health" && path !== "/api/v1/mcp/authorizations"));
     assert.ok(requests.filter(({ path }) => path === "/api/mcp").every(({ options }) => !options.headers.Authorization));
-    assert.doesNotMatch(logs.join("\n"), /private fixture title|private other trip|session-secret|csrf-secret|mcp-secret/);
+    assert.doesNotMatch(logs.join("\n"), /private fixture title|private other trip|preferences|budget|session-secret|csrf-secret|mcp-secret/);
   }
   for (const failure of ["uppercase-trip", "slug-suffix", "missing-slug", "operator-slug"]) {
     const { fetchImpl } = mock(failure);

@@ -33,6 +33,7 @@ function mock(failure) {
         ...(failure === "missing-owner" ? {} : { isOwner: failure === "global-owner" }) });
     }
     if (path === "/api/v1/auth/bootstrap") return response(403);
+    if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, title: "private fixture title" }] });
     if (path === "/api/v1/auth/session/trips") {
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
       if (failure === "trips-unavailable") return response(503);
@@ -127,6 +128,14 @@ test("Azure rejects a global owner or a release account with access outside its 
   await assert.rejects(verify({ ...credentials, fetchImpl: missing.fetchImpl, sleep: noDelay, log: quiet }),
     /minimal membership endpoint is unavailable; deploy this API revision with an explicit preview-only foundation run/);
   assert.equal(missing.requests.some(({ path }) => path === "/api/v1/trips"), false);
+});
+
+test("Azure preflight never falls back to private dashboard data if membership projection is unavailable", async () => {
+  const { requests, fetchImpl } = mock("membership-endpoint-missing");
+  await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "unused",
+    fetchImpl, sleep: noDelay, log: quiet }), /minimal membership endpoint is unavailable/);
+  assert.equal(requests.some(({ path }) => path === "/api/v1/trips"), false);
+  assert.equal(requests.some(({ path }) => path === "/api/v1/mcp/authorizations"), false);
 });
 
 test("Azure MCP verification fails closed when the bearer endpoint or trip-scoped token is unusable", async () => {

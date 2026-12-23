@@ -52,6 +52,9 @@ public sealed class MultiTripTests
             .GetProperty("trips").EnumerateArray().ToArray();
         Assert.AreEqual(1, remaining.Length);
         Assert.AreEqual(other, remaining[0].GetProperty("id").GetString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{other}/members/{viewer.UserId}", owner)).StatusCode);
+        var empty = await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", viewer));
+        Assert.AreEqual(0, empty.GetProperty("trips").GetArrayLength());
     }
 
     [TestMethod]
