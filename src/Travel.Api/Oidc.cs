@@ -205,6 +205,7 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
     private const string Mode = "travel-mode";
     private const string User = "travel-user";
     private const string Session = "travel-session";
+    private const string Flow = "travel-flow";
     private const string LinkPurpose = "Travel.Oidc.Link.v1";
     private OidcOptions Settings => options.Value.Oidc;
     private ITimeLimitedDataProtector LinkProtector => protection.CreateProtector(LinkPurpose).ToTimeLimitedDataProtector();
@@ -213,7 +214,7 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
     public static string ProviderCallback(string provider) => CallbackPath + "/" + provider;
     public static bool IsCallback(string path) => string.Equals(path, CallbackPath, StringComparison.Ordinal) ||
         path.StartsWith(CallbackPath + "/", StringComparison.Ordinal) && ValidProvider(path[(CallbackPath.Length + 1)..]);
-    public static string LinkCookie(string provider) => ".Travel.Oidc.Link." + provider;
+    public static string LinkCookie(string provider, string? flow = null) => ".Travel.Oidc.Link." + provider + (flow is null ? "" : "." + flow);
 
     public IResult Availability() => Http.Json(new { enabled = Settings.Enabled,
         provider = Settings.Enabled && Settings.ConfiguredProviders().Count(provider => provider.Value.Enabled) == 1 ?
@@ -235,6 +236,7 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
             if (!context.Items.TryGetValue(typeof(Principal), out var value) || value is not Principal principal) return Http.Error(Http.Unauthorized);
             properties.Items[User] = principal.UserId;
             properties.Items[Session] = principal.SessionId;
+            properties.Items[Flow] = TokenService.NewToken();
         }
         try { await context.ChallengeAsync(OidcRegistration.SchemeName(provider), properties); }
         catch (InvalidOperationException exception) when (exception.InnerException is IOException) { return Http.Error(Http.Unavailable); }
@@ -261,7 +263,8 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         if (mode == "link")
         {
             if (!properties.Items.TryGetValue(User, out var user) || user is not { Length: > 0 } ||
-                !properties.Items.TryGetValue(Session, out var session) || session is not { Length: > 0 })
+                !properties.Items.TryGetValue(Session, out var session) || session is not { Length: > 0 } ||
+                !properties.Items.TryGetValue(Flow, out var flow) || flow is null || !TokenService.IsToken(flow))
             { Redirect(context.HttpContext, "failed"); return; }
             if (Http.Cookie(context.HttpContext, Http.SessionCookie) is not null)
             {
@@ -271,10 +274,10 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
                 Redirect(context.HttpContext, await Link(identity, direct.UserId, token));
                 return;
             }
-            var proof = new LinkProof(provider, subject, user, session);
+            var proof = new LinkProof(provider, subject, user, session, flow);
             var encoded = LinkProtector.Protect(JsonSerializer.Serialize(proof), TimeSpan.FromMinutes(5));
-            context.HttpContext.Response.Cookies.Append(LinkCookie(provider), encoded, LinkCookieOptions(clock.GetUtcNow().AddMinutes(5)));
-            Redirect(context.HttpContext, "continue", provider);
+            context.HttpContext.Response.Cookies.Append(LinkCookie(provider, flow), encoded, LinkCookieOptions(clock.GetUtcNow().AddMinutes(5)));
+            Redirect(context.HttpContext, "continue", provider, flow);
             return;
         }
         if (mode != "signin") { Redirect(context.HttpContext, "failed"); return; }
@@ -298,15 +301,17 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         var providers = Settings.ConfiguredProviders().Where(item => item.Value.Enabled).ToArray();
         if (provider is null && providers.Length == 1) provider = providers[0].Key;
         if (provider is null || !ValidProvider(provider) || !providers.Any(item => item.Key == provider)) return Http.Error(Http.NotFound);
-        var cookie = Http.Cookie(context, LinkCookie(provider));
-        context.Response.Cookies.Delete(LinkCookie(provider), LinkCookieOptions());
+        var flow = context.Request.Query["flow"].ToString();
+        if (!TokenService.IsToken(flow)) return Http.Error(Http.Invalid);
+        var cookie = Http.Cookie(context, LinkCookie(provider, flow));
+        context.Response.Cookies.Delete(LinkCookie(provider, flow), LinkCookieOptions());
         if (!context.Items.TryGetValue(typeof(Principal), out var value) || value is not Principal principal) return Http.Error(Http.Unauthorized);
         if (cookie is null) return Http.Error(Http.Invalid);
         LinkProof? proof;
         try { proof = JsonSerializer.Deserialize<LinkProof>(LinkProtector.Unprotect(cookie)); }
         catch (CryptographicException) { return Http.Error(Http.Invalid); }
         catch (JsonException) { return Http.Error(Http.Invalid); }
-        if (proof is null || proof.Provider != provider || proof.User != principal.UserId || proof.Session != principal.SessionId ||
+        if (proof is null || proof.Provider != provider || proof.Flow != flow || proof.User != principal.UserId || proof.Session != principal.SessionId ||
             proof.Subject is not { Length: > 0 and <= 256 } || string.IsNullOrWhiteSpace(proof.Subject)) return Http.Error(Http.Forbidden);
         var outcome = await Link(new ExternalIdentity(provider, proof.Subject), principal.UserId, context.RequestAborted);
         return Http.Json(new { outcome });
@@ -324,7 +329,7 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         Path = "/api/v1/auth/oidc", Secure = true, SameSite = SameSiteMode.Strict, HttpOnly = true, IsEssential = true, Expires = expires
     };
 
-    private sealed record LinkProof(string Provider, string Subject, string User, string Session);
+    private sealed record LinkProof(string Provider, string Subject, string User, string Session, string Flow);
 
     public Task Failure(AccessDeniedContext context)
     {
@@ -340,10 +345,11 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         return Task.CompletedTask;
     }
 
-    private void Redirect(HttpContext context, string outcome, string? provider = null)
+    private void Redirect(HttpContext context, string outcome, string? provider = null, string? flow = null)
     {
         var origin = Settings.UiOrigin!.TrimEnd('/');
-        context.Response.Redirect(origin + "/login?oidc=" + outcome + (provider is null ? "" : "&provider=" + Uri.EscapeDataString(provider)));
+        context.Response.Redirect(origin + "/login?oidc=" + outcome + (provider is null ? "" : "&provider=" + Uri.EscapeDataString(provider)) +
+            (flow is null ? "" : "&flow=" + Uri.EscapeDataString(flow)));
     }
 
 }

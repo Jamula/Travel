@@ -97,16 +97,16 @@ public sealed class TravelApiTests
         var requests = new List<(string Path, string Method, string? Csrf)>();
         var handler = new StubHandler((request, _) =>
         {
-            var path = request.RequestUri!.AbsolutePath;
+            var path = request.RequestUri!.PathAndQuery;
             requests.Add((path, request.Method.Method, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null));
             var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" : """{"outcome":"linked"}""";
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
         });
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
-        var result = await api.CompleteOidcAsync("google");
+        var result = await api.CompleteOidcAsync("google", "synthetic-flow");
         Assert.IsTrue(result.IsSuccess);
         Assert.AreEqual("linked", result.Value!.Outcome);
-        CollectionAssert.AreEqual(new[] { ("/api/v1/auth/session", "GET", (string?)null), ("/api/v1/auth/oidc/complete/google", "POST", "synthetic-csrf") }, requests);
+        CollectionAssert.AreEqual(new[] { ("/api/v1/auth/session", "GET", (string?)null), ("/api/v1/auth/oidc/complete/google?flow=synthetic-flow", "POST", "synthetic-csrf") }, requests);
     }
 
     [TestMethod]
