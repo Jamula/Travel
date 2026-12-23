@@ -21,6 +21,7 @@ function fakeEnv() {
     DOCUMENTS: {
       objects: new Map(),
       async get(key) { return this.objects.get(key); },
+      async head(key) { return this.objects.has(key) ? { etag: "synthetic" } : null; },
       async put(key, body, options) {
         this.objects.set(key, { body: await new Response(body).text(), etag: "synthetic", httpMetadata: options.httpMetadata });
         return { etag: "synthetic" };
@@ -355,9 +356,13 @@ test("private feedback gateway only forwards fixed endpoints and injects server 
 test("private R2 documents are round-tripped and cannot traverse paths", async () => {
   const env = fakeEnv();
   assert.equal((await gatewayFetch(new Request(`${privateUrl}/documents/missing`), env)).status, 404);
+  assert.equal((await gatewayFetch(new Request(`${privateUrl}/documents/missing`, { method: "HEAD" }), env)).status, 404);
   assert.equal((await gatewayFetch(new Request(`${privateUrl}/documents/%2e%2e%2fsecret`), env)).status, 400);
   const response = await gatewayFetch(new Request(`${privateUrl}/documents/trips/synthetic`, { method: "PUT", body: "synthetic document", headers: { "content-type": "application/octet-stream" } }), env);
   assert.equal(response.status, 200);
+  const head = await gatewayFetch(new Request(`${privateUrl}/documents/trips/synthetic`, { method: "HEAD" }), env);
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
   const get = await gatewayFetch(new Request(`${privateUrl}/documents/trips/synthetic`), env);
   assert.equal(await get.text(), "synthetic document");
   assert.equal(get.headers.get("cache-control"), "private, no-store");

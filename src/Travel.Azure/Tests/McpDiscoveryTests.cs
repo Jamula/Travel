@@ -124,6 +124,7 @@ public sealed class McpDiscoveryTests
         }
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
         public Task<byte[]?> GetDocument(string key, CancellationToken token) => Task.FromResult<byte[]?>(null);
+        public Task<bool> DocumentExists(string key, CancellationToken token) => Task.FromResult(false);
         public Task PutDocument(string key, byte[] content, CancellationToken token) => Task.CompletedTask;
     }
 }

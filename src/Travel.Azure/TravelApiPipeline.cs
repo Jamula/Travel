@@ -53,7 +53,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
                 ["Travel:BootstrapSecret"] = TokenService.NewToken()
             });
         }
-        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment, azureFunctions: true);
         builder.Services.AddMcp();
         configureServices?.Invoke(builder.Services);
         app = builder.Build();
@@ -65,7 +65,12 @@ public sealed class TravelApiPipeline : IAsyncDisposable
 
     internal async Task StartSchedulerAsync(CancellationToken token)
     {
-        if (app.Services.GetRequiredService<IOptions<TravelOptions>>().Value.UnattendedRemindersEnabled != true) return;
+        var options = app.Services.GetRequiredService<IOptions<TravelOptions>>().Value;
+        if (options.UnattendedRemindersEnabled != true) return;
+        if (options.ReminderSchedulingSeconds == 0 || schedulerStarted) return;
+        if (options.ReminderSchedulingHost != TravelOptions.AzureFunctionsSchedulingHost)
+            throw new OptionsValidationException(TravelOptions.SectionName, typeof(TravelOptions),
+                ["Travel:ReminderSchedulingHost must be azure-functions when enabling unattended reminders in the Functions adapter; managed Static Web Apps must remain disabled."]);
         await Scheduler.StartAsync(token);
         schedulerStarted = true;
     }

@@ -1,0 +1,162 @@
+# M08: TripIt API access and consent qualification
+
+**Tracking:** [#83: Qualify read-only TripIt API access and consent](https://github.com/Jamula/Travel/issues/83)
+in [M08](https://github.com/Jamula/Travel/milestone/8).
+**Review:** 2026-12-22 Pacific (2026-12-23 UTC). Public documentation only;
+no provider contact, registration, sign-in, credentials, live API calls or real
+trip data were used. No owner approval for live access or credentials is
+recorded here.
+
+## Decision
+
+**GO for public documentation and independent synthetic implementation in
+[#84](https://github.com/Jamula/Travel/issues/84). NO-GO for live access today:
+owner approval is pending, and public evidence does not establish current key
+issuance or an enforceable read-only grant.** This is not a claim that TripIt
+permanently refuses access or that v1 is unavailable. The owner must explicitly
+approve any registration, credentials, permitted use and live verification
+before [#99](https://github.com/Jamula/Travel/issues/99) can proceed.
+
+| Gate | Evidence and qualification | Status |
+| --- | --- | --- |
+| Official API and access/key issuance | The [official API repository](https://github.com/tripit/api) points to the [developer portal](https://www.tripit.com/developer). An anonymous visit redirected to TripIt sign-in; no registration, eligibility, availability or issuance was verified. A 2016 [TripIt contributor reply](https://github.com/tripit/api/issues/156#issuecomment-192408573) says the developer console shows an application's consumer key/secret; the authorized key/secret is per user. | Public historical evidence; current self-service issuance, account eligibility and an active Travel application/key are **unverified**. |
+| OAuth 1.0 and user consent | The [official authentication section](https://tripit.github.io/api/doc/v1/index.html#authentication_section) prescribes OAuth 1.0, `HMAC-SHA1`, and a user redirect to TripIt's authorization page. The contributor reply above also describes the user's **Allow** action and callback. | Documented; not exercised. No OAuth 2.0, password or Basic-auth integration is approved. |
+| Read-only authorization | The [OAuth step 4](https://tripit.github.io/api/doc/v1/index.html#oauth) says an authorized token **may** grant less permission to read, create and modify than Basic authentication; it does not say how to obtain or enforce a read-only grant. The flow lists no read-only scope, permission selector or assurance that a token cannot write. The `get`/`list` methods are GET and do not modify data; this does not make the token read-only. | **Unverified** as an enforceable provider permission. Restrict Travel to `get`/`list`; do not call create, replace or delete. A server-side allowlist is not proof of provider-side scope. |
+| Revocation and disconnect | The [OAuth storage guidance](https://tripit.github.io/api/doc/v1/index.html#oauth) says to retain the authorized token/secret until the user asks the consumer to forget them. The [2015 TripIt contributor reply](https://github.com/tripit/api/issues/130#issuecomment-95667701) says there is no API session to log out of; the developer can forget the token and the user can revoke its validity in [TripIt account applications](https://www.tripit.com/account/edit/section/applications). The v1 document's [HTTP errors](https://tripit.github.io/api/doc/v1/index.html#http_status_codes_section) say `401` when the account no longer authorizes the consumer. | **Local deletion is distinct from provider revocation.** No remote programmatic token-revocation endpoint is documented in v1 or described in that official reply; do not guess one. The website revocation route is historical public evidence, not live-verified; an owner can be directed there without sharing credentials. |
+| Trip list and trip object | The [get](https://tripit.github.io/api/doc/v1/index.html#method_get) and [list](https://tripit.github.io/api/doc/v1/index.html#method_list) methods document trip IDs, list filters, individual objects and an optional trip-with-associated-objects read. | Documented retrieval; selected-trip access, data shape and account visibility require fixture and, separately, owner-approved live verification. |
+| Limits, terms and account requirements | The [status](https://tripit.github.io/api/doc/v1/index.html#http_status_codes_section), [pagination](https://tripit.github.io/api/doc/v1/index.html#pagination) and [Pro](https://tripit.github.io/api/doc/v1/index.html#pro_data_section) sections document account confirmation, page defaults and Pro-only data. The [official API Terms of Use link](https://www.tripit.com/developer/termsOfUse), identified in a [2017 TripIt contributor reply](https://github.com/tripit/api/issues/196#issuecomment-311788960), displayed sign-in to an anonymous visitor. | No public API quota, cost/eligibility policy, approval SLA or complete current API terms were verified. Do not assume unlimited access or that the use is permitted. |
+
+## OAuth 1.0 and permission boundaries
+
+1. `POST https://api.tripit.com/oauth/request_token`: application consumer key,
+   nonce, timestamp, signature and `HMAC-SHA1`; the documentation describes a
+   request token/secret and reports `401` when the timestamp is more than
+   +/-3 hours from the server clock. The consumer key/secret is for the
+   application; the authorized token/secret is per user. Keep secrets only in
+   a protected server-side store if later approved; never put them in Git,
+   fixtures, URLs, logs or chat.
+2. Redirect the user to `https://www.tripit.com/oauth/authorize` (or the
+   documented `https://m.tripit.com/oauth/authorize` on mobile) with
+   `oauth_token` and an explicit `oauth_callback`. The application registration
+   callback can supply a default; without either an application URL or a
+   callback, authorization fails. The documentation calls for a visible TripIt
+   browser address and discourages an embedded mobile WebView. The redirect
+   back supplies `oauth_token`, not proof of consent; a user can deny access.
+3. `POST https://api.tripit.com/oauth/access_token`: exchange the request
+   token/secret and determine whether the user authorized it. The documented
+   request parameters include `oauth_token_secret`; no OAuth 2.0 flow or
+   password is required. A failed exchange must be surfaced, not treated as
+   consent or a successful import.
+4. Use the authorized access token and the application consumer credentials
+   to sign protected requests with `HMAC-SHA1` in the `Authorization: OAuth`
+   header. The documentation's temporary request-token storage can be
+   discarded after step 3; authorized token/secret retention ends when the
+   user asks the consumer to forget them. Implement local deletion and stop
+   further calls; separately direct the owner to revoke provider-side access
+   if desired. A local deletion does not prove provider-side invalidation.
+5. Basic authentication is **off by default** and explicitly for testing and
+   development, not production; it requires a TripIt username/password on
+   each request. Travel must not request or store TripIt passwords.
+
+The API overview lists `WeatherObject` as `read-only`; that describes an object
+type, not OAuth permission. The `get/trip` example also contains an invitee
+`is_read_only` field; that is trip-sharing data, not an OAuth grant. The
+official docs do not publish an application read-only scope name or a way to
+prove a token cannot mutate TripIt. Do not infer it from either field.
+
+## Retrieval, limits and operational guidance
+
+- `GET https://api.tripit.com/v1/list/trip`: upcoming trips by default;
+  `traveler=true|false|all` (default `true`), `past=true|false` (default
+  `false`). The past-trip boundary is before today in `America/Los_Angeles`;
+  undated trips are future. `include_objects=true` optionally includes
+  associated objects in the list. `modified_since` takes an earlier response
+  `timestamp` and returns only updated/created trips; deletions are **not**
+  reported, so a periodic full list is needed if a future feature tracks
+  deletions.
+- `GET https://api.tripit.com/v1/get/trip/id/{tripId}` retrieves a trip.
+  Add `/include_objects/true` to request associated objects in the same call;
+  default is `false`. `GET .../v1/list/object/trip_id/{tripId}` separately
+  lists objects in a trip (the `past`/`traveler` filters are ignored when
+  `trip_id` is supplied). `GET .../v1/get/{objectType}/id/{objectId}` can
+  retrieve individual objects; the docs list air, activity, car, parking,
+  cruise, directions, lodging, map, note, profile, rail, restaurant,
+  transport, trip and weather, as well as `points_program` (Pro). Do not
+  promise data completeness or automatically select every trip.
+- `format` is `xml` (default) or `json`; the docs recommend JSON and gzip and
+  an application-specific `User-Agent` including name/version. The response
+  can contain warnings or errors even at HTTP `200`; do not treat HTTP `200`
+  alone as a complete import. The [linked response schema](https://api.tripit.com/xsd/tripit-api-res-v1.xsd)
+  is an official resource, not a fixture or live verification.
+- Pagination is always active for `list/object`; for `list/trip` it activates
+  for `past=true`, `page_num` supplied, or more than 50 upcoming trips.
+  Default page sizes are **5 trips** and **25 objects**; `page_num` and
+  `page_size` must be positive integers and `page_num` must not exceed the
+  response `max_page`. The response also supplies `page_num` and `page_size`.
+- The v1 HTTP table documents `400` bad request, `401` invalid credentials,
+  deactivated consumer key or account no longer authorizing it, `403` for an
+  unconfirmed TripIt account, `404` for an absent object or no permission
+  (do not disclose which), `500` and `503` maintenance. The table does not
+  document a request quota, `429`, `Retry-After`, or a retry schedule.
+  A [2022 public support report](https://github.com/tripit/api/issues/278)
+  describes `409` under repeated creation calls and asks about rate limits;
+  it has no provider reply and is not evidence of a quota or a read-path
+  limit. Surface throttling/denial visibly and use bounded retry only if
+  provider guidance or later owner-approved evidence supports it; never
+  retry a mutation blindly.
+- Pro data is described for authorized users who are TripIt Pro subscribers:
+  flight status, alternate-flight URLs and Point Tracker; flight monitoring
+  has additional trip/traveler conditions. The docs do not say Pro is required
+  for ordinary trip lists/objects, nor establish current account eligibility
+  or application registration fees. The v1 [deprecation policy](https://tripit.github.io/api/doc/v1/index.html#deprecation_policy_section)
+  says v1 remains supported until v2 is released and has been in production
+  for some time; it points to the TripIt API Google group for announcements
+  and gives no present v2 deadline. No current availability guarantee is
+  inferred from that policy.
+
+## Terms, privacy and fallback
+
+The full current API Terms of Use were not publicly readable: the official
+link above displayed a sign-in form, not terms. The [TripIt API support forum](https://github.com/tripit/api/issues)
+is linked from the [official API landing page](https://tripit.github.io/api/).
+In a [2018 TripIt contributor reply](https://github.com/tripit/api/issues/212#issuecomment-415940483),
+TripIt says synchronizing data in each authorized user's own account is
+permitted (read and write), putting all users' trips in one TripIt Pro account
+would circumvent the application, and services competing with TripIt Pro
+violate its API TOS. Treat this as historical public guidance, not the full
+current contract or legal approval. The owner must review current applicable
+terms and confirm intended non-competing use, permitted data/retention and
+privacy obligations before live access. The [official privacy statement](https://www.tripit.com/uhp/privacyPolicy)
+is separate from API terms and states that third-party applications have their
+own privacy practices. Do not assume its terms cover this integration.
+
+Preserve the no-key, owner-provided TripIt `.ics` fallback. The
+[official TripIt export help](https://help.tripit.com/en/support/solutions/articles/103000063293)
+describes a website-only, per-trip, **one-time** export; itinerary changes are
+not reflected in calendar events after export. Do not call this automatic API
+sync or assume all booking details are present. [#88](https://github.com/Jamula/Travel/issues/88)
+owns parser/fixture implementation; [#89](https://github.com/Jamula/Travel/issues/89)
+owns real-export compatibility and its sanitized owner-sample gate. The
+normalized import contract is [#87](https://github.com/Jamula/Travel/issues/87).
+The original M06 [#14](https://github.com/Jamula/Travel/issues/14) remains
+closed/manual-only and does not authorize provider access or credentials.
+
+## Handoff and verification gates
+
+- **#83 (this issue):** public qualification and conditional go/no-go recorded
+  here. It does not close the issue or represent owner approval.
+- **#84:** independent fixture implementation can proceed. It should cover
+  OAuth 1.0 flow/denial, trip selection, object fields, missing data,
+  pagination and surfaced throttling/denial using synthetic data. It must
+  distinguish local token deletion from owner-side revocation; no remote
+  endpoint should be invented. The #87 normalized contract remains separate.
+- **#99:** requires #83's owner-approved qualification **and** #84's
+  implementation. Before live verification, the owner must explicitly approve
+  provider registration, key/consumer credential custody, permitted scope
+  and use, and a synthetic trip/approved account. In a protected channel
+  (never chat), the owner must confirm current key issuance, current API
+  terms, the actual consent/read-only capability, and the website revocation
+  path. No secrets or real trip data belong in GitHub, logs or chat. If access
+  is unavailable or disallowed, retain `.ics`/PDF fallback and have the owner
+  explicitly decide whether to close #99 as not planned; never silently
+  waive it.

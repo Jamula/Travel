@@ -20,7 +20,23 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
+    Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
+    async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > 98) throw new ArgumentOutOfRangeException(nameof(limit));
+        return (await List("oidc-continuation", null, token)).Where(item =>
+            item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
+            item.Data.GetProperty("expires_at").GetString() is { } expiry && string.CompareOrdinal(expiry, now) < 0).Take(limit).ToArray();
+    }
+    async Task<bool> HasActiveOidcContinuation(string user, string provider, string generation, string now, CancellationToken token)
+    {
+        return (await List("oidc-continuation", null, token)).Any(item =>
+            item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
+            (item.Data.TryGetProperty("generation", out var current) ? current.GetString() : "initial") == generation &&
+            item.Data.GetProperty("expires_at").GetString() is { } expiry && string.CompareOrdinal(expiry, now) > 0 &&
+            (!item.Data.TryGetProperty("consumed_at", out var consumed) || consumed.ValueKind == JsonValueKind.Null));
+    }
     async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
     {
         if (query is not (CosmosReminderQuery.Due or CosmosReminderQuery.Interrupted)) throw new ArgumentOutOfRangeException(nameof(query));
@@ -56,6 +72,15 @@ public sealed class CosmosStore(Container container) : ICosmosStore
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
     }
 
+    public async Task<bool> Exists(string id, CancellationToken token)
+    {
+        var query = new QueryDefinition("SELECT VALUE c.id FROM c WHERE c.id = @id").WithParameter("@id", id);
+        using var iterator = container.GetItemQueryIterator<string>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
+        while (iterator.HasMoreResults)
+            if ((await iterator.ReadNextAsync(token)).Count > 0) return true;
+        return false;
+    }
+
     public async Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
     {
         var query = new QueryDefinition("SELECT * FROM c WHERE c.type = @type" + (tripId is null ? "" : " AND c.tripId = @trip"))
@@ -69,6 +94,47 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
         }
         return result;
+    }
+
+    public async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > 98) throw new ArgumentOutOfRangeException(nameof(limit));
+        var query = ExpiredContinuationQuery(user, provider, now, limit);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = limit });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults && result.Count < limit)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page)
+            {
+                result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+                if (result.Count == limit) break;
+            }
+        }
+        return result;
+    }
+
+    public async Task<bool> HasActiveOidcContinuation(string user, string provider, string generation, string now, CancellationToken token)
+    {
+        var query = ActiveContinuationQuery(user, provider, generation, now);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
+        return await HasAnyPage(() => iterator.HasMoreResults, async token => (await iterator.ReadNextAsync(token)).Count > 0, token);
+    }
+
+    internal static QueryDefinition ExpiredContinuationQuery(string user, string provider, string now, int limit) =>
+        new QueryDefinition("SELECT TOP @limit * FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcExpiresAt < @now")
+            .WithParameter("@limit", limit).WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider).WithParameter("@now", now);
+
+    internal static QueryDefinition ActiveContinuationQuery(string user, string provider, string generation, string now) =>
+        new QueryDefinition("SELECT TOP @limit c.id FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcGeneration = @generation AND c.oidcExpiresAt > @now AND NOT IS_DEFINED(c.oidcConsumedAt)")
+            .WithParameter("@limit", 1).WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider)
+            .WithParameter("@generation", generation).WithParameter("@now", now);
+
+    internal static async Task<bool> HasAnyPage(Func<bool> hasMore, Func<CancellationToken, Task<bool>> readPage, CancellationToken token)
+    {
+        while (hasMore())
+            if (await readPage(token)) return true;
+        return false;
     }
 
     public async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
@@ -155,6 +221,14 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             foreach (var field in ReminderIndex.Fields)
                 if (item.Data.TryGetProperty(field.Value, out var indexed) && indexed.ValueKind == JsonValueKind.String)
                     value[field.Key] = indexed.GetString()!;
+        if (item.Type == "oidc-continuation")
+        {
+            if (item.Data.TryGetProperty("user_id", out var user) && user.ValueKind == JsonValueKind.String) value["oidcUserId"] = user.GetString()!;
+            if (item.Data.TryGetProperty("provider", out var provider) && provider.ValueKind == JsonValueKind.String) value["oidcProvider"] = provider.GetString()!;
+            if (item.Data.TryGetProperty("expires_at", out var expiry) && expiry.ValueKind == JsonValueKind.String) value["oidcExpiresAt"] = expiry.GetString()!;
+            if (item.Data.TryGetProperty("generation", out var generation) && generation.ValueKind == JsonValueKind.String) value["oidcGeneration"] = generation.GetString()!;
+            if (item.Data.TryGetProperty("consumed_at", out var consumed) && consumed.ValueKind == JsonValueKind.String) value["oidcConsumedAt"] = consumed.GetString()!;
+        }
         return value;
     }
 
@@ -365,6 +439,24 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
         }
     }
 
+    public async Task<bool> DocumentExists(string key, CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("document_exists");
+        activity?.SetTag("data.system", "cosmos");
+        try
+        {
+            if (string.IsNullOrWhiteSpace(key)) throw new DataUnavailableException();
+            var exists = await store.Exists(CosmosRow.Id("blob", key), cancellationToken);
+            Observability.DataResult(activity, "document_exists", exists ? "ok" : "not_found");
+            return exists;
+        }
+        catch (Exception exception) when (exception is CosmosException or HttpRequestException || exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            Observability.DataResult(activity, "document_exists", "failure");
+            throw new DataUnavailableException();
+        }
+    }
+
     public async Task PutDocument(string key, byte[] content, CancellationToken cancellationToken)
     {
         using var activity = Observability.Data("document_put");
@@ -403,8 +495,17 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
             var context = new CosmosContext(store, token);
             var coordinator = await context.Read("coordinator", "global");
             if (coordinator is null)
+            {
                 coordinator = context.New("coordinator", ["global"], CosmosRow.Map(("revision", 0L)));
+            }
             var rows = await CosmosCommands.Write(command, args, context);
+            if (command.Name == "identity-unlink" && rows.Count == 0)
+            {
+                // A conditional write fences concurrent continuation creation even when a Session-consistency query misses it.
+                context.Put(coordinator);
+                if (await store.Commit(context.Writes, token)) return CosmosRow.Result(rows);
+                continue;
+            }
             if (context.Writes.Count == 0) return CosmosRow.Result(rows);
             coordinator.Values["revision"] = CosmosRow.Number(coordinator, "revision") + 1;
             context.Put(coordinator);
@@ -487,6 +588,16 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
             if (Cache(item) is { } row) result.Add(row);
         return result;
     }
+
+    public async Task<IReadOnlyList<CosmosRow>> ExpiredContinuations(string user, string provider, string now, int limit)
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.ExpiredOidcContinuations(user, provider, now, limit, token))
+            if (Cache(item) is { } row) result.Add(row);
+        return result;
+    }
+    public Task<bool> HasActiveContinuation(string user, string provider, string generation, string now) =>
+        store.HasActiveOidcContinuation(user, provider, generation, now, token);
 
     private CosmosRow? Cache(CosmosItem item)
     {

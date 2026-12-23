@@ -7,6 +7,8 @@ public sealed class TravelOptions
 {
     public const string SectionName = "Travel";
     public const string DefaultGateway = "http://travel-data.internal";
+    public const string StandaloneSchedulingHost = "standalone";
+    public const string AzureFunctionsSchedulingHost = "azure-functions";
 
     [Required, MinLength(32)] public string BootstrapSecret { get; set; } = "";
     public string DataProvider { get; set; } = "cosmos";
@@ -22,6 +24,7 @@ public sealed class TravelOptions
     [Range(1, 3650)] public int RecoveryDays { get; set; } = 365;
     [Range(0, 3600)] public int ReminderSchedulingSeconds { get; set; } = 30;
     public bool? UnattendedRemindersEnabled { get; set; }
+    public string? ReminderSchedulingHost { get; set; }
     public string? OtelEndpoint { get; set; }
     public string? FeedbackTurnstileSiteKey { get; set; }
     public string? FeedbackTurnstileSecret { get; set; }
@@ -37,6 +40,14 @@ public sealed class TravelOptions
     public string? McpOAuthAudience { get; set; }
     public McpOAuthIssuerOptions[] McpOAuthIssuers { get; set; } = [];
     public string? McpOAuthGatewayUrl { get; set; }
+    public PdfImportOptions PdfImport { get; set; } = new();
+}
+
+public sealed class PdfImportOptions
+{
+    public bool AzureEnabled { get; set; }
+    public bool AllowOwnerApprovedRealDocuments { get; set; }
+    public string? AzureEndpoint { get; set; }
 }
 
 public sealed class McpOAuthIssuerOptions
@@ -86,6 +97,7 @@ public sealed class OidcOptions
     public string? RedirectUri { get; set; }
     public string ClientAuthenticationMethod { get; set; } = "client_secret_post";
     public string? DisplayName { get; set; }
+    public string[]? Scopes { get; set; }
 
     public IReadOnlyDictionary<string, OidcProviderOptions> ConfiguredProviders()
     {
@@ -93,7 +105,7 @@ public sealed class OidcOptions
         return new Dictionary<string, OidcProviderOptions>(StringComparer.Ordinal)
         {
             [Provider] = new() { Authority = Authority, Issuer = Issuer, ClientId = ClientId, ClientSecret = ClientSecret,
-                RedirectUri = RedirectUri, ClientAuthenticationMethod = ClientAuthenticationMethod, DisplayName = DisplayName }
+                RedirectUri = RedirectUri, ClientAuthenticationMethod = ClientAuthenticationMethod, DisplayName = DisplayName, Scopes = Scopes }
         };
     }
 }
@@ -114,6 +126,7 @@ public sealed class OidcProviderOptions
     public string? ClientSecret { get; set; }
     public string? RedirectUri { get; set; }
     public string ClientAuthenticationMethod { get; set; } = "client_secret_post";
+    public string[]? Scopes { get; set; }
 }
 
 public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfiguration configuration) : IValidateOptions<TravelOptions>
@@ -130,6 +143,9 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             errors.Add("Travel:BootstrapSecret must contain at least 32 characters.");
         if (options.DataProvider is not ("cosmos" or "worker"))
             errors.Add("Travel:DataProvider must be cosmos or worker.");
+        if (options.ReminderSchedulingHost is not null && options.ReminderSchedulingHost is not
+            (TravelOptions.StandaloneSchedulingHost or TravelOptions.AzureFunctionsSchedulingHost))
+            errors.Add("Travel:ReminderSchedulingHost must be standalone or azure-functions when set.");
         if (options.DataProvider == "worker" && (!Uri.TryCreate(options.GatewayUrl, UriKind.Absolute, out var gateway) ||
             (gateway.Scheme != "http" && gateway.Scheme != "https") || gateway.Host.Length == 0 ||
             (environment.IsProduction() && !string.Equals(options.GatewayUrl, TravelOptions.DefaultGateway, StringComparison.Ordinal)) ||
@@ -184,21 +200,35 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                     errors.Add("Travel:Oidc:Providers ResponseMode must be form_post or query.");
                 if (provider.TokenEndpointMethod is not null && provider.TokenEndpointMethod is not ("post" or "get"))
                     errors.Add("Travel:Oidc:Providers TokenEndpointMethod must be post or get.");
+                if (provider.TokenEndpointMethod == "get" && provider.TokenEndpoint is null)
+                    errors.Add("Travel:Oidc:Providers GET token exchange requires an explicit TokenEndpoint.");
                 if (provider.TokenEndpointMethod == "get" && provider.SendClientSecret && provider.ClientAuthenticationMethod != "query")
                     errors.Add("Travel:Oidc:Providers get token exchange must use query client authentication or disable SendClientSecret.");
-                if (provider.ClientAuthenticationMethod == "query" && (provider.TokenEndpointMethod != "get" || !provider.SendClientSecret))
-                    errors.Add("Travel:Oidc:Providers query client authentication is only valid with GET and SendClientSecret enabled.");
+                if (provider.ClientAuthenticationMethod == "query" && provider.TokenEndpointMethod != "get")
+                    errors.Add("Travel:Oidc:Providers query client authentication is only valid with GET token exchange.");
+                if (provider.Scopes is not null && (provider.Scopes.Length is 0 or > 32 || provider.Scopes[0] != "openid" ||
+                    provider.Scopes.Any(scope => scope is not { Length: > 0 and <= 256 } ||
+                        !System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) ||
+                    provider.Scopes.Distinct(StringComparer.Ordinal).Count() != provider.Scopes.Length))
+                    errors.Add("Travel:Oidc:Providers Scopes must contain 1-32 distinct OAuth scope tokens, start with openid, and be at most 256 characters each.");
                 if (provider.AuthorizationEndpoint is not null || provider.TokenEndpoint is not null || provider.JwksUri is not null)
                 {
                     if (provider.AuthorizationEndpoint is null || provider.TokenEndpoint is null || provider.JwksUri is null)
                         errors.Add("Travel:Oidc:Providers explicit protocol requires AuthorizationEndpoint, TokenEndpoint and JwksUri together.");
                 }
-                if (string.IsNullOrWhiteSpace(provider.ClientId) || provider.ClientId.Length > 256 || provider.ClientSecret is not { Length: >= 1 and <= 4096 } ||
-                    string.IsNullOrWhiteSpace(provider.ClientSecret))
-                    errors.Add("Travel:Oidc:Providers ClientId and ClientSecret must be configured (a confidential client is required).");
+                if (string.IsNullOrWhiteSpace(provider.ClientId) || provider.ClientId.Length > 256)
+                    errors.Add("Travel:Oidc:Providers ClientId must be configured (1-256 characters).");
+                var pkceOnly = provider.TokenEndpointMethod == "get" && !provider.SendClientSecret;
+                if (pkceOnly ? provider.ClientSecret is not null && (provider.ClientSecret.Length is 0 or > 4096 || string.IsNullOrWhiteSpace(provider.ClientSecret)) :
+                    provider.ClientSecret is not { Length: >= 1 and <= 4096 } || string.IsNullOrWhiteSpace(provider.ClientSecret))
+                    errors.Add("Travel:Oidc:Providers ClientSecret must contain 1-4096 characters; it is required unless explicit GET token exchange opts out with SendClientSecret=false.");
                 if (!Https(provider.RedirectUri, environment) || !Uri.TryCreate(provider.RedirectUri, UriKind.Absolute, out var redirect) ||
                     redirect.AbsolutePath != OidcService.ProviderCallback(key) && (key != "oidc" || redirect.AbsolutePath != OidcService.CallbackPath))
                     errors.Add("Travel:Oidc:Providers RedirectUri must end in that provider's exact /api/v1/auth/oidc/callback/{provider} path (legacy oidc may use /callback).");
+                if (environment.IsProduction() && Uri.TryCreate(options.Oidc.UiOrigin, UriKind.Absolute, out var browser) &&
+                    Uri.TryCreate(provider.RedirectUri, UriKind.Absolute, out var callback) &&
+                    (browser.Scheme != callback.Scheme || !string.Equals(browser.IdnHost, callback.IdnHost, StringComparison.OrdinalIgnoreCase) || browser.Port != callback.Port))
+                    errors.Add("Travel:Oidc:Providers RedirectUri must use the same public origin as UiOrigin in production; credentialed cross-origin CORS is development-only.");
                 if (provider.RedirectUri is not null && !redirects.Add(provider.RedirectUri)) errors.Add("Travel:Oidc:Providers RedirectUri must be unique per provider.");
                 if (provider.ClientAuthenticationMethod is not ("client_secret_post" or "client_secret_basic" or "query"))
                     errors.Add("Travel:Oidc:Providers ClientAuthenticationMethod must be client_secret_post, client_secret_basic or query.");
@@ -243,6 +273,12 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                 oauth.Scheme == "http" && oauth.IsLoopback && oauth.UserInfo.Length == 0 && oauth.AbsolutePath == "/" &&
                 oauth.Query.Length == 0 && oauth.Fragment.Length == 0)))
             errors.Add("Travel:McpOAuthGatewayUrl must be the private OAuth gateway in production or an explicit development localhost.");
+        if (options.PdfImport.AzureEnabled && (!Uri.TryCreate(options.PdfImport.AzureEndpoint, UriKind.Absolute, out var pdf) ||
+            pdf.Scheme != "https" || pdf.Host.Length == 0 || pdf.UserInfo.Length != 0 || pdf.AbsolutePath != "/" ||
+            pdf.Query.Length != 0 || pdf.Fragment.Length != 0))
+            errors.Add("Travel:PdfImport:AzureEndpoint must be an explicit HTTPS origin without credentials, query or fragment.");
+        if (options.PdfImport.AllowOwnerApprovedRealDocuments && !options.PdfImport.AzureEnabled)
+            errors.Add("Travel:PdfImport:AllowOwnerApprovedRealDocuments requires Azure to be explicitly enabled.");
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
 

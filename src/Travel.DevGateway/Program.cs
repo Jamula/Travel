@@ -71,6 +71,11 @@ app.MapGet("/documents/{**key}", (string key) =>
     var path = DocumentPath(key);
     return path is null || !File.Exists(path) ? Results.NotFound() : Results.File(path, "application/octet-stream");
 });
+app.MapMethods("/documents/{**key}", ["HEAD"], (string key) =>
+{
+    var path = DocumentPath(key);
+    return path is null || !File.Exists(path) ? Results.NotFound() : Results.Ok();
+});
 app.MapPut("/documents/{**key}", async (string key, HttpContext context) =>
 {
     var path = DocumentPath(key);
