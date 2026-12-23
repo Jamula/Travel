@@ -352,6 +352,8 @@ public sealed class TripItCalendarParserTests
         var badZone = zone.Replace("COUNT=1", "FREQ=YEARLY");
         var bad = badZone + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20280701T090000\nEND:VEVENT";
         Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(bad), Checked));
+        var badOffset = zone.Replace("-0400", "-040021") + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20280701T090000\nEND:VEVENT";
+        Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(badOffset), Checked));
         var gap = zone.Replace("COUNT=1", "COUNT=3") + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20270314T023000\nEND:VEVENT";
         var gapDraft = TripItCalendarParser.Parse(Calendar(gap), Checked);
         CollectionAssert.Contains(gapDraft.Warnings.ToArray(), "nonexistent-local-time");
