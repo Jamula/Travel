@@ -32,6 +32,8 @@ async function collaboration(page) {
     itineraryReads: 0, denyItineraryOn: 0, denyItineraryStatus: 200,
     holdSecondTrip: false, secondTripStarted: false, releaseSecondTrip: null,
     holdArchiveKind: null, archiveStarted: false, archiveReleased: false, releaseArchive: null,
+    holdArchiveOnce: false, holdRead: null, readStarted: false, readReleased: false, releaseRead: null,
+    holdSecondItinerary: false, secondItineraryStarted: false, releaseSecondItinerary: null,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
@@ -50,6 +52,13 @@ async function collaboration(page) {
       return state.session === 200
         ? json({ userId: state.sessionUser, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
         : denied(state.session);
+    }
+    if (state.holdRead && (state.holdRead === "parent" ? path === `/api/v1/trips/${tripId}` : path === `/api/v1/trips/${tripId}/${state.holdRead}`) && method === "GET") {
+      state.holdRead = null;
+      state.readStarted = true;
+      await new Promise(resolve => { state.releaseRead = resolve; });
+      state.readReleased = true;
+      return denied(401);
     }
     if (path === "/api/v1/trips/dashboard") return json({ trips: [], upcoming: [], active: [], archived: [], unscheduled: [], past: [] });
     if (path.startsWith(`/api/v1/trips/${secondTripId}`)) {
@@ -75,7 +84,14 @@ async function collaboration(page) {
         if (state.secondEditStatus !== 200) return denied(state.secondEditStatus);
         return json({ ...messageView(path.split("/").at(-1), body.body, body.revision), tripId: secondTripId });
       }
-      if (path.endsWith("/itinerary")) return json({ itinerary: secondItinerary });
+      if (path.endsWith("/itinerary")) {
+        if (state.holdSecondItinerary) {
+          state.holdSecondItinerary = false;
+          state.secondItineraryStarted = true;
+          await new Promise(resolve => { state.releaseSecondItinerary = resolve; });
+        }
+        return json({ itinerary: secondItinerary });
+      }
       if (path.endsWith("/archive/memories")) return json({ memories: [{ ...memory, title: "Second trip memory", body: "Second trip memory body" }] });
       if (path.endsWith("/archive/lessons")) return json({ lessons: [{ ...lesson, title: "Second trip lesson", body: "Second trip lesson body" }] });
       if (path.endsWith("/messages")) return json({ messages: state.secondMessages, suggestions: [] });
@@ -109,6 +125,7 @@ async function collaboration(page) {
       `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`].includes(path)) {
       state.archiveRequests.push(path);
       if (state.holdArchiveKind && path.endsWith("/" + state.holdArchiveKind)) {
+        if (state.holdArchiveOnce) state.holdArchiveKind = null;
         state.archiveStarted = true;
         await new Promise(resolve => { state.releaseArchive = resolve; });
         state.archiveReleased = true;
@@ -569,6 +586,88 @@ test("a stale 401 while B's parent trip request is pending ends loading and show
   state.releaseSecondTrip();
   await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
   await expect(page.getByText("Loading trip…", { exact: true })).toHaveCount(0);
+});
+
+for (const read of ["messages", "itinerary", "history", "conflicts", "parent"]) {
+  test(`a stale A ${read} 401 preserves B's renewed session and private data`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    if (read === "parent") state.archiveAccess = 404;
+    state.holdRead = read;
+    await sendMessage(page, "Synthetic refresh for stale read");
+    await expect.poll(() => state.readStarted).toBe(true);
+    state.sessionUser = renewedUser;
+    await navigateTrip(page);
+    await seedSecondTrip(page, renewedUser);
+    const previousSessions = state.sessionRequests;
+    state.releaseRead();
+    await expect.poll(() => state.readReleased).toBe(true);
+    await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessions);
+    await assertSecondTrip(page, renewedUser);
+    await sendMessage(page, "Synthetic B message after stale read");
+    await expect(page.getByText("Shared change saved.")).toBeVisible();
+  });
+}
+
+test("a disposed A 401 invalidates B's pending opt-in write across component lifetimes", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  state.holdMutation = true;
+  state.pendingMutationStatus = 401;
+  await startMutation(page, "message");
+  await expect.poll(() => state.mutationStarted).toBe(true);
+  await navigateList(page);
+  await navigateTrip(page);
+  state.holdSecondItinerary = true;
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect.poll(() => state.secondItineraryStarted).toBe(true);
+  state.session = 401;
+  state.releaseMutation();
+  await expect(page.getByText("You need to sign in to view this trip.")).toBeVisible();
+  state.releaseSecondItinerary();
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, secondTripId)).toBeNull();
+  expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+});
+
+test("an older archive 401 on the same route revalidates the session without clearing a newer refresh", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  state.holdArchiveKind = "memories";
+  state.holdArchiveOnce = true;
+  await sendMessage(page, "Synthetic first refresh");
+  await expect.poll(() => state.archiveStarted).toBe(true);
+  state.memories = [{ ...memory, title: "Newer memory", body: "Newer memory body" }];
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.getByText("Newer memory body", { exact: true })).toBeVisible();
+  const previousSessions = state.sessionRequests;
+  state.releaseArchive();
+  await expect.poll(() => state.archiveReleased).toBe(true);
+  await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessions);
+  await expect(page.getByText("Newer memory body", { exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+  expect(await page.evaluate(trip => window.Travel.itinerary(trip), tripId)).toEqual({ user, trip: tripId, entries: itinerary });
+});
+
+test("an account switch during stale A 401 invalidates B private state and revalidates B access", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  state.holdMutation = true;
+  state.pendingMutationStatus = 401;
+  await startMutation(page, "message");
+  await expect.poll(() => state.mutationStarted).toBe(true);
+  await navigateTrip(page);
+  await seedSecondTrip(page);
+  state.sessionUser = renewedUser;
+  state.secondAccess = 404;
+  const previousTripReads = state.secondTripRequests;
+  state.releaseMutation();
+  await expect.poll(() => state.secondTripRequests).toBeGreaterThan(previousTripReads);
+  await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+  await expect(page.getByText("Second trip memory body", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Second trip lesson body", { exact: true })).toHaveCount(0);
+  expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, secondTripId)).toBeNull();
 });
 
 test("navigation during an asynchronous denied cleanup cannot clear the next trip", async ({ page }) => {

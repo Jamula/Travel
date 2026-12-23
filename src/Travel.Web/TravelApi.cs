@@ -16,7 +16,12 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     private CancellationTokenSource? readinessCancellation;
     private int readinessGeneration;
     private string? activeUser;
+    private string? observedUser;
+    private int authorizationGeneration;
+    private readonly SemaphoreSlim authorizationGate = new(1, 1);
+    public int AuthorizationGeneration => Volatile.Read(ref authorizationGeneration);
     public event Action? SessionRevoked;
+    public event Action<string>? SessionUserChanged;
     public void NotifySessionRevoked() => SessionRevoked?.Invoke();
     public string McpEndpoint
     {
@@ -37,6 +42,9 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         var result = await GetAsync<SessionInfo>("api/v1/auth/session");
         if (result.Value?.UserId is { } user && activeUser != user) { activeUser = user; InvalidateReadiness(); }
         if (clearDenied && result.Status == 401) await ClearPrivateAsync();
+        if (result.Value?.UserId is { } currentUser && observedUser is not null && observedUser != currentUser)
+            SessionUserChanged?.Invoke(currentUser);
+        if (result.Value?.UserId is { } observed) observedUser = observed;
         return result;
     }
     public Task<ApiResult<AccessResult>> BootstrapAsync(string displayName, string secret) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/bootstrap", new { displayName }, secret);
@@ -55,10 +63,10 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         var result = await GetAsync<TripsResult>("api/v1/trips");
         return new(result.Status, result.Value?.Trips, result.Error);
     }
-    public async Task<ApiResult<TripSummary>> TripAsync(string id)
+    public async Task<ApiResult<TripSummary>> TripAsync(string id, bool clearDenied = true)
     {
         var result = await GetAsync<TripSummary>($"api/v1/trips/{Uri.EscapeDataString(id)}");
-        await ClearDeniedAsync(id, result.Status);
+        if (clearDenied) await ClearDeniedAsync(id, result.Status);
         return result;
     }
     public async Task<ApiResult<TravelDocument[]>> DocumentsAsync(string trip)
@@ -75,10 +83,10 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         ArchiveEntriesAsync(trip, (archived ? "archive/" : "") + "lessons");
     private Task<ApiResult<ArchiveEntries>> ArchiveEntriesAsync(string trip, string path) =>
         GetAsync<ArchiveEntries>($"api/v1/trips/{Uri.EscapeDataString(trip)}/{path}");
-    public async Task<ApiResult<CollaborationMessages>> MessagesAsync(string trip)
+    public async Task<ApiResult<CollaborationMessages>> MessagesAsync(string trip, bool clearDenied = true)
     {
         var result = await GetAsync<CollaborationMessages>($"api/v1/trips/{Uri.EscapeDataString(trip)}/messages");
-        await ClearDeniedAsync(trip, result.Status);
+        if (clearDenied) await ClearDeniedAsync(trip, result.Status);
         return result;
     }
     public Task<ApiResult<TripReadiness>> ReadinessAsync(string trip)
@@ -127,16 +135,16 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         SendAsync<CollaborationMessageView>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages/{Uri.EscapeDataString(message)}", new { body, revision, idempotencyKey = key });
     public Task<ApiResult<TripSummary>> EditTripAsync(string trip, string title, long revision, string key) =>
         SendAsync<TripSummary>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/collaboration", new { title, revision, idempotencyKey = key });
-    public async Task<ApiResult<CollaborationHistory>> HistoryAsync(string trip)
+    public async Task<ApiResult<CollaborationHistory>> HistoryAsync(string trip, bool clearDenied = true)
     {
         var result = await GetAsync<CollaborationHistory>($"api/v1/trips/{Uri.EscapeDataString(trip)}/history");
-        await ClearDeniedAsync(trip, result.Status);
+        if (clearDenied) await ClearDeniedAsync(trip, result.Status);
         return result;
     }
-    public async Task<ApiResult<CollaborationConflicts>> ConflictsAsync(string trip)
+    public async Task<ApiResult<CollaborationConflicts>> ConflictsAsync(string trip, bool clearDenied = true)
     {
         var result = await GetAsync<CollaborationConflicts>($"api/v1/trips/{Uri.EscapeDataString(trip)}/conflicts");
-        await ClearDeniedAsync(trip, result.Status);
+        if (clearDenied) await ClearDeniedAsync(trip, result.Status);
         return result;
     }
     public Task<ApiResult<ImportCapability>> ImportCapabilityAsync(string trip) =>
@@ -165,9 +173,9 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public Task<ApiResult<McpRevocation>> RevokeMcpAsync(string id) =>
         SendAsync<McpRevocation>(HttpMethod.Delete, $"api/v1/mcp/authorizations/{Uri.EscapeDataString(id)}");
 
-    public async Task<ApiResult<OfflineItinerary>> ItineraryAsync(string trip)
+    public async Task<ApiResult<OfflineItinerary>> ItineraryAsync(string trip, bool clearDenied = true)
     {
-        var result = await ItineraryDetailsAsync(trip);
+        var result = await ItineraryDetailsAsync(trip, clearDenied);
         if (result.Status == 0)
         {
             var cached = await PrivateAsync<OfflineItinerary?>("itinerary", trip);
@@ -175,10 +183,10 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         return new(result.Status, result.Value is null ? null : SafeItinerary(trip, result.Value), result.Error);
     }
-    public async Task<ApiResult<ItineraryResult>> ItineraryDetailsAsync(string trip)
+    public async Task<ApiResult<ItineraryResult>> ItineraryDetailsAsync(string trip, bool clearDenied = true)
     {
         var result = await GetAsync<ItineraryResult>($"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary");
-        await ClearDeniedAsync(trip, result.Status);
+        if (clearDenied) await ClearDeniedAsync(trip, result.Status);
         return result;
     }
     public static OfflineItinerary SafeItinerary(string trip, ItineraryResult result) => new(trip, result.Itinerary.Select(item =>
@@ -187,14 +195,25 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         SendAsync<ItineraryEntry>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary", body);
     public Task<ApiResult<ItineraryEntry>> EditItineraryAsync(string trip, string entry, object body) =>
         SendAsync<ItineraryEntry>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/itinerary/{Uri.EscapeDataString(entry)}", body);
-    public async Task<ApiResult<bool>> OptInAsync(string user, string trip)
+    public async Task<ApiResult<bool>> OptInAsync(string user, string trip, bool clearDenied = true)
     {
-        var result = await ItineraryAsync(trip);
-        if (!result.IsSuccess || result.Value is null) return new(result.Status, false, result.Error);
+        var generation = AuthorizationGeneration;
+        var result = await ItineraryAsync(trip, false);
+        if (!result.IsSuccess || result.Value is null)
+        {
+            if (clearDenied) await ClearDeniedAsync(trip, result.Status);
+            return new(result.Status, false, result.Error);
+        }
         if (js is null) return new(0, false, "Offline storage is unavailable.");
-        await PrivateAsync<object?>("saveItinerary", user, trip, result.Value.Entries);
-        var saved = await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
-        return new(200, saved, saved ? null : "Offline storage is unavailable.");
+        await authorizationGate.WaitAsync();
+        try
+        {
+            if (generation != AuthorizationGeneration) return new(401, false, "A valid session is required.");
+            await PrivateAsync<object?>("saveItinerary", user, trip, result.Value.Entries);
+            var saved = await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
+            return new(200, saved, saved ? null : "Offline storage is unavailable.");
+        }
+        finally { authorizationGate.Release(); }
     }
     public async Task ForgetTripAsync(string trip) => await PrivateAsync<object?>("forgetTrip", trip);
     private async Task ClearDeniedAsync(string trip, int status)
@@ -205,8 +224,15 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public async Task<OfflineState> OfflineStateAsync(string trip) => await PrivateAsync<OfflineState>("offlineState", trip) ?? new OfflineState(false, 0, false);
     public async Task ClearPrivateAsync()
     {
-        csrfToken = null;
-        await PrivateAsync<object?>("clearPrivate");
+        await authorizationGate.WaitAsync();
+        try
+        {
+            Interlocked.Increment(ref authorizationGeneration);
+            csrfToken = null;
+            observedUser = null;
+            await PrivateAsync<object?>("clearPrivate");
+        }
+        finally { authorizationGate.Release(); }
     }
     public async Task<bool> QueueMessageAsync(string user, string trip, string kind, string body, string key) =>
         js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "message", new { kind, body });
@@ -265,7 +291,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         if (method != HttpMethod.Get && csrfToken is null && path != "api/v1/auth/session")
         {
-            var session = await SessionAsync();
+            var session = await SessionAsync(false);
             if (session.Value?.CsrfToken is not null) csrfToken = session.Value.CsrfToken;
         }
         using var request = new HttpRequestMessage(method, path);

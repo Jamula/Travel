@@ -195,6 +195,36 @@ public sealed class ArchivedMemberUiTests
         Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
     }
 
+    [TestMethod]
+    public async Task Page_owned_reads_defer_unauthorized_cleanup_until_session_revalidation()
+    {
+        var fixture = new Fixture { TripStatus = 401, ItineraryStatus = 401, CollaborationStatus = 401 };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        Assert.AreEqual(401, (await api.TripAsync("trip", false)).Status);
+        Assert.AreEqual(401, (await api.ItineraryAsync("trip", false)).Status);
+        Assert.AreEqual(401, (await api.MessagesAsync("trip", false)).Status);
+        Assert.AreEqual(401, (await api.HistoryAsync("trip", false)).Status);
+        Assert.AreEqual(401, (await api.ConflictsAsync("trip", false)).Status);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Global_revocation_rejects_a_pending_offline_write_from_the_previous_authorization_generation()
+    {
+        var fixture = new Fixture { HoldItinerary = true };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        var pending = api.OptInAsync("synthetic-user", "trip", false);
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await api.ClearPrivateAsync();
+        fixture.ReleaseItinerary.SetResult();
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, result.Status);
+        Assert.IsFalse(result.Value);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary"));
+    }
+
     private static async Task<string> Render(Fixture fixture)
     {
         using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
@@ -219,12 +249,16 @@ public sealed class ArchivedMemberUiTests
         public int TripStatus { get; set; } = 200;
         public int ItineraryStatus { get; set; } = 200;
         public int SessionStatus { get; set; } = 200;
+        public int CollaborationStatus { get; set; } = 200;
         public int TripRequests { get; private set; }
         public bool RestoreAfterArchiveRead { get; set; }
+        public bool HoldItinerary { get; set; }
+        public TaskCompletionSource ItineraryStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseItinerary { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<string> ArchiveRequests { get; } = [];
         public Runtime Runtime { get; } = new();
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var path = request.RequestUri!.AbsolutePath;
             if (path.EndsWith("/memories", StringComparison.Ordinal) || path.EndsWith("/lessons", StringComparison.Ordinal))
@@ -234,14 +268,20 @@ public sealed class ArchivedMemberUiTests
                 if (RestoreAfterArchiveRead && path.Contains("/archive/", StringComparison.Ordinal))
                 {
                     Archived = false;
-                    return Task.FromResult(Response(409, "{}"));
+                    return Response(409, "{}");
                 }
-                return Task.FromResult(Response(memory ? MemoryStatus : LessonStatus, memory ? "{\"memories\":" + Memories + "}" : "{\"lessons\":" + Lessons + "}"));
+                return Response(memory ? MemoryStatus : LessonStatus, memory ? "{\"memories\":" + Memories + "}" : "{\"lessons\":" + Lessons + "}");
             }
             if (path == "/api/v1/trips/trip") TripRequests++;
-            if (path == "/api/v1/trips/trip" && TripStatus != 200) return Task.FromResult(Response(TripStatus, "{}"));
-            if (path.EndsWith("/itinerary", StringComparison.Ordinal) && ItineraryStatus != 200) return Task.FromResult(Response(ItineraryStatus, "{}"));
-            if (path == "/api/v1/auth/session" && SessionStatus != 200) return Task.FromResult(Response(SessionStatus, "{}"));
+            if (path == "/api/v1/trips/trip" && TripStatus != 200) return Response(TripStatus, "{}");
+            if (path.EndsWith("/itinerary", StringComparison.Ordinal))
+            {
+                if (HoldItinerary) { ItineraryStarted.TrySetResult(); await ReleaseItinerary.Task.WaitAsync(cancellationToken); }
+                if (ItineraryStatus != 200) return Response(ItineraryStatus, "{}");
+            }
+            if (path.EndsWith("/messages", StringComparison.Ordinal) || path.EndsWith("/history", StringComparison.Ordinal) || path.EndsWith("/conflicts", StringComparison.Ordinal))
+                if (CollaborationStatus != 200) return Response(CollaborationStatus, "{}");
+            if (path == "/api/v1/auth/session" && SessionStatus != 200) return Response(SessionStatus, "{}");
             var body = path switch
             {
                 "/api/v1/auth/session" => """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""",
@@ -252,7 +292,7 @@ public sealed class ArchivedMemberUiTests
                 _ when path.EndsWith("/conflicts", StringComparison.Ordinal) => """{"conflicts":[]}""",
                 _ => "{}"
             };
-            return Task.FromResult(Response(200, body));
+            return Response(200, body);
         }
 
         private static HttpResponseMessage Response(int status, string body)
