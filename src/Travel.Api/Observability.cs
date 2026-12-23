@@ -27,26 +27,58 @@ public static class Observability
     private static readonly ObservableGauge<long> Threads = Meter.CreateObservableGauge("travel.process.threads",
         () => (long)ThreadPool.ThreadCount, "{thread}");
 
+    public static async Task AzureRequest(HttpContext context, Func<Task> next)
+    {
+        var current = Activity.Current;
+        var parent = current?.Context;
+        var headers = context.Request.Headers["traceparent"];
+        if (headers.Count == 1 && ActivityContext.TryParse(headers[0], null, true, out var incoming))
+        {
+            if (current is null || current.TraceId != incoming.TraceId)
+                parent = incoming;
+        }
+        var activity = parent is { } value ? Activities.StartActivity("azure.request", ActivityKind.Server, value) :
+            Activities.StartActivity("azure.request", ActivityKind.Server);
+        using (activity)
+        {
+            if (activity is not null)
+            {
+                activity.SetTag("operation", "azure.request");
+                activity.SetTag("http.request.method", context.Request.Method);
+                activity.TraceStateString = null;
+            }
+            try { await next(); }
+            finally
+            {
+                var status = context.Response.StatusCode;
+                activity?.SetTag("http.response.status_code", status);
+                activity?.SetTag("outcome", StatusOutcome(status));
+            }
+        }
+    }
+
     public static Activity? Data(string operation)
     {
         var activity = Activities.StartActivity("data.gateway", ActivityKind.Client);
-        activity?.SetTag("operation", operation);
+        if (SafeOperation(operation)) activity?.SetTag("operation", operation);
         activity?.SetTag("data.system", "cloudflare");
         return activity;
     }
 
     public static void DataResult(Activity? activity, string operation, string outcome)
     {
-        activity?.SetTag("outcome", outcome);
-        DataRequests.Add(1, new("operation", operation), new("outcome", outcome));
+        var safeOperation = SafeOperation(operation) ? operation : "unknown";
+        var safeOutcome = SafeOutcome(outcome) ? outcome : "unknown";
+        activity?.SetTag("outcome", safeOutcome);
+        DataRequests.Add(1, new("operation", safeOperation), new("outcome", safeOutcome));
         if (activity is not null)
             DataDuration.Record((DateTime.UtcNow - activity.StartTimeUtc).TotalMilliseconds,
-                new("operation", operation), new("outcome", outcome));
+                new("operation", safeOperation), new("outcome", safeOutcome));
     }
 
     public static void Configure(IServiceCollection services, ILoggingBuilder logging, TravelOptions options)
     {
-        var endpoint = options.OtelEndpoint ?? Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
+        var endpoint = ResolveEndpoint(options.OtelEndpoint, Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT"));
         logging.ClearProviders();
         logging.AddFilter("Microsoft", LogLevel.None);
         logging.AddFilter("System", LogLevel.None);
@@ -54,17 +86,17 @@ public static class Observability
         services.AddOpenTelemetry().ConfigureResource(resource => resource.AddService("travel-api", serviceVersion: "1.0.0"))
             .WithTracing(tracing =>
             {
-                tracing.AddSource(Source).AddAspNetCoreInstrumentation(o => o.RecordException = false)
+                tracing.AddSource(Source, "Azure.Cosmos.Operation").AddAspNetCoreInstrumentation(o => o.RecordException = false)
                     .AddHttpClientInstrumentation(o => o.RecordException = false)
                     .AddProcessor(new SafeActivityProcessor());
                 if (endpoint is not null)
-                    tracing.AddOtlpExporter(o => o.Endpoint = new Uri(endpoint));
+                    tracing.AddOtlpExporter(o => o.Endpoint = endpoint);
             })
             .WithMetrics(metrics =>
             {
                 metrics.AddMeter(Source);
                 if (endpoint is not null)
-                    metrics.AddOtlpExporter(o => o.Endpoint = new Uri(endpoint));
+                    metrics.AddOtlpExporter(o => o.Endpoint = endpoint);
             });
         logging.AddOpenTelemetry(logs =>
         {
@@ -73,26 +105,115 @@ public static class Observability
             logs.ParseStateValues = true;
             logs.AddProcessor(new SafeLogProcessor());
             if (endpoint is not null)
-                logs.AddOtlpExporter(o => o.Endpoint = new Uri(endpoint));
+                logs.AddOtlpExporter(o => o.Endpoint = endpoint);
         });
     }
+
+    public static Uri? ResolveEndpoint(string? configured, string? ambient)
+    {
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            if (!TryEndpoint(configured, out var uri))
+                throw new InvalidOperationException("Travel:OtelEndpoint must be an HTTPS endpoint or a loopback HTTP endpoint without credentials, query or fragment.");
+            return uri;
+        }
+        // Aspire may provide a loopback dashboard; platform-provided remote endpoints are not owner approval.
+        return TryEndpoint(ambient, out var local) && local!.IsLoopback ? local : null;
+    }
+
+    private static bool TryEndpoint(string? value, out Uri? uri)
+    {
+        uri = null;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var candidate) || candidate.Host.Length == 0 || candidate.UserInfo.Length != 0 ||
+            candidate.Query.Length != 0 || candidate.Fragment.Length != 0 || candidate.AbsolutePath.Contains('\\') ||
+            candidate.Scheme != "https" && (candidate.Scheme != "http" || !candidate.IsLoopback))
+            return false;
+        uri = candidate;
+        return true;
+    }
+
+    private static bool SafeOperation(string? value) => value is not null && (Operations.Contains(value) ||
+        value is "travel.get_trip" or "travel.update_trip" or "travel.suggest_itinerary" or "travel.approve_action" or "travel.external_action" or
+            "travel.send_feedback" ||
+        value.StartsWith("integration.", StringComparison.Ordinal) && value.Split('.') is [_, "email" or "calendar" or "travel" or "loyalty" or "credit-card",
+            "ingest" or "fetch" or "revoke" or "fallback" or "suggest" or "plan"]);
+
+    private static bool SafeOutcome(string? value) => value is not null && (Outcomes.Contains(value) || value == "unknown");
+
+    private static string StatusOutcome(int status) => status < 400 ? "ok" : status switch
+    {
+        400 => "invalid", 401 => "unauthorized", 403 => "forbidden", 404 => "not_found", 409 => "conflict",
+        429 => "limited", 503 => "unavailable", _ => "failure"
+    };
+
+    private static readonly HashSet<string> Operations = new(StringComparer.Ordinal)
+    {
+        "azure.request", "http.request", "query", "query_unsupported", "health", "document_get", "document_put", "unmatched",
+        "archive.entry.create", "archive.export", "archive.lesson.create", "archive.lessons", "archive.memories", "archive.memory.create",
+        "archive.read", "archive.restore", "auth.bootstrap", "auth.invite", "auth.logout", "auth.recovery", "auth.recovery.rotate",
+        "auth.redeem", "auth.revoke", "auth.session", "collaboration.conflicts", "collaboration.history", "collaboration.message.create",
+        "collaboration.message.edit", "collaboration.message.read", "collaboration.messages", "collaboration.suggestions", "collaboration.trip.edit",
+        "document", "document.read", "document.write", "edit", "feedback.availability", "feedback.submit", "freshness.list", "freshness.read",
+        "freshness.update", "identity.link", "identity.list", "identity.oidc.availability", "identity.oidc.callback", "identity.oidc.link",
+        "identity.oidc.signin", "identity.unlink", "import", "integration.fallback", "integration.fetch", "integration.loyalty.plan",
+        "integration.revoke", "integration.state", "integration.suggest", "invite", "mcp.authorization", "mcp.authorization.binding",
+        "mcp.authorization.revoke", "mcp.discovery", "mcp.protocol", "mcp.role", "mcp.scope", "mcp.transport", "mcp.unknown",
+        "mcp.initialize", "mcp.ping", "mcp.tools.list", "mcp.tools.call", "mcp.initialized", "mcp.cancelled", "mcp.notification",
+        "member.add", "member.change", "member.list", "member.remove", "membership", "recovery", "reminder.dispatch", "reminder.list",
+        "reminder.read", "reminder.retry", "reminder.schedule", "revoke", "source", "template.clone", "template.create", "template.delete",
+        "template.list", "template.read", "template.update", "trip.archive", "trip.create", "trip.dashboard", "trip.document.metadata",
+        "trip.documents", "trip.edit", "trip.import", "trip.itinerary", "trip.list", "trip.read", "trip.readiness", "trip.reservations",
+        "trip.restore", "trip.settings", "trip.source.delete", "trip.source.read", "trip.source.update", "trip.sources", "trip.template_entries",
+        "origin", "session", "schedule", "retry", "read", "update", "entry.create", "memories", "lessons", "export", "restore", "message.create", "message.edit",
+        "delivery", "failure", "unknown", "cosmos.operation"
+    };
+
+    private static readonly HashSet<string> Outcomes = new(StringComparer.Ordinal)
+    {
+        "ok", "failure", "failed", "invalid", "unauthorized", "forbidden", "not_found", "conflict", "limited", "unavailable", "cancelled",
+        "out_of_order", "duplicate", "imported", "explicit", "accepted", "attempted", "rejected", "interrupted", "provider_failure",
+        "invalid_request", "invalid_signature", "revoked", "credential_unavailable", "provider_unavailable", "rate_limited", "timeout",
+        "server_error", "invalid_response", "sourced", "unverified"
+    };
+
+    internal static bool AllowedTag(string key, object? value) => key switch
+    {
+        "http.request.method" => value is string method && method is "GET" or "POST" or "PUT" or "PATCH" or "DELETE" or "HEAD" or "OPTIONS",
+        "http.response.status_code" => value is int status && status is >= 100 and <= 599,
+        "operation" => value is string operation && SafeOperation(operation),
+        "outcome" => value is string outcome && SafeOutcome(outcome),
+        "data.system" => value is "cloudflare" or "cosmos",
+        _ => false
+    };
 }
 
 public sealed class SafeActivityProcessor : BaseProcessor<Activity>
 {
-    private static readonly HashSet<string> Allowed = ["http.request.method", "http.response.status_code", "operation", "outcome", "data.system"];
-    private static readonly HashSet<string> Methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    private static readonly HashSet<string> OwnNames = new(StringComparer.Ordinal)
+    {
+        "azure.request", "http.request", "data.gateway", "mcp.request", "reliability.operation", "import.reconcile",
+        "integration.ingest", "integration.fetch", "integration.revoke", "integration.fallback", "integration.suggest", "integration.plan"
+    };
+
+    public override void OnStart(Activity activity) => activity.TraceStateString = null;
 
     public override void OnEnd(Activity activity)
     {
         var tags = activity.TagObjects.ToArray();
         foreach (var tag in tags)
+            if (!Observability.AllowedTag(tag.Key, tag.Value)) activity.SetTag(tag.Key, null);
+        activity.TraceStateString = null;
+        if (activity.StatusDescription is not null) activity.SetStatus(activity.Status);
+        if (activity.Source.Name == Observability.Source)
         {
-            if (!Allowed.Contains(tag.Key) || tag.Key == "http.request.method" && !Methods.Contains(tag.Value?.ToString() ?? "") ||
-                tag.Key == "http.response.status_code" && tag.Value is not int)
-                activity.SetTag(tag.Key, null);
+            activity.DisplayName = OwnNames.Contains(activity.OperationName) ? activity.OperationName : "request";
         }
-        if (activity.Source.Name != Observability.Source)
+        else if (activity.Source.Name == "Azure.Cosmos.Operation")
+        {
+            activity.DisplayName = "cosmos.operation";
+            activity.SetTag("data.system", "cosmos");
+        }
+        else
             activity.DisplayName = activity.Kind == ActivityKind.Client ? "http.client" : "http.request";
     }
 }
@@ -101,16 +222,26 @@ public sealed class SafeLogProcessor : BaseProcessor<OpenTelemetry.Logs.LogRecor
 {
     public override void OnEnd(OpenTelemetry.Logs.LogRecord data)
     {
-        if (data.CategoryName?.StartsWith("Travel.Api", StringComparison.Ordinal) != true)
+        if (data.CategoryName is null || data.CategoryName != "Travel.Api" &&
+            !data.CategoryName.StartsWith("Travel.Api.", StringComparison.Ordinal))
         {
             data.Body = null;
             data.Attributes = null;
             data.Exception = null;
             return;
         }
+        if (data.CategoryName is not ("Travel.Api" or "Travel.Api.Observability" or "Travel.Api.McpService" or
+            "Travel.Api.ReminderScheduler" or "Travel.Api.Integrations"))
+            data.CategoryName = "Travel.Api";
         data.Exception = null;
         if (data.Attributes is not null)
-            data.Attributes = data.Attributes.Where(item => item.Key is "Operation" or "Outcome" or "Status").ToArray();
+            data.Attributes = data.Attributes.Where(item => item.Key switch
+            {
+                "Operation" => Observability.AllowedTag("operation", item.Value),
+                "Outcome" => Observability.AllowedTag("outcome", item.Value),
+                "Status" => Observability.AllowedTag("http.response.status_code", item.Value),
+                _ => false
+            }).ToArray();
         data.Body = "request";
     }
 }

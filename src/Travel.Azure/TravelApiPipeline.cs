@@ -77,7 +77,9 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
 
-    public async Task Invoke(HttpContext outer)
+    public Task Invoke(HttpContext outer) => Observability.AzureRequest(outer, () => InvokePipeline(outer));
+
+    private async Task InvokePipeline(HttpContext outer)
     {
         await using var scope = app.Services.CreateAsyncScope();
         var features = new FeatureCollection(outer.Features);
