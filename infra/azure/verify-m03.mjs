@@ -135,8 +135,8 @@ export async function verifyM03({
       if (typeof value !== "string") return false;
       const text = value.toLowerCase();
       return ids.some(marker => marker.test(text)) || slug.test(text) ||
-        titleMarker !== null && text.trim() !== ownTitle &&
-        (titleMarker.length >= 8 ? (key ? text.includes(titleMarker) : titlePattern.test(text)) : !key && text.trim() === titleMarker);
+        !key && titleMarker !== null && text.trim() !== ownTitle &&
+        (titleMarker.length >= 8 ? titlePattern.test(text) : text.trim() === titleMarker);
     };
     const unsafe = value => {
       if (Array.isArray(value)) return value.some(unsafe);
@@ -369,6 +369,12 @@ export async function verifyM03({
       "Updated template entry IDs");
     await sameCloneData(first, firstEntries, firstItinerary, "First clone after template update");
     await sameCloneData(second, secondEntries, secondItinerary, "Sibling after template update");
+    const firstAfterTemplateUpdate = await trip(accountA, first, "First clone after template update");
+    const siblingAfterTemplateUpdate = await trip(accountA, second, "Sibling after template update");
+    noPrivateFields(firstAfterTemplateUpdate, "First clone after template update");
+    noPrivateFields(siblingAfterTemplateUpdate, "Sibling after template update");
+    check(isDeepStrictEqual(firstAfterTemplateUpdate, persisted), "First clone after template update: trip settings changed");
+    check(isDeepStrictEqual(siblingAfterTemplateUpdate, unchanged), "Sibling after template update: trip settings changed");
     record("independent template, trip, itinerary and source IDs; clone and template edits isolated; private sentinels excluded");
 
     const memberList = () => request(accountA, `${tripPath(tripA)}/members`, 200, "A member list");

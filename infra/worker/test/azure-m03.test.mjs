@@ -32,6 +32,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   if (fault === "cross-dashboard-slug-prefix-reverse") a.slug = `${b.slug}-a`;
   if (fault === "cross-dashboard-title-prefix" || fault === "cross-dashboard-title-prefix-leak") b.title = `${a.title} extra`;
   if (fault === "cross-dashboard-title-prefix-reverse") a.title = `${b.title} extra`;
+  if (fault === "cross-dashboard-title-schema" || fault === "cross-dashboard-title-schema-leak") b.title = "Archived";
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
   const trips = new Map([[tripA, a], [tripB, b]]); const templates = new Map();
   let archiveFailed = false;
@@ -74,6 +75,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "cross-dashboard-title" && user === userB) dashboard.upcoming[0].metadata = { reference: a.title };
       if (fault === "cross-dashboard-slug-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.slug };
       if (fault === "cross-dashboard-title-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.title };
+      if (fault === "cross-dashboard-title-schema-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: b.title };
       if (fault === "cross-dashboard-private" && user === userA) dashboard.upcoming[0].metadata = { private_document: privateValues[1] };
       if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
       if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
@@ -190,6 +192,9 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "template-update-first-entries") [...trips.values()].find(item => item.slug.endsWith("-one")).entries[0].title = "Changed through template";
       if (fault === "template-update-first-itinerary") [...trips.values()].find(item => item.slug.endsWith("-one")).itinerary[0].title = "Changed through template";
       if (fault === "template-update-sibling-itinerary") [...trips.values()].find(item => item.slug.endsWith("-two")).itinerary[0].title = "Changed through template";
+      if (fault === "template-update-first-settings") [...trips.values()].find(item => item.slug.endsWith("-one")).preferences = { dietary: "changed" };
+      if (fault === "template-update-sibling-settings") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { dietary: "changed" };
+      if (fault === "template-update-settings-private") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { bookingReference: privateValues[0] };
     }
     if (fault === "duplicate-itinerary-trip" && pathParts[4] === "itinerary" && method === "GET" &&
       cloneTrip?.slug.endsWith("-two")) result.body.itinerary[0].id = cloneTrip.id;
@@ -273,6 +278,7 @@ test("M03 re-reads the template and both clones around clone-specific and templa
     assert.ok(between(`/api/v1/trips/${id}/itinerary`, edit, templateUpdate));
     assert.ok(between(`/api/v1/trips/${id}/template-entries`, templateUpdate, archive));
     assert.ok(between(`/api/v1/trips/${id}/itinerary`, templateUpdate, archive));
+    assert.ok(between(`/api/v1/trips/${id}`, templateUpdate, archive));
   }
   assert.equal(fixture.trips.get(first).title, "M03 synthetic changed");
   assert.equal(fixture.trips.get(second).title, "M03 synthetic clone");
@@ -286,6 +292,9 @@ test("M03 rejects clone and template mutations that leak into each other or expo
     ["template-update-first-entries", /First clone after template update: cloned entries changed/],
     ["template-update-first-itinerary", /First clone after template update: itinerary changed/],
     ["template-update-sibling-itinerary", /Sibling after template update: itinerary changed/],
+    ["template-update-first-settings", /First clone after template update: trip settings changed/],
+    ["template-update-sibling-settings", /Sibling after template update: trip settings changed/],
+    ["template-update-settings-private", /Sibling after template update: private sentinel leaked/],
     ["unsafe-clone", /Clone template: private sentinel leaked/],
     ["unsafe-clone-trip", /First clone after edit: private sentinel leaked/],
     ["unsafe-clone-entries", /First cloned entries: private sentinel leaked/],
@@ -413,7 +422,7 @@ test("M03 read-only isolates archived and unscheduled dashboard summaries and co
   const sharedTitle = mock("cross-dashboard-title-collision");
   await verifyM03({ ...base, fetchImpl: sharedTitle.fetchImpl });
   for (const fault of ["cross-dashboard-slug-prefix", "cross-dashboard-slug-prefix-reverse",
-    "cross-dashboard-title-prefix", "cross-dashboard-title-prefix-reverse"]) {
+    "cross-dashboard-title-prefix", "cross-dashboard-title-prefix-reverse", "cross-dashboard-title-schema"]) {
     const fixture = mock(fault);
     const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
     assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
@@ -431,6 +440,7 @@ test("M03 rejects inaccessible IDs, slugs and titles anywhere in dashboard summa
     ["cross-dashboard-title", {}, "B dashboard"],
     ["cross-dashboard-slug-prefix-leak", {}, "B dashboard"],
     ["cross-dashboard-title-prefix-leak", {}, "B dashboard"],
+    ["cross-dashboard-title-schema-leak", {}, "A dashboard"],
   ]) {
     const fixture = mock(fault, states);
     await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
