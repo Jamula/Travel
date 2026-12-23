@@ -89,11 +89,60 @@ internal static class CosmosCollaborationCommands
                 c.Audit(S(a[1])!, null, "identity.link", S(a[4])!);
                 return [CosmosRow.Map(("id", a[0]))];
             case "identity-unlink":
-                var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[0]) && row.Text("provider") == S(a[1]));
-                if (identity is null) return [];
-                c.Delete(identity);
-                c.Audit(S(a[0])!, null, "identity.unlink", Http.Stamp(TimeProvider.System.GetUtcNow()));
-                return [CosmosRow.Map(("id", identity.Text("id")))];
+                var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]));
+                var generation = await c.Read("oidc-generation", S(a[1])!, S(a[2])!);
+                if (identity is null && !await c.HasActiveContinuation(S(a[1])!, S(a[2])!, generation?.Text("generation") ?? "initial", S(a[3])!)) return [];
+                if (generation?.Text("generation") == S(a[0])) return [CosmosRow.Map(("linked", identity is null ? 0 : 1))];
+                if (generation is null) c.New("oidc-generation", [S(a[1])!, S(a[2])!], CosmosRow.Map(("user_id", a[1]), ("provider", a[2]), ("generation", a[0]), ("updated_at", a[3])));
+                else { generation.Values["generation"] = a[0]; generation.Values["updated_at"] = a[3]; c.Put(generation); }
+                if (identity is not null)
+                {
+                    c.Delete(identity);
+                    c.Audit(S(a[1])!, null, "identity.unlink", S(a[3])!);
+                }
+                return [CosmosRow.Map(("linked", identity is null ? 0 : 1))];
+            case "identity-continuation-create":
+                var continuationSession = await c.Session(S(a[8]));
+                if (continuationSession is null || continuationSession.Text("user_id") != S(a[9]) || continuationSession.Text("revoked_at") is not null ||
+                    !CosmosCommands.Active(continuationSession.Text("expires_at"), S(a[10])) || await c.Read("oidc-continuation", S(a[0])!) is not null) return [];
+                foreach (var expired in await c.ExpiredContinuations(S(a[1])!, S(a[2])!, S(a[5])!, 98))
+                    c.Delete(expired);
+                var currentGeneration = await c.Read("oidc-generation", S(a[6])!, S(a[7])!);
+                c.New("oidc-continuation", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("session_id", a[3]),
+                    ("subject_hash", null), ("link_id", null), ("expires_at", a[4]), ("created_at", a[5]), ("consumed_at", null), ("result", null),
+                    ("generation", currentGeneration?.Text("generation") ?? "initial")));
+                return [CosmosRow.Map(("id", a[0]))];
+            case "identity-continuation-bind":
+                var continuationBinding = await c.Read("oidc-continuation", S(a[3])!);
+                var bindingGeneration = await c.Read("oidc-generation", S(a[8])!, S(a[9])!);
+                if (continuationBinding is null || continuationBinding.Text("user_id") != S(a[4]) || continuationBinding.Text("provider") != S(a[5]) || continuationBinding.Text("session_id") != S(a[6]) ||
+                    continuationBinding.Text("subject_hash") is not null || continuationBinding.Text("consumed_at") is not null || !CosmosCommands.Active(continuationBinding.Text("expires_at"), S(a[7])) ||
+                    continuationBinding.Text("generation") != (bindingGeneration?.Text("generation") ?? "initial")) return [];
+                continuationBinding.Values["subject_hash"] = a[0]; continuationBinding.Values["link_id"] = a[1]; continuationBinding.Values["expires_at"] = a[2]; c.Put(continuationBinding);
+                return [CosmosRow.Map(("id", a[3]))];
+            case "identity-continuation-complete":
+                var continuation = await c.Read("oidc-continuation", S(a[8])!);
+                var completingSession = await c.Session(S(a[14]));
+                var completionGeneration = await c.Read("oidc-generation", S(a[17])!, S(a[18])!);
+                if (continuation is null || continuation.Text("user_id") != S(a[9]) || continuation.Text("provider") != S(a[10]) ||
+                    continuation.Text("session_id") != S(a[11]) || continuation.Text("subject_hash") != S(a[12]) ||
+                    !CosmosCommands.Active(continuation.Text("expires_at"), S(a[13])) || continuation.Text("consumed_at") is not null ||
+                    completingSession is null || completingSession.Text("user_id") != S(a[15]) || completingSession.Text("revoked_at") is not null ||
+                    !CosmosCommands.Active(completingSession.Text("expires_at"), S(a[16])) ||
+                    continuation.Text("generation") != (completionGeneration?.Text("generation") ?? "initial")) return [];
+                var identities = await c.List("identity");
+                var ownIdentity = identities.FirstOrDefault(row => row.Text("provider") == S(a[10]) && row.Text("subject_hash") == S(a[12]) && row.Text("user_id") == S(a[9]));
+                var conflict = identities.Any(row => row.Text("provider") == S(a[10]) && row.Text("subject_hash") == S(a[12]) ||
+                    row.Text("user_id") == S(a[9]) && row.Text("provider") == S(a[10]));
+                var outcome = ownIdentity is null && conflict ? "conflict" : "linked";
+                continuation.Values["consumed_at"] = a[0]; continuation.Values["result"] = outcome; c.Put(continuation);
+                if (outcome == "linked" && ownIdentity is null)
+                {
+                    c.New("identity", [continuation.Text("link_id")!], CosmosRow.Map(("id", continuation.Text("link_id")), ("user_id", a[9]),
+                        ("provider", a[10]), ("subject_hash", a[12]), ("linked_at", a[0])));
+                    c.Audit(S(a[9])!, null, "identity.link", S(a[0])!);
+                }
+                return [CosmosRow.Map(("id", a[8]), ("result", outcome))];
             case "message-create" or "message-edit" or "m04-edit":
                 return await Collaboration(n, a, c);
             case "grant" or "grant-bound":

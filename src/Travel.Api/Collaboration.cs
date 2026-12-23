@@ -181,8 +181,9 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
     public async Task<IResult> Unlink(string provider, HttpContext context, CancellationToken token)
     {
         if (!ProviderPattern.IsMatch(provider)) return Http.Error(Http.Invalid);
-        var row = (await data.Query(M04Sql.IdentityUnlink, [Actor(context), provider], token)).First;
-        return row is null ? Http.Error(Http.NotFound) : Http.Json(new { provider, linked = false });
+        var actor = Actor(context);
+        var row = (await data.Query(M04Sql.IdentityUnlink, [TokenService.NewId(), actor, provider, Now], token)).First;
+        return row is not { } unlinked || !unlinked.Boolean("linked") ? Http.Error(Http.NotFound) : Http.Json(new { provider, linked = false });
     }
 
     private async Task<IResult> Command(string tripId, string operation, string key, string fingerprint, string resource, long? revision,
@@ -296,7 +297,38 @@ internal static class M04Sql
           AND NOT EXISTS (SELECT 1 FROM external_identity_links WHERE user_id=? AND provider=?)
         ON CONFLICT DO NOTHING RETURNING id
         """;
-    public const string IdentityUnlink = "DELETE FROM external_identity_links WHERE user_id=? AND provider=? RETURNING id";
+    public const string IdentityUnlink = """
+        WITH request AS (SELECT ? AS id, ? AS user_id, ? AS provider, ? AS created_at)
+        INSERT INTO oidc_continuations(id,kind,user_id,provider,created_at,linked)
+        SELECT id,'unlink',user_id,provider,created_at,EXISTS (SELECT 1 FROM external_identity_links WHERE user_id=request.user_id AND provider=request.provider)
+        FROM request WHERE EXISTS (SELECT 1 FROM external_identity_links WHERE user_id=request.user_id AND provider=request.provider)
+          OR EXISTS (SELECT 1 FROM oidc_continuations WHERE kind='link' AND user_id=request.user_id AND provider=request.provider
+            AND consumed_at IS NULL AND expires_at>request.created_at
+            AND generation=COALESCE((SELECT generation FROM oidc_generations WHERE user_id=request.user_id AND provider=request.provider),'initial'))
+        RETURNING linked
+        """;
+    public const string ContinuationCreate = """
+        INSERT INTO oidc_continuations(id,kind,user_id,provider,session_id,expires_at,created_at,generation)
+        SELECT ?,'link',?,?,?,?,?,COALESCE((SELECT generation FROM oidc_generations WHERE user_id=? AND provider=?),'initial')
+        WHERE EXISTS (SELECT 1 FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?)
+        ON CONFLICT(id) DO NOTHING RETURNING id
+        """;
+    public const string ContinuationBind = """
+        UPDATE oidc_continuations SET subject_hash=?,link_id=?,expires_at=?
+        WHERE kind='link' AND id=? AND user_id=? AND provider=? AND session_id=? AND subject_hash IS NULL AND consumed_at IS NULL AND expires_at>?
+          AND generation=COALESCE((SELECT generation FROM oidc_generations WHERE user_id=? AND provider=?),'initial')
+        RETURNING id
+        """;
+    public const string ContinuationComplete = """
+        UPDATE oidc_continuations SET consumed_at=?,result=CASE
+          WHEN EXISTS (SELECT 1 FROM external_identity_links WHERE provider=? AND subject_hash=? AND user_id=?) THEN 'linked'
+          WHEN EXISTS (SELECT 1 FROM external_identity_links WHERE (provider=? AND subject_hash=?) OR (user_id=? AND provider=?)) THEN 'conflict'
+          ELSE 'linked' END
+        WHERE kind='link' AND id=? AND user_id=? AND provider=? AND session_id=? AND subject_hash=? AND expires_at>? AND consumed_at IS NULL
+          AND EXISTS (SELECT 1 FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?)
+          AND generation=COALESCE((SELECT generation FROM oidc_generations WHERE user_id=? AND provider=?),'initial')
+        RETURNING id,result
+        """;
     private const string Insert = """
         INSERT INTO collaboration_commands(id,trip_id,actor_id,operation,key,fingerprint,resource_id,revision,created_at,message_kind,body,status)
         SELECT ?,?,?,?,?,?,?,?,?,?,?,

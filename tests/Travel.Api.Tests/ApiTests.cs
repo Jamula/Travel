@@ -157,7 +157,7 @@ public sealed class ApiTests
         var session = Session(factory, owner);
         var count = (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM schema_migrations", [], default)).First!.Value.Number("count");
         var expected = Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "migrations"), "*.sql")
-            .Select(path => long.Parse(Path.GetFileName(path).Split('_')[0])).Order().ToArray();
+            .Select(path => long.Parse(Path.GetFileName(path).Split('_')[0])).Distinct().Order().ToArray();
         Assert.AreEqual((long)expected.Length, count);
         var versions = (await factory.Gateway.Query("SELECT version FROM schema_migrations ORDER BY version", [], default)).Rows
             .Select(row => row.Number("version")).ToArray();

@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
@@ -259,6 +260,30 @@ public sealed class OidcTests
     }
 
     [TestMethod]
+    public async Task Meta_get_exchange_can_opt_out_of_the_secret_without_bypassing_pkce_or_roles()
+    {
+        await using var host = await Host.Start(true, named: true, meta: true, metaSecret: false);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/meta", member);
+        Assert.AreEqual(HttpStatusCode.OK, start.StatusCode);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        Assert.AreEqual("S256", query["code_challenge_method"].ToString());
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString(), issuer: "https://www.facebook.com", audience: "meta-client");
+        var linked = await host.Callback(start, query["state"].ToString(), member, provider: "meta");
+        Assert.AreEqual(Origin + "/login?oidc=linked", linked.Headers.Location?.AbsoluteUri);
+        Assert.AreEqual(HttpMethod.Get, host.Tokens.Method);
+        Assert.IsFalse(host.Tokens.Form!.ContainsKey("client_secret"));
+        Assert.AreEqual("meta-client", host.Tokens.Form["client_id"]);
+        Assert.AreEqual(Api + OidcService.ProviderCallback("meta"), host.Tokens.Form["redirect_uri"]);
+        Assert.AreEqual(query["code_challenge"].ToString(), Convert.ToBase64String(SHA256.HashData(
+            Encoding.ASCII.GetBytes(host.Tokens.Form["code_verifier"]))).TrimEnd('=').Replace('+', '-').Replace('/', '_'));
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
+        var other = await host.User(owner, await host.Create(owner));
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{other.Trip}", member)).StatusCode);
+    }
+
+    [TestMethod]
     public async Task Linking_requires_the_same_live_session_and_does_not_reassign_an_identity()
     {
         await using var host = await Host.Start(true);
@@ -284,6 +309,140 @@ public sealed class OidcTests
         query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
         host.Tokens.IdToken = host.Token(query["nonce"].ToString());
         Assert.AreEqual(Origin + "/login?oidc=conflict", (await host.Callback(start, query["state"].ToString(), another)).Headers.Location?.AbsoluteUri);
+    }
+
+    [TestMethod]
+    public async Task Cross_site_link_requires_same_origin_completion_bound_to_the_initiating_session()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var another = await host.User(owner, await host.Create(owner));
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString());
+        var callback = await host.Callback(start, query["state"].ToString());
+        var flow = QueryHelpers.ParseQuery(callback.Headers.Location!.Query)["flow"].ToString();
+        Assert.IsTrue(TokenService.IsToken(flow));
+        Assert.AreEqual(Origin + "/login?oidc=continue&provider=oidc&flow=" + flow, callback.Headers.Location?.AbsoluteUri);
+        Assert.IsFalse(callback.Headers.Location!.AbsoluteUri.Contains("synthetic-subject", StringComparison.Ordinal));
+        var pending = callback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", flow) + "=", StringComparison.Ordinal));
+        Assert.IsTrue(pending.Contains("samesite=strict", StringComparison.OrdinalIgnoreCase));
+        Assert.IsTrue(pending.Contains("httponly", StringComparison.OrdinalIgnoreCase));
+        Assert.IsTrue(pending.Contains("secure", StringComparison.OrdinalIgnoreCase));
+        Assert.IsFalse(callback.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)));
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member: another, cookie: pending, flow: flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Complete(cookie: pending, flow: flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, flow: flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, OidcService.LinkCookie("oidc", flow) + "=invalid", flow)).StatusCode);
+        var completed = await host.Complete(member, pending, flow);
+        Assert.AreEqual(HttpStatusCode.OK, completed.StatusCode);
+        Assert.AreEqual("linked", (await Host.Body(completed)).GetProperty("outcome").GetString());
+        Assert.IsTrue(completed.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", flow) + "=;", StringComparison.Ordinal)));
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{member.Trip}", another)).StatusCode);
+        Assert.AreEqual(1, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending, flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/oidc", member)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending, flow)).StatusCode);
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("DELETE", "/api/v1/auth/external-identities/oidc", member)).StatusCode);
+        Assert.AreEqual(0, await host.UnlinkCommands());
+    }
+
+    [TestMethod]
+    public async Task Parallel_tabs_keep_distinct_pending_proofs_for_the_same_provider()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var first = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var second = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var firstQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(first)).GetProperty("url").GetString()!).Query);
+        var secondQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(second)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(firstQuery["nonce"].ToString(), subjects: ["first-subject"]);
+        var firstCallback = await host.Callback(first, firstQuery["state"].ToString());
+        host.Tokens.IdToken = host.Token(secondQuery["nonce"].ToString(), subjects: ["second-subject"]);
+        var secondCallback = await host.Callback(second, secondQuery["state"].ToString());
+        var firstFlow = QueryHelpers.ParseQuery(firstCallback.Headers.Location!.Query)["flow"].ToString();
+        var secondFlow = QueryHelpers.ParseQuery(secondCallback.Headers.Location!.Query)["flow"].ToString();
+        Assert.AreNotEqual(firstFlow, secondFlow);
+        var firstCookie = firstCallback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", firstFlow) + "=", StringComparison.Ordinal));
+        var secondCookie = secondCallback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("oidc", secondFlow) + "=", StringComparison.Ordinal));
+        Assert.AreNotEqual(firstCookie, secondCookie);
+        var completed = await host.Complete(member, firstCookie, firstFlow);
+        Assert.AreEqual("linked", (await Host.Body(completed)).GetProperty("outcome").GetString());
+        var signIn = await host.Send("GET", "/api/v1/auth/oidc/signin");
+        var signQuery = QueryHelpers.ParseQuery(signIn.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(signQuery["nonce"].ToString(), subjects: ["first-subject"]);
+        Assert.AreEqual(Origin + "/login?oidc=signed-in", (await host.Callback(signIn, signQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
+        signIn = await host.Send("GET", "/api/v1/auth/oidc/signin");
+        signQuery = QueryHelpers.ParseQuery(signIn.Headers.Location!.Query);
+        host.Tokens.IdToken = host.Token(signQuery["nonce"].ToString(), subjects: ["second-subject"]);
+        Assert.AreEqual(Origin + "/login?oidc=unlinked", (await host.Callback(signIn, signQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
+        var conflict = await host.Complete(member, secondCookie, secondFlow);
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.AreEqual("conflict", (await Host.Body(conflict)).GetProperty("outcome").GetString());
+    }
+
+    [TestMethod]
+    public async Task Continuation_rejects_expired_cross_provider_and_unconfigured_proofs_without_linking()
+    {
+        await using var host = await Host.Start(true, named: true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString(), issuer: "https://google.travel.test", audience: "google-client");
+        var callback = await host.Callback(start, query["state"].ToString(), provider: "google");
+        var flow = QueryHelpers.ParseQuery(callback.Headers.Location!.Query)["flow"].ToString();
+        var pending = callback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("google", flow) + "=", StringComparison.Ordinal));
+        var value = pending.Split(';')[0].Split('=', 2)[1];
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member, OidcService.LinkCookie("microsoft", flow) + "=" + value, flow, "microsoft")).StatusCode);
+        var otherFlow = TokenService.NewToken();
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member, OidcService.LinkCookie("google", otherFlow) + "=" + value, otherFlow, "google")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Complete(member, pending, flow, "unknown")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Complete(member, pending, flow, "meta")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending, "invalid", "google")).StatusCode);
+        var session = (await Host.Body(await host.Send("GET", "/api/v1/auth/session", member))).GetProperty("sessionId").GetString()!;
+        var expired = host.ExpiredCookie("google", "synthetic-subject", member.UserId, session, flow);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, expired, flow, "google")).StatusCode);
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        await using var disabled = await Host.Start();
+        var disabledOwner = await disabled.Bootstrap();
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (await disabled.Complete(disabledOwner, flow: flow)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Unlink_while_a_flow_is_at_the_provider_invalidates_its_later_callback()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var first = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var firstQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(first)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(firstQuery["nonce"].ToString(), subjects: ["first-subject"]);
+        Assert.AreEqual(Origin + "/login?oidc=linked", (await host.Callback(first, firstQuery["state"].ToString(), member)).Headers.Location?.AbsoluteUri);
+        var pending = await host.Send("POST", "/api/v1/auth/oidc/link", member);
+        var pendingQuery = QueryHelpers.ParseQuery(new Uri((await Host.Body(pending)).GetProperty("url").GetString()!).Query);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/oidc", member)).StatusCode);
+        host.Tokens.IdToken = host.Token(pendingQuery["nonce"].ToString(), subjects: ["second-subject"]);
+        var callback = await host.Callback(pending, pendingQuery["state"].ToString());
+        Assert.AreEqual(Origin + "/login?oidc=failed", callback.Headers.Location?.AbsoluteUri);
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+    }
+
+    [TestMethod]
+    public async Task Unknown_provider_unlinks_do_not_allocate_generation_markers()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        for (var index = 0; index < 3; index++)
+            Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("DELETE", "/api/v1/auth/external-identities/unknown-" + index, owner)).StatusCode);
+        Assert.AreEqual(0, await host.GenerationCount());
+        Assert.AreEqual(0, await host.UnlinkCommands());
     }
 
     [TestMethod]
@@ -333,9 +492,27 @@ public sealed class OidcTests
     }
 
     [TestMethod]
+    public async Task Provider_scopes_are_opt_in_and_preserve_the_openid_default()
+    {
+        await using var host = await Host.Start(true, named: true, scopes: ["openid", "email"]);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var microsoft = await host.Send("POST", "/api/v1/auth/oidc/link/microsoft", member);
+        Assert.AreEqual("openid", QueryHelpers.ParseQuery(new Uri((await Host.Body(microsoft)).GetProperty("url").GetString()!).Query)["scope"].ToString());
+        var google = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(google)).GetProperty("url").GetString()!).Query);
+        Assert.AreEqual("openid email", query["scope"].ToString());
+        Assert.AreEqual("S256", query["code_challenge_method"].ToString());
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString(), issuer: "https://google.travel.test", audience: "google-client");
+        var linked = await host.Callback(google, query["state"].ToString(), member, provider: "google");
+        Assert.AreEqual(Origin + "/login?oidc=linked", linked.Headers.Location?.AbsoluteUri);
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
+    }
+
+    [TestMethod]
     public void Enabled_configuration_rejects_insecure_or_incomplete_values()
     {
-        var environment = WebApplication.CreateBuilder().Environment;
+        var environment = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" }).Environment;
         var validator = new TravelOptionsValidator(environment, new ConfigurationBuilder().Build());
         var options = new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001" };
         options.Oidc = new() { Enabled = true, Authority = "http://id.test", ClientId = Client, ClientSecret = Secret, RedirectUri = "https://api.travel.test/elsewhere" };
@@ -358,13 +535,56 @@ public sealed class OidcTests
         Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("lowercase", StringComparison.Ordinal)));
         options.Oidc.Providers.Remove("bad id");
         options.Oidc.Providers["google"].RedirectUri = Api + OidcService.ProviderCallback("google");
+        var google = options.Oidc.Providers["google"];
+        google.Scopes = ["openid", "email"];
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        foreach (var scopes in new[] { Array.Empty<string>(), ["email"], ["email", "openid"], ["openid", "openid"], ["openid", "bad scope"], ["openid", ""] })
+        {
+            google.Scopes = scopes;
+            Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("Scopes", StringComparison.Ordinal)));
+        }
+        google.Scopes = null;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
         options.Oidc.Providers["meta"] = new() { Authority = "https://www.facebook.com", ClientId = Client, ClientSecret = Secret,
             RedirectUri = Api + OidcService.ProviderCallback("meta"), AuthorizationEndpoint = "https://www.facebook.com/v27.0/dialog/oauth",
             TokenEndpoint = "https://graph.facebook.com/v27.0/oauth/access_token", JwksUri = "https://www.facebook.com/.well-known/oauth/openid/jwks/",
             ResponseMode = "query", TokenEndpointMethod = "get", ClientAuthenticationMethod = "query" };
         Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        var meta = options.Oidc.Providers["meta"];
+        meta.ClientSecret = null;
+        Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("ClientSecret", StringComparison.Ordinal)));
+        meta.SendClientSecret = false;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        meta.ClientSecret = Secret;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        meta.ClientSecret = " ";
+        Assert.IsTrue(validator.Validate(null, options).Failed);
+        meta.ClientSecret = null;
+        meta.TokenEndpointMethod = "post";
+        Assert.IsTrue(validator.Validate(null, options).Failed);
+        meta.ClientAuthenticationMethod = "client_secret_post";
+        Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("ClientSecret", StringComparison.Ordinal)));
+        meta.TokenEndpointMethod = "get";
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        meta.ClientAuthenticationMethod = "query";
+        meta.TokenEndpoint = null;
+        Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("explicit TokenEndpoint", StringComparison.Ordinal)));
+        meta.TokenEndpoint = "https://graph.facebook.com/v27.0/oauth/access_token";
         options.Oidc.Providers["meta"].JwksUri = null;
         Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("together", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public void Production_requires_the_same_public_browser_and_callback_origin()
+    {
+        var environment = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" }).Environment;
+        var validator = new TravelOptionsValidator(environment, new ConfigurationBuilder().Build());
+        var options = new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001" };
+        options.Oidc = new() { Enabled = true, UiOrigin = options.AllowedOrigins[0], Authority = Authority, ClientId = Client,
+            ClientSecret = Secret, RedirectUri = "https://api.travel.jamula.net" + OidcService.CallbackPath };
+        Assert.IsTrue(validator.Validate(null, options).Failures!.Any(value => value.Contains("same public origin", StringComparison.Ordinal)));
+        options.Oidc.RedirectUri = options.AllowedOrigins[0] + OidcService.CallbackPath;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
     }
 
     private sealed class Host : IAsyncDisposable
@@ -374,7 +594,7 @@ public sealed class OidcTests
         public TokenHandler Tokens { get; }
         private readonly RSA signing = RSA.Create(2048);
         private Host(WebApplication app, TokenHandler tokens) { this.app = app; client = app.GetTestClient(); client.BaseAddress = new Uri(Api); Tokens = tokens; }
-        public static async Task<Host> Start(bool enabled = false, string? issuer = null, string clientAuth = "client_secret_post", bool named = false, bool meta = false)
+        public static async Task<Host> Start(bool enabled = false, string? issuer = null, string clientAuth = "client_secret_post", bool named = false, bool meta = false, bool metaSecret = true, string[]? scopes = null)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Travel.Api.Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -396,13 +616,20 @@ public sealed class OidcTests
                         [prefix + "DisplayName"] = provider == "microsoft" ? "Microsoft / Hotmail" : "Google / Gmail"
                     });
                 }
+            if (scopes is not null)
+            {
+                var prefix = named ? "Travel:Oidc:Providers:google:Scopes:" : "Travel:Oidc:Scopes:";
+                for (var index = 0; index < scopes.Length; index++)
+                    builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { [prefix + index] = scopes[index] });
+            }
             if (meta)
             {
                 const string prefix = "Travel:Oidc:Providers:meta:";
                 builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
                 {
                     [prefix + "Authority"] = "https://www.facebook.com", [prefix + "ClientId"] = "meta-client",
-                    [prefix + "ClientSecret"] = Secret, [prefix + "RedirectUri"] = Api + OidcService.ProviderCallback("meta"),
+                    [prefix + "ClientSecret"] = metaSecret ? Secret : null, [prefix + "SendClientSecret"] = metaSecret.ToString(),
+                    [prefix + "RedirectUri"] = Api + OidcService.ProviderCallback("meta"),
                     [prefix + "AuthorizationEndpoint"] = "https://www.facebook.com/v27.0/dialog/oauth",
                     [prefix + "TokenEndpoint"] = "https://graph.facebook.com/v27.0/oauth/access_token",
                     [prefix + "JwksUri"] = "https://www.facebook.com/.well-known/oauth/openid/jwks/",
@@ -425,7 +652,13 @@ public sealed class OidcTests
                     publicKey.ImportParameters(new RSAParameters { Modulus = tokens.Key.Value.Modulus, Exponent = tokens.Key.Value.Exponent });
                     oidc.Configuration.SigningKeys.Add(new RsaSecurityKey(publicKey.ExportParameters(false)) { KeyId = "synthetic" });
                     oidc.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(oidc.Configuration);
-                    oidc.Backchannel = new HttpClient(tokens);
+                    if (provider == "meta" && oidc.BackchannelHttpHandler is DelegatingHandler handler)
+                    {
+                        handler.InnerHandler!.Dispose();
+                        handler.InnerHandler = tokens;
+                        oidc.Backchannel = new HttpClient(handler);
+                    }
+                    else oidc.Backchannel = new HttpClient(tokens);
                 });
             }
             var gateway = new TestGateway();
@@ -447,6 +680,17 @@ public sealed class OidcTests
                 DateTime.UtcNow.AddMinutes(expired ? -1 : 5), unsigned ? null : new SigningCredentials(new RsaSecurityKey(rsa.ExportParameters(true)) { KeyId = "synthetic" }, SecurityAlgorithms.RsaSha256)));
         }
         public DelegatingHandler BasicHandler() => (DelegatingHandler)app.Services.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>().Get(OidcRegistration.SchemeName("oidc")).BackchannelHttpHandler!;
+        public async Task<long> UnlinkCommands() => (await app.Services.GetRequiredService<IWorkerGateway>()
+            .Query("SELECT COUNT(*) AS count FROM oidc_continuations WHERE kind='unlink'", [], default)).First!.Value.Number("count");
+        public async Task<long> GenerationCount() => (await app.Services.GetRequiredService<IWorkerGateway>()
+            .Query("SELECT COUNT(*) AS count FROM oidc_generations", [], default)).First!.Value.Number("count");
+        public string ExpiredCookie(string provider, string subject, string user, string session, string flow)
+        {
+            var protector = app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("Travel.Oidc.Link.v1").ToTimeLimitedDataProtector();
+            var encoded = protector.Protect(JsonSerializer.Serialize(new { Provider = provider, Subject = subject, User = user, Session = session, Flow = flow }),
+                DateTimeOffset.UtcNow.AddMinutes(-1));
+            return OidcService.LinkCookie(provider, flow) + "=" + encoded;
+        }
         public async Task<Session> Bootstrap()
         {
             var response = await Send("POST", "/api/v1/auth/bootstrap", body: new { displayName = "Owner", tripSlug = "owner", tripTitle = "Owner trip" }, bootstrap: true);
@@ -493,6 +737,21 @@ public sealed class OidcTests
             var fields = new Dictionary<string, string> { ["state"] = state };
             if (denied) fields["error"] = "access_denied"; else fields["code"] = "synthetic-code";
             request.Content = new FormUrlEncodedContent(fields);
+            return await client.SendAsync(request);
+        }
+        public async Task<HttpResponseMessage> Complete(Session? member = null, string? cookie = null, string? flow = null, string? provider = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/oidc/complete" + (provider is null ? "" : "/" + provider) +
+                (flow is null ? "" : "?flow=" + Uri.EscapeDataString(flow)));
+            var cookies = new List<string>();
+            if (member is not null)
+            {
+                cookies.AddRange([$"{Http.SessionCookie}={member.Token}", $"{Http.CsrfCookie}={member.Csrf}"]);
+                request.Headers.Add(Http.CsrfHeader, member.Csrf);
+            }
+            if (cookie is not null) cookies.Add(cookie.Split(';')[0]);
+            if (cookies.Count > 0) request.Headers.Add("Cookie", string.Join("; ", cookies));
+            request.Headers.Add("Origin", Origin);
             return await client.SendAsync(request);
         }
         public static Session Cookies(HttpResponseMessage response)
