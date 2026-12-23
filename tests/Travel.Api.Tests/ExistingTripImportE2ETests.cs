@@ -1,0 +1,266 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Api;
+using Travel.Api.Data;
+
+namespace Travel.Api.Tests;
+
+[TestClass]
+public sealed class ExistingTripImportE2ETests
+{
+    private const string Calendar = """
+        BEGIN:VCALENDAR
+        VERSION:2.0
+        PRODID:-//Synthetic Travel E2E//EN
+        BEGIN:VEVENT
+        UID:synthetic-e2e-arrival
+        DTSTAMP:20270401T120000Z
+        DTSTART;TZID=Asia/Singapore:20270402T093000
+        DTEND;TZID=Asia/Singapore:20270402T103000
+        SUMMARY:Synthetic E2E arrival
+        END:VEVENT
+        END:VCALENDAR
+        """;
+
+    [TestMethod]
+    public async Task Calendar_source_requires_owner_approval_and_replays_without_duplicate_records()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var viewer = await host.Member(owner, "viewer");
+        var editor = await host.Member(owner, "editor");
+        var basePath = $"/api/v1/trips/{owner.Trip}/imports";
+
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("POST", $"{basePath}/icalendar/preview",
+            body: Calendar, mediaType: "text/calendar")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"{basePath}/icalendar/preview", viewer,
+            Calendar, "text/calendar")).StatusCode);
+        var malformed = await host.Send("POST", $"{basePath}/preview", owner, new { source = "icalendar", content = "not a calendar" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, malformed.StatusCode, await malformed.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+
+        var parsed = await host.Send("POST", $"{basePath}/icalendar/preview", owner, Calendar, "text/calendar");
+        Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode, await parsed.Content.ReadAsStringAsync());
+        var parsedBody = await Body(parsed);
+        var source = parsedBody.GetProperty("source");
+        Assert.AreEqual("TripItCalendar", source.Get("type"));
+        Assert.AreEqual(1, parsedBody.GetProperty("items").GetArrayLength());
+        var eventKey = parsedBody.GetProperty("items")[0].Get("key");
+        Assert.IsFalse(string.IsNullOrWhiteSpace(eventKey));
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+
+        var denied = await host.Send("POST", $"{basePath}/preview", editor, new { source = "icalendar", content = Calendar });
+        Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode, await denied.Content.ReadAsStringAsync());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"{basePath}/preview", viewer,
+            new { source = "icalendar", content = Calendar })).StatusCode);
+        var draftResponse = await host.Send("POST", $"{basePath}/preview", owner, new { source = "icalendar", content = Calendar });
+        Assert.IsTrue(draftResponse.IsSuccessStatusCode, await draftResponse.Content.ReadAsStringAsync());
+        var draft = await Body(draftResponse);
+        var draftId = draft.Get("draftId");
+        var revision = draft.GetProperty("revision").GetInt64();
+        Assert.IsFalse(string.IsNullOrWhiteSpace(draftId));
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"{basePath}/{draftId}/confirm", viewer,
+            new { revision })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"{basePath}/{draftId}/commit", editor,
+            new { revision })).StatusCode);
+        var unconfirmed = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision });
+        Assert.IsFalse(unconfirmed.IsSuccessStatusCode, await unconfirmed.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+
+        var confirmedResponse = await host.Send("POST", $"{basePath}/{draftId}/confirm", owner, new { revision });
+        Assert.IsTrue(confirmedResponse.IsSuccessStatusCode, await confirmedResponse.Content.ReadAsStringAsync());
+        var confirmed = await Body(confirmedResponse);
+        Assert.AreEqual(draftId, confirmed.Get("draftId"));
+        Assert.AreEqual("confirmed", confirmed.Get("state"));
+        revision = confirmed.GetProperty("revision").GetInt64();
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+
+        var commit = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision });
+        Assert.IsTrue(commit.IsSuccessStatusCode, await commit.Content.ReadAsStringAsync());
+        var committed = await Body(commit);
+        Assert.IsTrue(committed.GetProperty("imported").GetBoolean());
+        Assert.AreEqual(0, committed.GetProperty("duplicates").GetInt32());
+        Assert.AreEqual("committed", committed.Get("state"));
+        revision = committed.GetProperty("revision").GetInt64();
+        var itinerary = await Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/itinerary", owner));
+        Assert.AreEqual(1, itinerary.GetProperty("itinerary").GetArrayLength());
+        var stored = itinerary.GetProperty("itinerary")[0];
+        Assert.AreEqual("Synthetic E2E arrival", stored.Get("title"));
+        var storedId = stored.Get("id");
+
+        var replay = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision });
+        Assert.IsTrue(replay.IsSuccessStatusCode, await replay.Content.ReadAsStringAsync());
+        var replayed = await Body(replay);
+        Assert.IsFalse(replayed.GetProperty("imported").GetBoolean());
+        Assert.AreEqual(1, replayed.GetProperty("duplicates").GetInt32());
+        var replayDraft = await host.Send("POST", $"{basePath}/preview", owner, new { source = "icalendar", content = Calendar });
+        Assert.IsTrue(replayDraft.IsSuccessStatusCode, await replayDraft.Content.ReadAsStringAsync());
+        var repeated = await Body(replayDraft);
+        Assert.IsTrue(repeated.GetProperty("duplicateKeys").EnumerateArray().Any(item => item.GetString() == eventKey));
+        var replayItinerary = await Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/itinerary", owner));
+        Assert.AreEqual(1, replayItinerary.GetProperty("itinerary").GetArrayLength());
+        Assert.AreEqual(storedId, replayItinerary.GetProperty("itinerary")[0].Get("id"));
+
+        var rollback = await host.Send("POST", $"{basePath}/{draftId}/rollback", owner, new { revision });
+        Assert.IsTrue(rollback.IsSuccessStatusCode, await rollback.Content.ReadAsStringAsync());
+        Assert.AreEqual("rolled_back", (await Body(rollback)).Get("state"));
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+    }
+
+    [TestMethod]
+    public async Task Calendar_preview_and_commit_never_cross_trip_boundaries()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var otherTrip = await host.Trip(owner, "other");
+        var other = await host.Member(owner, "owner", otherTrip);
+        var basePath = $"/api/v1/trips/{owner.Trip}/imports";
+        var preview = await host.Send("POST", $"{basePath}/preview", owner, new { source = "icalendar", content = Calendar });
+        Assert.IsTrue(preview.IsSuccessStatusCode, await preview.Content.ReadAsStringAsync());
+        var draft = await Body(preview);
+        var draftId = draft.Get("draftId");
+        var revision = draft.GetProperty("revision").GetInt64();
+        var otherPath = $"/api/v1/trips/{other.Trip}/imports/{draftId}";
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"{otherPath}/confirm", other,
+            new { revision })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"{otherPath}/commit", other,
+            new { revision })).StatusCode);
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+        Assert.AreEqual(0, await host.Count("itinerary_entries", other.Trip));
+    }
+
+    [TestMethod]
+    public async Task Conflicts_require_owner_selection_and_injected_commit_failure_is_atomic()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var basePath = $"/api/v1/trips/{owner.Trip}/imports";
+        var preview = await host.Send("POST", $"{basePath}/preview", owner, new { fixture = "SG-TEST" });
+        Assert.IsTrue(preview.IsSuccessStatusCode, await preview.Content.ReadAsStringAsync());
+        var draft = await Body(preview);
+        var draftId = draft.Get("draftId");
+        var revision = draft.GetProperty("revision").GetInt64();
+        var conflicts = draft.GetProperty("conflicts");
+        Assert.AreEqual(1, conflicts.GetArrayLength());
+        var conflictId = conflicts[0].Get("id");
+        var missingSelection = await host.Send("POST", $"{basePath}/{draftId}/confirm", owner, new { revision });
+        Assert.AreEqual(HttpStatusCode.Conflict, missingSelection.StatusCode, await missingSelection.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+
+        var confirmedResponse = await host.Send("POST", $"{basePath}/{draftId}/confirm", owner,
+            new { revision, selections = new[] { new { conflictId, choice = "keep-existing" } } });
+        Assert.IsTrue(confirmedResponse.IsSuccessStatusCode, await confirmedResponse.Content.ReadAsStringAsync());
+        var confirmed = await Body(confirmedResponse);
+        revision = confirmed.GetProperty("revision").GetInt64();
+        Assert.AreEqual("confirmed", confirmed.Get("state"));
+        var failed = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision, scenario = "rollback" });
+        Assert.AreEqual(HttpStatusCode.Conflict, failed.StatusCode, await failed.Content.ReadAsStringAsync());
+        Assert.AreEqual("import_rollback", (await Body(failed)).GetProperty("error").Get("code"));
+        Assert.AreEqual(0, await host.Count("itinerary_entries", owner.Trip));
+        Assert.AreEqual(0, await host.Count("reservations", owner.Trip));
+        Assert.AreEqual(0, await host.Count("sources", owner.Trip));
+
+        var commit = await host.Send("POST", $"{basePath}/{draftId}/commit", owner, new { revision });
+        Assert.IsTrue(commit.IsSuccessStatusCode, await commit.Content.ReadAsStringAsync());
+        Assert.IsTrue((await Body(commit)).GetProperty("imported").GetBoolean());
+        Assert.AreEqual(3, await host.Count("itinerary_entries", owner.Trip));
+        Assert.AreEqual(2, await host.Count("reservations", owner.Trip));
+    }
+
+    private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
+
+    private sealed record Session(string Trip, string Token, string Csrf);
+
+    private sealed class Host(WebApplication app, TestGateway gateway, HttpClient client) : IAsyncDisposable
+    {
+        private const string Origin = "https://travel.test";
+        private const string Secret = "synthetic-m08-e2e-bootstrap-test-only";
+
+        public static async Task<Host> Start()
+        {
+            var gateway = new TestGateway();
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseTestServer();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Travel:BootstrapSecret"] = Secret, ["Travel:AllowedOrigins:0"] = Origin
+            });
+            builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+            builder.Services.RemoveAll<IWorkerGateway>();
+            builder.Services.AddSingleton<IWorkerGateway>(gateway);
+            builder.Services.RemoveAll<TimeProvider>();
+            builder.Services.AddSingleton<TimeProvider>(new TestClock());
+            var app = builder.Build();
+            app.UseTravelApi();
+            await app.StartAsync();
+            return new Host(app, gateway, app.GetTestClient());
+        }
+
+        public async Task<Session> Bootstrap()
+        {
+            var response = await Send("POST", "/api/v1/auth/bootstrap", body: new { displayName = "Synthetic E2E owner", tripTitle = "Synthetic E2E trip", tripSlug = "synthetic" }, secret: Secret);
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return await Auth(response);
+        }
+
+        public async Task<string> Trip(Session owner, string slug)
+        {
+            var response = await Send("POST", "/api/v1/trips", owner, new { title = "Synthetic other E2E trip", slug });
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return (await Body(response)).Get("id");
+        }
+
+        public async Task<Session> Member(Session owner, string role, string? trip = null)
+        {
+            var invite = await Send("POST", "/api/v1/auth/invites", owner, new { tripId = trip ?? owner.Trip, role });
+            Assert.AreEqual(HttpStatusCode.Created, invite.StatusCode);
+            var inviteBody = await Body(invite);
+            var redeemed = await Send("POST", "/api/v1/auth/accept-invite", body: new { token = inviteBody.Get("token"), displayName = "Synthetic " + role });
+            Assert.AreEqual(HttpStatusCode.OK, redeemed.StatusCode, await redeemed.Content.ReadAsStringAsync());
+            return await Auth(redeemed);
+        }
+
+        public async Task<int> Count(string table, string trip) =>
+            (int)(await gateway.Query($"SELECT COUNT(*) AS count FROM {table} WHERE trip_id=?", [trip], default)).First!.Value.Number("count");
+
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null,
+            string? mediaType = null, string? secret = null)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            if (body is not null)
+                request.Content = mediaType is null ? JsonContent.Create(body) : new StringContent((string)body, Encoding.UTF8, mediaType);
+            request.Headers.Add("Origin", Origin);
+            if (session is not null)
+            {
+                request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
+                request.Headers.Add(Http.CsrfHeader, session.Csrf);
+            }
+            if (secret is not null) request.Headers.Add(Http.BootstrapHeader, secret);
+            return await client.SendAsync(request);
+        }
+
+        private static async Task<Session> Auth(HttpResponseMessage response)
+        {
+            var body = await Body(response);
+            var cookie = response.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
+            return new(body.Get("tripId"), cookie.Split(';')[0].Split('=', 2)[1], body.Get("csrfToken"));
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            client.Dispose();
+            await app.DisposeAsync();
+            gateway.Dispose();
+        }
+    }
+}
