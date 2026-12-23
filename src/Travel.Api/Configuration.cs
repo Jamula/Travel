@@ -201,6 +201,10 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                 if (!Https(provider.RedirectUri, environment) || !Uri.TryCreate(provider.RedirectUri, UriKind.Absolute, out var redirect) ||
                     redirect.AbsolutePath != OidcService.ProviderCallback(key) && (key != "oidc" || redirect.AbsolutePath != OidcService.CallbackPath))
                     errors.Add("Travel:Oidc:Providers RedirectUri must end in that provider's exact /api/v1/auth/oidc/callback/{provider} path (legacy oidc may use /callback).");
+                if (environment.IsProduction() && Uri.TryCreate(options.Oidc.UiOrigin, UriKind.Absolute, out var browser) &&
+                    Uri.TryCreate(provider.RedirectUri, UriKind.Absolute, out var callback) &&
+                    (browser.Scheme != callback.Scheme || !string.Equals(browser.IdnHost, callback.IdnHost, StringComparison.OrdinalIgnoreCase) || browser.Port != callback.Port))
+                    errors.Add("Travel:Oidc:Providers RedirectUri must use the same public origin as UiOrigin in production; credentialed cross-origin CORS is development-only.");
                 if (provider.RedirectUri is not null && !redirects.Add(provider.RedirectUri)) errors.Add("Travel:Oidc:Providers RedirectUri must be unique per provider.");
                 if (provider.ClientAuthenticationMethod is not ("client_secret_post" or "client_secret_basic" or "query"))
                     errors.Add("Travel:Oidc:Providers ClientAuthenticationMethod must be client_secret_post, client_secret_basic or query.");
