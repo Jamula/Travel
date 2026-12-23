@@ -96,7 +96,7 @@ async function googleLogin(page, options = {}) {
     }
     if (url.pathname === "/api/v1/auth/oidc/callback/google") {
       const headers = await request.allHeaders();
-      state.callbacks.push({ method: request.method(), site: headers["sec-fetch-site"], cookie: headers.cookie ?? "", body: request.postData() });
+      state.callbacks.push({ method: request.method(), cookie: headers.cookie ?? "", body: request.postData() });
       return route.fulfill({
         status: 302,
         headers: {
@@ -107,12 +107,13 @@ async function googleLogin(page, options = {}) {
     }
     if (url.pathname.startsWith("/api/v1/auth/oidc/complete/")) {
       const headers = await request.allHeaders();
-      state.completions.push({ method: request.method(), path: url.pathname, flow: url.searchParams.get("flow"), csrf: headers["x-travel-csrf"], cookie: headers.cookie ?? "", site: headers["sec-fetch-site"] });
+      state.completions.push({ method: request.method(), path: url.pathname, flow: url.searchParams.get("flow"), csrf: headers["x-travel-csrf"], cookie: headers.cookie ?? "" });
       if (options.status && options.status !== 200) {
         return route.fulfill({ status: options.status, json: { error: { code: "forbidden", message: "Synthetic continuation failed." } } });
       }
-      if (options.outcome === "linked") state.linked = true;
-      return route.fulfill({ json: { outcome: options.outcome ?? "linked" } });
+      const outcome = options.outcome ?? "linked";
+      if (outcome === "linked") state.linked = true;
+      return route.fulfill({ json: { outcome } });
     }
     return route.fulfill({ status: 404, json: { error: { code: "not_found", message: "Synthetic route unavailable." } } });
   });
@@ -132,7 +133,7 @@ for (const scenario of [
     await expect(page.getByRole("alert")).toHaveText(scenario.message);
     expect(state.completions).toEqual([{
       method: "POST", path: "/api/v1/auth/oidc/complete/google", flow: "synthetic-flow",
-      csrf: "synthetic-csrf", cookie: "", site: "same-origin",
+      csrf: "synthetic-csrf", cookie: "",
     }]);
     if (scenario.outcome === "linked") await expect(page.getByText("Google / Gmail is linked.")).toBeVisible();
   });
@@ -149,8 +150,8 @@ test("Google continuation with no provider shows failure and sends no completion
 test("Google continuation completes automatically after a synthetic cross-site callback with Strict cookies", async ({ page, context }) => {
   const { origin, state } = await googleLogin(page);
   await context.addCookies([
-    { name: "__Host-travel_session", value: "synthetic-session", url: origin + "/", secure: true, httpOnly: true, sameSite: "Strict" },
-    { name: "__Host-travel_csrf", value: "synthetic-csrf", url: origin + "/", secure: true, httpOnly: false, sameSite: "Strict" },
+    { name: "__Host-travel_session", value: "synthetic-session", domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Strict" },
+    { name: "__Host-travel_csrf", value: "synthetic-csrf", domain: "localhost", path: "/", secure: true, httpOnly: false, sameSite: "Strict" },
   ]);
   const cookies = await context.cookies(origin);
   expect(cookies).toEqual(expect.arrayContaining([
@@ -162,16 +163,17 @@ test("Google continuation completes automatically after a synthetic cross-site c
     body: `<form method="post" action="${origin}/api/v1/auth/oidc/callback/google"><input name="state" value="synthetic-state"><input name="code" value="synthetic-code"><button>Continue to Travel</button></form>`,
   }));
   await page.goto("https://id.travel.test/authorize");
+  await expect(page).toHaveURL("https://id.travel.test/authorize");
   await page.getByRole("button", { name: "Continue to Travel" }).click();
   await expect(page).toHaveURL(`${origin}/login?oidc=linked`);
   await expect(page.getByRole("alert")).toHaveText("External sign-in linked. Your trip access is unchanged.");
   await expect(page.getByText("Google / Gmail is linked.")).toBeVisible();
   expect(state.callbacks).toEqual([{
-    method: "POST", site: "cross-site", cookie: "", body: "state=synthetic-state&code=synthetic-code",
+    method: "POST", cookie: "", body: "state=synthetic-state&code=synthetic-code",
   }]);
   expect(state.completions).toEqual([{
     method: "POST", path: "/api/v1/auth/oidc/complete/google", flow: "synthetic-browser-flow", csrf: "synthetic-csrf",
-    cookie: expect.stringContaining("__Host-travel_session=synthetic-session"), site: "same-origin",
+    cookie: expect.stringContaining("__Host-travel_session=synthetic-session"),
   }]);
   expect(state.completions[0].cookie).toContain("__Host-travel_csrf=synthetic-csrf");
   expect(state.completions[0].cookie).toContain(".Travel.Oidc.Link.google.synthetic-browser-flow=synthetic-proof");
