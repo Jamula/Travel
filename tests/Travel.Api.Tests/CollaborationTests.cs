@@ -453,6 +453,48 @@ public sealed class CollaborationTests
         }
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Purge_deletes_dependents_by_command_id_even_when_legacy_actor_or_trip_differs(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var secondTrip = await host.Create(owner, "second-trip");
+        var target = await host.User("Target", "editor", owner, owner.Trip);
+        var other = await host.User("Other", "editor", owner, owner.Trip);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{secondTrip}/members", owner,
+            new { userId = target.UserId, role = "editor" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{secondTrip}/members", owner,
+            new { userId = other.UserId, role = "editor" })).StatusCode);
+        async Task<string> Conflict(Session actor, string trip, string key)
+        {
+            var response = await host.Send("POST", $"/api/v1/trips/{trip}/messages", actor,
+                new { body = "synthetic-legacy-conflict", revision = 99, idempotencyKey = key });
+            Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode);
+            return (await Host.Body(response)).GetProperty("conflict").GetProperty("commandId").GetString()!;
+        }
+        var actorMismatch = await Conflict(target, owner.Trip, "actor-mismatch");
+        var tripMismatch = await Conflict(target, owner.Trip, "trip-mismatch");
+        var ownTrip = await Conflict(other, owner.Trip, "unrelated-own-trip");
+        var otherTrip = await Conflict(other, secondTrip, "unrelated-other-trip");
+        var targetOtherTrip = await Conflict(target, secondTrip, "target-other-trip");
+        await host.ReassignConflict(actorMismatch, other.UserId);
+        await host.ReassignConflict(tripMismatch, other.UserId, secondTrip);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{target.UserId}", owner)).StatusCode);
+        var purge = await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/collaboration/derived-data/{target.UserId}", owner);
+        Assert.AreEqual(HttpStatusCode.OK, purge.StatusCode, await purge.Content.ReadAsStringAsync());
+        var body = await Host.Body(purge);
+        Assert.AreEqual(2, body.GetProperty("purged").GetInt32());
+        Assert.IsFalse(body.GetProperty("remaining").GetBoolean());
+        var own = await host.Rows("collaboration_conflicts", owner.Trip);
+        CollectionAssert.AreEqual(new[] { ownTrip }, own.Select(row => row.Text("command_id")).ToArray());
+        var second = await host.Rows("collaboration_conflicts", secondTrip);
+        CollectionAssert.AreEquivalent(new[] { otherTrip, targetOtherTrip }, second.Select(row => row.Text("command_id")).ToArray());
+        Assert.AreEqual(0, (await host.Rows("collaboration_commands", owner.Trip, target.UserId)).Length);
+        Assert.AreEqual(1, (await host.Rows("collaboration_commands", secondTrip, target.UserId)).Length);
+    }
+
     private static string SqlText(string field) =>
         (string)typeof(Api).Assembly.GetType("Travel.Api.M04Sql")!.GetField(field,
             System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
@@ -538,6 +580,22 @@ public sealed class CollaborationTests
         }
         public Task<QueryResult> Query(string sql, object?[] args) =>
             sqlite is not null ? sqlite.Query(sql, args, default) : new CosmosGateway(Cosmos!).Query(sql, args, default);
+        public async Task ReassignConflict(string command, string actor, string? trip = null)
+        {
+            if (sqlite is not null)
+            {
+                var changed = await sqlite.Query("UPDATE collaboration_conflicts SET actor_id=?,trip_id=COALESCE(?,trip_id) WHERE command_id=? RETURNING id",
+                    [actor, trip, command], default);
+                Assert.AreEqual(1, changed.Rows.Count);
+                return;
+            }
+            var conflict = Cosmos!.Snapshot().Single(item => item.Type == "conflict" && item.Data.Text("command_id") == command);
+            var fields = conflict.Data.EnumerateObject().ToDictionary(field => field.Name, field => field.Value);
+            fields["actor_id"] = JsonSerializer.SerializeToElement(actor);
+            if (trip is not null) fields["trip_id"] = JsonSerializer.SerializeToElement(trip);
+            var changedItem = conflict with { TripId = trip ?? conflict.TripId, Data = JsonSerializer.SerializeToElement(fields) };
+            Assert.IsTrue(await Cosmos.Commit([new(changedItem)], default));
+        }
         public async Task<HttpResponseMessage> Send(string method, string path, Session? viewer = null, object? body = null, string? key = null, bool bootstrap = false)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);

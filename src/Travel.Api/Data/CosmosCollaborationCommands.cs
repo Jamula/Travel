@@ -156,9 +156,15 @@ internal static class CosmosCollaborationCommands
                     .OrderBy(row => row.Text("created_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal).Take(40).ToArray();
                 if (commands.Length == 0) return [];
                 var commandIds = commands.Select(row => row.Text("id")).ToHashSet(StringComparer.Ordinal);
-                foreach (var dependent in await c.List("conflict", S(a[0])))
-                    if (commandIds.Contains(dependent.Text("command_id")) && dependent.Text("actor_id") == S(a[1]))
-                        c.Delete(dependent);
+                var dependents = (await c.List("conflict", S(a[0]))).Where(row => commandIds.Contains(row.Text("command_id"))).ToArray();
+                var found = dependents.Select(row => row.Text("command_id")).ToHashSet(StringComparer.Ordinal);
+                var missing = commands.Where(row => row.Text("status") == "conflicted" && !found.Contains(row.Text("id"))).ToArray();
+                if (missing.Length > 0)
+                {
+                    var missingIds = missing.Select(row => row.Text("id")).ToHashSet(StringComparer.Ordinal);
+                    dependents = [.. dependents, .. (await c.List("conflict")).Where(row => missingIds.Contains(row.Text("command_id")))];
+                }
+                foreach (var dependent in dependents) c.Delete(dependent);
                 foreach (var derived in commands) c.Delete(derived);
                 return commands.Select(row => (object?)CosmosRow.Map(("id", row.Text("id")))).ToArray();
             case "grant" or "grant-bound":
