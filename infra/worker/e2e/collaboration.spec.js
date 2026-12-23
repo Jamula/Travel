@@ -6,6 +6,7 @@ test.describe.configure({ timeout: 120_000 });
 const tripId = "00000000-0000-0000-0000-000000000104";
 const secondTripId = "00000000-0000-0000-0000-000000000105";
 const user = "synthetic-collaboration-user";
+const renewedUser = "synthetic-renewed-collaboration-user";
 const itineraryTitle = "Synthetic itinerary sentinel";
 const secondItineraryTitle = "Synthetic second itinerary";
 const sharedMessage = "Synthetic shared message sentinel";
@@ -23,7 +24,7 @@ const messageView = (id, body, revision = 1) => ({
 
 async function collaboration(page) {
   const state = {
-    network: true, tripUnavailable: false, access: 200, session: 200, revision: 1, archiveAccess: 200,
+    network: true, tripUnavailable: false, access: 200, session: 200, sessionUser: user, revision: 1, archiveAccess: 200,
     archived: false, title: "Synthetic collaboration trip", memories: [], lessons: [], archiveRequests: [], tripRequests: 0, sessionRequests: 0,
     messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
     secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [],
@@ -45,7 +46,7 @@ async function collaboration(page) {
     if (path === "/api/v1/auth/session") {
       state.sessionRequests++;
       return state.session === 200
-        ? json({ userId: user, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
+        ? json({ userId: state.sessionUser, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
         : denied(state.session);
     }
     if (path.startsWith(`/api/v1/trips/${secondTripId}`)) {
@@ -202,14 +203,14 @@ async function startMutation(page, action) {
   }
 }
 
-async function seedSecondTrip(page) {
+async function seedSecondTrip(page, currentUser = user) {
   await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
   await expect(page.getByText(secondItineraryTitle, { exact: false })).toBeVisible();
-  await page.evaluate(({ user, trip }) => window.Travel.enqueue(user, trip, "second-trip-queued", "message", { kind: "message", body: "Second trip queued" }), { user, trip: secondTripId });
+  await page.evaluate(({ user, trip }) => window.Travel.enqueue(user, trip, "second-trip-queued", "message", { kind: "message", body: "Second trip queued" }), { user: currentUser, trip: secondTripId });
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: true, pending: 1, conflict: false });
 }
 
-async function assertSecondTrip(page) {
+async function assertSecondTrip(page, currentUser = user) {
   await expect(page.getByRole("heading", { name: "Synthetic second trip" })).toBeVisible();
   await expect(page.getByText("Second trip memory body", { exact: true })).toBeVisible();
   await expect(page.getByText("Second trip lesson body", { exact: true })).toBeVisible();
@@ -217,8 +218,8 @@ async function assertSecondTrip(page) {
   await expect(page.getByText("Shared change saved.")).toHaveCount(0);
   await expect(page.getByText("Trip title saved.")).toHaveCount(0);
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: true, pending: 1, conflict: false });
-  expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: secondTripId })).toHaveLength(1);
-  expect(await page.evaluate(trip => window.Travel.itinerary(trip), secondTripId)).toEqual({ user, trip: secondTripId, entries: secondItinerary });
+  expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user: currentUser, trip: secondTripId })).toHaveLength(1);
+  expect(await page.evaluate(trip => window.Travel.itinerary(trip), secondTripId)).toEqual({ user: currentUser, trip: secondTripId, entries: secondItinerary });
 }
 
 test("selecting an edit in one trip and navigating to another starts a new message without carrying over the old edit", async ({ page }) => {
@@ -439,6 +440,35 @@ for (const action of ["message", "title"]) {
         await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 1, conflict: false });
       }
       await assertSecondTrip(page);
+    });
+  }
+  for (const currentSession of [401, 200, 503]) {
+    test(`a delayed ${action} 401 revalidates the current session (${currentSession}) after navigation`, async ({ page }) => {
+      const state = await collaboration(page);
+      await openArchive(page, state);
+      await optIn(page);
+      state.holdMutation = true;
+      state.pendingMutationStatus = 401;
+      await startMutation(page, action);
+      await expect.poll(() => state.mutationStarted).toBe(true);
+      if (currentSession === 200) state.sessionUser = renewedUser;
+      await navigateTrip(page);
+      const currentUser = currentSession === 200 ? renewedUser : user;
+      await seedSecondTrip(page, currentUser);
+      const previousSessions = state.sessionRequests;
+      state.session = currentSession;
+      state.releaseMutation();
+      await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessions);
+      if (currentSession === 401) {
+        await expect(page.getByText("You need to sign in to view this trip.")).toBeVisible();
+        await expect(page.getByText("Second trip memory body", { exact: true })).toHaveCount(0);
+        await expect(page.getByText("Second trip lesson body", { exact: true })).toHaveCount(0);
+        expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+        await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), secondTripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+      } else {
+        await assertSecondTrip(page, currentUser);
+        await expect(page.getByText("You need to sign in to view this trip.")).toHaveCount(0);
+      }
     });
   }
 }
