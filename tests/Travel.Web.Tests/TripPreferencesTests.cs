@@ -21,18 +21,24 @@ public sealed class TripPreferencesTests
         foreach (var json in new[]
         {
             "\"vegetarian\"", "\"quiet, relaxed\"", "\"[literal]\"", "\"\\\"quoted\\\"\"", "\"  padded  \"",
+            "\"quiet\\nrelaxed\"", "\"quiet\\rrelaxed\"", "\"quiet\\r\\nrelaxed\"",
             "[\"vegetarian\"]", "[\"vegetarian\",\"relaxed\"]", "[\"quiet, relaxed\",\"window seat\"]",
-            "[\"[literal]\",\"with spaces\"]", "[]", "{\"dietary\":\"vegetarian\",\"pace\":\"relaxed\"}", "{}"
+            "[\"[literal]\",\"with spaces\"]", "[\"quiet\\nrelaxed\",\"window seat\"]", "[\"window seat\",\"quiet\\r\\nrelaxed\"]",
+            "[]", "{\"dietary\":\"vegetarian\",\"pace\":\"relaxed\"}", "{\n\"pace\":\"quiet\\nrelaxed\"\n}", "{}"
         })
         {
             var original = JsonSerializer.Deserialize<JsonElement>(json);
             var input = TripPreferences.Format(original);
+            Assert.IsFalse(input!.Contains('\r') || input.Contains('\n'), json);
             Assert.IsTrue(TripPreferences.TryParse(input, original, out var result, out var error), json);
             Assert.IsNull(error, json);
             Assert.AreEqual(JsonSerializer.Serialize(original), JsonSerializer.Serialize(result), json);
         }
         Assert.AreEqual("vegetarian", TripPreferences.Format(JsonSerializer.SerializeToElement("vegetarian")));
         Assert.AreEqual("vegetarian, relaxed", TripPreferences.Format(JsonSerializer.SerializeToElement(new[] { "vegetarian", "relaxed" })));
+        Assert.AreEqual("\"quiet\\nrelaxed\"", TripPreferences.Format(JsonSerializer.SerializeToElement("quiet\nrelaxed")));
+        Assert.AreEqual("\"quiet\\rrelaxed\"", TripPreferences.Format(JsonSerializer.SerializeToElement("quiet\rrelaxed")));
+        Assert.AreEqual("\"quiet\\r\\nrelaxed\"", TripPreferences.Format(JsonSerializer.SerializeToElement("quiet\r\nrelaxed")));
     }
 
     [TestMethod]
@@ -67,7 +73,7 @@ public sealed class TripPreferencesTests
     public async Task Settings_show_preference_validation_without_sending_and_allow_a_corrected_save()
     {
         var requests = new List<string>();
-        var current = JsonSerializer.SerializeToElement("vegetarian");
+        var current = JsonSerializer.SerializeToElement("quiet\nrelaxed");
         var handler = new StubHandler(async (request, _) =>
         {
             var path = request.RequestUri!.AbsolutePath;
@@ -96,10 +102,10 @@ public sealed class TripPreferencesTests
             var page = renderer.Mount<Trips>();
             await renderer.Render(page);
             await renderer.Event(page, "button", "Manage", "onclick", new MouseEventArgs());
-            Assert.AreEqual("vegetarian", renderer.Attribute(page, "input", "preferences", "value"));
+            Assert.AreEqual("\"quiet\\nrelaxed\"", renderer.Attribute(page, "input", "preferences", "value"));
             await renderer.Event(page, "form", "preferences", "onsubmit", EventArgs.Empty);
             Assert.AreEqual(JsonValueKind.String, current.ValueKind);
-            Assert.AreEqual("vegetarian", current.GetString());
+            Assert.AreEqual("quiet\nrelaxed", current.GetString());
             requests.Clear();
 
             await renderer.Event(page, "input", "preferences", "onchange", new ChangeEventArgs { Value = "{\"pace\":" });
