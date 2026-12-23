@@ -38,7 +38,7 @@ test("viewer sees unverified provenance but no reservation mutation", async ({ p
   await expect(page.getByRole("heading", { name: "Reservations" })).toBeVisible();
   await expect(page.getByText("Synthetic hotel", { exact: true })).toBeVisible();
   await expect(page.getByText("Source: manual:reservation", { exact: false })).toBeVisible();
-  await expect(page.getByText("Freshness not recorded", { exact: false })).toBeVisible();
+  await expect(page.getByText("Freshness not recorded", { exact: false }).first()).toBeVisible();
   await page.getByText("Original imported metadata for Synthetic imported edit", { exact: true }).click();
   await expect(page.getByText("Synthetic imported original — hotel — confirmed", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit Synthetic hotel" })).toHaveCount(0);
