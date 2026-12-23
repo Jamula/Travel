@@ -65,7 +65,10 @@ else
                 <label for="budget">Budget</label><input id="budget" type="number" min="0" step="0.01" @bind="budget" />
                 <label for="currency">Currency</label><input id="currency" @bind="currency" maxlength="3" />
                 <label for="zone">IANA time zone</label><input id="zone" @bind="zone" maxlength="100" />
-                <label for="preferences">Non-sensitive preferences (comma separated)</label><input id="preferences" @bind="preferences" maxlength="500" />
+                <label for="preferences">Non-sensitive preferences</label>
+                <input id="preferences" @bind="preferences" aria-describedby="preferences-hint@(preferenceError is null ? "" : " preferences-error")" aria-invalid="@(preferenceError is null ? "false" : "true")" />
+                <small id="preferences-hint">Separate items with commas, or enter JSON for a string, list, or object with approved fields. Existing single values stay as single values.</small>
+                @if (preferenceError is not null) { <p id="preferences-error" role="alert">@preferenceError</p> }
                 <button type="submit" disabled="@busy">Save trip settings</button>
             </form>
         }
@@ -106,7 +109,7 @@ else
     private ManagedMember[]? members;
     private bool loading = true, busy;
     private int status;
-    private string? message, title, slug, editTitle, currency, zone, preferences, memberId, templateName;
+    private string? message, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, templateName;
     private string memberRole = "viewer";
     private DateOnly? start, end, editStart, editEnd;
     private decimal? budget;
@@ -147,19 +150,12 @@ else
         var trip = await Client.TripAsync(id);
         selected = trip.Value;
         message = trip.Error;
+        preferenceError = null;
         if (selected is null) return;
         editTitle = selected.Title; editStart = selected.StartDate; editEnd = selected.EndDate;
         budget = selected.Budget; currency = selected.Currency; zone = selected.TimeZone;
-        preferences = selected.Preferences is { } value ? value.ValueKind == System.Text.Json.JsonValueKind.Array
-            ? string.Join(", ", value.EnumerateArray().Select(item => item.GetString())) : value.GetRawText() : null;
+        preferences = TripPreferences.Format(selected.Preferences);
         members = selected.Role == "owner" ? (await Client.MembersAsync(id)).Value?.Members : null;
-    }
-
-    private static object? PreferenceInput(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        return value.TrimStart().StartsWith('{') || value.TrimStart().StartsWith('[')
-            ? System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(value) : value.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
     }
 
     private async Task Create()
@@ -174,10 +170,11 @@ else
     private async Task Save()
     {
         if (selected is null) return;
+        if (!TripPreferences.TryParse(preferences, selected.Preferences, out var preference, out preferenceError)) return;
         busy = true;
         var result = await Client.SettingsAsync(selected.Id, new { title = editTitle, startDate = editStart?.ToString("yyyy-MM-dd"), endDate = editEnd?.ToString("yyyy-MM-dd"),
             budget, currency = string.IsNullOrWhiteSpace(currency) ? null : currency, timeZone = string.IsNullOrWhiteSpace(zone) ? null : zone,
-            preferences = PreferenceInput(preferences), revision = selected.Revision });
+            preferences = preference, revision = selected.Revision });
         message = result.Error;
         if (result.IsSuccess) await Load();
         busy = false;
