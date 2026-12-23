@@ -175,6 +175,31 @@ public sealed class GoogleOidcTests
     }
 
     [TestMethod]
+    public async Task Google_link_continuation_returns_conflict_for_subject_linked_to_another_invited_account()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var member = await host.InviteViewer(owner);
+        var another = await host.InviteViewer(owner);
+        var first = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
+        var firstQuery = QueryHelpers.ParseQuery(new Uri((await Host.Json(first)).GetProperty("url").GetString()!).Query);
+        host.Google.IdToken = host.Google.Token(firstQuery["nonce"].ToString(), Subject, "shared@example.test");
+        var firstCallback = await host.Callback(first, firstQuery["state"].ToString());
+        Assert.AreEqual("linked", await host.CompleteLink(firstCallback, member));
+
+        var second = await host.Send("POST", "/api/v1/auth/oidc/link/google", another);
+        var secondQuery = QueryHelpers.ParseQuery(new Uri((await Host.Json(second)).GetProperty("url").GetString()!).Query);
+        host.Google.IdToken = host.Google.Token(secondQuery["nonce"].ToString(), Subject, "shared@example.test");
+        var secondCallback = await host.Callback(second, secondQuery["state"].ToString());
+        Assert.AreEqual("conflict", await host.CompleteLink(secondCallback, another, HttpStatusCode.Conflict));
+        var memberIdentities = await Host.Json(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        var anotherIdentities = await Host.Json(await host.Send("GET", "/api/v1/auth/external-identities", another));
+        Assert.AreEqual("google", Assert.ContainsSingle(memberIdentities.GetProperty("identities").EnumerateArray()).GetProperty("provider").GetString());
+        Assert.IsEmpty(anotherIdentities.GetProperty("identities").EnumerateArray());
+        Assert.AreEqual("viewer", (await Host.Json(await host.Send("GET", $"/api/v1/trips/{another.Trip}", another))).GetProperty("role").GetString());
+    }
+
+    [TestMethod]
     public async Task Google_link_continuation_requires_flow_and_keeps_two_tabs_independent()
     {
         await using var host = await Host.Start();
@@ -335,10 +360,10 @@ public sealed class GoogleOidcTests
             return await client.SendAsync(request);
         }
 
-        public async Task<string?> CompleteLink(HttpResponseMessage callback, Session session)
+        public async Task<string?> CompleteLink(HttpResponseMessage callback, Session session, HttpStatusCode status = HttpStatusCode.OK)
         {
             var completed = await Complete(callback, session);
-            Assert.AreEqual(HttpStatusCode.OK, completed.StatusCode, await completed.Content.ReadAsStringAsync());
+            Assert.AreEqual(status, completed.StatusCode, await completed.Content.ReadAsStringAsync());
             var name = CookieName(Continuation(callback).Flow);
             var cookie = completed.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(name + "=", StringComparison.Ordinal));
             Assert.StartsWith(name + "=;", cookie);

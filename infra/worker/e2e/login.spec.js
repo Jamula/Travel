@@ -109,6 +109,7 @@ async function googleLogin(page, options = {}) {
       const headers = await request.allHeaders();
       state.completions.push({ method: request.method(), path: url.pathname, flow: url.searchParams.get("flow"), csrf: headers["x-travel-csrf"], cookie: headers.cookie ?? "" });
       if (options.status && options.status !== 200) {
+        if (options.status === 409) return route.fulfill({ status: options.status, json: { outcome: options.outcome } });
         return route.fulfill({ status: options.status, json: { error: { code: "forbidden", message: "Synthetic continuation failed." } } });
       }
       const outcome = options.outcome ?? "linked";
@@ -122,7 +123,8 @@ async function googleLogin(page, options = {}) {
 
 for (const scenario of [
   { name: "linked", outcome: "linked", message: "External sign-in linked. Your trip access is unchanged." },
-  { name: "conflict", outcome: "conflict", message: "This external account is already linked to another Travel account, or this provider is already linked to a different external account." },
+  { name: "legacy 200 conflict", status: 200, outcome: "conflict", message: "This external account is already linked to another Travel account, or this provider is already linked to a different external account." },
+  { name: "409 conflict", status: 409, outcome: "conflict", message: "This external account is already linked to another Travel account, or this provider is already linked to a different external account." },
   { name: "unsuccessful response", status: 403, outcome: "failed", message: "External sign-in could not be completed. Try again or use your invitation." },
   { name: "unsuccessful outcome", outcome: "failed", message: "External sign-in could not be completed. Try again or use your invitation." },
 ]) {
