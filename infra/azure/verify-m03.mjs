@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const token = /^[A-Za-z0-9_-]{43}$/;
@@ -9,6 +10,7 @@ const prefix = "m03-synthetic-";
 const privateFields = ["bookingReference", "privateDocument", "travelerName"];
 const privateValues = ["M03-BOOKING-SENTINEL", "M03-DOCUMENT-SENTINEL", "M03-PII-SENTINEL"];
 const privateKeys = new Set(privateFields.map(field => field.toLowerCase()));
+const dashboardGroups = ["upcoming", "active", "archived", "unscheduled", "past"];
 const configuration = [
   ["M03_PUBLIC_ORIGIN", "origin"], ["M03_BUILD_ID", "buildId"], ["M03_A_TRIP_ID", "tripA"], ["M03_B_TRIP_ID", "tripB"],
   ["M03_A_SESSION", "accountA", "session"], ["M03_A_CSRF", "accountA", "csrf"],
@@ -89,7 +91,7 @@ export async function verifyM03({
   const id = (value, label) => { check(validId(value), `${label}: expected a UUID`); return value; };
   const tripPath = trip => `/api/v1/trips/${trip}`;
   const templatePath = template => `/api/v1/templates/${template}`;
-  const sameId = (value, expected, label) => check(value?.toLowerCase() === expected.toLowerCase(), `${label}: unexpected identifier`);
+  const sameId = (value, expected, label) => check(typeof value === "string" && value.toLowerCase() === expected.toLowerCase(), `${label}: unexpected identifier`);
   const list = async (actor, label) => {
     const data = await request(actor, "/api/v1/trips", 200, label);
     check(Array.isArray(data?.trips), `${label}: missing trips`);
@@ -119,6 +121,40 @@ export async function verifyM03({
       return typeof value === "string" && privateValues.some(sentinel => value.includes(sentinel));
     };
     check(!unsafe(data), `${label}: private sentinel leaked`);
+  };
+  const crossTrip = (data, foreign, target, own, label) => {
+    const markers = [target, target.replaceAll("-", ""), foreign.slug].map(marker => marker.toLowerCase());
+    const title = typeof foreign.title === "string" && foreign.title.trim().length > 0 ? foreign.title.trim() : null;
+    const titleMarker = title && (typeof own.title !== "string" || title.toLowerCase() !== own.title.trim().toLowerCase()) ? title.toLowerCase() : null;
+    const matches = (value, key = false) => {
+      if (typeof value !== "string") return false;
+      const text = value.toLowerCase();
+      return markers.some(marker => text.includes(marker)) ||
+        titleMarker !== null && (titleMarker.length >= 8 ? text.includes(titleMarker) : !key && text.trim() === titleMarker);
+    };
+    const unsafe = value => {
+      if (Array.isArray(value)) return value.some(unsafe);
+      if (value !== null && typeof value === "object")
+        return Object.entries(value).some(([key, child]) => matches(key, true) || unsafe(child));
+      return matches(value);
+    };
+    check(!unsafe(data), `${label}: inaccessible trip disclosed`);
+  };
+  const dashboard = async (actor, label) => {
+    const data = await request(actor, "/api/v1/trips", 200, label);
+    check(Array.isArray(data?.trips), `${label}: missing trips`);
+    for (const group of dashboardGroups) check(Array.isArray(data[group]), `${label}: missing ${group} list`);
+    noPrivateFields(data, label);
+    return data;
+  };
+  const crossDashboard = async (actor, own, target, foreign, otherTarget, label) => {
+    const data = await dashboard(actor, label);
+    shown(data.trips, target, label);
+    for (const group of dashboardGroups) {
+      if (group === own.state) shown(data[group], target, label);
+      hidden(data[group], otherTarget, label);
+    }
+    crossTrip(data, foreign, otherTarget, own, label);
   };
   const unique = (values, label) => {
     check(values.every(validId) && new Set(values.map(value => value.toLowerCase())).size === values.length, `${label}: expected distinct UUIDs`);
@@ -150,13 +186,14 @@ export async function verifyM03({
     request(actor, `${tripPath(target)}/settings`, expected, label, "PATCH", { revision, ...values });
   const lifecycle = (actor, target, action, revision, expected, label) =>
     request(actor, `${tripPath(target)}/${action}`, expected, label, "POST", { revision });
-  const visible = (rows, target) => rows.some(row => row.id?.toLowerCase() === target.toLowerCase());
+  const visible = (rows, target) => rows.some(row => typeof row?.id === "string" && row.id.toLowerCase() === target.toLowerCase());
   const hidden = (rows, target, label) => check(!visible(rows, target), `${label}: inaccessible trip disclosed`);
   const shown = (rows, target, label) => check(visible(rows, target), `${label}: authorized trip missing`);
   const denial = (result, label) => {
     status(result, 404, label);
-    check(result.data?.error?.code === "not_found", `${label}: expected generic not-found error`);
-    return result.data.error;
+    check(isDeepStrictEqual(result.data, { error: { code: "not_found", message: "The resource was not found." } }),
+      `${label}: expected generic not-found error without extra data`);
+    return result.data;
   };
   const archive = async (target, label) => {
     const current = await trip(accountA, target, label);
@@ -186,16 +223,33 @@ export async function verifyM03({
     sameId(source?.id, target, `Synthetic trip ${label}`);
     check(typeof source.slug === "string" && source.slug.startsWith(prefix) && source.slug.length > prefix.length &&
       source.role === "owner", `Synthetic trip ${label}: dedicated m03-synthetic- slug and owner role required`);
+    noPrivateFields(source, `Synthetic trip ${label}`);
   }
   check(sourceA.slug !== sourceB.slug, "The synthetic trip slugs must be distinct");
-  const aList = await list(accountA, "A dashboard"); const bList = await list(accountB, "B dashboard");
-  shown(aList, tripA, "A dashboard"); hidden(aList, tripB, "A dashboard");
-  shown(bList, tripB, "B dashboard"); hidden(bList, tripA, "B dashboard");
-  const deniedA = denial(await call(accountB, tripPath(tripA)), "B cannot read A");
-  const deniedB = denial(await call(accountA, tripPath(tripB)), "A cannot read B");
-  const unknown = denial(await call(accountB, tripPath(randomUUID())), "Unknown trip");
-  check(JSON.stringify(deniedA) === JSON.stringify(deniedB) && JSON.stringify(deniedA) === JSON.stringify(unknown),
-    "Cross-trip and unknown trips must have identical errors");
+  crossTrip(sourceA, sourceB, tripB, sourceA, "Synthetic trip A");
+  crossTrip(sourceB, sourceA, tripA, sourceB, "Synthetic trip B");
+  for (const [actor, source, target, foreign, otherTarget, label] of [
+    [accountA, sourceA, tripA, sourceB, tripB, "A"], [accountB, sourceB, tripB, sourceA, tripA, "B"],
+  ]) {
+    const details = await request(actor, `${tripPath(target)}/details`, 200, `Synthetic trip ${label} details`);
+    sameId(details?.id, target, `Synthetic trip ${label} details`);
+    check(details.role === "owner", `Synthetic trip ${label} details: owner role required`);
+    noPrivateFields(details, `Synthetic trip ${label} details`);
+    crossTrip(details, foreign, otherTarget, source, `Synthetic trip ${label} details`);
+  }
+  await crossDashboard(accountA, sourceA, tripA, sourceB, tripB, "A dashboard");
+  await crossDashboard(accountB, sourceB, tripB, sourceA, tripA, "B dashboard");
+  let unknownId;
+  do { unknownId = randomUUID(); } while ([tripA, tripB].some(target => target.toLowerCase() === unknownId));
+  const denials = [];
+  for (const [actor, target, label] of [
+    [accountB, tripA, "B cannot read A"], [accountA, tripB, "A cannot read B"],
+    [accountA, unknownId, "A unknown trip"], [accountB, unknownId, "B unknown trip"],
+  ]) {
+    denials.push(denial(await call(actor, tripPath(target)), label));
+    denials.push(denial(await call(actor, `${tripPath(target)}/details`), `${label} details`));
+  }
+  check(denials.every(data => isDeepStrictEqual(data, denials[0])), "Cross-trip and unknown trips must have identical errors");
   record("cross-group dashboards and equivalent 404s");
   if (!mutate) return { mode: "read-only", revision: buildId.toLowerCase(), evidence };
 
