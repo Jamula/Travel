@@ -153,6 +153,7 @@ test("desktop keyboard follows landmarks and exposes focus and live status", asy
   await visibleFocus(skip);
   await page.keyboard.press("Enter");
   await expect(page.getByRole("main")).toBeFocused();
+  await expect(page).toHaveURL(new URL(`/trips/${tripId}`, test.info().project.use.baseURL).href);
   await page.keyboard.press("Tab");
   const opt = page.getByRole("button", { name: "Save approved itinerary for offline use" });
   await visibleFocus(opt);
