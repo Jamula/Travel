@@ -12,7 +12,7 @@ dotnet build src/Travel.Api/Travel.Api.csproj
 dotnet build src/Travel.DevGateway/Travel.DevGateway.csproj
 npm --prefix infra/worker ci
 npm --prefix infra/worker exec -- playwright install chromium
-npm --prefix infra/worker exec -- playwright test --config playwright.m04.config.js m04-android.spec.js
+npm --prefix infra/worker exec -- playwright test --config infra/worker/playwright.m04.config.js m04-android.spec.js
 ```
 
 The M04 Playwright config uses ports 5280–5282 and discovers `infra/worker/e2e/m04-android.spec.js` through its inherited `testDir`. The spec enables service workers and uses Playwright's Pixel 7/Chromium profile. It checks install metadata and icon dimensions, real service-worker activation, default public-only caches, a cold offline reopen of an explicitly saved itinerary, and private IndexedDB/Cache Storage cleanup before logout reaches the API. It does not prove an Android installation, launcher, physical network transition or physical data clearance.
