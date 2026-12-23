@@ -106,7 +106,7 @@ public sealed class MicrosoftOidcTests
         var wrongCookie = await host.Complete(first, member, cookies: [second]);
         Assert.AreEqual(HttpStatusCode.BadRequest, wrongCookie.StatusCode);
         var conflict = await host.Complete(second, member, cookies: [second]);
-        Assert.AreEqual(HttpStatusCode.OK, conflict.StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
         Assert.AreEqual("conflict", (await Host.Body(conflict)).GetProperty("outcome").GetString());
         var signin = await host.Send("GET", "/api/v1/auth/oidc/signin/microsoft");
         var signinQuery = QueryHelpers.ParseQuery(signin.Headers.Location!.Query);
@@ -242,7 +242,7 @@ public sealed class MicrosoftOidcTests
         var conflictCallback = await host.Callback(conflict, conflictQuery["state"].ToString());
         Host.Continuation(conflictCallback, "https://travel.test");
         var conflictCompletion = await host.Complete(conflictCallback, another);
-        Assert.AreEqual(HttpStatusCode.OK, conflictCompletion.StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, conflictCompletion.StatusCode);
         Assert.AreEqual("conflict", (await Host.Body(conflictCompletion)).GetProperty("outcome").GetString());
         var otherIdentities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", another));
         Assert.AreEqual(0, otherIdentities.GetProperty("identities").GetArrayLength());

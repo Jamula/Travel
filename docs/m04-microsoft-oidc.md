@@ -18,13 +18,13 @@ Issue: [#58](https://github.com/Jamula/Travel/issues/58). Status: provider-speci
 | Authentication | `client_secret_post` is advertised and is the existing Travel implementation; `client_secret_basic` is also advertised. No reusable secret is committed. For production Microsoft recommends certificates or federated credentials; those mechanisms are not implemented in this direct confidential-client flow. Do not silently substitute a shared secret for an approved production credential policy. |
 | Flow | Authorization `code`, `form_post` response, S256 PKCE, state and nonce; only `openid` is requested by Travel. `profile` and `email` are advertised but not requested; `email` and `preferred_username` are not identity keys. No Microsoft Graph permission is needed for this identity-only request. |
 | Callback | `https://<api-origin>/api/v1/auth/oidc/callback/microsoft`, with distinct exact preview/production registrations. Do not register the legacy unqualified callback for this named provider. |
-| Browser origin | Set `Travel__Oidc__UiOrigin` to the exact preview or production PWA origin and include it in `Travel__AllowedOrigins`. |
+| Browser origin | In production, serve the PWA and route `/api/v1/*` to the API on the **same public origin** (scheme, host and port). Set `Travel__Oidc__UiOrigin` to that exact origin and include it in `Travel__AllowedOrigins`. The API enables credentialed CORS only in development; separate browser/API hosts plus an allowlist entry are not sufficient. |
 
 The public discovery above advertises `code`, `form_post`, `client_secret_post`, `client_secret_basic`, `RS256` and `pairwise` subjects. It publishes the concrete issuer above, not a literal `{tenantid}`. The `common` authority is a different account/tenant policy, and its templated issuer must not be accepted as a wildcard. Do not switch a linked provider to `common`, to an organizational tenant or to a broker without an explicit subject migration plan. The `consumers` issuer here is not interchangeable with `https://login.live.com` in the distinct Entra External ID broker/custom-MSA configuration.
 
 ## Runtime configuration (no credential values)
 
-Configure the following independently in preview and production, using approved protected runtime settings for `ClientId` and `ClientSecret`. The API must serve the exact callback and the browser origin must be allowlisted. The preview and production registrations, credentials and ASP.NET Data Protection key rings must not be shared.
+Configure the following independently in preview and production, using approved protected runtime settings for `ClientId` and `ClientSecret`. The public PWA origin must route `/api/v1/*` to the API and be allowlisted; configure the provider callback on that same origin, for example `https://travel.jamula.net/api/v1/auth/oidc/callback/microsoft`. The production API does not enable credentialed cross-origin calls. A separate API hostname is not sufficient; if a distinct hostname is unavoidable, an approved same-origin reverse proxy or an explicit separately reviewed credentialed CORS/CSRF and cookie deployment is required before enablement. The preview and production registrations, credentials and ASP.NET Data Protection key rings must not be shared.
 
 ```text
 Travel__Oidc__Enabled=true
@@ -33,7 +33,7 @@ Travel__Oidc__Providers__microsoft__DisplayName=Microsoft / Hotmail
 Travel__Oidc__Providers__microsoft__Authority=https://login.microsoftonline.com/consumers/v2.0
 Travel__Oidc__Providers__microsoft__Issuer=https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0
 Travel__Oidc__Providers__microsoft__ClientAuthenticationMethod=client_secret_post
-Travel__Oidc__Providers__microsoft__RedirectUri=https://<api-origin>/api/v1/auth/oidc/callback/microsoft
+Travel__Oidc__Providers__microsoft__RedirectUri=https://<public-pwa-and-api-origin>/api/v1/auth/oidc/callback/microsoft
 Travel__Oidc__Providers__microsoft__ClientId=<protected setting>
 Travel__Oidc__Providers__microsoft__ClientSecret=<protected setting>
 ```
