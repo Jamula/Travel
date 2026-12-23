@@ -221,6 +221,8 @@ export async function verifyM03({
     templates.set(templateName, templateId);
     noPrivateFields(created, "Create template");
     const source = await template(accountA, templateId, "Template read");
+    sameId(source.id, templateId, "Template read");
+    check(source.name === templateName, "Template read: unexpected template name");
     noPrivateFields(source, "Template read"); expectedEntries(source.entries, "Template read");
     denial(await call(accountB, templatePath(templateId)), "B cannot read A template");
     const clone = async suffix => {
@@ -229,41 +231,85 @@ export async function verifyM03({
       const data = await request(accountA, `${templatePath(templateId)}/trips`, 201, "Clone template", "POST",
         { title: "M03 synthetic clone", slug, startDate: "2099-06-10", endDate: "2099-06-12" });
       const cloneId = id(data?.id, "Clone template"); clones.set(slug, cloneId);
+      noPrivateFields(data, "Clone template");
       sameId(data.id, cloneId, "Clone template"); return cloneId;
     };
     const first = await clone("one"); const second = await clone("two");
-    const firstEntries = await entries(accountA, first, "First cloned entries");
-    const secondEntries = await entries(accountA, second, "Second cloned entries");
+    const cloneCollection = async (target, path, key, label) => {
+      const data = await request(accountA, `${tripPath(target)}/${path}`, 200, label);
+      noPrivateFields(data, label);
+      check(Array.isArray(data?.[key]), `${label}: missing ${key}`);
+      return data[key];
+    };
+    const firstEntries = await cloneCollection(first, "template-entries", "entries", "First cloned entries");
+    const secondEntries = await cloneCollection(second, "template-entries", "entries", "Second cloned entries");
     expectedEntries(firstEntries, "First cloned entries"); expectedEntries(secondEntries, "Second cloned entries");
-    unique([templateId, first, second, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
+    unique([tripA, tripB, templateId, first, second, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
       ...secondEntries.map(row => row.id)], "Template and trip entry IDs");
-    const firstItinerary = await itinerary(accountA, first, "First itinerary");
-    const secondItinerary = await itinerary(accountA, second, "Second itinerary");
+    const firstItinerary = await cloneCollection(first, "itinerary", "itinerary", "First itinerary");
+    const secondItinerary = await cloneCollection(second, "itinerary", "itinerary", "Second itinerary");
     expectedItinerary(firstItinerary, "First itinerary"); expectedItinerary(secondItinerary, "Second itinerary");
     unique([firstItinerary[0].id, firstItinerary[1].id, secondItinerary[0].id, secondItinerary[1].id], "Itinerary IDs");
     unique([firstItinerary[0].sourceId, secondItinerary[0].sourceId], "Itinerary source IDs");
     check(firstItinerary[0].sourceId === firstItinerary[1].sourceId && secondItinerary[0].sourceId === secondItinerary[1].sourceId,
       "Itinerary source IDs: sibling entries must share their trip source");
+    unique([tripA, tripB, templateId, first, second, ...source.entries.map(row => row.id),
+      ...firstEntries.map(row => row.id), ...secondEntries.map(row => row.id),
+      ...firstItinerary.map(row => row.id), ...secondItinerary.map(row => row.id),
+      firstItinerary[0].sourceId, secondItinerary[0].sourceId],
+      "Template, trip, entry, itinerary and source IDs");
+    const sameCloneData = async (target, initialEntries, initialItinerary, label) => {
+      const currentEntries = await cloneCollection(target, "template-entries", "entries", `${label} entries`);
+      const currentItinerary = await cloneCollection(target, "itinerary", "itinerary", `${label} itinerary`);
+      check(JSON.stringify(currentEntries) === JSON.stringify(initialEntries), `${label}: cloned entries changed`);
+      check(JSON.stringify(currentItinerary) === JSON.stringify(initialItinerary), `${label}: itinerary changed`);
+    };
     const original = await trip(accountA, first, "First clone");
+    const sibling = await trip(accountA, second, "Second clone before edit");
+    noPrivateFields(original, "First clone"); noPrivateFields(sibling, "Second clone before edit");
+    sameId(original.id, first, "First clone"); sameId(sibling.id, second, "Second clone before edit");
+    check(original.title === "M03 synthetic clone" && sibling.title === original.title && original.budget === null &&
+      sibling.budget === null, "Clones: unexpected initial settings");
     const changed = await settings(accountA, first, original.revision, { title: "M03 synthetic changed", budget: 125.50, currency: "USD",
       timeZone: "UTC", preferences: { dietary: "vegetarian" } }, 200, "Editor-safe settings");
+    noPrivateFields(changed, "Editor-safe settings");
     check(changed.title === "M03 synthetic changed" && changed.budget === 125.5 && changed.currency === "USD" &&
       changed.timeZone === "UTC" && changed.preferences?.dietary === "vegetarian" && changed.revision === original.revision + 1,
       "Editor-safe settings: update was not persisted");
+    const persisted = await trip(accountA, first, "First clone after edit");
+    noPrivateFields(persisted, "First clone after edit");
+    check(JSON.stringify(persisted) === JSON.stringify(changed), "First clone after edit: settings did not persist");
     const unchanged = await trip(accountA, second, "Second clone");
-    check(unchanged.title === "M03 synthetic clone" && unchanged.budget === null, "Second clone: sibling settings changed");
+    noPrivateFields(unchanged, "Second clone");
+    check(JSON.stringify(unchanged) === JSON.stringify(sibling), "Second clone: sibling settings changed");
+    const templateAfterCloneEdit = await template(accountA, templateId, "Template after clone edit");
+    noPrivateFields(templateAfterCloneEdit, "Template after clone edit");
+    check(JSON.stringify(templateAfterCloneEdit) === JSON.stringify(source), "Template after clone edit: original template changed");
+    await sameCloneData(first, firstEntries, firstItinerary, "First clone after edit");
+    await sameCloneData(second, secondEntries, secondItinerary, "Second clone after sibling edit");
     templates.set(snapshotName, null);
     const snapshot = await request(accountA, `${tripPath(second)}/template`, 201, "Snapshot clone", "POST", { name: snapshotName });
     const snapshotId = id(snapshot?.id, "Snapshot clone"); templates.set(snapshotName, snapshotId);
+    noPrivateFields(snapshot, "Snapshot clone");
     const snapshotData = await template(accountA, snapshotId, "Snapshot read");
+    sameId(snapshotData.id, snapshotId, "Snapshot read"); noPrivateFields(snapshotData, "Snapshot read");
     expectedEntries(snapshotData.entries, "Snapshot read");
-    unique([templateId, snapshotId, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
+    unique([templateId, first, second, snapshotId, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
       ...secondEntries.map(row => row.id), ...snapshotData.entries.map(row => row.id)], "Snapshot template IDs");
-    await request(accountA, templatePath(templateId), 200, "Update template", "PATCH",
+    const update = await request(accountA, templatePath(templateId), 200, "Update template", "PATCH",
       { name: "M03 synthetic updated", entries: [{ title: "Synthetic replacement", dayOffset: 0 }] });
-    const afterUpdate = await entries(accountA, second, "Sibling after template update");
-    check(JSON.stringify(afterUpdate) === JSON.stringify(secondEntries), "Sibling after template update: cloned data changed");
-    record("independent template, trip, itinerary and source IDs; private sentinels excluded");
+    noPrivateFields(update, "Update template");
+    const updatedTemplate = await template(accountA, templateId, "Template after update");
+    noPrivateFields(updatedTemplate, "Template after update");
+    sameId(updatedTemplate.id, templateId, "Template after update");
+    check(updatedTemplate.name === "M03 synthetic updated" && updatedTemplate.entries.length === 1 &&
+      updatedTemplate.entries[0]?.title === "Synthetic replacement" && updatedTemplate.entries[0]?.dayOffset === 0 &&
+      JSON.stringify(updatedTemplate) === JSON.stringify(update), "Template after update: replacement did not persist");
+    unique([templateId, ...source.entries.map(row => row.id), ...updatedTemplate.entries.map(row => row.id)],
+      "Updated template entry IDs");
+    await sameCloneData(first, firstEntries, firstItinerary, "First clone after template update");
+    await sameCloneData(second, secondEntries, secondItinerary, "Sibling after template update");
+    record("independent template, trip, itinerary and source IDs; clone and template edits isolated; private sentinels excluded");
 
     const memberList = () => request(accountA, `${tripPath(tripA)}/members`, 200, "A member list");
     const role = async (value, label) => check(memberRole(await memberList(), sessionB.userId, label) === value, `${label}: unexpected role`);
