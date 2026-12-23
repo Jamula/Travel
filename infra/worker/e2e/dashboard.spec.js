@@ -10,7 +10,7 @@ const trip = (title = "Synthetic dashboard trip", slug = "synthetic-dashboard") 
 });
 
 async function dashboard(page, initial = null) {
-  const state = { trip: initial, dashboardStatus: 200, inaccessible: false, conflict: false, calls: [] };
+  const state = { trip: initial, dashboardStatus: 200, inaccessible: false, conflict: false, afterConflict: null, calls: [] };
   const origin = new URL(test.info().project.use.baseURL).origin;
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${origin}/` } } }));
   await page.route("**/api/v1/**", async route => {
@@ -41,6 +41,8 @@ async function dashboard(page, initial = null) {
       if (state.inaccessible) return denied();
       if (state.conflict && data.revision !== state.trip.revision) {
         state.conflict = false;
+        if (state.afterConflict === 404) state.inaccessible = true;
+        if (state.afterConflict === 401) state.dashboardStatus = 401;
         return json(failure("conflict", "The operation conflicts with the current state."), 409);
       }
       if (data.revision !== state.trip.revision) return json(failure("conflict", "The operation conflicts with the current state."), 409);
@@ -118,3 +120,21 @@ test("dashboard removes inaccessible links and selected member data after a prot
   await expect(page.getByRole("button", { name: "Archive trip" })).toHaveCount(0);
   await expect(page.getByText("No trips are shared with you yet.")).toBeVisible();
 });
+
+for (const status of [401, 404]) {
+  test(`dashboard preserves the ${status} refresh outcome when a stale lifecycle conflicts`, async ({ page }) => {
+    const state = await dashboard(page, trip());
+    await open(page);
+    await page.getByRole("button", { name: "Manage" }).click();
+    await expect(page.getByText("State: unscheduled · Your role: owner")).toBeVisible();
+    state.trip = { ...state.trip, revision: 2 };
+    state.conflict = true;
+    state.afterConflict = status;
+    await page.getByRole("button", { name: "Archive trip" }).click();
+    if (status === 401) await expect(page.getByText("You need to sign in to view your trips.")).toBeVisible();
+    else await expect(page.getByRole("alert")).toHaveText("This trip is unavailable or is no longer shared with you.");
+    await expect(page.getByText("This trip changed. Review its current state before trying again.")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Archive trip" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Synthetic dashboard trip" })).toHaveCount(0);
+  });
+}

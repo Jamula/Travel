@@ -213,7 +213,7 @@ else
         else if (result.Status == 409)
         {
             await Load();
-            message = "This trip changed. Review its current state before trying again.";
+            if (selected is not null) message = "This trip changed. Review its current state before trying again.";
         }
         busy = false;
     }

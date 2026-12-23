@@ -131,18 +131,24 @@ export async function verifyM03({
     const ownTitle = typeof own.title === "string" ? own.title.trim().toLowerCase() : null;
     const titleMarker = title && title.toLowerCase() !== ownTitle ? title.toLowerCase() : null;
     const titlePattern = titleMarker && new RegExp(`(?<![\\p{L}\\p{N}])${escape(titleMarker)}(?![\\p{L}\\p{N}])`, "iu");
-    const matches = (value, key = false) => {
+    const schemaFields = new Set(["id", "slug", "revision", "startdate", "enddate", "archivedat", "state", "status", "role", "currency", "timezone"]);
+    const matches = (value, key = false, titleAllowed = true) => {
       if (typeof value !== "string") return false;
       const text = value.toLowerCase();
       return ids.some(marker => marker.test(text)) || slug.test(text) ||
-        !key && titleMarker !== null && text.trim() !== ownTitle &&
+        !key && titleAllowed && titleMarker !== null && text.trim() !== ownTitle &&
         (titleMarker.length >= 8 ? titlePattern.test(text) : text.trim() === titleMarker);
     };
-    const unsafe = value => {
-      if (Array.isArray(value)) return value.some(unsafe);
-      if (value !== null && typeof value === "object")
-        return Object.entries(value).some(([key, child]) => matches(key, true) || unsafe(child));
-      return matches(value);
+    const unsafe = (value, titleAllowed = true) => {
+      if (Array.isArray(value)) return value.some(item => unsafe(item, titleAllowed));
+      if (value !== null && typeof value === "object") {
+        const ownSummary = typeof value.id === "string" && typeof own.id === "string" && value.id.toLowerCase() === own.id.toLowerCase();
+        return Object.entries(value).some(([key, child]) => {
+          const field = key.toLowerCase().replaceAll("_", "");
+          return matches(key, true) || unsafe(child, !schemaFields.has(field) && !(field === "title" && ownSummary));
+        });
+      }
+      return matches(value, false, titleAllowed);
     };
     check(!unsafe(data), `${label}: inaccessible trip disclosed`);
   };

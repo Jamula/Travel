@@ -76,6 +76,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "cross-dashboard-slug-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.slug };
       if (fault === "cross-dashboard-title-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.title };
       if (fault === "cross-dashboard-title-schema-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: b.title };
+      if (fault === "cross-dashboard-title-state-leak" && user === userA) dashboard.upcoming[0].metadata = { title: b.title };
       if (fault === "cross-dashboard-private" && user === userA) dashboard.upcoming[0].metadata = { private_document: privateValues[1] };
       if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
       if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
@@ -428,6 +429,9 @@ test("M03 read-only isolates archived and unscheduled dashboard summaries and co
     assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
     assert.ok(fixture.calls.every(call => call.method === "GET"));
   }
+  const archived = mock("cross-dashboard-title-schema", { aState: "archived" });
+  const result = await verifyM03({ ...base, fetchImpl: archived.fetchImpl });
+  assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
 });
 
 test("M03 rejects inaccessible IDs, slugs and titles anywhere in dashboard summaries, including archived and unscheduled", async () => {
@@ -441,6 +445,7 @@ test("M03 rejects inaccessible IDs, slugs and titles anywhere in dashboard summa
     ["cross-dashboard-slug-prefix-leak", {}, "B dashboard"],
     ["cross-dashboard-title-prefix-leak", {}, "B dashboard"],
     ["cross-dashboard-title-schema-leak", {}, "A dashboard"],
+    ["cross-dashboard-title-state-leak", {}, "A dashboard"],
   ]) {
     const fixture = mock(fault, states);
     await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
