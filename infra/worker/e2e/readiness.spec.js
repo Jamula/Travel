@@ -150,6 +150,7 @@ test("readiness distinguishes failed loads and keeps document evidence independe
   state.readiness = 200;
   state.documents = 503;
   await page.reload();
+  await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
   await expect(checklist.getByRole("alert")).toHaveText("Documents temporarily unavailable.");
   await expect(checklist.getByText("Confirmed", { exact: true })).toBeVisible();
   await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toHaveCount(0);
@@ -169,6 +170,7 @@ test("readiness and documents render independently when either request stalls", 
   state.holdDocuments = true;
   state.entry.sourceType = "synthetic-research";
   await page.reload();
+  await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
   await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
   await expect(checklist.getByRole("link", { name: "Entry guidance" })).toBeVisible();
   await expect(checklist.getByRole("link", { name: "Official entry guidance" })).toHaveCount(0);
