@@ -18,7 +18,7 @@ const readiness = {
 };
 
 async function setup(page, role, initial = readiness, baseURL) {
-  const state = { readiness: initial, status: 200, offline: false, allOffline: false, expiryDelay: 0, hold: false, held: false, itinerary: [], calls: [] };
+  const state = { readiness: initial, status: 200, tripStatus: 200, offline: false, allOffline: false, expiryDelay: 0, hold: false, held: false, itinerary: [], calls: [] };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: baseURL } } }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request();
@@ -27,7 +27,7 @@ async function setup(page, role, initial = readiness, baseURL) {
     const json = (value, status = 200) => route.fulfill({ status, json: value });
     if (state.allOffline) return route.abort("internetdisconnected");
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic-user", csrfToken: "synthetic-csrf" });
-    if (path === `/api/v1/trips/${trip}`) return json({ id: trip, title: "Synthetic readiness trip", role });
+    if (path === `/api/v1/trips/${trip}`) return json(state.tripStatus === 404 ? { error: { message: "Not found" } } : { id: trip, title: "Synthetic readiness trip", role }, state.tripStatus);
     if (path === `/api/v1/trips/${trip}/readiness`) {
       if (state.offline) return route.abort("internetdisconnected");
       if (state.hold) {
@@ -159,4 +159,32 @@ test("staggered expiry schedules the future deadline and hides booking while ref
   state.hold = false;
   state.release();
   await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
+});
+
+test("a readiness 404 clears opted-in data only when trip access is also denied", async ({ page, baseURL }) => {
+  const state = await setup(page, "viewer", readiness, baseURL);
+  state.itinerary = [{ title: "Synthetic itinerary sentinel", kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
+  state.expiryDelay = 8_000;
+  await page.goto(`/trips/${trip}`);
+  const section = page.getByRole("region", { name: "Dietary and transfer options" });
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
+  state.expiryDelay = 0;
+  state.status = 404;
+  await expect(section.getByRole("alert")).toContainText("unavailable for this session");
+  expect(await page.evaluate(trip => window.Travel.itinerary(trip), trip)).not.toBeNull();
+  state.status = 200;
+  state.expiryDelay = 8_000;
+  await page.reload();
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+  state.expiryDelay = 0;
+  state.status = 404;
+  state.tripStatus = 404;
+  await expect(section.getByRole("alert")).toContainText("unavailable for this session");
+  await expect.poll(() => page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, trip)).toBeNull();
+  state.allOffline = true;
+  await page.reload();
+  await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
+  await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toHaveCount(0);
 });
