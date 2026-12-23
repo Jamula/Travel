@@ -1,0 +1,119 @@
+@inject TravelApi Api
+
+<section aria-labelledby="dietary-transfer-heading">
+    <h2 id="dietary-transfer-heading">Dietary and transfer options</h2>
+    <p>Suggestions are planning information only. Dietary eligibility and transfer bookings are not confirmed by suggestions.</p>
+    @if (loading)
+    {
+        <p role="status">Loading dietary and transfer options…</p>
+    }
+    else if (status == 0)
+    {
+        <p role="status">Dietary and transfer options are unavailable offline. Reconnect to check their evidence.</p>
+    }
+    else if (status is 401 or 403 or 404)
+    {
+        <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
+    }
+    else if (error is not null)
+    {
+        <p role="alert">Dietary and transfer options could not be loaded. Try again.</p>
+        <button type="button" @onclick="Load">Retry dietary and transfer options</button>
+    }
+    else if (readiness is not null)
+    {
+        <h3>Dietary options</h3>
+        @if (readiness.DietaryRequirement is { Length: > 0 } requirement) { <p>Dietary requirement: @requirement</p> }
+        <p><strong>@Label(readiness.DietaryStatus)</strong> — dietary eligibility: unverified.</p>
+        @if (readiness.DietaryEvidenceStatus == "conflicted") { <p>Dietary sources conflict; these options are not verified.</p> }
+        else if (readiness.DietaryEvidenceStatus == "stale") { <p>Dietary source evidence is stale; check it again before relying on it.</p> }
+        @if (readiness.SuitableOptions is { Length: > 0 } options)
+        {
+            <ul>@foreach (var option in options) { <li>@option</li> }</ul>
+        }
+        else { <p>No suitable dietary options are verified for this trip.</p> }
+        @Source(readiness.DietarySourceReference, readiness.DietarySourceUrl, readiness.DietaryCheckedAt)
+
+        <h3>Transfer buffers</h3>
+        <p><strong>@Label(readiness.TransferStatus)</strong> — a buffer is not a booking confirmation.</p>
+        @if (readiness.TransferBuffers is { Length: > 0 } transfers)
+        {
+            <ul>
+                @foreach (var transfer in transfers)
+                {
+                    <li>
+                        <strong>@transfer.Title</strong>
+                        @if (transfer.Origin is not null && transfer.Destination is not null) { <span> — @transfer.Origin to @transfer.Destination</span> }
+                        <p><strong>@Label(transfer.VerificationStatus)</strong> — @Buffer(transfer.BufferStatus). Booking: @(transfer.BookingConfirmed ? "confirmed" : "unverified").</p>
+                        @if (transfer.EvidenceStatus == "conflicted") { <p>Transfer or linked reservation sources conflict; this buffer is unverified.</p> }
+                        else if (transfer.Stale || transfer.EvidenceStatus == "stale") { <p>Transfer source evidence is stale; check it again before relying on it.</p> }
+                        @if (transfer.BufferMinutes is { } buffer && transfer.RequiredBufferMinutes is { } required)
+                        {
+                            <p>Available buffer: @buffer minutes; required buffer: @required minutes.</p>
+                        }
+                        @Source(transfer.SourceReference, transfer.SourceUrl, transfer.CheckedAt)
+                    </li>
+                }
+            </ul>
+        }
+        else { <p>No transfer buffer evidence is available.</p> }
+    }
+</section>
+
+@code {
+    [Parameter] public string TripId { get; set; } = "";
+    private TripReadiness? readiness;
+    private string? error;
+    private int status;
+    private bool loading = true;
+    private string? requested;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (requested == TripId) return;
+        requested = TripId;
+        await Load();
+    }
+
+    private async Task Load()
+    {
+        var trip = TripId;
+        loading = true;
+        error = null;
+        readiness = null;
+        var result = await Api.ReadinessAsync(trip);
+        if (trip != TripId) return;
+        status = result.Status;
+        readiness = result.Value;
+        error = result.Error;
+        if (result.IsSuccess && readiness is null) error = "The service returned an unreadable response.";
+        loading = false;
+    }
+
+    private static string Label(string? status) => status switch
+    {
+        "confirmed" => "Confirmed evidence",
+        "suggested" => "Suggested — unverified",
+        "conflicted" => "Conflicting evidence — unverified",
+        "stale" => "Stale evidence — unverified",
+        _ => "Unverified"
+    };
+
+    private static string Buffer(string? status) => status switch
+    {
+        "sufficient" => "buffer meets the stated requirement",
+        "insufficient" => "buffer is below the stated requirement",
+        _ => "buffer unverified"
+    };
+
+    private static bool SafeUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo);
+
+    private static RenderFragment Source(string? reference, string? url, string? checkedAt) => @<p class="muted">
+        @if (reference is not null) { <span>Source: @reference. </span> }
+        else { <span>Source: unavailable. </span> }
+        @if (checkedAt is not null) { <span>Checked: <time datetime="@checkedAt">@checkedAt</time>. </span> }
+        else { <span>Freshness: unverified. </span> }
+        @if (SafeUrl(url)) { <a href="@url" rel="noreferrer">View source</a> }
+    </p>;
+}

@@ -14,6 +14,7 @@ public static class TripImport
 {
     public const string Fixture = "SG-TEST";
     private const string Zone = "Asia/Singapore";
+    private const string DietarySource = "dietary";
     private static readonly Counter<long> Imports = Observability.Meter.CreateCounter<long>("travel.import.count");
     private static readonly Counter<long> Duplicates = Observability.Meter.CreateCounter<long>("travel.import.duplicates");
     private static readonly Counter<long> Conflicts = Observability.Meter.CreateCounter<long>("travel.import.conflicts");
@@ -129,17 +130,30 @@ public static class TripImport
         if (kind == "readiness")
         {
             var readiness = (await data.Query(ImportSql.Readiness, [tripId], token)).First;
-            if (readiness is not { } row) return Http.Error(Http.NotFound);
+            var dietary = (await data.Query(ImportSql.Source, [tripId, DietarySource], token)).First;
             var legs = await data.Query(ImportSql.Transportation, [tripId], token);
+            var row = readiness ?? default;
+            var options = readiness is null ? [] : (JsonSerializer.Deserialize<string[]>(row.Text("suitable_options"), JsonOptions) ?? [])
+                .Where(option => !string.IsNullOrWhiteSpace(option)).ToArray();
+            var dietaryEvidence = Evidence(dietary, "status", "checked_at", "freshness_stale", "freshness_max_age_seconds", Clock(context));
+            var requirement = readiness is null ? null : row.OptionalText("dietary_requirement");
+            var dietaryStatus = dietaryEvidence == "conflicted" ? "unverified" :
+                dietaryEvidence == "stale" ? "unverified" :
+                dietaryEvidence is "confirmed" or "suggested" && !string.IsNullOrWhiteSpace(requirement) && options.Length > 0 ? dietaryEvidence : "unverified";
+            var transfers = legs.Rows.Select(leg => LegView(leg, Clock(context))).ToArray();
             return Http.Json(new
             {
-                tripId, displayTimeZone = row.Text("display_time_zone"), dietaryRequirement = row.Text("dietary_requirement"),
-                suitableOptions = JsonSerializer.Deserialize<string[]>(row.Text("suitable_options"), JsonOptions),
-                entryRequirement = row.Text("entry_requirement"), entryStatus = row.Text("entry_status"),
-                entryEligibility = row.Text("entry_status") == "confirmed" ? "confirmed" : "unverified",
-                sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"),
-                sourceUrl = row.OptionalText("source_url"), checkedAt = row.OptionalText("checked_at"),
-                transferBuffers = legs.Rows.Select(LegView).ToArray()
+                tripId, displayTimeZone = readiness is null ? null : row.OptionalText("display_time_zone"), dietaryRequirement = requirement,
+                suitableOptions = dietaryStatus == "unverified" ? [] : options, dietaryStatus, dietaryEvidenceStatus = dietaryEvidence,
+                dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
+                dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"),
+                entryRequirement = readiness is null ? null : row.OptionalText("entry_requirement"), entryStatus = readiness is null ? "unverified" : row.Text("entry_status"),
+                entryEligibility = readiness is not null && row.Text("entry_status") == "confirmed" ? "confirmed" : "unverified",
+                sourceId = readiness is null ? null : row.OptionalText("source_id"), sourceReference = readiness is null ? null : row.OptionalText("source_reference"),
+                sourceUrl = readiness is null ? null : row.OptionalText("source_url"), checkedAt = readiness is null ? null : row.OptionalText("checked_at"),
+                transferStatus = transfers.Length == 0 || transfers.Any(transfer => transfer.VerificationStatus == "unverified") ? "unverified" :
+                    transfers.Any(transfer => transfer.VerificationStatus == "suggested") ? "suggested" : "confirmed",
+                transferBuffers = transfers
             });
         }
         if (kind == "itinerary")
@@ -266,19 +280,41 @@ public static class TripImport
         sourceId = row.Text("source_id"), otherSourceId = row.Text("other_source_id"), detail = row.Text("detail")
     };
 
-    private static object LegView(JsonElement row)
+    private static LegViewData LegView(JsonElement row, TimeProvider clock)
     {
-        var buffer = row.Number("buffer_minutes");
-        var required = row.Number("required_buffer_minutes");
-        return new
-        {
-            id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), sourceId = row.Text("source_id"),
-            sourceReference = row.Text("source_reference"), reservationId = row.OptionalText("reservation_id"),
-            origin = row.Text("origin"), destination = row.Text("destination"), startsAtUtc = row.Text("starts_at_utc"),
-            endsAtUtc = row.Text("ends_at_utc"), timeZone = row.Text("time_zone"), bufferMinutes = buffer, requiredBufferMinutes = required,
-            bufferStatus = buffer >= required ? "sufficient" : "insufficient", status = row.Text("status")
-        };
+        var source = Evidence(row, "source_status", "source_checked_at", "source_stale", "source_max_age_seconds", clock);
+        var conflict = row.OptionalText("status") == "conflicted" || source == "conflicted" || row.OptionalText("reservation_status") == "conflicted" ||
+            row.TryGetProperty("reservation_conflict", out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() != 0;
+        var evidence = conflict || source == "conflicted" ? "conflicted" : source;
+        var status = row.OptionalText("status") ?? "unverified";
+        var reference = row.OptionalText("source_reference");
+        var sourced = reference is not null && reference == row.OptionalText("source_matched_reference");
+        var buffer = row.TryGetProperty("buffer_minutes", out var actual) && actual.ValueKind == JsonValueKind.Number ? actual.GetInt64() : (long?)null;
+        var required = row.TryGetProperty("required_buffer_minutes", out var minimum) && minimum.ValueKind == JsonValueKind.Number ? minimum.GetInt64() : (long?)null;
+        var timed = Timestamp(row.OptionalText("starts_at_utc") ?? "") && Timestamp(row.OptionalText("ends_at_utc") ?? "") &&
+            ValidTimed(row.OptionalText("starts_at_utc"), row.OptionalText("ends_at_utc"), row.OptionalText("time_zone"));
+        var verified = sourced && evidence == "confirmed" && status is "confirmed" or "optional" && timed && buffer >= 0 && required >= 0;
+        var verification = conflict || !sourced || status == "unverified" || evidence is "stale" or "unverified" || !timed ||
+            buffer is null || required is null || buffer < 0 || required < 0 ? "unverified" :
+            status == "optional" || evidence == "suggested" ? "suggested" : verified ? "confirmed" : "unverified";
+        return new(row.Text("id"), row.Text("key"), row.Text("title"), row.OptionalText("source_id"), reference, row.OptionalText("reservation_id"),
+            row.OptionalText("origin"), row.OptionalText("destination"), row.OptionalText("starts_at_utc"), row.OptionalText("ends_at_utc"),
+            row.OptionalText("time_zone"), buffer, required, verification == "unverified" ? "unverified" : buffer >= required ? "sufficient" : "insufficient",
+            status == "conflicted" || conflict || status == "confirmed" && !verified ? "unverified" : status, evidence, verification, evidence == "stale", row.OptionalText("source_checked_at"),
+            SafeUrl(row.OptionalText("source_url")), status == "confirmed" && verified && !conflict);
     }
+
+    private static string Evidence(JsonElement? row, string status, string checkedAt, string stale, string age, TimeProvider clock)
+    {
+        if (row is not { } value || !value.TryGetProperty(status, out var raw) || raw.ValueKind != JsonValueKind.String) return "unverified";
+        var verified = value.OptionalText(checkedAt);
+        if (raw.GetString() == "conflicted") return "conflicted";
+        if (string.IsNullOrWhiteSpace(verified) || !Timestamp(verified)) return "unverified";
+        return ReliabilityService.SourceState(raw.GetString()!, verified, value, stale, age, clock).Status;
+    }
+
+    private static string? SafeUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
 
     private static bool Timestamp(string value)
     {
@@ -347,6 +383,7 @@ public static class TripImport
         var flightConflict = Id("source", "flight-conflict");
         var optional = Id("source", "optional");
         var research = Id("source", "research");
+        var dietary = Id("source", DietarySource);
         var official = Id("source", "official");
         var hotelReservation = Id("reservation", "hotel");
         var flightReservation = Id("reservation", "flight");
@@ -359,6 +396,7 @@ public static class TripImport
                 new(flightConflict, "flight-conflict", "SG-TEST:flight-conflict", "synthetic-conflict", "conflicted", checkedAt, null),
                 new(optional, "optional", "SG-TEST:optional", "synthetic-suggestion", "suggested", checkedAt, null),
                 new(research, "research", "SG-TEST:research", "synthetic-research", "unverified", checkedAt, null),
+                new(dietary, DietarySource, "SG-TEST:dietary", "synthetic-dietary-suggestion", "suggested", checkedAt, null),
                 new(official, "official", "SG-TEST:official-entry", "synthetic-official-link", "suggested", checkedAt, officialUrl)
             ],
             [
@@ -398,6 +436,9 @@ public static class TripImport
         ConflictData[] Conflicts, LegData[] Transportation, ReadinessData Readiness);
     private sealed record ItineraryViewData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
         string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate);
+    private sealed record LegViewData(string Id, string Key, string Title, string? SourceId, string? SourceReference, string? ReservationId,
+        string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long? BufferMinutes, long? RequiredBufferMinutes,
+        string BufferStatus, string Status, string EvidenceStatus, string VerificationStatus, bool Stale, string? CheckedAt, string? SourceUrl, bool BookingConfirmed);
 }
 
 public sealed record ImportRequest(string? Fixture, string? Scenario = null, string? FixtureId = null)

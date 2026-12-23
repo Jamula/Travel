@@ -67,6 +67,38 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Dietary_transfer_contract_is_read_only_and_never_cached()
+    {
+        var requests = new List<(string Path, string Method)>();
+        var js = new PrivateRuntime();
+        var response = HttpStatusCode.OK;
+        var handler = new StubHandler((request, _) =>
+        {
+            requests.Add((request.RequestUri!.AbsolutePath, request.Method.Method));
+            var body = """{"tripId":"trip","dietaryRequirement":"vegetarian","suitableOptions":["Synthetic option"],"dietaryStatus":"suggested","dietaryEligibility":"unverified","dietarySourceReference":"SG-TEST:dietary","dietaryCheckedAt":"2026-12-21T00:00:00Z","transferStatus":"unverified","transferBuffers":[{"id":"leg","key":"transfer","title":"Synthetic transfer","sourceReference":"SG-TEST:hotel","bufferMinutes":30,"requiredBufferMinutes":90,"bufferStatus":"unverified","evidenceStatus":"conflicted","verificationStatus":"unverified","bookingConfirmed":false}]}""";
+            return new HttpResponseMessage(response) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var data = await api.ReadinessAsync("id with space");
+        Assert.IsTrue(data.IsSuccess);
+        Assert.AreEqual("suggested", data.Value!.DietaryStatus);
+        Assert.AreEqual("unverified", data.Value.DietaryEligibility);
+        Assert.AreEqual("SG-TEST:dietary", data.Value.DietarySourceReference);
+        var transfer = data.Value.TransferBuffers!.Single();
+        Assert.AreEqual("conflicted", transfer.EvidenceStatus);
+        Assert.IsFalse(transfer.BookingConfirmed);
+        CollectionAssert.AreEqual(new[] { ("/api/v1/trips/id%20with%20space/readiness", "GET") }, requests);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue" or "Travel.forgetTrip" or "Travel.clearPrivate"));
+        response = HttpStatusCode.NotFound;
+        Assert.AreEqual(404, (await api.ReadinessAsync("missing")).Status);
+        Assert.AreEqual("missing", js.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
+        response = HttpStatusCode.Unauthorized;
+        Assert.AreEqual(401, (await api.ReadinessAsync("revoked")).Status);
+        Assert.IsTrue(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
     public async Task McpGrantAndRevocationUseAuthenticatedVersionedRoutes()
     {
         var requests = new List<(string Path, string? Csrf)>();

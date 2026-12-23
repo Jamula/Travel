@@ -58,6 +58,12 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         await ClearDeniedAsync(trip, result.Status);
         return result;
     }
+    public async Task<ApiResult<TripReadiness>> ReadinessAsync(string trip)
+    {
+        var result = await GetAsync<TripReadiness>($"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness");
+        await ClearDeniedAsync(trip, result.Status);
+        return result;
+    }
     public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) =>
         SendAsync<CollaborationMessageView>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages", new { kind, body, idempotencyKey = key });
     public Task<ApiResult<CollaborationMessageView>> EditMessageAsync(string trip, string message, string body, long revision, string key) =>
@@ -282,3 +288,10 @@ public sealed record OfflineEntry(string Title, string? Kind, string? Status, st
 public sealed record OfflineItinerary(string Trip, OfflineEntry[] Entries);
 public sealed record OfflineState(bool Enabled, int Pending, bool Conflict);
 public sealed record QueuedMutation(string Key, string Operation, JsonElement Payload, bool Conflict);
+public sealed record TripReadiness(string TripId, string? DisplayTimeZone, string? DietaryRequirement, string[]? SuitableOptions,
+    string? DietaryStatus, string? DietaryEvidenceStatus, string? DietaryEligibility, string? DietarySourceId, string? DietarySourceReference,
+    string? DietarySourceUrl, string? DietaryCheckedAt, string? TransferStatus, TransferBuffer[]? TransferBuffers);
+public sealed record TransferBuffer(string Id, string Key, string Title, string? SourceId, string? SourceReference, string? SourceUrl,
+    string? ReservationId, string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone,
+    long? BufferMinutes, long? RequiredBufferMinutes, string? BufferStatus, string? Status, string? EvidenceStatus, string? VerificationStatus,
+    bool Stale, string? CheckedAt, bool BookingConfirmed);
