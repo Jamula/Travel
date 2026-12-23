@@ -28,6 +28,14 @@ public interface ICosmosStore
             item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
             item.Data.GetProperty("expires_at").GetString() is { } expiry && string.CompareOrdinal(expiry, now) < 0).Take(limit).ToArray();
     }
+    async Task<bool> HasActiveOidcContinuation(string user, string provider, string generation, string now, CancellationToken token)
+    {
+        return (await List("oidc-continuation", null, token)).Any(item =>
+            item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
+            (item.Data.TryGetProperty("generation", out var current) ? current.GetString() : "initial") == generation &&
+            item.Data.GetProperty("expires_at").GetString() is { } expiry && string.CompareOrdinal(expiry, now) > 0 &&
+            (!item.Data.TryGetProperty("consumed_at", out var consumed) || consumed.ValueKind == JsonValueKind.Null));
+    }
     async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
     {
         if (query is not (CosmosReminderQuery.Due or CosmosReminderQuery.Interrupted)) throw new ArgumentOutOfRangeException(nameof(query));
@@ -95,6 +103,15 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             }
         }
         return result;
+    }
+
+    public async Task<bool> HasActiveOidcContinuation(string user, string provider, string generation, string now, CancellationToken token)
+    {
+        var query = new QueryDefinition("SELECT TOP 1 c.id FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcGeneration = @generation AND c.oidcExpiresAt > @now AND NOT IS_DEFINED(c.oidcConsumedAt)")
+            .WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider)
+            .WithParameter("@generation", generation).WithParameter("@now", now);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
+        return iterator.HasMoreResults && (await iterator.ReadNextAsync(token)).Count > 0;
     }
 
     public async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
@@ -186,6 +203,8 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             if (item.Data.TryGetProperty("user_id", out var user) && user.ValueKind == JsonValueKind.String) value["oidcUserId"] = user.GetString()!;
             if (item.Data.TryGetProperty("provider", out var provider) && provider.ValueKind == JsonValueKind.String) value["oidcProvider"] = provider.GetString()!;
             if (item.Data.TryGetProperty("expires_at", out var expiry) && expiry.ValueKind == JsonValueKind.String) value["oidcExpiresAt"] = expiry.GetString()!;
+            if (item.Data.TryGetProperty("generation", out var generation) && generation.ValueKind == JsonValueKind.String) value["oidcGeneration"] = generation.GetString()!;
+            if (item.Data.TryGetProperty("consumed_at", out var consumed) && consumed.ValueKind == JsonValueKind.String) value["oidcConsumedAt"] = consumed.GetString()!;
         }
         return value;
     }
@@ -527,6 +546,8 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
             if (Cache(item) is { } row) result.Add(row);
         return result;
     }
+    public Task<bool> HasActiveContinuation(string user, string provider, string generation, string now) =>
+        store.HasActiveOidcContinuation(user, provider, generation, now, token);
 
     private CosmosRow? Cache(CosmosItem item)
     {

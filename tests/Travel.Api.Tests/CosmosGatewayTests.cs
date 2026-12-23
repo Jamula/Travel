@@ -392,10 +392,13 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(session, "third"), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "second"), default)).Rows.Count);
         var unlink = SqlText("M04Sql", "IdentityUnlink");
-        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
-        Assert.IsFalse((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
+        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First!.Value.Boolean("linked"));
+        Assert.AreEqual(0, (await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).Rows.Count);
         Assert.IsFalse(store.Snapshot().Any(item => item.Type == "oidc-unlink"));
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "fourth"), default)).Rows.Count);
+        var commits = store.Commits;
+        Assert.AreEqual(0, (await gateway.Query(unlink, [TokenService.NewId(), owner, "unknown", now], default)).Rows.Count);
+        Assert.AreEqual(commits, store.Commits);
     }
 
     [TestMethod]
@@ -424,7 +427,7 @@ public sealed class CosmosGatewayTests
         var pending = TokenService.NewToken();
         Assert.IsNotNull((await gateway.Query(create, Create(pending), default)).First);
         Assert.IsNotNull((await gateway.Query(bind, Bind(pending), default)).First);
-        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
+        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First!.Value.Boolean("linked"));
         Assert.AreEqual(0, (await gateway.Query(complete, Complete(pending), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(complete, Complete(flow), default)).Rows.Count);
         var identities = await gateway.Query(SqlText("M04Sql", "Identities"), [owner], default);
@@ -458,7 +461,7 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, store.ContinuationListReads);
         store.BatchSizes.Clear();
         var unlink = SqlText("M04Sql", "IdentityUnlink");
-        Assert.IsFalse((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now, owner, "oidc"], default)).First!.Value.Boolean("linked"));
+        Assert.IsFalse((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First!.Value.Boolean("linked"));
         Assert.IsTrue(store.BatchSizes.Last() <= 100);
         Assert.AreEqual(0, (await gateway.Query(bind, [subject, TokenService.NewId(), expiry, TokenService.Hash(flow), owner, "oidc", session, now, owner, "oidc"], default)).Rows.Count);
     }
@@ -533,6 +536,7 @@ public sealed class CosmosGatewayTests
         public int GrantListReads { get; private set; }
         public int ContinuationQueries { get; private set; }
         public int ContinuationListReads { get; private set; }
+        public int ActiveContinuationQueries { get; private set; }
         public int Commits { get; private set; }
         public List<int> BatchSizes { get; } = [];
 
@@ -557,6 +561,14 @@ public sealed class CosmosGatewayTests
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "oidc-continuation" &&
                 item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
                 string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) < 0).Take(limit).ToArray());
+        }
+        public Task<bool> HasActiveOidcContinuation(string user, string provider, string generation, string now, CancellationToken token)
+        {
+            ActiveContinuationQueries++;
+            return Task.FromResult(items.Values.Any(item => item.Type == "oidc-continuation" && item.Data.GetProperty("user_id").GetString() == user &&
+                item.Data.GetProperty("provider").GetString() == provider && item.Data.GetProperty("generation").GetString() == generation &&
+                string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) > 0 &&
+                (!item.Data.TryGetProperty("consumed_at", out var consumed) || consumed.ValueKind == JsonValueKind.Null)));
         }
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
