@@ -233,25 +233,37 @@ public sealed class CollaborationTests
         var first = await host.Create(owner, "first-trip");
         var second = await host.Create(owner, "second-trip");
         var target = await host.User("Target", "viewer", owner, first);
+        var wrong = await host.User("Wrong", "viewer", owner, first);
         var invitation = await host.Invite(owner, second, "editor", target.UserId);
         var token = invitation.GetProperty("token").GetString()!;
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{second}", target)).StatusCode);
         Assert.AreEqual(1, (await Host.Body(await host.Send("GET", "/api/v1/trips", target))).GetProperty("trips").GetArrayLength());
-        var denied = await host.Redeem(token, null, false);
+        var denied = await host.Redeem(token, null, false, target);
         Assert.AreEqual(HttpStatusCode.BadRequest, denied.StatusCode);
         Assert.AreEqual("consent_required", (await Host.Body(denied)).GetProperty("error").GetProperty("code").GetString());
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{second}", target)).StatusCode);
-        var accepted = await host.Redeem(token);
+        var anonymous = await host.Redeem(token, null, true);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        Assert.IsFalse(anonymous.Headers.Contains("Set-Cookie"));
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Redeem(token, null, false)).StatusCode);
+        var inviter = await host.Redeem(token, null, true, owner);
+        Assert.AreEqual(HttpStatusCode.Forbidden, inviter.StatusCode);
+        Assert.IsFalse(inviter.Headers.Contains("Set-Cookie"));
+        var unrelated = await host.Redeem(token, null, true, wrong);
+        Assert.AreEqual(HttpStatusCode.Forbidden, unrelated.StatusCode);
+        Assert.IsFalse(unrelated.Headers.Contains("Set-Cookie"));
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{second}", wrong)).StatusCode);
+        var accepted = await host.Redeem(token, null, true, target);
         Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
         var newSession = Host.SessionFrom(await Host.Body(accepted), accepted);
         Assert.AreEqual(target.UserId, newSession.UserId);
         Assert.AreEqual(second, newSession.Trip);
-        Assert.AreEqual(2, (await host.Rows("users")).Length);
+        Assert.AreEqual(3, (await host.Rows("users")).Length);
         var trips = (await Host.Body(await host.Send("GET", "/api/v1/trips", newSession))).GetProperty("trips");
         Assert.AreEqual(2, trips.GetArrayLength());
         Assert.AreEqual("editor", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{second}", newSession))).GetProperty("role").GetString());
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}", newSession)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(token)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(token, null, true, target)).StatusCode);
     }
 
     [TestMethod]
@@ -329,6 +341,62 @@ public sealed class CollaborationTests
         var repeat = await Host.Body(await host.Send("DELETE", path(editor.UserId), owner));
         Assert.AreEqual(0, repeat.GetProperty("purged").GetInt32());
         Assert.IsFalse(repeat.GetProperty("remaining").GetBoolean());
+        Assert.AreEqual(0, (await host.Rows("audit_events", owner.Trip)).Count(row => row.Text("action") == "collaboration.purge"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Removed_purged_rejoined_member_cannot_replay_old_key_but_can_submit_a_new_key(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var secondTrip = await host.Create(owner, "second-trip");
+        var target = await host.User("Target", "editor", owner, owner.Trip);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{secondTrip}/members", owner,
+            new { userId = target.UserId, role = "editor" })).StatusCode);
+        var request = new { body = "synthetic-replay-sentinel", idempotencyKey = "old-key" };
+        var original = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target, request);
+        Assert.AreEqual(HttpStatusCode.Created, original.StatusCode);
+        var originalId = (await Host.Body(original)).GetProperty("id").GetString();
+        var before = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target, request);
+        Assert.AreEqual(HttpStatusCode.OK, before.StatusCode);
+        Assert.AreEqual(originalId, (await Host.Body(before)).GetProperty("id").GetString());
+        var conflict = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target,
+            new { body = "synthetic-conflict-sentinel", revision = 99, idempotencyKey = "old-conflict" });
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{target.UserId}", owner)).StatusCode);
+        var purge = await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/collaboration/derived-data/{target.UserId}", owner);
+        Assert.AreEqual(HttpStatusCode.OK, purge.StatusCode);
+        Assert.AreEqual(2, (await Host.Body(purge)).GetProperty("purged").GetInt32());
+        Assert.AreEqual(0, (await host.Rows("collaboration_commands", owner.Trip, target.UserId)).Length);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/members", owner,
+            new { userId = target.UserId, role = "editor" })).StatusCode);
+        var stale = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target, request);
+        Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.AreEqual("conflict", (await Host.Body(stale)).GetProperty("error").GetProperty("code").GetString());
+        Assert.IsFalse((await stale.Content.ReadAsStringAsync()).Contains("synthetic-replay-sentinel", StringComparison.Ordinal));
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target,
+            new { body = "synthetic-different", idempotencyKey = "old-key" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target,
+            new { body = "synthetic-conflict-sentinel", revision = 99, idempotencyKey = "old-conflict" })).StatusCode);
+        var scoped = await host.Send("POST", $"/api/v1/trips/{secondTrip}/messages", target, request);
+        Assert.AreEqual(HttpStatusCode.Created, scoped.StatusCode);
+        var fresh = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", target, new { body = "synthetic-fresh", idempotencyKey = "fresh-key" });
+        Assert.AreEqual(HttpStatusCode.Created, fresh.StatusCode);
+        var messages = (await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/messages", owner))).GetProperty("messages");
+        CollectionAssert.AreEquivalent(new[] { "synthetic-replay-sentinel", "synthetic-fresh" },
+            messages.EnumerateArray().Select(row => row.GetProperty("body").GetString()).ToArray());
+        var retained = await host.Rows("audit_events", owner.Trip);
+        Assert.AreEqual(1, retained.Count(row => row.Text("action") == "collaboration.purge"));
+        Assert.IsFalse(string.Join("", retained.Select(row => row.GetRawText())).Contains("old-key", StringComparison.Ordinal));
+        var markers = await host.ReplayMarkers();
+        var expected = new[] { TokenService.Hash(string.Join('\0', owner.Trip, target.UserId, "old-key")),
+            TokenService.Hash(string.Join('\0', owner.Trip, target.UserId, "old-conflict")) };
+        CollectionAssert.AreEquivalent(expected, markers);
+        Assert.IsFalse(string.Join("", markers).Contains("old-key", StringComparison.Ordinal));
+        if (cosmos) Assert.IsTrue(host.Cosmos!.Snapshot().Where(item => item.Type == "collaboration-marker")
+            .All(item => item.TripId is null && item.Data.EnumerateObject().Count() == 1));
     }
 
     [TestMethod]
@@ -403,8 +471,13 @@ public sealed class CollaborationTests
         Assert.AreEqual(1, conflicts.GetArrayLength());
         Assert.AreEqual(other.UserId, conflicts[0].GetProperty("actorId").GetString());
         var finalAudit = (await host.Rows("audit_events", owner.Trip)).Select(row => row.GetRawText()).Order(StringComparer.Ordinal).ToArray();
-        CollectionAssert.AreEqual(afterRemoval, finalAudit);
+        Assert.AreEqual(afterRemoval.Length + 2, finalAudit.Length);
+        var auditEvents = (await host.Rows("audit_events", owner.Trip)).Where(row => row.Text("action") == "collaboration.purge").ToArray();
+        Assert.AreEqual(2, auditEvents.Length);
+        Assert.IsTrue(auditEvents.All(row => row.Text("actor_id") == owner.UserId && row.OptionalText("revision") is null &&
+            !row.GetRawText().Contains(target.UserId, StringComparison.Ordinal) && !row.GetRawText().Contains("derived-", StringComparison.Ordinal)));
         Assert.IsTrue(beforeAudit.All(row => finalAudit.Contains(row, StringComparer.Ordinal)));
+        Assert.IsTrue(afterRemoval.All(row => finalAudit.Contains(row, StringComparer.Ordinal)));
         CollectionAssert.AreEqual(beforeSecondAudit, (await host.Rows("audit_events", secondTrip)).Select(row => row.GetRawText()).Order(StringComparer.Ordinal).ToArray());
         Assert.IsFalse(string.Join("", finalAudit).Contains("private-derived-sentinel", StringComparison.Ordinal));
         if (cosmos) Assert.IsTrue(host.Cosmos!.BatchSizes.All(size => size <= 100));
@@ -424,7 +497,8 @@ public sealed class CollaborationTests
                 new { body = "boundary-derived-sentinel", revision = 99, idempotencyKey = "boundary-" + index });
             Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
         }
-        object?[] purge(string actor) => [owner.Trip, target.UserId, owner.Trip, target.UserId, owner.Trip, actor, target.UserId, owner.Trip, target.UserId];
+        object?[] purge(string actor) => [TokenService.NewId(), owner.Trip, actor, target.UserId, "2026-12-21T00:00:00Z", "[]", "[]",
+            owner.Trip, target.UserId, owner.Trip, actor, target.UserId, owner.Trip, target.UserId];
         object?[] remaining(string actor) => [owner.Trip, target.UserId, owner.Trip, actor, target.UserId, owner.Trip, target.UserId];
         var purgeSql = SqlText("Purge");
         var remainingSql = SqlText("PurgeRemaining");
@@ -449,7 +523,11 @@ public sealed class CollaborationTests
         if (cosmos)
         {
             Assert.AreEqual(commits + 1, host.Cosmos!.BatchSizes.Count);
-            Assert.AreEqual(81, host.Cosmos.BatchSizes[commits]);
+            Assert.AreEqual(82, host.Cosmos.BatchSizes[commits]);
+            Assert.IsTrue(host.Cosmos.CollaborationReads.Any(read => read.Query == CosmosCollaborationQuery.Commands && read.Limit == 40 && read.Returned == 40));
+            Assert.IsTrue(host.Cosmos.CollaborationReads.Any(read => read.Query == CosmosCollaborationQuery.Remaining && read.Limit == 1 && read.Returned == 0));
+            Assert.IsTrue(host.Cosmos.CollaborationReads.Any(read => read.Query == CosmosCollaborationQuery.Conflicts && read.Limit == 40 && read.Returned == 40));
+            Assert.IsFalse(host.Cosmos.ListReads.Any(read => read.Type is "collaboration" or "conflict"));
         }
     }
 
@@ -548,8 +626,8 @@ public sealed class CollaborationTests
             Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
             return await Body(response);
         }
-        public Task<HttpResponseMessage> Redeem(string token, string? name = null, bool? consent = null) =>
-            Send("POST", "/api/v1/auth/accept-invite", null, consent is null ? new { token, displayName = name } : (object)new { token, displayName = name, consent });
+        public Task<HttpResponseMessage> Redeem(string token, string? name = null, bool? consent = null, Session? viewer = null) =>
+            Send("POST", "/api/v1/auth/accept-invite", viewer, consent is null ? new { token, displayName = name } : (object)new { token, displayName = name, consent });
         public async Task<string> Create(Session owner, string slug = "other-trip")
         {
             var response = await Send("POST", "/api/v1/trips", owner, new { title = slug, slug });
@@ -580,6 +658,9 @@ public sealed class CollaborationTests
         }
         public Task<QueryResult> Query(string sql, object?[] args) =>
             sqlite is not null ? sqlite.Query(sql, args, default) : new CosmosGateway(Cosmos!).Query(sql, args, default);
+        public async Task<string[]> ReplayMarkers() => sqlite is not null ?
+            (await sqlite.Query("SELECT id FROM collaboration_replay_markers", [], default)).Rows.Select(row => row.Text("id")).ToArray() :
+            Cosmos!.Snapshot().Where(item => item.Type == "collaboration-marker").Select(item => item.Data.Text("marker")).ToArray();
         public async Task ReassignConflict(string command, string actor, string? trip = null)
         {
             if (sqlite is not null)

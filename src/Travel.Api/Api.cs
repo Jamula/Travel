@@ -157,19 +157,23 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     public async Task<IResult> Redeem(RedeemRequest body, HttpContext context, CancellationToken token)
     {
         if (!TokenService.IsToken(body.Token) || body.DisplayName is not null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
-        if (body.Consent is false) return Http.Error(ConsentRequired);
         var hash = TokenService.Hash(body.Token);
         var now = clock.GetUtcNow();
         var invite = (await data.Query(Sql.InviteTarget, [hash, Http.Stamp(now)], token)).First;
         if (invite is null) return Http.Error(Http.Forbidden);
-        if (invite.Value.OptionalText("target_user_id") is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
+        var target = invite.Value.OptionalText("target_user_id");
+        var principal = context.Items[typeof(Principal)] as Principal;
+        if (target is not null && principal is null) return Http.Error(Http.Unauthorized);
+        if (target is not null && principal!.UserId != target) return Denied("invite.redeem");
+        if (body.Consent is false) return Http.Error(ConsentRequired);
+        if (target is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
         var id = TokenService.NewId();
         var sessionId = TokenService.NewId();
         var sessionToken = TokenService.NewToken();
         var csrf = TokenService.NewToken();
         var expires = now.AddDays(options.Value.SessionDays);
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
-            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now)], token);
+            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now), principal?.UserId], token);
         if (result.First is not { } row) return Http.Error(Http.Forbidden);
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }

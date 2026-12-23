@@ -54,10 +54,10 @@ public sealed class CosmosGatewayTests
         var editor = TokenService.NewId();
         var editorSession = TokenService.NewId();
         var redeemed = (await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), editorSession, TokenService.Hash("editor-csrf"),
-            "Synthetic editor", now, expiry, invite, now], default)).First!.Value;
+            "Synthetic editor", now, expiry, invite, now, null], default)).First!.Value;
         Assert.AreEqual(editor, redeemed.Text("user_id"));
         Assert.AreEqual(0, (await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), editorSession, TokenService.Hash("editor-csrf"),
-            "Synthetic editor", now, expiry, invite, now], default)).Rows.Count);
+            "Synthetic editor", now, expiry, invite, now, null], default)).Rows.Count);
         Assert.AreEqual("editor", (await gateway.Query(Sql.Member, [trip, editor], default)).First!.Value.Text("role"));
         var members = (await gateway.Query(Sql.Members, [trip], default)).Rows;
         Assert.AreEqual(2, members.Count);
@@ -128,9 +128,9 @@ public sealed class CosmosGatewayTests
         var message = TokenService.NewId();
         var command = TokenService.NewId();
         var key = "message-key";
-        var args = new object?[] { command, trip, owner, "message.create", key, "fingerprint", message, 1L, now, "message", "Synthetic body", 1L, trip, 1L, trip, owner };
+        var args = new object?[] { command, trip, owner, "message.create", key, "fingerprint", message, 1L, now, "message", "Synthetic body", 1L, trip, 1L, trip, owner, TokenService.Hash(string.Join('\0', trip, owner, key)) };
         Assert.AreEqual("applied", (await gateway.Query(SqlText("M04Sql", "Create"), args, default)).First!.Value.Text("status"));
-        Assert.AreEqual("applied", (await gateway.Query(SqlText("M04Sql", "Command"), [trip, owner, key], default)).First!.Value.Text("status"));
+        Assert.AreEqual("applied", (await gateway.Query(SqlText("M04Sql", "Command"), [trip, owner, key, TokenService.Hash(string.Join('\0', trip, owner, key))], default)).First!.Value.Text("status"));
         Assert.AreEqual("Synthetic body", (await gateway.Query(SqlText("M04Sql", "Message"), [trip, message], default)).First!.Value.Text("body"));
         Assert.AreEqual(0, (await gateway.Query(SqlText("M04Sql", "Create"), args, default)).Rows.Count);
         var eventHash = new string('a', 64);
@@ -669,6 +669,8 @@ public sealed class CosmosGatewayTests
         public CosmosItem? StaleCoordinatorOnce { get; set; }
         public int Commits { get; private set; }
         public List<int> BatchSizes { get; } = [];
+        public List<(CosmosCollaborationQuery Query, int Limit, int Returned)> CollaborationReads { get; } = [];
+        public List<(string Type, string? Trip)> ListReads { get; } = [];
 
         public Task<bool> Health(CancellationToken token) => Task.FromResult(Available);
         public Task<CosmosItem?> Get(string id, CancellationToken token)
@@ -690,6 +692,7 @@ public sealed class CosmosGatewayTests
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
+            ListReads.Add((type, tripId));
             if (type == "grant") GrantListReads++;
             if (type == "oidc-continuation") ContinuationListReads++;
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
@@ -711,6 +714,25 @@ public sealed class CosmosGatewayTests
                 item.Data.GetProperty("provider").GetString() == provider && item.Data.GetProperty("generation").GetString() == generation &&
                 string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) > 0 &&
                 (!item.Data.TryGetProperty("consumed_at", out var consumed) || consumed.ValueKind == JsonValueKind.Null));
+        }
+        public Task<IReadOnlyList<CosmosItem>> Collaboration(CosmosCollaborationQuery query, string? tripId, string? actorId,
+            IReadOnlyList<string>? commandIds, int limit, CancellationToken token)
+        {
+            if (!Available) throw new DataUnavailableException();
+            Assert.IsTrue(limit is >= 1 and <= 40);
+            var rows = query switch
+            {
+                CosmosCollaborationQuery.Commands => items.Values.Where(item => item.Type == "collaboration" && item.TripId == tripId &&
+                    item.Data.OptionalText("actor_id") == actorId).OrderBy(item => item.Data.Text("created_at"), StringComparer.Ordinal)
+                    .ThenBy(item => item.Data.Text("id"), StringComparer.Ordinal).Take(limit).ToArray(),
+                CosmosCollaborationQuery.Remaining => items.Values.Where(item => item.Type == "collaboration" && item.TripId == tripId &&
+                    item.Data.OptionalText("actor_id") == actorId).Take(1).ToArray(),
+                CosmosCollaborationQuery.Conflicts => items.Values.Where(item => item.Type == "conflict" &&
+                    commandIds!.Contains(item.Data.Text("command_id"), StringComparer.Ordinal)).ToArray(),
+                _ => throw new ArgumentOutOfRangeException(nameof(query))
+            };
+            CollaborationReads.Add((query, limit, rows.Length));
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(rows);
         }
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {

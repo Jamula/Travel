@@ -8,7 +8,7 @@ internal static class CosmosCommands
     [
         (Sql.Health, new("health", true, 0)), (Sql.Session, new("session", true, 2)),
         (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 17)),
-        (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.Redeem, new("redeem", false, 10)),
+        (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.Redeem, new("redeem", false, 11)),
         (Sql.Recovery, new("recovery", false, 10)), (Sql.RotateRecovery, new("rotate", false, 6)),
         (Sql.RevokeSession, new("revoke-session", false, 4)), (Sql.RevokeMemberSession, new("revoke-member-session", false, 6)),
         (Sql.Trips, new("trips", true, 1)), (Sql.Trip, new("trip", true, 2)), (Sql.Member, new("member", true, 2)),
@@ -34,17 +34,18 @@ internal static class CosmosCommands
         (ImportSql.Conflicts, new("import-conflicts", true, 1)), (ImportSql.Transportation, new("transportation", true, 1)),
         (ImportSql.Readiness, new("readiness", true, 1)),
         (M04Sql.Messages, new("messages", true, 3)), (M04Sql.Message, new("message", true, 2)),
-        (M04Sql.Trip, new("m04-trip", true, 1)), (M04Sql.Command, new("collaboration-command", true, 3)),
+        (M04Sql.Trip, new("m04-trip", true, 1)), (M04Sql.Command, new("collaboration-command", true, 4)),
         (M04Sql.Conflicts, new("conflicts", true, 1)), (M04Sql.Conflict, new("conflict", true, 1)),
         (M04Sql.History, new("history", true, 1)), (M04Sql.Identities, new("identities", true, 1)),
-        (M04Sql.PurgeTarget, new("purge-target", true, 3)), (M04Sql.Purge, new("purge", false, 9)),
+        (M04Sql.PurgeTarget, new("purge-target", true, 3)), (M04Sql.PurgeCandidates, new("purge-candidates", true, 2)),
+        (M04Sql.Purge, new("purge", false, 14)),
         (M04Sql.PurgeRemaining, new("purge-remaining", true, 7)),
         (M04Sql.Identity, new("identity", true, 4)), (M04Sql.IdentityLink, new("identity-link", false, 9)),
         (M04Sql.IdentitySignIn, new("identity-signin", false, 9)),
         (M04Sql.IdentityUnlink, new("identity-unlink", false, 4)), (M04Sql.ContinuationCreate, new("identity-continuation-create", false, 11)),
         (M04Sql.ContinuationBind, new("identity-continuation-bind", false, 10)), (M04Sql.ContinuationComplete, new("identity-continuation-complete", false, 19)),
-        (M04Sql.Create, new("message-create", false, 16)),
-        (M04Sql.EditMessage, new("message-edit", false, 18)), (M04Sql.EditTrip, new("m04-edit", false, 15)),
+        (M04Sql.Create, new("message-create", false, 17)),
+        (M04Sql.EditMessage, new("message-edit", false, 19)), (M04Sql.EditTrip, new("m04-edit", false, 16)),
         (McpSql.Grant, new("grant", false, 13)), (McpSql.GrantBound, new("grant-bound", false, 19)),
         (McpSql.BoundGrant, new("mcp-bound-grant", true, 5)), (McpSql.Revoke, new("mcp-revoke", false, 3)),
         (McpSql.Authenticate, new("mcp-authenticate", true, 3)), (McpSql.Find, new("mcp-find", true, 3)),
@@ -165,6 +166,7 @@ internal static class CosmosCommands
             case "redeem":
                 var redeem = await c.Invite(S(a[8]));
                 if (redeem is null || redeem.Text("consumed_at") is not null || !Active(redeem.Text("expires_at"), S(a[9])) ||
+                    redeem.Text("target_user_id") is { } principal && principal != S(a[10]) ||
                     redeem.Text("target_user_id") is { } target && redeem.Text("role") != "owner" &&
                     (await c.Member(redeem.Text("trip_id"), target))?.Text("role") == "owner" && await c.Owners(redeem.Text("trip_id")!) == 1 ||
                     !await c.Command(S(a[0])!) || await c.Session(S(a[3])) is not null || await c.SessionHash(S(a[2])!)) return [];

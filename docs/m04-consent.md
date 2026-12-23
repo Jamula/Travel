@@ -23,8 +23,13 @@ synthetic users, trips and message sentinels only.
   or consumed tokens return `403`.
 - An invitation for an existing `targetUserId` reuses that account and grants
   only its specified trip/role; it does not create another account or grant
-  access to unrelated trips. Successful redemption creates a session and
-  returns the trip; replaying the same invitation is denied.
+  access to unrelated trips. The target must already have a valid Travel
+  session and explicitly redeem it while authenticated as that same user;
+  anonymous redemption returns `401`, and another user (including the
+  inviter) returns `403`. Neither attempt consumes the invitation or issues
+  a session. Untargeted invitations still support anonymous onboarding.
+  Successful redemption creates a session and returns the trip; replaying
+  the same invitation is denied.
 
 ## Revocation and isolation
 
@@ -66,27 +71,41 @@ suggestions, sanitized audit events, and commands/conflicts belonging to
 other users or trips are preserved. Purge is not deletion of the trip or
 its itinerary, private documents or account.
 
+Each nonempty batch appends one sanitized `collaboration.purge` audit event
+in the same transaction as deletion: it records the owner, trip and time,
+without a target, raw replay key, payload or message. Empty or rejected calls
+do not add audit events; prior events are preserved. Purged keys are retained
+only as trip/actor/key SHA-256 replay markers, not as readable keys or payloads.
+After removal, purge and rejoin, reusing a previous key returns `409` and
+cannot create a second shared message; use a fresh key for a new request.
+Markers are permanent and trip/actor-scoped; the same key remains usable for
+another trip or user.
+
 Normal writers copy the command's trip and actor to a conflict. The SQLite
 schema does not enforce equality on those fields; a dependent conflict can
 therefore have a different actor (or trip) in legacy or manually altered
 data. The SQL purge deletes dependents by `command_id`. Cosmos now does the
-same, including a fallback lookup for a missing trip-scoped dependent, so
+same using a targeted query for the selected command IDs across trips, so
 an inconsistent actor or trip cannot orphan a conflict. Only conflicts
-referencing selected command IDs are deleted.
+referencing selected command IDs are deleted. Cosmos also targets the first
+40 trip/actor commands and a single-row remaining check rather than
+materializing full collections; a composite index supports the ordered
+command query and legacy documents receive index fields without private data.
 
 ## Synthetic verification
 
 The scenarios exercise owner/editor/viewer and a second trip: invitation
 creation versus rejection/acceptance, a targeted existing account, immediate
 revocation and replay denial, owner and removed-member purge guards, 40/41/42
-command boundaries, repeat/empty batches, other-user/trip preservation, and
-legacy conflict actor/trip mismatches. They use SQLite migrations and an
-in-memory fake Cosmos store; no real accounts, tokens or trip data are used.
+command boundaries, repeat/empty batches, atomic audit, remove/purge/rejoin
+replay rejection, other-user/trip preservation, and legacy conflict actor/trip
+mismatches. They use SQLite migrations and an in-memory fake Cosmos store;
+no real accounts, tokens or trip data are used.
 
 | Command | Result |
 | --- | --- |
-| `dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~CollaborationTests` | 20 passed, 0 failed, 0 skipped |
-| `dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --no-restore` | 183 passed, 0 failed, 1 skipped (Cosmos emulator test) |
+| `dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~CollaborationTests` | 22 passed, 0 failed, 0 skipped |
+| `dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --no-restore` | 185 passed, 0 failed, 1 skipped (Cosmos emulator test) |
 | `git diff --check` | Passed |
 
 The skipped test is `Retained_default_container_gets_indexes_and_serves_all_reminder_queries`;
