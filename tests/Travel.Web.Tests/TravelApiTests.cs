@@ -107,6 +107,38 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public void Readiness_expiry_downgrades_confirmed_evidence_and_normalizes_both_records()
+    {
+        var past = "2000-01-01T00:00:00Z";
+        var future = "2999-01-01T00:00:00Z";
+        var readiness = new TripReadiness("trip", "synthetic", "confirmed", "confirmed", "source", "reference", null, "confirmed", null);
+        var document = new TravelDocument("id", "key", "Synthetic", null, "confirmed", "source", "reference", "confirmed", null);
+        Assert.AreEqual("stale", ReadinessEvidence.Freshness("confirmed", past));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Freshness("confirmed", future));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Freshness("confirmed", null));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Freshness("confirmed", "invalid"));
+        Assert.AreEqual("unverified", ReadinessEvidence.Freshness(null, past));
+        Assert.AreEqual("suggested", ReadinessEvidence.Freshness("suggested", past));
+        Assert.AreEqual("conflicted", ReadinessEvidence.Freshness("conflicted", past));
+        Assert.AreEqual("confirmed", ReadinessEvidence.EntryEligibility(readiness with { SourceExpiresAt = future }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { SourceExpiresAt = past }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { SourceStatus = "unverified" }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { EntryEligibility = "unverified" }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { SourceStatus = "stale" }));
+        var expired = ReadinessEvidence.Normalize(readiness with { SourceExpiresAt = past });
+        Assert.AreEqual("stale", expired.SourceStatus);
+        Assert.AreEqual("unverified", expired.EntryEligibility);
+        Assert.AreEqual("confirmed", ReadinessEvidence.Normalize(readiness with { SourceExpiresAt = future }).EntryEligibility);
+        Assert.AreEqual("confirmed", ReadinessEvidence.Normalize(readiness with { SourceExpiresAt = "invalid" }).SourceStatus);
+        Assert.AreEqual("stale", ReadinessEvidence.Normalize(document with { SourceExpiresAt = past }).SourceStatus);
+        Assert.AreEqual("stale", ReadinessEvidence.DocumentStatus(document with { SourceExpiresAt = past }));
+        Assert.AreEqual("confirmed", ReadinessEvidence.DocumentStatus(document with { SourceExpiresAt = future }));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Normalize(document with { SourceExpiresAt = "invalid" }).SourceStatus);
+        Assert.AreEqual("unverified", ReadinessEvidence.Normalize(document with { SourceStatus = null }).SourceStatus);
+        Assert.AreEqual("optional", ReadinessEvidence.DocumentStatus(document with { Status = "optional", SourceExpiresAt = past }));
+    }
+
+    [TestMethod]
     public async Task Readiness_and_documents_clear_only_revoked_or_inaccessible_trip_data()
     {
         var status = HttpStatusCode.Unauthorized;

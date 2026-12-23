@@ -115,7 +115,11 @@
     private Task Refresh(bool initial)
     {
         var trip = TripId;
-        if (refreshTask is { IsCompleted: false } && refreshTrip == trip) return refreshTask;
+        if (refreshTask is { IsCompleted: false } && refreshTrip == trip)
+        {
+            if (!initial) return NormalizeAndWatch();
+            return refreshTask;
+        }
         refreshTrip = trip;
         var current = ++generation;
         refreshTask = RefreshCore(trip, current, initial);
@@ -136,13 +140,19 @@
         }
         else
         {
-            if (readiness is not null) readiness = ReadinessEvidence.Normalize(readiness);
-            if (documents is not null) documents = documents.Select(ReadinessEvidence.Normalize).ToArray();
-            StateHasChanged();
+            await NormalizeAndWatch();
         }
         var readinessRequest = Api.ReadinessAsync(trip);
         var documentsRequest = Api.DocumentsAsync(trip);
         await Task.WhenAll(LoadReadiness(readinessRequest, trip, current), LoadDocuments(documentsRequest, trip, current));
+    }
+
+    private async Task NormalizeAndWatch()
+    {
+        if (readiness is not null) readiness = ReadinessEvidence.Normalize(readiness);
+        if (documents is not null) documents = documents.Select(ReadinessEvidence.Normalize).ToArray();
+        StateHasChanged();
+        await Watch();
     }
 
     private async Task LoadReadiness(Task<ApiResult<TripReadiness>> request, string trip, int current)
