@@ -13,6 +13,7 @@ public sealed class TestGateway : IWorkerGateway, IDisposable
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly ConcurrentDictionary<string, byte[]> documents = new();
     public bool Available { get; set; } = true;
+    public Func<string, CancellationToken, Task<bool>>? Availability { get; set; }
     public List<string> Statements { get; } = [];
 
     public TestGateway()
@@ -63,7 +64,7 @@ public sealed class TestGateway : IWorkerGateway, IDisposable
     }
 
     public Task<bool> Health(CancellationToken cancellationToken) => Task.FromResult(Available);
-    public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Task.FromResult(documents.ContainsKey(key));
+    public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Availability is not null ? Availability(key, cancellationToken) : Task.FromResult(documents.ContainsKey(key));
     public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) =>
         Task.FromResult(documents.TryGetValue(key, out var result) ? result : null);
     public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken)

@@ -146,9 +146,11 @@ public static class TripImport
         }
         if (kind == "sources")
             return Http.Json(new { sources = (await data.Query(ImportSql.Sources, [tripId], token)).Rows.Select(row => SourceView(row, Clock(context))).ToArray() });
-        var documents = new List<object>();
-        foreach (var row in (await data.Query(ImportSql.Documents, [tripId], token)).Rows)
-            documents.Add(await DocumentView(row, Clock(context), data, token));
+        var rows = (await data.Query(ImportSql.Documents, [tripId], token)).Rows;
+        var documents = new object[rows.Count];
+        var clock = Clock(context);
+        await Parallel.ForEachAsync(Enumerable.Range(0, rows.Count), new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = token },
+            async (index, cancellationToken) => { documents[index] = await DocumentView(rows[index], clock, data, cancellationToken); });
         return Http.Json(new { documents });
     }
 

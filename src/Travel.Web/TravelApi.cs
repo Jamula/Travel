@@ -298,6 +298,11 @@ public static class ReadinessEvidence
     };
     public static string Freshness(string? status, string? expiry) => status == "confirmed" && DateTimeOffset.TryParse(expiry, out var time) && time <= DateTimeOffset.UtcNow ? "stale" : status ?? "unverified";
     public static string EntryEligibility(TripReadiness readiness) => readiness.EntryEligibility == "confirmed" && Freshness(readiness.SourceStatus, readiness.SourceExpiresAt) == "confirmed" ? "confirmed" : "unverified";
+    public static TripReadiness Normalize(TripReadiness readiness) => readiness with
+    {
+        SourceStatus = Freshness(readiness.SourceStatus, readiness.SourceExpiresAt), EntryEligibility = EntryEligibility(readiness)
+    };
+    public static TravelDocument Normalize(TravelDocument document) => document with { SourceStatus = Freshness(document.SourceStatus, document.SourceExpiresAt) };
     public static bool Official(string? type) => type is "official" or "synthetic-official-link";
     public static string? SafeSourceUrl(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType is UriHostNameType.Dns &&

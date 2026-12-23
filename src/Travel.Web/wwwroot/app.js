@@ -36,6 +36,9 @@ let readinessReference, readinessTimer;
 function revalidateReadiness() {
   if (readinessReference) readinessReference.invokeMethodAsync("Revalidate").catch(() => {});
 }
+function pollReadiness() {
+  if (!globalThis.document?.hidden) revalidateReadiness();
+}
 async function clearPrivate() {
   if (globalThis.caches) for (const name of await caches.keys()) if (name.startsWith("travel-private-")) await caches.delete(name);
   for (const name of privateStores) await privateOperation(name, "readwrite", store => store.clear());
@@ -116,7 +119,7 @@ globalThis.Travel = {
   watchReadiness(reference, delay) {
     readinessReference = reference;
     if (readinessTimer) clearTimeout(readinessTimer);
-    readinessTimer = setTimeout(revalidateReadiness, delay);
+    readinessTimer = setTimeout(pollReadiness, delay);
   },
   stopReadiness(reference) {
     if (readinessReference !== reference && !(readinessReference?._id != null && readinessReference._id === reference?._id)) return;

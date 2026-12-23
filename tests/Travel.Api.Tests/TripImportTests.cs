@@ -267,6 +267,32 @@ public sealed class TripImportTests
     }
 
     [TestMethod]
+    public async Task Document_availability_checks_are_bounded_and_preserve_list_order()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        for (var index = 0; index < 8; index++)
+            await factory.Gateway.Query(Sql.SaveDocument, [trip, $"doc-{index}", $"{trip}.doc-{index}", owner.UserId, "2026-12-21T00:00:00Z"], default);
+        var active = 0;
+        var peak = 0;
+        factory.Gateway.Availability = async (_, token) =>
+        {
+            var current = Interlocked.Increment(ref active);
+            int prior;
+            do { prior = peak; if (current <= prior) break; } while (Interlocked.CompareExchange(ref peak, current, prior) != prior);
+            await Task.Delay(75, token);
+            Interlocked.Decrement(ref active);
+            return true;
+        };
+        var result = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents", owner));
+        var documents = result.GetProperty("documents").EnumerateArray().ToArray();
+        CollectionAssert.AreEqual(Enumerable.Range(0, 8).Select(index => $"doc-{index}").ToArray(), documents.Select(row => row.Get("key")).ToArray());
+        Assert.IsTrue(documents.All(row => row.GetProperty("contentAvailable").GetBoolean()));
+        Assert.IsTrue(peak is >= 2 and <= 4, peak.ToString());
+    }
+
+    [TestMethod]
     public async Task Owner_only_import_and_source_management_and_revoked_document_access()
     {
         await using var factory = await Factory.Start();

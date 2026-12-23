@@ -101,7 +101,11 @@ public sealed class WorkerGateway(HttpClient client) : IWorkerGateway
             using var request = new HttpRequestMessage(HttpMethod.Head, $"/documents/{Uri.EscapeDataString(key)}");
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (response.StatusCode == HttpStatusCode.NotFound) { Observability.DataResult(activity, "document_exists", "not_found"); return false; }
-            if (!response.IsSuccessStatusCode) throw new DataUnavailableException();
+            if (!response.IsSuccessStatusCode)
+            {
+                Observability.DataResult(activity, "document_exists", "failure");
+                throw new DataUnavailableException();
+            }
             Observability.DataResult(activity, "document_exists", "ok");
             return true;
         }

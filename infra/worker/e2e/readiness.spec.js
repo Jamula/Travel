@@ -194,6 +194,53 @@ test("readiness retries failed evidence on reconnect without a page reload", asy
   expect(state.readinessReads).toBeGreaterThan(reads);
 });
 
+for (const status of [401, 403, 404]) {
+  test(`readiness authorization ${status} clears the parent and both checklist results`, async ({ page, context }) => {
+    const state = await fixture(page, context);
+    await open(page);
+    await expect(page.getByText("Synthetic entry requirement")).toBeVisible();
+    await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+    await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
+    if (status === 403) state.documents = status;
+    else state.readiness = status;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByRole("region", { name: "Travel readiness checklist" })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Trip messages and suggestions" })).toHaveCount(0);
+    await expect.poll(() => page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
+    await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : status === 403 ?
+      "You do not have permission to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
+  });
+}
+
+test("readiness skips polling while hidden and invalidates expiry before a pending refresh", async ({ page, context }) => {
+  const state = await fixture(page, context);
+  state.entry.sourceStatus = "confirmed";
+  state.entry.entryEligibility = "confirmed";
+  state.expiresIn = 1500;
+  await open(page);
+  const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
+  await expect(checklist.getByText("Confirmed", { exact: true })).toBeVisible();
+  const reads = state.readinessReads;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(1700);
+  expect(state.readinessReads).toBe(reads);
+  state.holdReadiness = true;
+  state.holdDocuments = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(0);
+  await expect.poll(() => typeof state.releaseReadiness === "function" && typeof state.releaseDocuments === "function").toBe(true);
+  state.holdReadiness = false;
+  state.holdDocuments = false;
+  state.releaseReadiness();
+  state.releaseDocuments();
+});
+
 test("readiness revalidates expiry and tab return and never links unavailable document content", async ({ page, context }) => {
   const state = await fixture(page, context);
   state.entry.sourceStatus = "confirmed";

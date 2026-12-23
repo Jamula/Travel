@@ -81,12 +81,14 @@
 
 @code {
     [Parameter, EditorRequired] public TripSummary Trip { get; set; } = default!;
+    [Parameter] public EventCallback<int> AccessDenied { get; set; }
     private string TripId => Trip.Id;
     private TripSummary? loadedTrip;
     private TripReadiness? readiness;
     private TravelDocument[]? documents;
     private string? readinessError, documentsError;
     private bool readinessLoading = true, documentsLoading = true;
+    private bool accessDenied;
     private int generation;
     private DotNetObjectReference<ReadinessChecklist>? reference;
 
@@ -112,6 +114,7 @@
     {
         var trip = TripId;
         var current = ++generation;
+        accessDenied = false;
         if (initial)
         {
             readinessLoading = true;
@@ -120,6 +123,12 @@
             documents = null;
             readinessError = null;
             documentsError = null;
+        }
+        else
+        {
+            if (readiness is not null) readiness = ReadinessEvidence.Normalize(readiness);
+            if (documents is not null) documents = documents.Select(ReadinessEvidence.Normalize).ToArray();
+            StateHasChanged();
         }
         var readinessRequest = Api.ReadinessAsync(trip);
         var documentsRequest = Api.DocumentsAsync(trip);
@@ -130,7 +139,9 @@
     {
         var result = await request;
         if (current != generation || trip != TripId) return;
-        readiness = result.IsSuccess ? result.Value : null;
+        if (result.Status is 401 or 403 or 404) { await DenyAccess(result.Status); return; }
+        if (accessDenied) return;
+        readiness = result.IsSuccess && result.Value is not null ? ReadinessEvidence.Normalize(result.Value) : null;
         readinessError = result.IsSuccess && readiness is not null ? null : ReadError(result.Status, result.Error);
         readinessLoading = false;
         StateHasChanged();
@@ -141,11 +152,27 @@
     {
         var result = await request;
         if (current != generation || trip != TripId) return;
-        documents = result.IsSuccess ? result.Value : null;
+        if (result.Status is 401 or 403 or 404) { await DenyAccess(result.Status); return; }
+        if (accessDenied) return;
+        documents = result.IsSuccess && result.Value is not null ? result.Value.Select(ReadinessEvidence.Normalize).ToArray() : null;
         documentsError = result.IsSuccess && documents is not null ? null : ReadError(result.Status, result.Error);
         documentsLoading = false;
         StateHasChanged();
         await Watch();
+    }
+
+    private async Task DenyAccess(int status)
+    {
+        if (accessDenied) return;
+        accessDenied = true;
+        readiness = null;
+        documents = null;
+        readinessError = null;
+        documentsError = null;
+        readinessLoading = false;
+        documentsLoading = false;
+        StateHasChanged();
+        await AccessDenied.InvokeAsync(status);
     }
 
     private async Task Watch()
