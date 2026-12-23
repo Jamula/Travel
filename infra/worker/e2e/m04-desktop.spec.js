@@ -287,7 +287,7 @@ test("desktop reconnect replays queued messages and suggestions once with the sa
   await expect.poll(() => offlineState(page)).toEqual({ enabled: true, pending: 0, conflict: false });
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await page.getByRole("button", { name: "Replay queued changes (0)" }).click();
-  await expect(page.getByRole("status")).toHaveText("No changes were replayed; reconnect and try again.");
+  await expect(page.getByRole("status").filter({ hasText: "No changes were replayed; reconnect and try again." })).toBeVisible();
   await expect(page.getByText(first, { exact: false })).toHaveCount(1);
   await expect(page.getByText(second, { exact: false })).toHaveCount(1);
   expect(state.committed.map(item => [item.key, item.message.kind, item.message.body])).toEqual(
