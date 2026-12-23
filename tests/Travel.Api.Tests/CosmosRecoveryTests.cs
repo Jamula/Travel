@@ -63,6 +63,7 @@ public sealed class CosmosRecoveryTests
         });
         var name = "travel-recovery-" + Guid.NewGuid().ToString("N");
         var database = (await client.CreateDatabaseAsync(name, throughput: 400, cancellationToken: timeout.Token)).Database;
+        Exception? failure = null;
         try
         {
             var source = (await database.CreateContainerAsync(new ContainerProperties("source", "/partitionKey"), cancellationToken: timeout.Token)).Container;
@@ -89,9 +90,54 @@ public sealed class CosmosRecoveryTests
             Assert.AreEqual(0, (await targetGateway.Query(Sql.Member, [Trip, Id(99)], timeout.Token)).Rows.Count);
             Assert.AreEqual(0, (await targetGateway.Query(Sql.Trip, [Viewer, Id(99)], timeout.Token)).Rows.Count);
         }
+        catch (Exception exception)
+        {
+            failure = exception;
+            throw;
+        }
         finally
         {
-            await database.DeleteAsync(cancellationToken: timeout.Token);
+            await Cleanup(token => database.DeleteAsync(cancellationToken: token), failure);
+        }
+    }
+
+    [TestMethod]
+    public async Task Cleanup_uses_a_fresh_bounded_token_and_preserves_the_original_failure()
+    {
+        using var original = new CancellationTokenSource();
+        await original.CancelAsync();
+        var failure = new OperationCanceledException(original.Token);
+        await Cleanup(token =>
+        {
+            Assert.IsFalse(token.IsCancellationRequested);
+            Assert.IsTrue(token.CanBeCanceled);
+            return Task.FromException(new InvalidOperationException("Synthetic cleanup failure"));
+        }, failure);
+        var reported = await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
+        {
+            try { throw failure; }
+            catch (Exception exception)
+            {
+                await Cleanup(token =>
+                {
+                    Assert.IsFalse(token.IsCancellationRequested);
+                    return Task.FromException(new InvalidOperationException("Synthetic cleanup failure"));
+                }, exception);
+                throw;
+            }
+        });
+        Assert.AreSame(failure, reported);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            Cleanup(_ => Task.FromException(new InvalidOperationException("Synthetic cleanup failure"))));
+    }
+
+    private static async Task Cleanup(Func<CancellationToken, Task> action, Exception? failure = null)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        try { await action(timeout.Token); }
+        catch (Exception exception) when (failure is not null)
+        {
+            Console.Error.WriteLine($"Cosmos recovery fixture cleanup failed ({exception.GetType().Name}).");
         }
     }
 

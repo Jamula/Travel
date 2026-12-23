@@ -20,12 +20,7 @@ dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifi
 
 The default `Fake_Cosmos_snapshot_restores_synthetic_records_roles_and_private_document_in_fresh_store` test runs without credentials or network access. It seeds synthetic owner/editor/viewer membership, a trip, sessions and a private document via `CosmosGateway`, exports all stored items, serializes the artifact to an isolated in-memory representation, restores it into a fresh fake, and compares stable item IDs/types/trip scope/data, all three roles, trip records, hashed session/CSRF access and private document bytes. It also verifies an unrelated user/trip is denied and that raw synthetic tokens are absent from the artifact. It is a deterministic fixture check, not proof of an Azure restore.
 
-The opt-in `Emulator_Cosmos_snapshot_restores_synthetic_records_roles_and_private_document_after_source_deletion` test exercises the SDK on a disposable **localhost** Cosmos emulator. Start an isolated emulator with a local-only port and no cloud credentials. The `TRAVEL_TEST_COSMOS` variable must be a connection string with a loopback account endpoint; the test refuses other endpoints. The command below uses the emulator's default HTTP mode on localhost port `8081`; use HTTPS instead if an existing emulator explicitly requires it. Use its public, non-production key from the [Microsoft emulator instructions](https://learn.microsoft.com/en-us/azure/cosmos-db/emulator-command-line-parameters) and set the variable in the shell without committing it:
-
-```powershell
-$env:TRAVEL_TEST_COSMOS = 'AccountEndpoint=http://localhost:8081/;AccountKey=' + $env:TRAVEL_LOCAL_EMULATOR_KEY
-dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~Emulator_Cosmos_snapshot_restores_synthetic_records_roles_and_private_document_after_source_deletion
-```
+The opt-in `Emulator_Cosmos_snapshot_restores_synthetic_records_roles_and_private_document_after_source_deletion` test exercises the SDK on a disposable **localhost** Cosmos emulator. Start an isolated emulator with a local-only port and no cloud credentials. The `TRAVEL_TEST_COSMOS` variable must be a connection string with a loopback account endpoint; the test refuses other endpoints. The command below uses the emulator's default HTTP mode on localhost port `8081`; use HTTPS instead if an existing emulator explicitly requires it. The [Microsoft emulator instructions](https://learn.microsoft.com/en-us/azure/cosmos-db/emulator-command-line-parameters) describe its public, non-production key.
 
 If the emulator is not running, start a disposable instance with Docker (the local port and container name are examples; do not reuse an existing container):
 
@@ -33,13 +28,17 @@ If the emulator is not running, start a disposable instance with Docker (the loc
 docker run -d --name travel-m01-recovery-emulator -p 127.0.0.1:8081:8081 mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest
 ```
 
-The example `vnext` image exposes its public emulator key in its local helper script. If using that image and the key is not already in the shell, it can be read without printing it:
+The example `vnext` image exposes its public emulator key in its local helper script. Read it without printing it, then immediately build the connection string and run the test in the same shell. Skip only the startup step if the example emulator is already running; the key and connection-string steps still apply in a fresh shell:
 
 ```powershell
 $env:TRAVEL_LOCAL_EMULATOR_KEY = docker exec travel-m01-recovery-emulator sh -c 'grep -oE "C2y6yDjf5[A-Za-z0-9+/=]+" /scripts/cosmoshell.sh | head -1'
+$env:TRAVEL_TEST_COSMOS = 'AccountEndpoint=http://localhost:8081/;AccountKey=' + $env:TRAVEL_LOCAL_EMULATOR_KEY
+dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~Emulator_Cosmos_snapshot_restores_synthetic_records_roles_and_private_document_after_source_deletion
 ```
 
-The test creates a unique disposable database and separate `source`/`target` containers. It seeds only fixed synthetic data, exports the full logical partition to JSON, deletes the source container, asserts that it is absent, then imports into the empty target with `CosmosStore.Commit` (an ETag-free, single-partition transaction). It compares the same application reads and the canonical exported records before and after restore, and deletes the disposable database in `finally`. The checked-in test is safe to rerun: each invocation uses a new database name and refuses non-local endpoints. An emulator failure is not evidence of a production restore. To remove only the example emulator when finished:
+If the emulator is still starting, wait for `curl.exe -fsS http://localhost:8081/` to return HTTP `200` before running the test. For an existing emulator from a different image, obtain its public key from the linked Microsoft instructions and use the same connection-string assignment.
+
+The test creates a unique disposable database and separate `source`/`target` containers. It seeds only fixed synthetic data, exports the full logical partition to JSON, deletes the source container, asserts that it is absent, then imports into the empty target with `CosmosStore.Commit` (an ETag-free, single-partition transaction). It compares the same application reads and the canonical exported records before and after restore, and deletes the disposable database in `finally` with a separate, bounded cleanup token; cleanup failures do not obscure an existing failure. The checked-in test is safe to rerun: each invocation uses a new database name and refuses non-local endpoints. An emulator failure is not evidence of a production restore. To remove only the example emulator when finished:
 
 ```powershell
 docker rm -f travel-m01-recovery-emulator
