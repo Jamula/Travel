@@ -186,8 +186,6 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                     errors.Add("Travel:Oidc:Providers ResponseMode must be form_post or query.");
                 if (provider.TokenEndpointMethod is not null && provider.TokenEndpointMethod is not ("post" or "get"))
                     errors.Add("Travel:Oidc:Providers TokenEndpointMethod must be post or get.");
-                if (provider.TokenEndpointMethod == "get" && provider.TokenEndpoint is null)
-                    errors.Add("Travel:Oidc:Providers GET token exchange requires an explicit TokenEndpoint.");
                 if (provider.TokenEndpointMethod == "get" && provider.SendClientSecret && provider.ClientAuthenticationMethod != "query")
                     errors.Add("Travel:Oidc:Providers get token exchange must use query client authentication or disable SendClientSecret.");
                 if (provider.ClientAuthenticationMethod == "query" && provider.TokenEndpointMethod != "get")

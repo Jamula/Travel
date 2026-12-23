@@ -136,15 +136,6 @@ else
         if (session?.IsOwner == true) await LoadTripsAsync();
         var uri = new Uri(Navigation.Uri);
         var outcome = uri.Query.TrimStart('?').Split('&').Select(part => part.Split('=', 2)).FirstOrDefault(pair => pair.Length == 2 && pair[0] == "oidc");
-        if (outcome is not null && Uri.UnescapeDataString(outcome[1]) == "continue")
-        {
-            var provider = uri.Query.TrimStart('?').Split('&').Select(part => part.Split('=', 2))
-                .FirstOrDefault(pair => pair.Length == 2 && pair[0] == "provider");
-            var completion = provider is null ? null : await Api.CompleteOidcAsync(Uri.UnescapeDataString(provider[1]));
-            var completed = completion?.IsSuccess == true ? completion.Value?.Outcome : null;
-            Navigation.NavigateTo("/login?oidc=" + (completed is "linked" or "conflict" ? completed : "failed"), forceLoad: true, replace: true);
-            return;
-        }
         if (outcome is not null)
             message = Uri.UnescapeDataString(outcome[1]) switch
             {
