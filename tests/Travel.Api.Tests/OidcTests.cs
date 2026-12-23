@@ -319,6 +319,10 @@ public sealed class OidcTests
         Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{member.Trip}", member))).GetProperty("role").GetString());
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{member.Trip}", another)).StatusCode);
         Assert.AreEqual(1, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending, flow)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", "/api/v1/auth/external-identities/oidc", member)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending, flow)).StatusCode);
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
     }
 
     [TestMethod]
@@ -352,6 +356,7 @@ public sealed class OidcTests
         host.Tokens.IdToken = host.Token(signQuery["nonce"].ToString(), subjects: ["second-subject"]);
         Assert.AreEqual(Origin + "/login?oidc=unlinked", (await host.Callback(signIn, signQuery["state"].ToString())).Headers.Location?.AbsoluteUri);
         var conflict = await host.Complete(member, secondCookie, secondFlow);
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
         Assert.AreEqual("conflict", (await Host.Body(conflict)).GetProperty("outcome").GetString());
     }
 
