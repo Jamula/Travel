@@ -39,8 +39,13 @@ export async function verify({
   if (initialBootstrap && !emptyBootstrap && credentials.some(value => !value))
     throw new Error("Initial owner bootstrap requires either no release credentials or all of RELEASE_SESSION, RELEASE_CSRF and RELEASE_TRIP_ID");
   if (emptyBootstrap) requireApi = false;
-  if (requireApi && (credentials.some(value => !value) || (!mintToken && !mcpToken)))
-    throw new Error("Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID and RELEASE_MCP_TOKEN");
+  if (requireApi) {
+    const missing = [
+      ["RELEASE_SESSION", session], ["RELEASE_CSRF", csrf], ["RELEASE_TRIP_ID", tripId],
+      ...(!preflight || !mintToken ? [["RELEASE_MCP_TOKEN", mcpToken]] : []),
+    ].filter(([, value]) => !value).map(([name]) => name);
+    if (missing.length) throw new Error(`Authenticated Azure verification requires ${missing.join(", ")}`);
+  }
   if (preflight && requireApi && mintToken && !tokenFile)
     throw new Error("Preflight token acquisition requires a private token file");
 
