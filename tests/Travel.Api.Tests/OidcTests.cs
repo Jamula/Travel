@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
@@ -356,6 +357,34 @@ public sealed class OidcTests
     }
 
     [TestMethod]
+    public async Task Continuation_rejects_expired_cross_provider_and_unconfigured_proofs_without_linking()
+    {
+        await using var host = await Host.Start(true, named: true);
+        var owner = await host.Bootstrap();
+        var member = await host.User(owner);
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/google", member);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        host.Tokens.IdToken = host.Token(query["nonce"].ToString(), issuer: "https://google.travel.test", audience: "google-client");
+        var callback = await host.Callback(start, query["state"].ToString(), provider: "google");
+        var flow = QueryHelpers.ParseQuery(callback.Headers.Location!.Query)["flow"].ToString();
+        var pending = callback.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(OidcService.LinkCookie("google", flow) + "=", StringComparison.Ordinal));
+        var value = pending.Split(';')[0].Split('=', 2)[1];
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member, OidcService.LinkCookie("microsoft", flow) + "=" + value, flow, "microsoft")).StatusCode);
+        var otherFlow = TokenService.NewToken();
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Complete(member, OidcService.LinkCookie("google", otherFlow) + "=" + value, otherFlow, "google")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Complete(member, pending, flow, "unknown")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Complete(member, pending, flow, "meta")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, pending, "invalid", "google")).StatusCode);
+        var session = (await Host.Body(await host.Send("GET", "/api/v1/auth/session", member))).GetProperty("sessionId").GetString()!;
+        var expired = host.ExpiredCookie("google", "synthetic-subject", member.UserId, session, flow);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Complete(member, expired, flow, "google")).StatusCode);
+        Assert.AreEqual(0, (await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member))).GetProperty("identities").GetArrayLength());
+        await using var disabled = await Host.Start();
+        var disabledOwner = await disabled.Bootstrap();
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (await disabled.Complete(disabledOwner, flow: flow)).StatusCode);
+    }
+
+    [TestMethod]
     public async Task Named_providers_coexist_and_same_subject_at_different_providers_remains_isolated()
     {
         await using var host = await Host.Start(true, named: true);
@@ -527,6 +556,13 @@ public sealed class OidcTests
                 DateTime.UtcNow.AddMinutes(expired ? -1 : 5), unsigned ? null : new SigningCredentials(new RsaSecurityKey(rsa.ExportParameters(true)) { KeyId = "synthetic" }, SecurityAlgorithms.RsaSha256)));
         }
         public DelegatingHandler BasicHandler() => (DelegatingHandler)app.Services.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>().Get(OidcRegistration.SchemeName("oidc")).BackchannelHttpHandler!;
+        public string ExpiredCookie(string provider, string subject, string user, string session, string flow)
+        {
+            var protector = app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("Travel.Oidc.Link.v1").ToTimeLimitedDataProtector();
+            var encoded = protector.Protect(JsonSerializer.Serialize(new { Provider = provider, Subject = subject, User = user, Session = session, Flow = flow }),
+                DateTimeOffset.UtcNow.AddMinutes(-1));
+            return OidcService.LinkCookie(provider, flow) + "=" + encoded;
+        }
         public async Task<Session> Bootstrap()
         {
             var response = await Send("POST", "/api/v1/auth/bootstrap", body: new { displayName = "Owner", tripSlug = "owner", tripTitle = "Owner trip" }, bootstrap: true);
@@ -575,9 +611,10 @@ public sealed class OidcTests
             request.Content = new FormUrlEncodedContent(fields);
             return await client.SendAsync(request);
         }
-        public async Task<HttpResponseMessage> Complete(Session? member = null, string? cookie = null, string? flow = null)
+        public async Task<HttpResponseMessage> Complete(Session? member = null, string? cookie = null, string? flow = null, string? provider = null)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/oidc/complete" + (flow is null ? "" : "?flow=" + Uri.EscapeDataString(flow)));
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/oidc/complete" + (provider is null ? "" : "/" + provider) +
+                (flow is null ? "" : "?flow=" + Uri.EscapeDataString(flow)));
             var cookies = new List<string>();
             if (member is not null)
             {
