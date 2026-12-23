@@ -122,7 +122,7 @@ export async function verifyM03({
     };
     check(!unsafe(data), `${label}: private sentinel leaked`);
   };
-  const crossTrip = (data, foreign, target, own, label) => {
+  const crossTrip = (data, foreign, target, own, label, dashboard = false) => {
     const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const ids = [target, target.replaceAll("-", "")].map(marker =>
       new RegExp(`(?<![0-9a-f])${escape(marker)}(?![0-9a-f])`, "i"));
@@ -130,19 +130,26 @@ export async function verifyM03({
     const title = typeof foreign.title === "string" && foreign.title.trim().length > 0 ? foreign.title.trim() : null;
     const ownTitle = typeof own.title === "string" ? own.title.trim().toLowerCase() : null;
     const titleMarker = title && title.toLowerCase() !== ownTitle ? title.toLowerCase() : null;
-    const titlePattern = titleMarker && new RegExp(`(?<![\\p{L}\\p{N}])${escape(titleMarker)}(?![\\p{L}\\p{N}])`, "iu");
-    const matches = (value, key = false) => {
+    const titlePattern = titleMarker && new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_])${escape(titleMarker)}(?![\\p{L}\\p{N}\\p{M}_])`, "iu");
+    const enumValue = (key, value, path) => {
+      const summary = dashboard ? path.length === 2 && ["trips", ...dashboardGroups].includes(path[0]) && typeof path[1] === "number" :
+        path.length === 0;
+      if (!summary || typeof value !== "string") return false;
+      if (key === "state" || key === "status") return dashboardGroups.includes(value.toLowerCase());
+      return key === "role" && ["owner", "editor", "viewer"].includes(value.toLowerCase());
+    };
+    const matches = (value, key, path) => {
       if (typeof value !== "string") return false;
       const text = value.toLowerCase();
       return ids.some(marker => marker.test(text)) || slug.test(text) ||
-        !key && titleMarker !== null && text.trim() !== ownTitle &&
-        (titleMarker.length >= 8 ? titlePattern.test(text) : text.trim() === titleMarker);
+        !key && titleMarker !== null && text.trim() !== ownTitle && !enumValue(path.at(-1), value, path.slice(0, -1)) &&
+        titlePattern.test(text);
     };
-    const unsafe = value => {
-      if (Array.isArray(value)) return value.some(unsafe);
+    const unsafe = (value, path = []) => {
+      if (Array.isArray(value)) return value.some((child, index) => unsafe(child, [...path, index]));
       if (value !== null && typeof value === "object")
-        return Object.entries(value).some(([key, child]) => matches(key, true) || unsafe(child));
-      return matches(value);
+        return Object.entries(value).some(([key, child]) => matches(key, true, [...path, key]) || unsafe(child, [...path, key]));
+      return matches(value, false, path);
     };
     check(!unsafe(data), `${label}: inaccessible trip disclosed`);
   };
@@ -160,7 +167,7 @@ export async function verifyM03({
       if (group === own.state) shown(data[group], target, label);
       hidden(data[group], otherTarget, label);
     }
-    crossTrip(data, foreign, otherTarget, own, label);
+    crossTrip(data, foreign, otherTarget, own, label, true);
   };
   const unique = (values, label) => {
     check(values.every(validId) && new Set(values.map(value => value.toLowerCase())).size === values.length, `${label}: expected distinct UUIDs`);

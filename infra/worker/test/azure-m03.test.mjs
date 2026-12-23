@@ -32,13 +32,17 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   if (fault === "cross-dashboard-slug-prefix-reverse") a.slug = `${b.slug}-a`;
   if (fault === "cross-dashboard-title-prefix" || fault === "cross-dashboard-title-prefix-leak") b.title = `${a.title} extra`;
   if (fault === "cross-dashboard-title-prefix-reverse") a.title = `${b.title} extra`;
-  if (fault === "cross-dashboard-title-schema" || fault === "cross-dashboard-title-schema-leak") b.title = "Archived";
+  if (["cross-dashboard-title-schema", "cross-dashboard-title-schema-leak", "cross-dashboard-title-nested-state-leak"].includes(fault)) b.title = "Archived";
+  if (fault === "cross-dashboard-title-role-schema") b.title = "Owner";
+  if (["cross-dashboard-short-title-leak", "cross-dashboard-short-title-boundary", "cross-dashboard-short-title-own",
+    "cross-dashboard-short-title-own-leak", "cross-dashboard-short-title-field-leak", "summary-short-title-leak"].includes(fault)) b.title = "Rome";
+  if (fault === "cross-dashboard-short-title-own" || fault === "cross-dashboard-short-title-own-leak") a.title = "M03 Rome itinerary";
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
   const trips = new Map([[tripA, a], [tripB, b]]); const templates = new Map();
   let archiveFailed = false;
   const role = (item, user) => item?.members.get(user);
   const view = (item, user) => ({ id: item.id, slug: item.slug, title: item.title, revision: item.revision, role: role(item, user),
-    state: item.state, startDate: item.startDate, endDate: item.endDate, budget: item.budget, currency: item.currency,
+    state: item.state, status: item.state, startDate: item.startDate, endDate: item.endDate, budget: item.budget, currency: item.currency,
     timeZone: item.timeZone, preferences: item.preferences });
   const entries = values => values.map(row => ({ id: randomUUID(), title: row.title, dayOffset: row.dayOffset ?? 0, sortOrder: row.sortOrder ?? 0 }));
   const itinerary = values => values.map(row => ({ id: randomUUID(), title: row.title,
@@ -76,6 +80,11 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "cross-dashboard-slug-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.slug };
       if (fault === "cross-dashboard-title-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.title };
       if (fault === "cross-dashboard-title-schema-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: b.title };
+      if (fault === "cross-dashboard-title-nested-state-leak" && user === userA) dashboard.upcoming[0].metadata = { state: b.title };
+      if (fault === "cross-dashboard-short-title-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: "Inaccessible trip: Rome" };
+      if (fault === "cross-dashboard-short-title-boundary" && user === userA) dashboard.upcoming[0].metadata = { reference: "Romeo Rome2 Rome_trip" };
+      if (fault === "cross-dashboard-short-title-own-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: "Inaccessible trip: Rome" };
+      if (fault === "cross-dashboard-short-title-field-leak" && user === userA) dashboard.upcoming[0].metadata = { title: b.title };
       if (fault === "cross-dashboard-private" && user === userA) dashboard.upcoming[0].metadata = { private_document: privateValues[1] };
       if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
       if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
@@ -120,6 +129,8 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
         const summary = view(target, user);
         if (fault === "summary-cross" && target === a && user === userA) summary.related = { id: tripB, slug: b.slug, title: b.title };
         if (fault === "summary-alias-cross" && target === a && user === userA && pathParts[4] === "details") summary.related = { id: tripB };
+        if (fault === "summary-short-title-leak" && target === a && user === userA && pathParts[4] === "details")
+          summary.metadata = { reference: "Inaccessible trip: Rome" };
         if (fault === "summary-private" && target === b && user === userB) summary.preferences = { bookingReference: privateValues[0] };
         result = ok(summary);
       }
@@ -317,11 +328,17 @@ test("M03 read-only isolates archived and unscheduled dashboard summaries and co
   const sharedTitle = mock("cross-dashboard-title-collision");
   await verifyM03({ ...base, fetchImpl: sharedTitle.fetchImpl });
   for (const fault of ["cross-dashboard-slug-prefix", "cross-dashboard-slug-prefix-reverse",
-    "cross-dashboard-title-prefix", "cross-dashboard-title-prefix-reverse", "cross-dashboard-title-schema"]) {
+    "cross-dashboard-title-prefix", "cross-dashboard-title-prefix-reverse", "cross-dashboard-title-role-schema",
+    "cross-dashboard-short-title-boundary", "cross-dashboard-short-title-own"]) {
     const fixture = mock(fault);
     const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
     assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
     assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+  for (const aState of ["upcoming", "archived"]) {
+    const fixture = mock("cross-dashboard-title-schema", { aState });
+    const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
   }
 });
 
@@ -336,6 +353,10 @@ test("M03 rejects inaccessible IDs, slugs and titles anywhere in dashboard summa
     ["cross-dashboard-slug-prefix-leak", {}, "B dashboard"],
     ["cross-dashboard-title-prefix-leak", {}, "B dashboard"],
     ["cross-dashboard-title-schema-leak", {}, "A dashboard"],
+    ["cross-dashboard-title-nested-state-leak", {}, "A dashboard"],
+    ["cross-dashboard-short-title-leak", {}, "A dashboard"],
+    ["cross-dashboard-short-title-own-leak", {}, "A dashboard"],
+    ["cross-dashboard-short-title-field-leak", {}, "A dashboard"],
   ]) {
     const fixture = mock(fault, states);
     await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
@@ -355,6 +376,7 @@ test("M03 fails closed for missing dashboard groups, missing own summaries and p
     ["cross-dashboard-private-value", /B dashboard: private sentinel leaked/],
     ["summary-cross", /Synthetic trip A: inaccessible trip disclosed/],
     ["summary-alias-cross", /Synthetic trip A details: inaccessible trip disclosed/],
+    ["summary-short-title-leak", /Synthetic trip A details: inaccessible trip disclosed/],
     ["summary-private", /Synthetic trip B: private sentinel leaked/],
   ]) {
     const fixture = mock(fault);
