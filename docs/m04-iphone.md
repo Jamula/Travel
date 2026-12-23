@@ -1,7 +1,7 @@
 # M04 iPhone PWA evidence
 
 Tracking: [#62 - Verify iPhone PWA install and offline itinerary](https://github.com/Jamula/Travel/issues/62).
-Milestone: [M04](https://github.com/Jamula/Travel/milestone/4). This checklist is for a physical iPhone; Playwright's iPhone/WebKit emulation is not an iOS device or a substitute for this gate.
+Milestone: [M04](https://github.com/Jamula/Travel/milestone/4). This checklist is for a physical iPhone; Playwright's Chromium iPhone emulation is not an iOS device or a substitute for this gate.
 
 ## Automated fixture
 
@@ -20,9 +20,9 @@ The spec is discovered by both `infra/worker/playwright.config.js` and `infra/wo
 
 | Automated case | What it proves locally |
 | --- | --- |
-| `iPhone install metadata and the real service worker expose only a public shell` | Manifest, Apple touch icon, viewport, real worker activation and public-only cache boundaries; it cannot test the iOS Add to Home Screen UI. |
+| `iPhone install metadata and the real service worker expose only a public shell` | Manifest, Apple touch icon, viewport, real worker activation and public-only cache boundaries; native API/document fetches are observed by the worker and bypass it. A synthetic positive cache probe proves the assertions detect private data. It cannot test the iOS Add to Home Screen UI. |
 | `iPhone offline reopen shows only the explicitly saved itinerary and no shared message` | The fixture is private by default; opt-in stores only approved itinerary fields; an offline reload shows the approved itinerary without shared messages. |
-| `iPhone logout purges the opted-in itinerary and queued private data but keeps the public shell` | Synthetic queued data and a prefixed private cache are removed at logout; anonymous trip access shows no private data and the public shell remains. |
+| `iPhone logout purges the opted-in itinerary and queued private data but keeps the public shell` | The itinerary, queued message and prefixed private cache are present immediately before signout, and absent when the logout request reaches the fixture; anonymous trip access shows no private data and the public shell remains. The message POST alone is failed so reconnect replay cannot clear data first. |
 
 ## Physical iPhone owner checklist
 

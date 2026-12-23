@@ -15,54 +15,57 @@ const itinerary = [{ title: itineraryTitle, kind: "activity", status: "confirmed
 const timestamp = "2027-04-02T12:00:00Z";
 
 async function fixture(context) {
-  const state = { offline: false, tripOffline: false, authenticated: true, logout: 0, documents: 0 };
+  const state = { offline: false, tripOffline: false, messageOffline: false, authenticated: true, logout: 0, documents: 0, privateAtLogout: null, cacheAtLogout: null };
   const web = new URL(test.info().project.use.baseURL);
   const origin = web.origin;
   await context.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: `${origin}/` } },
   }));
-  await context.exposeBinding("iphoneFixture", (_, request) => {
-    const path = new URL(request.url).pathname;
-    const json = (value, status = 200) => ({ status, body: JSON.stringify(value), type: "application/json" });
+  await context.route("**/api/v1/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const method = request.method();
+    const headers = {
+      "access-control-allow-origin": request.headers().origin ?? origin,
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "content-type, traceparent, x-travel-client, x-requested-with, x-travel-csrf",
+    };
+    const json = (value, status = 200) => route.fulfill({ status, headers, json: value });
     const denied = () => json({ error: { code: "unauthorized", message: "A valid session is required." } }, 401);
-    if (path.startsWith("/documents/")) {
-      state.documents++;
-      return { status: 200, body: documentSentinel, type: "text/plain" };
-    }
-    if (state.offline) return { offline: true };
+    if (method === "OPTIONS") return route.fulfill({ status: 204, headers });
+    if (state.offline) return route.abort("internetdisconnected");
     if (path === "/api/v1/auth/session") return state.authenticated
       ? json({ userId: user, sessionId: "synthetic-iphone-session", isOwner: false, csrfToken: "synthetic-iphone-csrf" })
       : denied();
     if (path === "/api/v1/auth/oidc") return json({ enabled: false });
-    if (path === "/api/v1/auth/logout" && request.method === "POST") {
+    if (path === "/api/v1/auth/logout" && method === "POST") {
       state.logout++;
+      const page = context.pages()[0];
+      state.privateAtLogout = await privateContents(page);
+      state.cacheAtLogout = await privateCacheNames(page);
       state.authenticated = false;
-      return { status: 204 };
+      return route.fulfill({ status: 204, headers });
     }
     if (path === `/api/v1/trips/${tripId}`) return state.tripOffline
-      ? { offline: true }
+      ? route.abort("internetdisconnected")
       : json({ id: tripId, slug: "synthetic-iphone", title: tripTitle, revision: 1, role: "editor" });
     if (path === `/api/v1/trips/${tripId}/itinerary`) return json({ itinerary });
-    if (path === `/api/v1/trips/${tripId}/messages` && request.method === "GET") return json({
+    if (path === `/api/v1/trips/${tripId}/messages` && method === "GET") return json({
       messages: [{ id: "synthetic-iphone-message", tripId, authorId: user, kind: "message", body: sharedMessage, revision: 1, createdAt: timestamp, updatedAt: timestamp }],
       suggestions: [],
     });
+    if (path === `/api/v1/trips/${tripId}/messages` && method === "POST") {
+      if (state.messageOffline) return route.abort("internetdisconnected");
+      return json({ error: { code: "unexpected", message: "This fixture does not commit messages." } }, 500);
+    }
     if (path === `/api/v1/trips/${tripId}/history`) return json({ history: [] });
     if (path === `/api/v1/trips/${tripId}/conflicts`) return json({ conflicts: [] });
     return json({ error: { code: "not_found", message: "Synthetic route unavailable." } }, 404);
   });
-  await context.addInitScript(() => {
-    // The fixture stays available even when a service worker takes control of page requests.
-    const fetch = window.fetch.bind(window);
-    window.fetch = async (input, init) => {
-      const url = new URL(input instanceof Request ? input.url : input, location.href);
-      if (url.origin === location.origin && (url.pathname.startsWith("/api/v1/") || url.pathname.startsWith("/documents/"))) {
-        const response = await window.iphoneFixture({ url: url.href, method: init?.method ?? input?.method ?? "GET" });
-        if (response.offline) throw new TypeError("Synthetic iPhone offline");
-        return new Response(response.body ?? null, { status: response.status, headers: response.type ? { "Content-Type": response.type } : {} });
-      }
-      return fetch(input, init);
-    };
+  await context.route("**/documents/**", route => {
+    state.documents++;
+    return route.fulfill({ contentType: "text/plain", body: documentSentinel });
   });
   return state;
 }
@@ -132,6 +135,21 @@ async function expectPublicOnly(page) {
   }
 }
 
+async function expectCacheProbe(page) {
+  const path = "/synthetic-iphone-cache-probe.json";
+  const name = await page.evaluate(async ({ path, sentinel }) => {
+    const name = (await caches.keys()).find(name => name.startsWith("travel-shell-"));
+    await (await caches.open(name)).put(path, new Response(JSON.stringify({ sentinel }), { headers: { "Content-Type": "application/json" } }));
+    return name;
+  }, { path, sentinel: documentSentinel });
+  try {
+    const snapshot = await publicCaches(page);
+    expect(snapshot[name].find(item => item.url === path)?.sentinels).toEqual([documentSentinel]);
+  } finally {
+    await page.evaluate(async ({ name, path }) => { await (await caches.open(name)).delete(path); }, { name, path });
+  }
+}
+
 test("iPhone install metadata and the real service worker expose only a public shell", async ({ page, context }) => {
   const state = await fixture(context);
   await page.goto("/", { waitUntil: "domcontentloaded" });
@@ -165,9 +183,30 @@ test("iPhone install metadata and the real service worker expose only a public s
   expect(installation.viewportWidth).toBe(390);
   expect(installation.registration.scope).toBe(new URL(test.info().project.use.baseURL).origin + "/");
   expect(new URL(installation.registration.script).pathname).toBe("/service-worker.js");
-  expect(await page.evaluate(async () => (await fetch("/documents/synthetic-iphone-document")).text())).toBe(documentSentinel);
+  const worker = context.serviceWorkers().find(worker => worker.url() === installation.registration.script);
+  expect(worker).toBeTruthy();
+  await worker.evaluate(() => {
+    globalThis.iphoneFetches = [];
+    self.addEventListener("fetch", event => {
+      const path = new URL(event.request.url).pathname;
+      if (path.startsWith("/api/v1/") || path.startsWith("/documents/")) globalThis.iphoneFetches.push(path);
+    });
+  });
+  const apiPath = `/api/v1/trips/${tripId}`;
+  const documentPath = "/documents/synthetic-iphone-document";
+  const apiResponse = page.waitForResponse(response => new URL(response.url()).pathname === apiPath);
+  const documentResponse = page.waitForResponse(response => new URL(response.url()).pathname === documentPath);
+  const native = await page.evaluate(async ({ apiPath, documentPath }) => {
+    const [api, document] = await Promise.all([fetch(apiPath), fetch(documentPath)]);
+    return { api: { status: api.status, body: await api.json() }, document: { status: document.status, body: await document.text() } };
+  }, { apiPath, documentPath });
+  expect(native).toEqual({ api: { status: 200, body: expect.objectContaining({ title: tripTitle }) }, document: { status: 200, body: documentSentinel } });
+  expect((await apiResponse).fromServiceWorker()).toBe(false);
+  expect((await documentResponse).fromServiceWorker()).toBe(false);
+  await expect.poll(() => worker.evaluate(() => globalThis.iphoneFetches)).toEqual(expect.arrayContaining([apiPath, documentPath]));
   expect(state.documents).toBe(1);
   await expectPublicOnly(page);
+  await expectCacheProbe(page);
   await page.getByRole("link", { name: "Help", exact: true }).tap();
   await expect(page).toHaveURL(/\/help$/);
 });
@@ -221,22 +260,23 @@ test("iPhone logout purges the opted-in itinerary and queued private data but ke
   }, documentSentinel);
   expect(await privateCacheNames(page)).toEqual(["travel-private-synthetic"]);
 
-  state.offline = true;
-  await context.setOffline(true);
+  state.messageOffline = true;
   await page.getByLabel("Message", { exact: true }).fill(queuedMessage);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.getByText("Queued while offline; it will replay when connected.")).toBeVisible();
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId))
     .toEqual({ enabled: true, pending: 1, conflict: false });
-  expect(JSON.stringify(await privateContents(page))).toContain(queuedMessage);
-
-  state.offline = false;
-  await context.setOffline(false);
   await page.getByRole("link", { name: "Traveler access" }).click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  const before = await privateContents(page);
+  expect(before.itineraries).toEqual([{ user, trip: tripId, entries: itinerary }]);
+  expect(before.queue).toEqual([expect.objectContaining({ user, trip: tripId, operation: "message", payload: { kind: "message", body: queuedMessage } })]);
+  expect(await privateCacheNames(page)).toEqual(["travel-private-synthetic"]);
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("button", { name: "Accept invitation" })).toBeVisible();
   expect(state.logout).toBe(1);
+  expect(state.privateAtLogout).toEqual({ state: [], itineraries: [], queue: [] });
+  expect(state.cacheAtLogout).toEqual([]);
   expect(await privateCacheNames(page)).toEqual([]);
   expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
   await expectPublicOnly(page);
