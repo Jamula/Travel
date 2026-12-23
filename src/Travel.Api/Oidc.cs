@@ -258,7 +258,6 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
             !properties.Items.TryGetValue(Mode, out var mode))
         { Redirect(context.HttpContext, "failed"); return; }
         var provider = context.Scheme.Name[(OidcRegistration.Scheme.Length + 1)..];
-        var identity = new ExternalIdentity(provider, subject);
         var token = context.HttpContext.RequestAborted;
         if (mode == "link")
         {
@@ -266,17 +265,22 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
                 !properties.Items.TryGetValue(Session, out var session) || session is not { Length: > 0 } ||
                 !properties.Items.TryGetValue(Flow, out var flow) || flow is null || !TokenService.IsToken(flow))
             { Redirect(context.HttpContext, "failed"); return; }
+            var registeredAt = clock.GetUtcNow();
+            var expiresAt = registeredAt.AddMinutes(5);
+            var registered = (await data.Query(M04Sql.ContinuationCreate, [TokenService.Hash(flow), user, provider, session,
+                TokenService.Hash(provider + ":" + subject), TokenService.NewId(), Http.Stamp(expiresAt), Http.Stamp(registeredAt), session, user, Http.Stamp(registeredAt)], token)).First;
+            if (registered is null) { Redirect(context.HttpContext, "failed"); return; }
             if (Http.Cookie(context.HttpContext, Http.SessionCookie) is not null)
             {
                 if (!await Http.Authenticate(context.HttpContext, data, clock) || Http.Principal(context.HttpContext) is not { } direct ||
                     direct.UserId != user || direct.SessionId != session)
                 { Redirect(context.HttpContext, "failed"); return; }
-                Redirect(context.HttpContext, await Link(identity, direct.UserId, token));
+                Redirect(context.HttpContext, await CompleteFlow(provider, flow, subject, direct, token) ?? "failed");
                 return;
             }
             var proof = new LinkProof(provider, subject, user, session, flow);
             var encoded = LinkProtector.Protect(JsonSerializer.Serialize(proof), TimeSpan.FromMinutes(5));
-            context.HttpContext.Response.Cookies.Append(LinkCookie(provider, flow), encoded, LinkCookieOptions(clock.GetUtcNow().AddMinutes(5)));
+            context.HttpContext.Response.Cookies.Append(LinkCookie(provider, flow), encoded, LinkCookieOptions(expiresAt));
             Redirect(context.HttpContext, "continue", provider, flow);
             return;
         }
@@ -313,15 +317,17 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         catch (JsonException) { return Http.Error(Http.Invalid); }
         if (proof is null || proof.Provider != provider || proof.Flow != flow || proof.User != principal.UserId || proof.Session != principal.SessionId ||
             proof.Subject is not { Length: > 0 and <= 256 } || string.IsNullOrWhiteSpace(proof.Subject)) return Http.Error(Http.Forbidden);
-        var outcome = await Link(new ExternalIdentity(provider, proof.Subject), principal.UserId, context.RequestAborted);
-        return Http.Json(new { outcome });
+        var outcome = await CompleteFlow(provider, flow, proof.Subject, principal, context.RequestAborted);
+        return outcome is null ? Http.Error(Http.Invalid) : Http.Json(new { outcome }, outcome == "conflict" ? 409 : 200);
     }
 
-    private async Task<string> Link(ExternalIdentity identity, string user, CancellationToken token)
+    private async Task<string?> CompleteFlow(string provider, string flow, string subject, Principal principal, CancellationToken token)
     {
-        var result = await new CollaborationService(data, clock).LinkIdentity(identity, user, token);
-        var status = (result as IStatusCodeHttpResult)?.StatusCode;
-        return status is 200 or 201 ? "linked" : status == 409 ? "conflict" : "failed";
+        var now = Http.Stamp(clock.GetUtcNow());
+        var hash = TokenService.Hash(provider + ":" + subject);
+        var row = (await data.Query(M04Sql.ContinuationComplete, [now, provider, hash, principal.UserId, provider, hash, principal.UserId, provider,
+            TokenService.Hash(flow), principal.UserId, provider, principal.SessionId, hash, now, principal.SessionId, principal.UserId, now], token)).First;
+        return row?.OptionalText("result");
     }
 
     private static CookieOptions LinkCookieOptions(DateTimeOffset? expires = null) => new()
