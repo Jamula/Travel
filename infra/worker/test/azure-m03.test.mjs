@@ -158,6 +158,37 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
     if (fault === "invalid-itinerary" && pathParts[4] === "itinerary" && method === "GET") {
       result.body.itinerary[0].reservationId = "unexpected";
     }
+    const cloneTrip = trips.get(pathParts[3]);
+    const editedClone = () => calls.some(call => call.method === "PATCH" && call.path.endsWith("/settings") &&
+      call.data.title === "M03 synthetic changed");
+    if (pathParts[4] === "settings" && method === "PATCH" && cloneTrip?.slug.endsWith("-one") &&
+      data.title === "M03 synthetic changed") {
+      if (fault === "clone-template-mutation") [...templates.values()][0].entries[0].title = "Changed through clone";
+      if (fault === "clone-sibling-mutation") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { dietary: "changed" };
+    }
+    if (fault === "clone-first-read-mutation" && !pathParts[4] && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one") && editedClone()) result.body.title = "M03 synthetic clone";
+    if (fault === "unsafe-clone" && pathParts[2] === "templates" && pathParts[4] === "trips" && method === "POST")
+      result.body.bookingReference = privateValues[0];
+    if (fault === "unsafe-clone-trip" && !pathParts[4] && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one") && editedClone()) result.body.privateDocument = privateValues[1];
+    if (fault === "unsafe-clone-entries" && pathParts[4] === "template-entries" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one")) result.body.metadata = { private_document: "not-the-sentinel" };
+    if (fault === "unsafe-clone-itinerary" && pathParts[4] === "itinerary" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one")) result.body.metadata = { booking_reference: "not-the-sentinel" };
+    if (fault === "unsafe-snapshot" && pathParts[4] === "template" && method === "POST")
+      result.body.travelerName = privateValues[2];
+    if (fault === "unsafe-template-update" && pathParts[2] === "templates" && !pathParts[4] && method === "PATCH")
+      result.body.entries[0].metadata = { private_document: "not-the-sentinel" };
+    if (pathParts[2] === "templates" && !pathParts[4] && method === "PATCH") {
+      if (fault === "template-update-first-entries") [...trips.values()].find(item => item.slug.endsWith("-one")).entries[0].title = "Changed through template";
+      if (fault === "template-update-first-itinerary") [...trips.values()].find(item => item.slug.endsWith("-one")).itinerary[0].title = "Changed through template";
+      if (fault === "template-update-sibling-itinerary") [...trips.values()].find(item => item.slug.endsWith("-two")).itinerary[0].title = "Changed through template";
+    }
+    if (fault === "duplicate-itinerary-trip" && pathParts[4] === "itinerary" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-two")) result.body.itinerary[0].id = cloneTrip.id;
+    if (fault === "duplicate-itinerary-sibling" && pathParts[4] === "itinerary" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-two")) result.body.itinerary[0].id = [...trips.values()].find(item => item.slug.endsWith("-one")).itinerary[0].id;
     if (fault === "template-ambiguous" && path === "/api/v1/templates" && method === "POST" ||
       fault === "clone-ambiguous" && pathParts[2] === "templates" && pathParts[4] === "trips" && method === "POST" ||
       fault === "member-ambiguous" && path === `/api/v1/trips/${tripA}/members` && method === "POST") {
@@ -202,6 +233,73 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.deepEqual([template.data.entries[0].bookingReference, template.data.entries[0].privateDocument, template.data.travelerName], privateValues);
   assert.doesNotMatch(JSON.stringify(result), new RegExp(privateValues.join("|")));
   assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}/archive` && call.method === "POST" && call.headers["X-Travel-CSRF"] === accountB.csrf));
+});
+
+test("M03 re-reads the template and both clones around clone-specific and template edits", async () => {
+  const fixture = mock();
+  const result = await verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl });
+  assert.ok(result.evidence.includes("independent template, trip, itinerary and source IDs; clone and template edits isolated; private sentinels excluded"));
+  const clone = suffix => [...fixture.trips.values()].find(item => item.slug.endsWith(`-${suffix}`)).id;
+  const first = clone("one"); const second = clone("two");
+  const templateRead = fixture.calls.find(call => call.path.startsWith("/api/v1/templates/") &&
+    call.path.split("/").length === 5 && call.method === "GET");
+  const at = (path, method = "GET", actor = accountA) => fixture.calls.findIndex(call => call.path === path &&
+    call.method === method && call.headers.Cookie?.includes(actor.session));
+  const last = (path, method = "GET") => fixture.calls.findLastIndex(call => call.path === path && call.method === method);
+  const between = (path, start, end) => fixture.calls.some((call, index) => index > start && index < end &&
+    call.path === path && call.method === "GET" && call.headers.Cookie?.includes(accountA.session));
+  const templatePath = templateRead.path;
+  const edit = at(`/api/v1/trips/${first}/settings`, "PATCH");
+  const templateUpdate = at(templatePath, "PATCH");
+  const archive = at(`/api/v1/trips/${first}/archive`, "POST");
+  assert.ok(at(templatePath) < edit);
+  assert.ok(between(templatePath, edit, templateUpdate));
+  assert.ok(last(templatePath) > templateUpdate);
+  assert.equal(fixture.calls.filter(call => call.path === templatePath && call.method === "GET" &&
+    call.headers.Cookie?.includes(accountA.session)).length, 3);
+  assert.ok(between(`/api/v1/trips/${first}`, edit, templateUpdate));
+  assert.ok(at(`/api/v1/trips/${second}`) < edit);
+  assert.ok(between(`/api/v1/trips/${second}`, edit, templateUpdate));
+  for (const id of [first, second]) {
+    assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${id}/template-entries`).length, 3);
+    assert.ok(fixture.calls.filter(call => call.path === `/api/v1/trips/${id}/itinerary`).length >= 3);
+    assert.ok(between(`/api/v1/trips/${id}/template-entries`, edit, templateUpdate));
+    assert.ok(between(`/api/v1/trips/${id}/itinerary`, edit, templateUpdate));
+    assert.ok(between(`/api/v1/trips/${id}/template-entries`, templateUpdate, archive));
+    assert.ok(between(`/api/v1/trips/${id}/itinerary`, templateUpdate, archive));
+  }
+  assert.equal(fixture.trips.get(first).title, "M03 synthetic changed");
+  assert.equal(fixture.trips.get(second).title, "M03 synthetic clone");
+});
+
+test("M03 rejects clone and template mutations that leak into each other or expose private fields", async () => {
+  for (const [fault, message] of [
+    ["clone-template-mutation", /Template after clone edit: original template changed/],
+    ["clone-sibling-mutation", /Second clone: sibling settings changed/],
+    ["clone-first-read-mutation", /First clone after edit: settings did not persist/],
+    ["template-update-first-entries", /First clone after template update: cloned entries changed/],
+    ["template-update-first-itinerary", /First clone after template update: itinerary changed/],
+    ["template-update-sibling-itinerary", /Sibling after template update: itinerary changed/],
+    ["unsafe-clone", /Clone template: private sentinel leaked/],
+    ["unsafe-clone-trip", /First clone after edit: private sentinel leaked/],
+    ["unsafe-clone-entries", /First cloned entries: private sentinel leaked/],
+    ["unsafe-clone-itinerary", /First itinerary: private sentinel leaked/],
+    ["unsafe-snapshot", /Snapshot clone: private sentinel leaked/],
+    ["unsafe-template-update", /Update template: private sentinel leaked/],
+    ["duplicate-itinerary-trip", /Template, trip, entry, itinerary and source IDs: expected distinct UUIDs/],
+    ["duplicate-itinerary-sibling", /Itinerary IDs: expected distinct UUIDs/],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, new RegExp(privateValues.join("|")));
+      return true;
+    });
+    assert.equal(fixture.templates.size, 0);
+    const clones = [...fixture.trips.values()].filter(row => row.slug.endsWith("-one") || row.slug.endsWith("-two"));
+    assert.equal(clones.length, fault === "unsafe-clone" ? 1 : 2);
+    assert.ok(clones.every(row => row.state === "archived"));
+  }
 });
 
 test("M03 fails closed for unsafe configuration and never calls the network for invalid input", async () => {
