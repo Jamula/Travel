@@ -268,6 +268,7 @@ test("Azure hosting documents operator-first bootstrap and a separate invited re
   assert.match(docs, /does not acquire global `is_owner=1` or recovery privileges/);
   assert.match(docs, /invited account's\*\* session\/CSRF values/);
   assert.match(docs, /From that same account's session, mint a `read` MCP token/);
+  assert.match(docs, /no global-owner privilege and is a `viewer` of exactly the configured trip before minting/);
   assert.match(docs, /never use bootstrap to obtain a release session/);
 });
 
