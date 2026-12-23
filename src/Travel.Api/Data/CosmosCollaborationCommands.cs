@@ -91,6 +91,7 @@ internal static class CosmosCollaborationCommands
             case "identity-unlink":
                 var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]));
                 var generation = await c.Read("oidc-generation", S(a[1])!, S(a[2])!);
+                if (identity is null && !await c.HasActiveContinuation(S(a[1])!, S(a[2])!, generation?.Text("generation") ?? "initial", S(a[3])!)) return [];
                 if (generation?.Text("generation") == S(a[0])) return [CosmosRow.Map(("linked", identity is null ? 0 : 1))];
                 if (generation is null) c.New("oidc-generation", [S(a[1])!, S(a[2])!], CosmosRow.Map(("user_id", a[1]), ("provider", a[2]), ("generation", a[0]), ("updated_at", a[3])));
                 else { generation.Values["generation"] = a[0]; generation.Values["updated_at"] = a[3]; c.Put(generation); }
