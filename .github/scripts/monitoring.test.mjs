@@ -412,6 +412,7 @@ test("missing public probes never imply observed and a failed tests fallback sta
   assert.equal(partial.gates.public, "failed");
   const workflow = await readFile(new URL("../workflows/monitoring.yml", import.meta.url), "utf8");
   assert.match(workflow, /steps\.report\.outcome == 'success'/);
+  assert.match(workflow, /steps\.report\.outcome == 'failure'/);
   assert.match(workflow, /id: report[\s\S]*?if: always\(\)/);
 });
 

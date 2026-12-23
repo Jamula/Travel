@@ -107,7 +107,7 @@ jobs:
         run: node .github/scripts/monitoring.mjs report
       - name: Notify owner and clear a recovered alert
         id: notify
-        if: always() && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure' || steps.report.outcome == 'success')
+        if: always() && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure' || steps.report.outcome == 'success' || steps.report.outcome == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
           MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
