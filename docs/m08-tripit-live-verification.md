@@ -6,14 +6,17 @@ open. This document does not authorize provider registration, an external API
 call, credentials, live data, a no-go decision, or issue closure. The
 [#83 qualification](https://github.com/Jamula/Travel/issues/83) and
 [#84 adapter](https://github.com/Jamula/Travel/issues/84) are separate gates;
-both were open when this runbook was prepared. No live provider registration or
-credential was requested, and no TripIt API request was made for this document.
+both were open when this runbook was prepared. The
+[#83 qualification PR](https://github.com/Jamula/Travel/pull/123) records
+**no-go for live access today** pending owner approval; publication does not
+grant access. No live provider registration or credential was requested, and no
+TripIt API request was made for this document.
 
 ## 1. Gates and owner decisions
 
 | Gate | Required evidence before proceeding | Current state |
 | --- | --- | --- |
-| #83: qualification | Record the official API and current developer/key access, OAuth 1.0 consumer flow, read-only permission and revocation behavior, trip-list/object access, account requirements, limits and terms. Distinguish owner disconnect/local credential deletion from remote revocation; if remote revocation is required, qualify an official mechanism rather than guessing. Record an explicit **go** decision from @cyrusjamula and a link to sanitized evidence. If access is unavailable, record **no-go** and the blocker; no fixture result substitutes for qualification. | Open; owner-approved live qualification not recorded here. |
+| #83: qualification | Record the official API and current developer/key access, OAuth 1.0 consumer flow, read-only permission and revocation behavior, trip-list/object access, account requirements, limits and terms. Distinguish owner disconnect/local credential deletion from remote revocation; if remote revocation is required, qualify an official mechanism rather than guessing. Record an explicit **go** decision from @cyrusjamula and a link to sanitized evidence. If access is unavailable, record **no-go** and the blocker; no fixture result substitutes for qualification. | Open; [PR #123](https://github.com/Jamula/Travel/pull/123) records no-go for live access pending owner approval; owner-approved live qualification is not recorded here. |
 | #84: implementation | Record a published PR and exact merged or deployed revision containing the fixture-tested adapter, plus sanitized fixture results for OAuth 1.0, token revocation, selected-trip draft import, provenance, denied access, throttling and missing fields. The [#87 contract](https://github.com/Jamula/Travel/issues/87) is a separate dependency of #84; this lane does not implement or redefine it. | Open; no adapter implementation or fixture results are claimed here. |
 | #99: explicit live authorization | @cyrusjamula must approve the exact environment/revision, disposable/synthetic account and trip, permitted scopes and operations, credential handling and retention/revocation plan, and the sanitized evidence to retain. Record the approval reference and UTC date without copying secrets or private account identifiers. Approval for #83 alone or for the documentation is not blanket permission for #99. | Not approved; no live access or verification performed. |
 | Owner-directed no-go | If #83 records no-go, obtain an **explicit owner decision** to scope out the live gate as **not planned**; record the decision reference and date. Keep #99 open until the owner separately authorizes any closure and required tracking is satisfied. The documented [TripIt `.ics` fallback (#88)](https://github.com/Jamula/Travel/issues/88) and [PDF path (#80)](https://github.com/Jamula/Travel/issues/80) are alternatives, not API sync or live verification. | No owner no-go/closure decision recorded. |
@@ -22,14 +25,22 @@ The official provider reference is [TripIt API v1](https://tripit.github.io/api/
 TripIt's documented flow is **OAuth 1.0**, not OAuth 2.0/OIDC and not a promise
 of API access. Use only the access and revocation behavior actually documented
 and qualified in #83; do not infer a permission, endpoint or quota from a
-fixture. The #84 agent reports that official TripIt OAuth 1.0 documentation
-directs local credential deletion when the owner revokes access and lists no
-remote revocation endpoint. Do not assert a remote revoke without evidence.
-If #83 supplies an official mechanism, record its reference and owner approval
-before use; otherwise mark remote revocation **unavailable/unverified**, not
-passed. Never use a TripIt password or ask for secrets in chat. The owner must
-perform protected credential setup and approval; no registration or contact
-with TripIt is performed by this lane. No real trip data is needed:
+fixture. The [official TripIt OAuth 1.0 documentation](https://github.com/tripit/api/blob/e423b211dc177153becd64df1b0343e2fe4eb459/doc/v1/index.html#L427-L433)
+says the consumer stores the access token until the user asks it to forget it.
+That supports owner disconnect/local credential deletion, not a conclusion
+about remote revocation. A [2015 TripIt contributor reply](https://github.com/tripit/api/issues/130#issuecomment-95667701),
+as qualified in [#83 / PR #123](https://github.com/Jamula/Travel/pull/123),
+distinguishes that from user-side revocation in
+[TripIt account applications](https://www.tripit.com/account/edit/section/applications).
+It reports no API session to log out of; no remote programmatic token
+revocation endpoint is documented in v1 or described in that reply, which is
+not proof none exists. The website route is historical public evidence, not
+live-verified. #83 must qualify any remote behavior; until it does, mark remote
+revocation **unverified**, not unavailable or passed. If #83 supplies an
+official mechanism, record its reference and owner approval before use. Never
+use a TripIt password or ask for secrets in chat. The owner must perform
+protected credential setup and approval; no registration or contact with TripIt
+is performed by this lane. No real trip data is needed:
 use an owner-approved synthetic trip in a disposable/provider-approved test
 account, and a separate synthetic Travel trip. Do not import a real booking,
 passenger, email, confirmation number, document, or private trip as a shortcut.
@@ -55,11 +66,13 @@ passenger, email, confirmation number, document, or private trip as a shortcut.
    credential reference alias and outcome, never its value.
 4. Use disposable, synthetic trip aliases such as `M08-TRIPIT-SYNTHETIC` and
    `M08-TRAVEL-SYNTHETIC`; these are labels, not real TripIt IDs. Record only
-   approved non-sensitive aliases or a one-way hash from the protected operator
-   record if identity correlation is needed. Use a separate synthetic
-   nonselected trip when needed to check selection; never enumerate or import
-   a real trip to demonstrate a negative case. Do not send a real booking
-   reference, even if it is described as a sample.
+   approved non-sensitive random opaque aliases. If stable correlation is
+   needed, use a keyed HMAC whose randomly generated key remains exclusively
+   in the protected operator record; never publish the key or an unsalted
+   identifier hash. Use a separate synthetic nonselected trip when needed to
+   check selection; never enumerate or import a real trip to demonstrate a
+   negative case. Do not send a real booking reference, even if it is
+   described as a sample.
 5. Record the UTC start, operator (GitHub handle is sufficient), environment,
    PR/issue references, and exact revision for each run. Record a separate
    baseline for any retry; a retry is a new run, not retroactive proof.
@@ -79,7 +92,7 @@ explicitly approved. Preserve a sanitized failure and any required cleanup.
 | L04 - denied access | Verify an explicit, sanitized denial for an owner-approved denied OAuth consent or invalid/expired/revoked access; verify a non-owner or cross-trip Travel request is denied without data if the #84 surface supports it. Never use another real account or trip. The failure must be visible to the owner and must not silently produce an empty success. | Denial scenario and safe HTTP/error category (e.g. `401`/`403` as actually observed), data-exposure check and operator-visible message; no raw response. |
 | L05 - throttling | If an actual provider `429`/throttle is observed under the owner-approved quota, record the visible failure or bounded recovery and retry timing. If not observed, use only an explicitly permitted, bounded test at #84's transport seam (e.g. a controlled `429`), label it **controlled/fixture**, and leave **live throttle** unverified. Do not deliberately exhaust quotas or loop on failures. Do not claim live throttling from a fixture. | Safe status, retry count and coarse timing, if provided by #83/#84; retry guidance actually surfaced; live vs controlled source; any quota or retry limit. |
 | L06 - missing fields | Verify an approved synthetic trip/object missing optional fields (or a separately labeled controlled #84 fixture if the provider cannot create that shape). Missing data stays visibly unverified/unknown without fabricating values or dropping provenance; no private data is included. If provider data cannot represent the case, leave live missing-field behavior unverified. | Field names only; visible status; provenance preserved; live vs controlled source; no field values from real trips. |
-| L07 - revocation and cleanup | With owner approval, exercise owner disconnect/local credential deletion in #84 and confirm a subsequent protected request is denied without exposing data. That proves Travel cannot reuse its stored credential, not that TripIt remotely invalidated it. If #83 supplies an official remote revocation endpoint or provider-account mechanism, record and exercise it only if separately authorized; otherwise mark remote revocation unavailable/unverified and do not call a guessed endpoint. Remove temporary fixture data and credentials per the approved plan. If the owner requires remote revocation and none is qualified, stop and report it to #83/#99; do not silently waive it. | Disconnect/local-deletion action and subsequent safe status; separate remote revocation evidence if qualified; no token; cleanup state and any remaining gate. |
+| L07 - revocation and cleanup | With owner approval, exercise owner disconnect/local credential deletion in #84 and confirm a subsequent protected request is denied without exposing data. That proves Travel cannot reuse its stored credential, not that TripIt remotely invalidated it. If #83 supplies an official remote revocation endpoint or provider-account mechanism, record and exercise it only if separately authorized; otherwise mark remote revocation unverified and do not call a guessed endpoint. Remove temporary fixture data and credentials per the approved plan. If the owner requires remote revocation and none is qualified, stop and report it to #83/#99; do not silently waive it. | Disconnect/local-deletion action and subsequent safe status; separate remote revocation evidence if qualified; no token; cleanup state and any remaining gate. |
 
 Use #84's recorded commands/routes and exact revision for repeatability. Do not
 invent a command or endpoint in this document. A fixture-only or local adapter
@@ -143,7 +156,7 @@ L04 denied access (OAuth and/or Travel authorization; identify each):
 L05 throttling (live or controlled; retry count and coarse timing):
 L06 missing fields (live or controlled; field names only):
 L07 owner disconnect / local deletion / subsequent denial / cleanup:
-Remote revocation (official reference if qualified; otherwise unavailable/unverified):
+Remote revocation (official reference if qualified; otherwise unverified):
 Telemetry (only allowlisted operation/outcome/coarse timing):
 Failures / blockers / remaining gates:
 Owner no-go decision reference and UTC date (only if explicitly recorded):
