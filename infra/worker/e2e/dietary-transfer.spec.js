@@ -18,9 +18,9 @@ const readiness = {
 };
 
 async function setup(page, role, initial = readiness, baseURL) {
-  const state = { readiness: initial, status: 200, offline: false, allOffline: false, expiryDelay: 0, itinerary: [], calls: [] };
+  const state = { readiness: initial, status: 200, offline: false, allOffline: false, expiryDelay: 0, hold: false, held: false, itinerary: [], calls: [] };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: baseURL } } }));
-  await page.route("**/api/v1/**", route => {
+  await page.route("**/api/v1/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     state.calls.push([path, request.method()]);
@@ -30,8 +30,15 @@ async function setup(page, role, initial = readiness, baseURL) {
     if (path === `/api/v1/trips/${trip}`) return json({ id: trip, title: "Synthetic readiness trip", role });
     if (path === `/api/v1/trips/${trip}/readiness`) {
       if (state.offline) return route.abort("internetdisconnected");
-      const expiry = state.expiryDelay ? new Date(Date.now() + state.expiryDelay).toISOString() : undefined;
-      return json(expiry ? { ...state.readiness, dietaryExpiresAt: expiry, transferBuffers: state.readiness.transferBuffers?.map(item => ({ ...item, expiresAt: expiry })) } : state.readiness, state.status);
+      if (state.hold) {
+        state.held = true;
+        await new Promise(resolve => { state.release = resolve; });
+      }
+      const dietaryDelay = state.dietaryExpiryDelay ?? state.expiryDelay;
+      const transferDelay = state.transferExpiryDelay ?? state.expiryDelay;
+      const dietary = dietaryDelay ? new Date(Date.now() + dietaryDelay).toISOString() : undefined;
+      const transfer = transferDelay ? new Date(Date.now() + transferDelay).toISOString() : undefined;
+      return json(dietary || transfer ? { ...state.readiness, dietaryExpiresAt: dietary, transferBuffers: state.readiness.transferBuffers?.map(item => ({ ...item, expiresAt: transfer })) } : state.readiness, state.status);
     }
     if (path.endsWith("/itinerary")) return json({ itinerary: state.itinerary });
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
@@ -128,4 +135,27 @@ test("same-trip expiry and disconnect invalidate displayed readiness and reconne
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
   await expect(section.getByText("Booking: confirmed.", { exact: false })).toBeVisible();
+});
+
+test("staggered expiry schedules the future deadline and hides booking while refresh is stalled", async ({ page, baseURL }) => {
+  const confirmed = { ...readiness, dietaryStatus: "confirmed", dietaryEvidenceStatus: "confirmed",
+    transferStatus: "confirmed", transferBuffers: [{ ...readiness.transferBuffers[0], status: "confirmed", evidenceStatus: "confirmed", verificationStatus: "confirmed", bufferStatus: "insufficient", bookingConfirmed: true }] };
+  const state = await setup(page, "viewer", confirmed, baseURL);
+  state.dietaryExpiryDelay = -1_000;
+  state.transferExpiryDelay = 10_000;
+  await page.goto(`/trips/${trip}`);
+  const section = page.getByRole("region", { name: "Dietary and transfer options" });
+  await expect(section.getByText("Booking: confirmed.", { exact: false })).toBeVisible();
+  await expect(section.getByText("Synthetic vegetarian option")).toHaveCount(0);
+  state.dietaryExpiryDelay = 0;
+  state.transferExpiryDelay = 0;
+  state.hold = true;
+  state.readiness = { ...readiness, suitableOptions: [], dietaryStatus: "unverified", dietaryEvidenceStatus: "stale", transferBuffers: [] };
+  await expect.poll(() => state.held).toBe(true);
+  await expect(section.getByText("Loading dietary and transfer options…")).toBeVisible();
+  await expect(section.getByText("Booking: confirmed.", { exact: false })).toHaveCount(0);
+  await expect(section.getByText("Synthetic transfer", { exact: true })).toHaveCount(0);
+  state.hold = false;
+  state.release();
+  await expect(section.getByText("No transfer buffer evidence is available.")).toBeVisible();
 });

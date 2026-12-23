@@ -143,9 +143,9 @@
         if (readiness.TransferBuffers is { } transfers)
             foreach (var transfer in transfers)
                 if (Deadline(transfer.ExpiresAt) is { } deadline) deadlines.Add(deadline);
-        if (deadlines.Count == 0) return;
-        var next = deadlines.Min();
-        if (next <= DateTimeOffset.UtcNow) return;
+        var now = DateTimeOffset.UtcNow;
+        if (!deadlines.Any(deadline => deadline > now)) return;
+        var next = deadlines.Where(deadline => deadline > now).Min();
         var cancellation = new CancellationTokenSource();
         expiry = cancellation;
         _ = Expire(next, cancellation.Token);
@@ -163,6 +163,9 @@
             await InvokeAsync(async () =>
             {
                 if (token.IsCancellationRequested || Unavailable) return;
+                loading = true;
+                readiness = null;
+                StateHasChanged();
                 await Load();
                 StateHasChanged();
             });
