@@ -350,8 +350,9 @@ const mock = (failure = "") => {
     if (path === "/api/live") return response(200, { status: "alive", buildId: failure === "wrong-api-build" ? otherSha : sha });
     if (path === "/api/v1/auth/session") {
       if (!options.headers?.Cookie) return response(failure === "anonymous-auth" ? 404 : 401);
-      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret" });
+      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret", isOwner: false });
     }
+    if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, role: "viewer" }] });
     if (path === "/api/v1/health") return failure === "readiness" ? response(503, { error: "unavailable" }) : response(200, { status: "ok" });
     if (path === "/api/mcp") {
       if (!options.headers?.Authorization) return response(failure === "anonymous-mcp" ? 404 : 401);
@@ -384,7 +385,7 @@ test("Azure verification allows explicit foundation preview but blocks missing A
   const success = mock();
   await verify({ ...credentials, fetchImpl: success.fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(success.requests.map(item => item.path), ["/", "/build.json", "/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/health", "/api/mcp", "/api/mcp"]);
   await assert.rejects(verify({ origin, buildId: sha, requireApi: true, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_SESSION/);
   await assert.rejects(verify({ ...credentials, previewOrigin: origin, fetchImpl, sleep: noDelay, log: quiet }), /distinct/);
 });

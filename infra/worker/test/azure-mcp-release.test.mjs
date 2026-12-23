@@ -29,9 +29,21 @@ function mock(failure) {
     if (path === "/api/v1/auth/session") {
       if (!options.headers?.Cookie) return response(401);
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
-      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret" });
+      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret",
+        ...(failure === "missing-owner" ? {} : { isOwner: failure === "global-owner" }) });
     }
     if (path === "/api/v1/auth/bootstrap") return response(403);
+    if (path === "/api/v1/trips") {
+      assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
+      if (failure === "trips-unavailable") return response(503);
+      const trips = [{ id: tripId, role: "viewer" }];
+      if (failure === "no-trips") trips.length = 0;
+      if (failure === "extra-trip") trips.push({ id: "other-synthetic-trip", role: "viewer" });
+      if (failure === "wrong-configured-trip") trips[0].id = "other-synthetic-trip";
+      if (failure === "wrong-role") trips[0].role = "owner";
+      if (failure === "missing-role") delete trips[0].role;
+      return response(200, failure === "invalid-trips" ? { trips: {} } : { trips });
+    }
     if (path === "/api/v1/mcp/authorizations") {
       assert.equal(options.method, "POST");
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
@@ -83,10 +95,25 @@ test("Azure full verification defaults on and only exact false allows a foundati
   const { requests, fetchImpl } = mock();
   await verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/", "/build.json", "/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/health", "/api/mcp", "/api/mcp"]);
   for (const key of ["session", "csrf", "tripId", "mcpToken"]) {
     await assert.rejects(verify({ ...credentials, [key]: undefined, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_/);
   }
+});
+
+test("Azure rejects a global owner or a release account with access outside its sole viewer trip", async () => {
+  for (const failure of ["global-owner", "missing-owner"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account: must not have global-owner privilege/);
+    assert.equal(requests.some(({ path }) => path === "/api/v1/trips"), false);
+  }
+  for (const failure of ["no-trips", "extra-trip", "wrong-configured-trip", "wrong-role", "missing-role", "invalid-trips"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account: must have viewer access to only the configured synthetic trip/);
+    assert.equal(requests.some(({ path }) => path === "/api/v1/health"), false);
+  }
+  const { fetchImpl } = mock("trips-unavailable");
+  await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account trips: expected HTTP 200, got 503/);
 });
 
 test("Azure MCP verification fails closed when the bearer endpoint or trip-scoped token is unusable", async () => {
@@ -114,7 +141,7 @@ test("Azure preflight acquires and probes a fresh private MCP token before uploa
   await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
     preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/mcp/authorizations", "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/trips", "/api/v1/mcp/authorizations", "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
   assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
   if (process.platform !== "win32") assert.equal((await import("node:fs")).statSync(tokenFile).mode & 0o777, 0o600);
   for (const failure of ["grant", "wrong-grant-trip", "wrong-grant-scope", "malformed-grant-token"]) {
@@ -124,6 +151,25 @@ test("Azure preflight acquires and probes a fresh private MCP token before uploa
   }
   await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, fetchImpl, sleep: noDelay, log: quiet }), /private token file/);
   await assert.rejects(verify({ ...credentials, environment: "production", preflight: true, fetchImpl, sleep: noDelay, log: quiet }), /distinct preview/);
+});
+
+test("Azure preflight validates release-account scope before minting and reports only missing credentials", async () => {
+  for (const failure of ["global-owner", "extra-trip"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "unused",
+      fetchImpl, sleep: noDelay, log: quiet }), /Release account:/);
+    assert.equal(requests.some(({ path }) => path === "/api/v1/mcp/authorizations"), false);
+  }
+  const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
+  const env = { ...process.env, PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_MODE: "preflight",
+    RELEASE_MCP_TOKEN_FILE: "unused", RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "" };
+  const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID \(preflight mints a fresh MCP token\)/);
+  assert.doesNotMatch(result.stderr, /RELEASE_MCP_TOKEN/);
+  const { fetchImpl } = mock();
+  await assert.rejects(verify({ ...credentials, mcpToken: undefined, fetchImpl, sleep: noDelay, log: quiet }),
+    /missing required configuration: RELEASE_MCP_TOKEN/);
 });
 
 test("Azure preflight does not overwrite an existing token file or retry a local write failure", async t => {
