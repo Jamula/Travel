@@ -9,6 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ExpectedCommit = $ExpectedCommit.ToLowerInvariant()
+$Receipt = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Receipt)
 if (-not (Test-Path -LiteralPath $Receipt -PathType Leaf)) {
     throw 'Missing coverage receipt.'
 }
