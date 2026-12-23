@@ -89,8 +89,7 @@ public sealed class CosmosStore(Container container) : ICosmosStore
     public async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
     {
         if (limit is < 1 or > 98) throw new ArgumentOutOfRangeException(nameof(limit));
-        var query = new QueryDefinition($"SELECT TOP {limit} * FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcExpiresAt < @now")
-            .WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider).WithParameter("@now", now);
+        var query = ExpiredContinuationQuery(user, provider, now, limit);
         using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = limit });
         var result = new List<CosmosItem>();
         while (iterator.HasMoreResults && result.Count < limit)
@@ -107,12 +106,19 @@ public sealed class CosmosStore(Container container) : ICosmosStore
 
     public async Task<bool> HasActiveOidcContinuation(string user, string provider, string generation, string now, CancellationToken token)
     {
-        var query = new QueryDefinition("SELECT TOP 1 c.id FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcGeneration = @generation AND c.oidcExpiresAt > @now AND NOT IS_DEFINED(c.oidcConsumedAt)")
-            .WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider)
-            .WithParameter("@generation", generation).WithParameter("@now", now);
+        var query = ActiveContinuationQuery(user, provider, generation, now);
         using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
         return await HasAnyPage(() => iterator.HasMoreResults, async token => (await iterator.ReadNextAsync(token)).Count > 0, token);
     }
+
+    internal static QueryDefinition ExpiredContinuationQuery(string user, string provider, string now, int limit) =>
+        new QueryDefinition("SELECT TOP @limit * FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcExpiresAt < @now")
+            .WithParameter("@limit", limit).WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider).WithParameter("@now", now);
+
+    internal static QueryDefinition ActiveContinuationQuery(string user, string provider, string generation, string now) =>
+        new QueryDefinition("SELECT TOP @limit c.id FROM c WHERE c.type = @type AND c.oidcUserId = @user AND c.oidcProvider = @provider AND c.oidcGeneration = @generation AND c.oidcExpiresAt > @now AND NOT IS_DEFINED(c.oidcConsumedAt)")
+            .WithParameter("@limit", 1).WithParameter("@type", "oidc-continuation").WithParameter("@user", user).WithParameter("@provider", provider)
+            .WithParameter("@generation", generation).WithParameter("@now", now);
 
     internal static async Task<bool> HasAnyPage(Func<bool> hasMore, Func<CancellationToken, Task<bool>> readPage, CancellationToken token)
     {
@@ -460,10 +466,23 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
         {
             var context = new CosmosContext(store, token);
             var coordinator = await context.Read("coordinator", "global");
+            var created = false;
             if (coordinator is null)
+            {
+                created = true;
                 coordinator = context.New("coordinator", ["global"], CosmosRow.Map(("revision", 0L)));
+            }
             var rows = await CosmosCommands.Write(command, args, context);
-            if (context.Writes.Count == 0) return CosmosRow.Result(rows);
+            if (context.Writes.Count == 0 || command.Name == "identity-unlink" && created && context.Writes.Count == 1 &&
+                context.Writes[0].Item.Id == coordinator.Key)
+            {
+                if (command.Name == "identity-unlink")
+                {
+                    var latest = await store.Get(coordinator.Key, token);
+                    if (latest?.ETag != coordinator.ETag) continue;
+                }
+                return CosmosRow.Result(rows);
+            }
             coordinator.Values["revision"] = CosmosRow.Number(coordinator, "revision") + 1;
             context.Put(coordinator);
             if (await store.Commit(context.Writes, token)) return CosmosRow.Result(rows);
