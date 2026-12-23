@@ -254,9 +254,11 @@ public sealed class ReliabilityTests
     }
 
     [TestMethod]
-    public async Task M03_Archive_RevokedViewerCannotReadExportArchiveOrRestore()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task M03_Archive_RevokedViewerCannotReadExportArchiveOrRestore(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos: cosmos);
         var owner = await host.Bootstrap();
         var viewer = await host.User("Revoked viewer", "viewer", owner, owner.Trip);
         var path = $"/api/v1/trips/{owner.Trip}/archive";
@@ -291,9 +293,11 @@ public sealed class ReliabilityTests
     }
 
     [TestMethod]
-    public async Task M03_Archive_ExportIsScopedToEachDistinctTripOwner()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task M03_Archive_ExportIsScopedToEachDistinctTripOwner(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos: cosmos);
         var ownerA = await host.Bootstrap();
         var tripB = await host.Create(ownerA, "archive-trip-b");
         var ownerB = await host.User("Archive owner B", "owner", ownerA, tripB);
@@ -304,8 +308,8 @@ public sealed class ReliabilityTests
         Assert.AreEqual("owner", (await host.Body(await host.Send("GET", $"/api/v1/trips/{tripB}", ownerB))).GetProperty("role").GetString());
         await host.Import(ownerA);
         await host.Import(ownerB);
-        await host.Gateway.Query("UPDATE itinerary_entries SET title=? WHERE trip_id=? AND key=?", ["Synthetic owner A arrival", ownerA.Trip, "arrival"], default);
-        await host.Gateway.Query("UPDATE itinerary_entries SET title=? WHERE trip_id=? AND key=?", ["Synthetic owner B arrival", tripB, "arrival"], default);
+        await host.SetImportField(ownerA.Trip, "itinerary", "arrival", "title", "Synthetic owner A arrival");
+        await host.SetImportField(tripB, "itinerary", "arrival", "title", "Synthetic owner B arrival");
         var pathA = $"/api/v1/trips/{ownerA.Trip}/archive";
         var pathB = $"/api/v1/trips/{tripB}/archive";
 
@@ -355,9 +359,11 @@ public sealed class ReliabilityTests
     }
 
     [TestMethod]
-    public async Task M03_Archive_RestoreRetainsRecordsAndSnapshotsExcludePrivateFields()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task M03_Archive_RestoreRetainsRecordsAndSnapshotsExcludePrivateFields(bool cosmos)
     {
-        await using var host = await Host.Start();
+        await using var host = await Host.Start(cosmos: cosmos);
         var owner = await host.Bootstrap();
         var path = $"/api/v1/trips/{owner.Trip}";
         var viewer = await host.User("Archive viewer", "viewer", owner, owner.Trip);
@@ -365,11 +371,10 @@ public sealed class ReliabilityTests
         var settings = await host.Send("PATCH", path + "/settings", owner, new { revision = 1, budget = 125.50m, currency = "USD",
             timeZone = "America/New_York", preferences = new { dietary = "PRIVATE-PREFERENCES-SENTINEL" } });
         Assert.AreEqual(HttpStatusCode.OK, settings.StatusCode, await settings.Content.ReadAsStringAsync());
-        await host.Gateway.PutDocument(owner.Trip + ".private", [1, 2, 3], default);
-        await host.Gateway.Query("INSERT INTO documents(trip_id,key,object_key,created_by,created_at) VALUES(?,?,?,?,?)",
-            [owner.Trip, "private", owner.Trip + ".private", owner.UserId, "2026-12-21T12:00:00Z"], default);
-        await host.Gateway.Query("UPDATE reservations SET reference=? WHERE trip_id=? AND key=?", ["PRIVATE-BOOKING-SENTINEL", owner.Trip, "hotel"], default);
-        await host.Gateway.Query("UPDATE sources SET url=? WHERE trip_id=? AND key=?", ["https://user:SECRET-SENTINEL@example.test", owner.Trip, "hotel"], default);
+        var privateResponse = await host.Send("PUT", path + "/documents/private", owner, new byte[] { 1, 2, 3 });
+        Assert.AreEqual(HttpStatusCode.OK, privateResponse.StatusCode, await privateResponse.Content.ReadAsStringAsync());
+        await host.SetImportField(owner.Trip, "reservations", "hotel", "reference", "PRIVATE-BOOKING-SENTINEL");
+        await host.SetImportField(owner.Trip, "sources", "hotel", "url", "https://user:SECRET-SENTINEL@example.test");
         var memory = await host.Send("POST", path + "/memories", owner, new { title = "Synthetic archive memory", body = "Synthetic retained memory" });
         var lesson = await host.Send("POST", path + "/lessons", owner, new { title = "Synthetic archive lesson", body = "Synthetic retained lesson" });
         Assert.AreEqual(HttpStatusCode.Created, memory.StatusCode, await memory.Content.ReadAsStringAsync());
@@ -455,10 +460,9 @@ public sealed class ReliabilityTests
             .GetProperty("reservationId").GetString());
         Assert.AreEqual("PRIVATE-BOOKING-SENTINEL", reservationsAfter.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "hotel")
             .GetProperty("reference").GetString());
-        var privateDocument = (await host.Gateway.Query("SELECT object_key FROM documents WHERE trip_id=? AND key=?", [owner.Trip, "private"], default)).First;
-        Assert.IsTrue(privateDocument.HasValue);
-        Assert.AreEqual(owner.Trip + ".private", privateDocument.Value.GetProperty("object_key").GetString());
-        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await host.Gateway.GetDocument(owner.Trip + ".private", default));
+        var privateDocument = await host.Send("GET", path + "/documents/private", owner);
+        Assert.AreEqual(HttpStatusCode.OK, privateDocument.StatusCode);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await privateDocument.Content.ReadAsByteArrayAsync());
         Assert.AreEqual(memoryId, (await host.Body(await host.Send("GET", path + "/memories", owner))).GetProperty("memories")[0].GetProperty("id").GetString());
         Assert.AreEqual(lessonId, (await host.Body(await host.Send("GET", path + "/lessons", owner))).GetProperty("lessons")[0].GetProperty("id").GetString());
         var unavailable = await host.Send("GET", path + "/archive/export", owner);
@@ -566,11 +570,12 @@ public sealed class ReliabilityTests
         private readonly WebApplication app;
         private readonly HttpClient client;
         public TestGateway Gateway { get; }
+        private readonly CosmosGatewayTests.FakeCosmosStore? cosmos;
         public TestClock Clock { get; }
         public FakeDelivery Delivery { get; }
-        private Host(WebApplication app, TestGateway gateway, TestClock clock, FakeDelivery delivery)
-        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Delivery = delivery; }
-        public static async Task<Host> Start(bool fake = true, int seconds = 0)
+        private Host(WebApplication app, TestGateway gateway, CosmosGatewayTests.FakeCosmosStore? cosmos, TestClock clock, FakeDelivery delivery)
+        { this.app = app; client = app.GetTestClient(); Gateway = gateway; this.cosmos = cosmos; Clock = clock; Delivery = delivery; }
+        public static async Task<Host> Start(bool fake = true, int seconds = 0, bool cosmos = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -579,15 +584,32 @@ public sealed class ReliabilityTests
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             var gateway = new TestGateway();
             await gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0007_m07.sql")), [], default);
+            CosmosGatewayTests.FakeCosmosStore? store = cosmos ? new() : null;
             var clock = new TestClock();
             var delivery = new FakeDelivery();
-            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
+            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(store is null ? gateway : new CosmosGateway(store));
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
             if (fake) builder.Services.AddSingleton<ITravelNotificationDelivery>(delivery);
             var app = builder.Build();
             app.UseTravelApi();
             await app.StartAsync();
-            return new Host(app, gateway, clock, delivery);
+            return new Host(app, gateway, store, clock, delivery);
+        }
+        public async Task SetImportField(string trip, string section, string key, string field, string value)
+        {
+            if (cosmos is null)
+            {
+                var table = section == "itinerary" ? "itinerary_entries" : section;
+                await Gateway.Query($"UPDATE {table} SET {field}=? WHERE trip_id=? AND key=?", [value, trip, key], default);
+                return;
+            }
+            var item = cosmos.Snapshot().Single(item => item.Type == "import" && item.TripId == trip);
+            var data = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(item.Data)!;
+            var rows = JsonSerializer.Deserialize<Dictionary<string, JsonElement>[]>(data[section])!;
+            var row = rows.Single(value => value["key"].GetString() == key);
+            row[field] = JsonSerializer.SerializeToElement(value);
+            data[section] = JsonSerializer.SerializeToElement(rows);
+            Assert.IsTrue(await cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
         }
         public async Task<Session> Bootstrap()
         {
@@ -619,7 +641,8 @@ public sealed class ReliabilityTests
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
-            if (body is not null) request.Content = JsonContent.Create(body);
+            if (body is byte[] bytes) request.Content = new ByteArrayContent(bytes);
+            else if (body is not null) request.Content = JsonContent.Create(body);
             if (session is not null)
             {
                 request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");

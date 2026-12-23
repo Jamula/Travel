@@ -10,13 +10,13 @@ public static class TripPreferences
         if (value.ValueKind == JsonValueKind.String)
         {
             var text = value.GetString()!;
-            return IsJsonInput(text) || text != text.Trim() ? JsonSerializer.Serialize(text) : text;
+            return IsJsonInput(text) || text != text.Trim() || text.Any(char.IsControl) ? JsonSerializer.Serialize(text) : text;
         }
         if (value.ValueKind == JsonValueKind.Array)
         {
             var items = value.EnumerateArray().ToArray();
             if (items.Length > 0 && items.All(item => item.ValueKind == JsonValueKind.String &&
-                item.GetString() is { } text && !string.IsNullOrWhiteSpace(text) && text == text.Trim() && !text.Contains(',')))
+                item.GetString() is { } text && !string.IsNullOrWhiteSpace(text) && text == text.Trim() && !text.Contains(',') && !text.Any(char.IsControl)))
             {
                 var text = string.Join(", ", items.Select(item => item.GetString()));
                 if (!IsJsonInput(text)) return text;

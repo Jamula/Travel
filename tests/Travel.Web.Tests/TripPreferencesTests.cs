@@ -20,9 +20,10 @@ public sealed class TripPreferencesTests
     {
         foreach (var json in new[]
         {
-            "\"vegetarian\"", "\"quiet, relaxed\"", "\"[literal]\"", "\"\\\"quoted\\\"\"", "\"  padded  \"",
+            "\"vegetarian\"", "\"quiet, relaxed\"", "\"[literal]\"", "\"\\\"quoted\\\"\"", "\"  padded  \"", "\"line\\r\\nnext\"", "\"tab\\tvalue\"",
             "[\"vegetarian\"]", "[\"vegetarian\",\"relaxed\"]", "[\"quiet, relaxed\",\"window seat\"]",
-            "[\"[literal]\",\"with spaces\"]", "[]", "{\"dietary\":\"vegetarian\",\"pace\":\"relaxed\"}", "{}"
+            "[\"[literal]\",\"with spaces\"]", "[\"line\\r\\nnext\",\"relaxed\"]", "[\"line\\nnext\"]", "[\"tab\\tvalue\"]",
+            "[]", "{\"dietary\":\"vegetarian\",\"pace\":\"relaxed\"}", "{}"
         })
         {
             var original = JsonSerializer.Deserialize<JsonElement>(json);
@@ -33,6 +34,8 @@ public sealed class TripPreferencesTests
         }
         Assert.AreEqual("vegetarian", TripPreferences.Format(JsonSerializer.SerializeToElement("vegetarian")));
         Assert.AreEqual("vegetarian, relaxed", TripPreferences.Format(JsonSerializer.SerializeToElement(new[] { "vegetarian", "relaxed" })));
+        Assert.AreEqual("\"line\\r\\nnext\"", TripPreferences.Format(JsonSerializer.SerializeToElement("line\r\nnext")));
+        Assert.AreEqual("[\"line\\nnext\",\"relaxed\"]", TripPreferences.Format(JsonSerializer.SerializeToElement(new[] { "line\nnext", "relaxed" })));
     }
 
     [TestMethod]

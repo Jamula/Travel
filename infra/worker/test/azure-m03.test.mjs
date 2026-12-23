@@ -23,7 +23,8 @@ function mock(fault) {
   const sessions = new Map([[accountA.session, { userId: userA, sessionId: randomUUID(), csrfToken: accountA.csrf, isOwner: false }],
     [accountB.session, { userId: userB, sessionId: randomUUID(), csrfToken: accountB.csrf, isOwner: false }]]);
   const trip = (id, slug, title) => ({ id, slug, title, revision: 1, state: "upcoming", budget: null, currency: null,
-    preferences: null, startDate: "2099-06-10", endDate: "2099-06-12", members: new Map(), entries: [], itinerary: [], memories: [], lessons: [] });
+    preferences: null, startDate: "2099-06-10", endDate: "2099-06-12", members: new Map(), entries: [], itinerary: [], memories: [], lessons: [],
+    reservations: [], documents: [], sources: [], rawDocument: null });
   const a = trip(tripA, "m03-synthetic-a", "M03 synthetic A");
   const b = trip(tripB, "m03-synthetic-b", "M03 synthetic B");
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
@@ -33,20 +34,23 @@ function mock(fault) {
   const view = (item, user) => ({ id: item.id, slug: item.slug, title: item.title, revision: item.revision, role: role(item, user),
     state: item.state, budget: item.budget, currency: item.currency, timeZone: item.timeZone, preferences: item.preferences });
   const archive = item => ({ tripId: item.id, slug: item.slug, title: item.title, startDate: item.startDate, endDate: item.endDate,
-    archivedAt: item.archivedAt, memories: item.memories, lessons: item.lessons, itinerary: item.itinerary, reservations: [],
-    sources: [{ reference: "template" }] });
+    archivedAt: item.archivedAt, memories: item.memories, lessons: item.lessons, itinerary: item.itinerary.map(row => ({
+      id: row.id, key: row.key, title: row.title, kind: row.kind, status: row.status, sourceReference: row.sourceReference, position: row.position,
+      localDate: row.dateOnly ? row.day : null, startsAtUtc: row.startsAtUtc, endsAtUtc: row.endsAtUtc, timeZone: row.timeZone, dateOnly: row.dateOnly
+    })), reservations: item.reservations.map(({ reference, ...row }) => row), sources: item.sources.map(({ url, ...row }) => row) });
   const entries = values => values.map(row => ({ id: randomUUID(), title: row.title, dayOffset: row.dayOffset ?? 0, sortOrder: row.sortOrder ?? 0 }));
-  const itinerary = values => values.map(row => ({ id: randomUUID(), title: row.title,
+  const itinerary = values => values.map((row, index) => ({ id: randomUUID(), key: `template-${index + 1}`, title: row.title, kind: "activity",
     day: row.dayOffset === 1 ? "2099-06-11" : "2099-06-10", sourceId: undefined, position: row.sortOrder,
-    status: "optional", sourceReference: "template", dateOnly: true, reservationId: null }));
+    status: "optional", sourceReference: "template", dateOnly: true, reservationId: null, startsAtUtc: null, endsAtUtc: null, timeZone: null }));
   let readFailures = 0;
   let ambiguous = false;
+  let cloneRevocationFault = false;
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname; const method = options.method;
     if (fault === "slug" && path === `/api/v1/trips/${tripA}`) a.slug = "real-trip";
     const cookie = options.headers.Cookie?.split(";")[0].split("=")[1];
     const session = sessions.get(cookie); const user = session?.userId;
-    const data = options.body === undefined ? undefined : JSON.parse(options.body);
+    const data = options.body === undefined ? undefined : options.headers["Content-Type"] === "application/octet-stream" ? options.body : JSON.parse(options.body);
     calls.push({ path, method, headers: options.headers, data, options });
     let result;
     const pathParts = path.split("/").filter(Boolean);
@@ -73,6 +77,7 @@ function mock(fault) {
         const id = randomUUID(); const item = trip(id, data.slug, data.title);
         item.members.set(user, "owner"); item.entries = entries(target.entries);
         item.itinerary = itinerary(target.entries);
+        item.sources = [{ key: "template", reference: "template" }];
         const sourceId = randomUUID();
         for (const row of item.itinerary) row.sourceId = sourceId;
         trips.set(id, item); result = ok(view(item, user), 201);
@@ -115,6 +120,27 @@ function mock(fault) {
         }
       } else if (pathParts[4] === "template-entries" && method === "GET") result = ok({ entries: target.entries });
       else if (pathParts[4] === "itinerary" && method === "GET") result = ok({ itinerary: target.itinerary });
+      else if (pathParts[4] === "import" && method === "POST") {
+        if (target.itinerary.length === 2) {
+          target.itinerary.push(...["arrival", "optional", "research"].map((key, index) => ({
+            id: randomUUID(), key, title: `Imported ${key}`, kind: "activity", position: index + 1, day: "2027-04-02",
+            localDate: null, startsAtUtc: "2027-04-02T01:30:00Z", endsAtUtc: null, timeZone: "Asia/Singapore",
+            dateOnly: false, status: "optional", sourceReference: "SG-TEST:hotel", reservationId: null
+          })));
+          target.reservations = [{ id: randomUUID(), key: "hotel", title: "Hotel", category: "hotel", status: "confirmed",
+            reference: "SG-TEST-R1", sourceReference: "SG-TEST:hotel" }, { id: randomUUID(), key: "flight", title: "Flight",
+            category: "flight", status: "conflicted", reference: "SG-TEST-R2", sourceReference: "SG-TEST:flight" }];
+          target.documents = [{ key: "sg-test-itinerary" }];
+          target.sources.push({ key: "official", reference: "SG-TEST:official-entry", url: "https://example.test/official" });
+        }
+        result = ok({ tripId: target.id, reservations: 2, documents: 1 }, 201);
+      } else if (pathParts[4] === "reservations" && method === "GET") result = ok({ reservations: target.reservations });
+      else if (pathParts[4] === "sources" && method === "GET") result = ok({ sources: target.sources });
+      else if (pathParts[4] === "documents" && !pathParts[5] && method === "GET") result = ok({ documents: target.documents });
+      else if (pathParts[4] === "documents" && pathParts[5] === "sg-test-itinerary") {
+        if (method === "PUT") { target.rawDocument = data; result = ok({ key: pathParts[5] }); }
+        else if (method === "GET") return new Response(target.rawDocument, { status: 200 });
+      }
       else if (["memories", "lessons"].includes(pathParts[4])) {
         const key = pathParts[4];
         if (method === "POST") {
@@ -148,6 +174,28 @@ function mock(fault) {
     }
     if (fault === "unsafe-export" && pathParts[4] === "archive" && pathParts[5] === "export" && result?.status === 200) {
       result.body.itinerary[0].privateDocument = privateValues[1];
+    }
+    if (["unsafe-viewer-documents", "unsafe-viewer-object", "unsafe-viewer-source-url", "unsafe-viewer-reservation-reference",
+      "unsafe-owner-documents", "unsafe-owner-object", "unsafe-owner-source-url", "unsafe-owner-reservation-reference"].includes(fault) &&
+      pathParts[4] === "archive" && method === "GET" && result?.status === 200 &&
+      (fault.includes("viewer") ? !pathParts[5] : pathParts[5] === "export")) {
+      if (fault.endsWith("documents")) result.body.documents = [{ key: "private" }];
+      if (fault.endsWith("object")) result.body.itinerary[0].object_key = "private";
+      if (fault.endsWith("source-url")) result.body.sources[0].url = "https://example.test/private";
+      if (fault.endsWith("reservation-reference")) result.body.reservations[0].reference = "private";
+    }
+    if (["missing-archive-itinerary", "empty-archive-itinerary", "wrong-archive-itinerary", "wrong-owner-itinerary"].includes(fault) &&
+      pathParts[4] === "archive" && method === "GET" && result?.status === 200 &&
+      (fault === "wrong-owner-itinerary" ? pathParts[5] === "export" : true)) {
+      if (fault === "missing-archive-itinerary") delete result.body.itinerary;
+      if (fault === "empty-archive-itinerary") result.body.itinerary = [];
+      if (fault === "wrong-archive-itinerary" || fault === "wrong-owner-itinerary") result.body.itinerary[0].id = randomUUID();
+    }
+    if (fault === "clone-revocation" && pathParts[2] === "trips" && pathParts[4] === "members" && pathParts[3] !== tripA &&
+      pathParts[5] === userB && user === userA && method === "DELETE" && !cloneRevocationFault) {
+      cloneRevocationFault = true;
+      const target = trips.get(pathParts[3]); if (target) target.members.set(pathParts[5], "viewer");
+      result = ok({ removed: true });
     }
     if (fault === "cross-export" && pathParts[4] === "archive" && pathParts[5] === "export" && !trips.get(pathParts[3])?.members.has(user)) {
       result = ok(archive(trips.get(pathParts[3])));
@@ -340,6 +388,32 @@ test("M03 rejects unsafe exports, cross-trip export access, and invalid or leaki
     assert.ok([...fixture.trips.values()].filter(row => row.slug !== "m03-synthetic-a" && row.slug !== "m03-synthetic-b")
       .every(row => row.members.size === 1));
   }
+});
+
+test("M03 rejects missing or altered archive itineraries and private fields in viewer and owner snapshots", async () => {
+  for (const [fault, label] of [
+    ["missing-archive-itinerary", /Viewer reads archive: itinerary IDs or retained fields changed/],
+    ["empty-archive-itinerary", /Viewer reads archive: itinerary IDs or retained fields changed/],
+    ["wrong-archive-itinerary", /Viewer reads archive: itinerary IDs or retained fields changed/],
+    ["wrong-owner-itinerary", /Owner exports selected archive: itinerary IDs or retained fields changed/],
+    ...["documents", "object", "source-url", "reservation-reference"].flatMap(field => [
+      [`unsafe-viewer-${field}`, /Viewer reads archive: private sentinel leaked/],
+      [`unsafe-owner-${field}`, /Owner exports selected archive: private sentinel leaked/],
+    ]),
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), label);
+    assert.equal(fixture.templates.size, 0);
+  }
+});
+
+test("M03 verifies the revoked clone viewer loses populated trip, archive and settings access", async () => {
+  const fixture = mock("clone-revocation");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), /B revoked from clone: expected HTTP 404, got 200/);
+  assert.ok(fixture.calls.some(call => call.path.endsWith("/members") && call.method === "GET" && call.headers.Cookie?.includes(accountA.session)));
+  assert.equal(fixture.templates.size, 0);
+  assert.ok([...fixture.trips.values()].filter(row => row.slug !== "m03-synthetic-a" && row.slug !== "m03-synthetic-b")
+    .every(row => row.members.size === 1));
 });
 
 test("M03 recovers only its own synthetic writes when a mutation result is ambiguous", async () => {

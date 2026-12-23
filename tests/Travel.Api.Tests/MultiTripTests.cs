@@ -300,9 +300,31 @@ public sealed class MultiTripTests
         CollectionAssert.AreEquivalent(new[] { ownerA.UserId, ownerB.UserId }, initial.GetProperty("members").EnumerateArray()
             .Where(row => row.GetProperty("role").GetString() == "owner").Select(row => row.GetProperty("userId").GetString()).ToArray());
 
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attemptsAtBarrier = 0;
+        string? coordinator = null;
+        if (host.Cosmos is { } store)
+            store.BeforeCommit = writes =>
+            {
+                if (writes.Any(write => write.Item.Type == "member" && write.Item.TripId == trip) &&
+                    Interlocked.Increment(ref attemptsAtBarrier) <= 2)
+                {
+                    var current = writes.Single(write => write.Item.Type == "coordinator").Item.ETag;
+                    if (Interlocked.CompareExchange(ref coordinator, current, null) is { } first) Assert.AreEqual(first, current);
+                    if (Volatile.Read(ref attemptsAtBarrier) == 2) barrier.TrySetResult();
+                    return barrier.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                return Task.CompletedTask;
+            };
         var attempts = await Task.WhenAll(
             host.Send("PUT", $"{members}/{ownerA.UserId}", ownerA, new { role = "viewer" }),
             host.Send("DELETE", $"{members}/{ownerB.UserId}", ownerB));
+        if (host.Cosmos is not null)
+        {
+            Assert.IsTrue(barrier.Task.IsCompletedSuccessfully);
+            Assert.IsTrue(Volatile.Read(ref attemptsAtBarrier) >= 2);
+            Assert.IsTrue(host.Cosmos.RejectedCommits > 0);
+        }
         CollectionAssert.AreEquivalent(new[] { HttpStatusCode.OK, HttpStatusCode.Conflict }, attempts.Select(response => response.StatusCode).ToArray());
         var remaining = attempts[0].StatusCode == HttpStatusCode.Conflict ? ownerA : ownerB;
         var final = await host.Body(await host.Send("GET", members, remaining));
