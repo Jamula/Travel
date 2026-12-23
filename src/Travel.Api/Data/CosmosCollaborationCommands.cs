@@ -90,9 +90,8 @@ internal static class CosmosCollaborationCommands
                 return [CosmosRow.Map(("id", a[0]))];
             case "identity-unlink":
                 var identity = (await c.List("identity")).FirstOrDefault(row => row.Text("user_id") == S(a[1]) && row.Text("provider") == S(a[2]));
-                if (await c.Read("oidc-unlink", S(a[0])!) is not null) return [];
-                c.New("oidc-unlink", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("provider", a[2]), ("created_at", a[3])));
                 var generation = await c.Read("oidc-generation", S(a[1])!, S(a[2])!);
+                if (generation?.Text("generation") == S(a[0])) return [CosmosRow.Map(("linked", identity is null ? 0 : 1))];
                 if (generation is null) c.New("oidc-generation", [S(a[1])!, S(a[2])!], CosmosRow.Map(("user_id", a[1]), ("provider", a[2]), ("generation", a[0]), ("updated_at", a[3])));
                 else { generation.Values["generation"] = a[0]; generation.Values["updated_at"] = a[3]; c.Put(generation); }
                 if (identity is not null)

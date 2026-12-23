@@ -12,6 +12,7 @@ BEGIN
   DELETE FROM external_identity_links WHERE user_id=NEW.user_id AND provider=NEW.provider;
   INSERT INTO oidc_generations(user_id,provider,generation,updated_at) VALUES(NEW.user_id,NEW.provider,NEW.id,NEW.created_at)
     ON CONFLICT(user_id,provider) DO UPDATE SET generation=excluded.generation,updated_at=excluded.updated_at;
+  DELETE FROM oidc_continuations WHERE id=NEW.id AND kind='unlink';
 END;
 CREATE TRIGGER IF NOT EXISTS m04_oidc_complete AFTER UPDATE OF consumed_at ON oidc_continuations
 WHEN NEW.kind='link' AND NEW.consumed_at IS NOT NULL AND OLD.consumed_at IS NULL AND NEW.result='linked'
