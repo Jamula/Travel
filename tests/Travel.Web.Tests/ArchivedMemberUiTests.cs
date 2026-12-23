@@ -1,0 +1,169 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.JSInterop;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Web;
+using Travel.Web.Pages;
+
+namespace Travel.Web.Tests;
+
+[TestClass]
+public sealed class ArchivedMemberUiTests
+{
+    [TestMethod]
+    [DataRow("viewer")]
+    [DataRow("editor")]
+    public async Task Archived_members_see_memories_and_lessons_without_owner_actions(string role)
+    {
+        var fixture = new Fixture
+        {
+            Role = role, Archived = true,
+            Memories = """[{"id":"memory","kind":"memory","title":"Shared memory","body":"Synthetic memory text"}]""",
+            Lessons = """[{"id":"lesson","kind":"lesson","title":"Shared lesson","body":"Synthetic lesson text"}]"""
+        };
+        var html = await Render(fixture);
+        StringAssert.Contains(html, "Memories and lessons");
+        StringAssert.Contains(html, "This trip is archived.");
+        StringAssert.Contains(html, "Shared memory");
+        StringAssert.Contains(html, "Synthetic memory text");
+        StringAssert.Contains(html, "Shared lesson");
+        StringAssert.Contains(html, "Synthetic lesson text");
+        Assert.IsFalse(html.Contains("Archive trip", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("Restore trip", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("Export", StringComparison.Ordinal));
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/archive/memories", "/api/v1/trips/trip/archive/lessons" }, fixture.ArchiveRequests);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
+    public async Task Active_trip_uses_member_entry_routes_and_shows_empty_states()
+    {
+        var fixture = new Fixture();
+        var html = await Render(fixture);
+        StringAssert.Contains(html, "No memories yet.");
+        StringAssert.Contains(html, "No lessons yet.");
+        Assert.IsFalse(html.Contains("This trip is archived.", StringComparison.Ordinal));
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/memories", "/api/v1/trips/trip/lessons" }, fixture.ArchiveRequests);
+    }
+
+    [TestMethod]
+    [DataRow(401)]
+    [DataRow(403)]
+    [DataRow(404)]
+    public async Task Denied_lesson_request_never_renders_successful_memory_data(int status)
+    {
+        var fixture = new Fixture
+        {
+            Archived = true, LessonStatus = status,
+            Memories = """[{"id":"memory","kind":"memory","title":"Do not display","body":"Synthetic private fixture"}]"""
+        };
+        var html = await Render(fixture);
+        StringAssert.Contains(html, "Memories and lessons are unavailable for this trip.");
+        Assert.IsFalse(html.Contains("Do not display", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("Synthetic private fixture", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("No memories yet.", StringComparison.Ordinal));
+        if (status == 401) Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        if (status == 404) Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && (string)call.Arguments[0]! == "trip"));
+    }
+
+    [TestMethod]
+    public async Task Offline_or_conflicting_archive_does_not_render_or_cache_entries()
+    {
+        var fixture = new Fixture { Archived = true, MemoryStatus = 0, Lessons = """[{"id":"lesson","kind":"lesson","title":"Do not display","body":"Synthetic private fixture"}]""" };
+        var html = await Render(fixture);
+        StringAssert.Contains(html, "Memories and lessons could not be loaded. Please try again.");
+        Assert.IsFalse(html.Contains("Do not display", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("No memories yet.", StringComparison.Ordinal));
+        fixture = new Fixture { Archived = true, LessonStatus = 409 };
+        html = await Render(fixture);
+        StringAssert.Contains(html, "Memories and lessons could not be loaded. Please try again.");
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
+    public async Task Archive_client_escapes_trip_ids_and_does_not_invent_a_success_when_denied()
+    {
+        var fixture = new Fixture { MemoryStatus = 404, LessonStatus = 401 };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        var memories = await api.ArchiveMemoriesAsync("trip/with space", true);
+        var lessons = await api.ArchiveLessonsAsync("trip/with space", false);
+        Assert.AreEqual(404, memories.Status);
+        Assert.IsNull(memories.Value);
+        Assert.AreEqual(401, lessons.Status);
+        Assert.IsNull(lessons.Value);
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip%2Fwith%20space/archive/memories", "/api/v1/trips/trip%2Fwith%20space/lessons" }, fixture.ArchiveRequests);
+        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && (string)call.Arguments[0]! == "trip/with space"));
+        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    private static async Task<string> Render(Fixture fixture)
+    {
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new HtmlRenderer(services, services.GetRequiredService<ILoggerFactory>());
+        return await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var component = await renderer.RenderComponentAsync<Trip>(ParameterView.FromDictionary(new Dictionary<string, object?> { ["Id"] = "trip" }));
+            return component.ToHtmlString();
+        });
+    }
+
+    private sealed class Fixture : HttpMessageHandler
+    {
+        public string Role { get; set; } = "viewer";
+        public bool Archived { get; set; }
+        public string Memories { get; set; } = "[]";
+        public string Lessons { get; set; } = "[]";
+        public int MemoryStatus { get; set; } = 200;
+        public int LessonStatus { get; set; } = 200;
+        public List<string> ArchiveRequests { get; } = [];
+        public Runtime Runtime { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/memories", StringComparison.Ordinal) || path.EndsWith("/lessons", StringComparison.Ordinal))
+            {
+                ArchiveRequests.Add(path);
+                var memory = path.EndsWith("/memories", StringComparison.Ordinal);
+                return Task.FromResult(Response(memory ? MemoryStatus : LessonStatus, memory ? "{\"memories\":" + Memories + "}" : "{\"lessons\":" + Lessons + "}"));
+            }
+            var body = path switch
+            {
+                "/api/v1/auth/session" => """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""",
+                "/api/v1/trips/trip" => JsonSerializer.Serialize(new { id = "trip", title = "Synthetic trip", role = Role, revision = 1, archivedAt = Archived ? "2026-12-21T00:00:00Z" : null }),
+                _ when path.EndsWith("/itinerary", StringComparison.Ordinal) => """{"itinerary":[]}""",
+                _ when path.EndsWith("/messages", StringComparison.Ordinal) => """{"messages":[],"suggestions":[]}""",
+                _ when path.EndsWith("/history", StringComparison.Ordinal) => """{"history":[]}""",
+                _ when path.EndsWith("/conflicts", StringComparison.Ordinal) => """{"conflicts":[]}""",
+                _ => "{}"
+            };
+            return Task.FromResult(Response(200, body));
+        }
+
+        private static HttpResponseMessage Response(int status, string body)
+        {
+            if (status == 0) throw new HttpRequestException("Synthetic offline");
+            return new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        }
+    }
+
+    private sealed class Runtime : IJSRuntime
+    {
+        public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            Calls.Add((identifier, args ?? []));
+            if (typeof(TValue) == typeof(OfflineState)) return ValueTask.FromResult((TValue)(object)new OfflineState(false, 0, false));
+            return ValueTask.FromResult(default(TValue)!);
+        }
+    }
+}
