@@ -84,6 +84,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public Task<ApiResult<OidcAvailability>> OidcAsync() => GetAsync<OidcAvailability>("api/v1/auth/oidc");
     public Task<ApiResult<OidcStart>> LinkOidcAsync() => SendAsync<OidcStart>(HttpMethod.Post, "api/v1/auth/oidc/link");
     public Task<ApiResult<OidcStart>> LinkOidcAsync(string provider) => SendAsync<OidcStart>(HttpMethod.Post, "api/v1/auth/oidc/link/" + Uri.EscapeDataString(provider));
+    public Task<ApiResult<OidcCompletion>> CompleteOidcAsync(string provider) =>
+        SendAsync<OidcCompletion>(HttpMethod.Post, "api/v1/auth/oidc/complete/" + Uri.EscapeDataString(provider));
     public Task<ApiResult<McpGrant>> GrantMcpAsync(string trip, string scope) =>
         SendAsync<McpGrant>(HttpMethod.Post, "api/v1/mcp/authorizations", new { tripId = trip, scope, expiresInSeconds = 3600 });
     public Task<ApiResult<McpRevocation>> RevokeMcpAsync(string id) =>
@@ -275,6 +277,7 @@ public sealed record ExternalIdentityLinkResult(string Id, string UserId, string
 public sealed record OidcAvailability(bool Enabled, string? Provider, OidcProvider[]? Providers);
 public sealed record OidcProvider(string Id, string Name);
 public sealed record OidcStart(string Url);
+public sealed record OidcCompletion(string Outcome);
 public sealed record McpGrant(string? Id, string? Token, string? TripId, string? Scope, string? ExpiresAt);
 public sealed record McpRevocation(string? Id, bool Revoked);
 public sealed record ItineraryResult(OfflineEntry[] Itinerary);
