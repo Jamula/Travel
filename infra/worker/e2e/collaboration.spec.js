@@ -28,6 +28,7 @@ async function collaboration(page) {
     messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
     secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [],
     holdMutation: false, mutationStarted: false, mutationReleased: false, releaseMutation: null, pendingMutationStatus: 200,
+    itineraryReads: 0, denyItineraryOn: 0, denyItineraryStatus: 200,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
@@ -81,8 +82,10 @@ async function collaboration(page) {
       return json({ id: tripId, slug: "synthetic-collaboration", title: state.title, revision: state.revision, role: "editor", archivedAt: state.archived ? timestamp : null });
     }
     if (path === `/api/v1/trips/${tripId}/itinerary`) {
+      state.itineraryReads++;
       if (state.tripUnavailable) return offline();
       if (state.access !== 200) return denied(state.access);
+      if (state.denyItineraryOn === state.itineraryReads) return denied(state.denyItineraryStatus);
       return json({ itinerary });
     }
     if (path === `/api/v1/trips/${tripId}/readiness`) {
@@ -284,6 +287,27 @@ test("a message-edit 404 clears the page and offline data when parent revalidati
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
   expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
 });
+
+for (const status of [401, 404]) {
+  for (const phase of ["initial opt-in", "subsequent itinerary reread"]) {
+    test(`loaded archive entries clear when ${phase} returns ${status}`, async ({ page }) => {
+      const state = await collaboration(page);
+      await openArchive(page, state);
+      state.denyItineraryOn = state.itineraryReads + (phase === "initial opt-in" ? 1 : 2);
+      state.denyItineraryStatus = status;
+      await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+      await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
+      await expect.poll(() => state.itineraryReads).toBe(state.denyItineraryOn);
+      await expect(page.getByText(memory.body, { exact: true })).toHaveCount(0);
+      await expect(page.getByText(lesson.body, { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Memories and lessons" })).toHaveCount(0);
+      await expect(page.getByText("Offline storage is unavailable or the itinerary could not be loaded.")).toHaveCount(0);
+      expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
+      await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+      if (status === 401) expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+    });
+  }
+}
 
 async function optIn(page) {
   await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();

@@ -319,21 +319,23 @@ else if (trip is not null)
         var navigation = navigationVersion;
         var currentUser = user;
         busy = true;
-        bool saved;
+        ApiResult<bool> saved;
         var gate = OfflineGate(tripId);
         await gate.WaitAsync();
-        try { saved = currentUser is not null && await Api.OptInAsync(currentUser, tripId); }
+        try { saved = currentUser is not null ? await Api.OptInAsync(currentUser, tripId) : new(0, false, null); }
         finally { gate.Release(); }
         if (!Current(tripId, navigation)) return;
-        if (saved)
+        if (await AccessDenied(tripId, saved.Status, navigation, true)) { if (Current(tripId, navigation)) busy = false; return; }
+        if (saved.Value)
         {
             var currentOffline = await Api.OfflineStateAsync(tripId);
             if (!Current(tripId, navigation)) return;
             offline = currentOffline;
             var current = await Api.ItineraryAsync(tripId);
             if (!Current(tripId, navigation)) return;
+            if (await AccessDenied(tripId, current.Status, navigation, true)) { if (Current(tripId, navigation)) busy = false; return; }
             itinerary = current.Value;
-            notice = "Itinerary saved for offline use.";
+            notice = current.IsSuccess ? "Itinerary saved for offline use." : "Offline storage is unavailable or the itinerary could not be loaded.";
         }
         else notice = "Offline storage is unavailable or the itinerary could not be loaded.";
         busy = false;
