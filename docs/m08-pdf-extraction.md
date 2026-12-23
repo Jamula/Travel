@@ -1,0 +1,86 @@
+# M08 booking PDF extraction
+
+[#80](https://github.com/Jamula/Travel/issues/80) implements owner-only PDF
+candidate extraction. [#85](m08-import-privacy.md) defines access, retention
+and deletion. [#87](https://github.com/Jamula/Travel/issues/87) owns the
+provider-neutral import contract; this route is PDF-specific, not a commit
+path. [#81](https://github.com/Jamula/Travel/issues/81) and
+[#82](https://github.com/Jamula/Travel/issues/82) own preview/confirmation
+and durable commit/rollback respectively.
+
+## API and wire shape
+
+`POST /api/v1/trips/{tripId}/imports/pdf` accepts a raw `application/pdf`
+body (maximum 1 MiB) and returns `201` with an owner-only, uncommitted draft:
+
+```json
+{
+  "id": "opaque-draft-id",
+  "tripId": "trip-id",
+  "sourceType": "pdf",
+  "sourceReference": "pdf:opaque-draft-id",
+  "checkedAt": "2027-04-02T09:30:00+00:00",
+  "expiresAt": "2027-04-02T09:45:00+00:00",
+  "state": "draft",
+  "candidates": [{
+    "key": "opaque-normalized-key",
+    "type": "flight",
+    "status": "unverified",
+    "fields": [{
+      "name": "origin",
+      "value": "SIN",
+      "confidence": 0.9,
+      "evidence": { "page": 1, "text": "Origin: SIN" }
+    }],
+    "unknowns": ["destination", "flightNumber", "startsAtUtc"]
+  }],
+  "warnings": []
+}
+```
+
+`GET` and `DELETE /api/v1/trips/{tripId}/imports/pdf/{draftId}` are also
+owner-only; delete returns a receipt (`id`, `draftId`, `state: deleted`,
+`expiresAt`). `expiresAt` on the deletion receipt is the purge time. Drafts
+expire 15 minutes after creation, not after each read. The process-local
+cache is not durable or shared between instances. The source reference is an
+opaque draft ID, not a filename or a booking reference. No raw PDF or raw
+text is persisted, and no trip record is changed.
+
+Types are `flight`, `lodging` and `ground`. `category`, `origin`,
+`destination`, `flightNumber`, `startsAtUtc`, `endsAtUtc`, `timeZone`,
+`property`, `checkInDate` and `checkOutDate` are supported. `origin` and
+`destination` are three-letter codes; flight numbers must match the bounded
+pattern; dates must be ISO dates; timestamps require an explicit offset; IANA
+time zones are checked. Unsupported fields are ignored, and unparseable
+supported fields are represented as null with explicit unknowns and
+redacted evidence. No booking confirmation, passenger, passport, filename
+or booking-reference field is copied. Candidate status is always `unverified`.
+The confidence is a local heuristic for recognized fields, not AI confidence
+or confirmation. Page numbers are 1-based; evidence is limited to 180
+characters of the recognized field's value. Ambiguous repeated fields are
+null, not silently chosen; matching normalized candidates are deduplicated.
+
+## Local and Azure paths
+
+The default local path uses the pinned .NET PdfPig package for text/PDF layout
+and row positions, including supported field/value tables. It is no-network,
+requires no paid Azure service and is not OCR. Scanned/unsupported input
+returns `422 pdf_no_supported_fields`; encrypted, malformed, oversized and
+over-limit PDFs return explicit safe errors. No fallback to Azure occurs.
+The synthetic fixture generator `PdfFixtures.Document` produces real
+in-memory PDF objects and cross-reference tables for flight, lodging and
+ambiguous fields; tests exercise parsing, page evidence and role boundaries.
+
+Azure is optional and disabled by default. The adapter calls the
+[Document Intelligence prebuilt layout API](https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/prebuilt/layout?view=doc-intel-4.0.0)
+(`2024-11-30`) via managed/default Azure identity, not an API key. The
+owner must explicitly request Azure mode and approve the specific transfer;
+synthetic data is the only enabled classification by default. Arbitrary uploads
+require the explicit runtime real-document gate even when labeled synthetic;
+client classification alone is not trusted. Azure processing is **not guaranteed $0**: see
+[current Azure pricing](https://azure.microsoft.com/en-us/pricing/details/document-intelligence/).
+No Azure resource is provisioned by this work, no paid usage is authorized,
+and no live service call or real document processing is claimed. The adapter
+has fake-provider tests only; it never falls back to local processing after
+an Azure failure. No generative model/LLM normalization is wired; any future
+normalization remains bounded to supported fields and must never invent facts.

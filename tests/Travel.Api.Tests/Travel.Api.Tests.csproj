@@ -13,5 +13,6 @@
   <ItemGroup>
     <ProjectReference Include="../../src/Travel.Api/Travel.Api.csproj" />
     <None Include="../../infra/d1/migrations/*.sql" Link="migrations/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures/TripIt/*.ics" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

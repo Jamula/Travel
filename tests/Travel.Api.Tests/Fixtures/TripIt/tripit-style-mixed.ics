@@ -1,0 +1,57 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Jamula Travel//Synthetic TripIt-style fixture//EN
+CALSCALE:GREGORIAN
+METHOD:PUBLISH
+X-WR-CALNAME:Synthetic itinerary
+BEGIN:VTIMEZONE
+TZID:Asia/Singapore
+BEGIN:STANDARD
+DTSTART:19820101T000000
+TZOFFSETFROM:+0800
+TZOFFSETTO:+0800
+TZNAME:SGT
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:synthetic-flight@fixtures.travel.invalid
+DTSTAMP:20261222T000000Z
+ORGANIZER:mailto:calendar@fixtures.travel.invalid
+DTSTART:20270402T093000Z
+DTEND:20270402T123000Z
+SUMMARY:Synthetic flight: AAA to BBB
+LOCATION:AAA to BBB
+DESCRIPTION:This synthetic description is deliberately folded to exercise
+  a continuation with escaped punctuation\, a semicolon\; and a newline\n
+  followed by a final line.
+STATUS:CONFIRMED
+SEQUENCE:1
+X-TRAVEL-SYNTHETIC-EXTRA:opaque-field
+END:VEVENT
+BEGIN:VEVENT
+UID:synthetic-lodging@fixtures.travel.invalid
+DTSTAMP:20261222T000000Z
+ORGANIZER:mailto:calendar@fixtures.travel.invalid
+DTSTART;TZID=Asia/Singapore:20270402T150000
+DTEND;TZID=Asia/Singapore:20270404T110000
+SUMMARY:Synthetic lodging
+LOCATION:Synthetic hotel
+DESCRIPTION:Synthetic stay without booking details.
+END:VEVENT
+BEGIN:VEVENT
+UID:synthetic-all-day@fixtures.travel.invalid
+DTSTAMP:20261222T000000Z
+ORGANIZER:mailto:calendar@fixtures.travel.invalid
+DTSTART;VALUE=DATE:20270403
+DTEND;VALUE=DATE:20270404
+SUMMARY:Synthetic all-day activity
+END:VEVENT
+BEGIN:VEVENT
+UID:synthetic-minimal@fixtures.travel.invalid
+DTSTAMP:20261222T000000Z
+ORGANIZER:mailto:calendar@fixtures.travel.invalid
+DTSTART:20270404T090000
+DTEND:20270404T100000
+SUMMARY:Synthetic walk
+END:VEVENT
+END:VCALENDAR
