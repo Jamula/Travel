@@ -288,12 +288,42 @@ else if (trip is not null)
         var gate = OfflineGate(tripId);
         if (result == 401)
         {
-            if (!Current(tripId, navigation)) return true;
+            if (!Current(tripId, navigation))
+            {
+                while (true)
+                {
+                    var currentTrip = Id;
+                    var currentNavigation = navigationVersion;
+                    var currentGate = OfflineGate(currentTrip);
+                    await currentGate.WaitAsync();
+                    try
+                    {
+                        if (!Current(currentTrip, currentNavigation)) continue;
+                        var session = await Api.SessionAsync(false);
+                        if (!Current(currentTrip, currentNavigation)) continue;
+                        if (session.Status != 401)
+                        {
+                            if (session.Value?.UserId is { } currentUser) user = currentUser;
+                            return true;
+                        }
+                        await Api.ClearPrivateAsync();
+                    }
+                    finally { currentGate.Release(); }
+                    if (Current(currentTrip, currentNavigation)) await AccessDenied(currentTrip, 401, currentNavigation, true);
+                    return true;
+                }
+            }
             if (!cleaned)
             {
                 await gate.WaitAsync();
-                try { await Api.ClearPrivateAsync(); }
+                bool current;
+                try
+                {
+                    current = Current(tripId, navigation);
+                    if (current) await Api.ClearPrivateAsync();
+                }
                 finally { gate.Release(); }
+                if (!current) return await AccessDenied(tripId, 401, navigation);
             }
         }
         else if (!cleaned)

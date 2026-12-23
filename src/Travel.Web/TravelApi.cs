@@ -24,10 +24,10 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public string OidcSignInEndpoint => new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), "api/v1/auth/oidc/signin").AbsoluteUri;
     public string OidcSignInEndpointFor(string provider) => OidcSignInEndpoint + "/" + Uri.EscapeDataString(provider);
 
-    public async Task<ApiResult<SessionInfo>> SessionAsync()
+    public async Task<ApiResult<SessionInfo>> SessionAsync(bool clearDenied = true)
     {
         var result = await GetAsync<SessionInfo>("api/v1/auth/session");
-        if (result.Status == 401) await ClearPrivateAsync();
+        if (clearDenied && result.Status == 401) await ClearPrivateAsync();
         return result;
     }
     public Task<ApiResult<AccessResult>> BootstrapAsync(string displayName, string secret) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/bootstrap", new { displayName }, secret);
