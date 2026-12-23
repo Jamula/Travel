@@ -69,8 +69,8 @@ public sealed class CosmosRecoveryTests
             var source = (await database.CreateContainerAsync(new ContainerProperties("source", "/partitionKey"), cancellationToken: timeout.Token)).Container;
             var target = (await database.CreateContainerAsync(new ContainerProperties("target", "/partitionKey"), cancellationToken: timeout.Token)).Container;
             var sourceGateway = new CosmosGateway(new CosmosStore(source));
-            await Seed(sourceGateway);
-            var before = await Evidence(sourceGateway);
+            await Seed(sourceGateway, timeout.Token);
+            var before = await Evidence(sourceGateway, timeout.Token);
             var exported = await Export(source, timeout.Token);
             var artifact = Serialize(exported);
             Assert.AreEqual(Canonical(exported), Canonical(await Export(source, timeout.Token)));
@@ -83,7 +83,7 @@ public sealed class CosmosRecoveryTests
             Assert.AreEqual(0, (await targetGateway.Query(Sql.Trips, [Owner], timeout.Token)).Rows.Count);
             var restored = Deserialize(artifact);
             Assert.IsTrue(await targetStore.Commit(restored.Select(item => new CosmosWrite(item)).ToArray(), timeout.Token));
-            Assert.AreEqual(before, await Evidence(targetGateway));
+            Assert.AreEqual(before, await Evidence(targetGateway, timeout.Token));
             Assert.AreEqual(Canonical(exported), Canonical(await Export(target, timeout.Token)));
             AssertPrivateArtifact(artifact);
             Assert.AreEqual(0, (await targetGateway.Query(Sql.Trip, [Id(99), Trip], timeout.Token)).Rows.Count);
@@ -107,10 +107,11 @@ public sealed class CosmosRecoveryTests
         using var original = new CancellationTokenSource();
         await original.CancelAsync();
         var failure = new OperationCanceledException(original.Token);
+        CancellationToken? first = null;
+        CancellationToken? second = null;
         await Cleanup(token =>
         {
-            Assert.IsFalse(token.IsCancellationRequested);
-            Assert.IsTrue(token.CanBeCanceled);
+            first = token;
             return Task.FromException(new InvalidOperationException("Synthetic cleanup failure"));
         }, failure);
         var reported = await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
@@ -120,12 +121,18 @@ public sealed class CosmosRecoveryTests
             {
                 await Cleanup(token =>
                 {
-                    Assert.IsFalse(token.IsCancellationRequested);
+                    second = token;
                     return Task.FromException(new InvalidOperationException("Synthetic cleanup failure"));
                 }, exception);
                 throw;
             }
         });
+        foreach (var token in new[] { first, second })
+        {
+            Assert.IsTrue(token.HasValue);
+            Assert.IsTrue(token.Value.CanBeCanceled);
+            Assert.IsFalse(token.Value.IsCancellationRequested);
+        }
         Assert.AreSame(failure, reported);
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
             Cleanup(_ => Task.FromException(new InvalidOperationException("Synthetic cleanup failure"))));
@@ -141,58 +148,58 @@ public sealed class CosmosRecoveryTests
         }
     }
 
-    private static async Task Seed(CosmosGateway gateway)
+    private static async Task Seed(CosmosGateway gateway, CancellationToken token = default)
     {
         var owner = await gateway.Query(Sql.Bootstrap, [Id(11), Owner, Trip, TokenService.Hash("synthetic-owner-recovery"),
             TokenService.Hash("synthetic-owner-session"), Id(100), TokenService.Hash("synthetic-owner-csrf"), "Synthetic owner",
-            Expiry, Expiry, "Synthetic recovery trip", TripSlug, TokenService.Hash("synthetic-owner-recovery"), Now], default);
+            Expiry, Expiry, "Synthetic recovery trip", TripSlug, TokenService.Hash("synthetic-owner-recovery"), Now], token);
         Assert.AreEqual(1, owner.Rows.Count);
-        await Invite(gateway, Editor, "editor", 20);
-        await Invite(gateway, Viewer, "viewer", 30);
-        Assert.AreEqual(1, (await gateway.Query(Sql.SaveDocument, [Trip, DocumentKey, ObjectKey, Owner, Now], default)).Rows.Count);
-        await gateway.PutDocument(ObjectKey, Payload, default);
+        await Invite(gateway, Editor, "editor", 20, token);
+        await Invite(gateway, Viewer, "viewer", 30, token);
+        Assert.AreEqual(1, (await gateway.Query(Sql.SaveDocument, [Trip, DocumentKey, ObjectKey, Owner, Now], token)).Rows.Count);
+        await gateway.PutDocument(ObjectKey, Payload, token);
     }
 
-    private static async Task Invite(CosmosGateway gateway, string user, string role, int index)
+    private static async Task Invite(CosmosGateway gateway, string user, string role, int index, CancellationToken token)
     {
         var invite = TokenService.Hash($"synthetic-{role}-invite");
-        var command = await gateway.Query(Sql.Invite, [Id(index), Trip, Owner, null, role, invite, Expiry, Now, Trip, Owner, null, null, null, role, Trip, null, Trip], default);
+        var command = await gateway.Query(Sql.Invite, [Id(index), Trip, Owner, null, role, invite, Expiry, Now, Trip, Owner, null, null, null, role, Trip, null, Trip], token);
         Assert.AreEqual(1, command.Rows.Count);
         var redeemed = await gateway.Query(Sql.Redeem, [Id(index + 1), user, TokenService.Hash($"synthetic-{role}-session"), Id(index + 2),
-            TokenService.Hash($"synthetic-{role}-csrf"), $"Synthetic {role}", Now, Expiry, invite, Now], default);
+            TokenService.Hash($"synthetic-{role}-csrf"), $"Synthetic {role}", Now, Expiry, invite, Now], token);
         Assert.AreEqual(1, redeemed.Rows.Count);
     }
 
-    private static async Task<string> Evidence(CosmosGateway gateway)
+    private static async Task<string> Evidence(CosmosGateway gateway, CancellationToken token = default)
     {
         var evidence = new Dictionary<string, object>();
         var roles = new[] { (Owner, "owner"), (Editor, "editor"), (Viewer, "viewer") };
-        var members = (await gateway.Query(Sql.Members, [Trip], default)).Rows;
+        var members = (await gateway.Query(Sql.Members, [Trip], token)).Rows;
         Assert.AreEqual(3, members.Count);
         foreach (var (user, role) in roles)
         {
-            var member = (await gateway.Query(Sql.Member, [Trip, user], default)).First!.Value;
+            var member = (await gateway.Query(Sql.Member, [Trip, user], token)).First!.Value;
             Assert.AreEqual(role, member.Text("role"));
             var listed = members.Single(row => row.Text("user_id") == user);
             Assert.AreEqual(role, listed.Text("role"));
-            var trip = (await gateway.Query(Sql.Trip, [user, Trip], default)).First!.Value;
+            var trip = (await gateway.Query(Sql.Trip, [user, Trip], token)).First!.Value;
             Assert.AreEqual(TripSlug, trip.Text("slug"));
             Assert.AreEqual("Synthetic recovery trip", trip.Text("title"));
             Assert.AreEqual(1L, trip.Number("revision"));
             Assert.AreEqual(role, trip.Text("role"));
-            var access = (await gateway.Query(Sql.Trips, [user], default)).Rows;
+            var access = (await gateway.Query(Sql.Trips, [user], token)).Rows;
             Assert.AreEqual(1, access.Count);
             Assert.AreEqual(Trip, access[0].Text("id"));
-            var session = (await gateway.Query(Sql.Session, [TokenService.Hash($"synthetic-{role}-session"), Now], default)).First!.Value;
+            var session = (await gateway.Query(Sql.Session, [TokenService.Hash($"synthetic-{role}-session"), Now], token)).First!.Value;
             Assert.AreEqual(user, session.Text("user_id"));
             Assert.AreEqual(role == "owner", session.Boolean("is_owner"));
             Assert.AreEqual(TokenService.Hash($"synthetic-{role}-csrf"), session.Text("csrf_hash"));
             evidence[role] = new { member = listed.Text("display_name"), trip = trip.Text("slug"), session = session.Text("id") };
         }
-        var document = (await gateway.Query(Sql.Document, [Trip, DocumentKey], default)).First!.Value;
+        var document = (await gateway.Query(Sql.Document, [Trip, DocumentKey], token)).First!.Value;
         Assert.AreEqual(ObjectKey, document.Text("object_key"));
-        CollectionAssert.AreEqual(Payload, await gateway.GetDocument(ObjectKey, default));
-        Assert.IsNull(await gateway.GetDocument(Document, default));
+        CollectionAssert.AreEqual(Payload, await gateway.GetDocument(ObjectKey, token));
+        Assert.IsNull(await gateway.GetDocument(Document, token));
         evidence["document"] = document.Text("object_key");
         return JsonSerializer.Serialize(evidence);
     }
