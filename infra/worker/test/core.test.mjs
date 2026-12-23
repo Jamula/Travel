@@ -52,6 +52,11 @@ test("public Worker proxies versioned API and W3C context, not data bindings", a
   assert.equal(new URL(seen.at(-1).url).pathname, "/healthz");
 });
 
+test("session trip membership checks use the existing coarse session operation", () => {
+  assert.equal(operation("/api/v1/auth/session"), "session");
+  assert.equal(operation("/api/v1/auth/session/trips"), "session");
+});
+
 test("MCP aliases forward unchanged on the configured legacy hostname without exposing other API routes", async () => {
   const seen = [], measurements = [];
   const origin = "https://travel.jamula.net";

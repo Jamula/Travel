@@ -153,6 +153,15 @@ public sealed class TravelHttpTests
         Assert.AreEqual(session, Body(authenticated).GetProperty("sessionId").GetString());
         Assert.AreEqual(csrf, Body(authenticated).GetProperty("csrfToken").GetString());
 
+        var membership = Request("GET", "/api/v1/auth/session/trips");
+        membership.Request.Headers.Cookie = cookie;
+        await functions.Api(membership.Request);
+        Assert.AreEqual(200, membership.Response.StatusCode);
+        var row = Body(membership).GetProperty("trips").EnumerateArray().Single();
+        CollectionAssert.AreEquivalent(new[] { "id", "role" }, row.EnumerateObject().Select(property => property.Name).ToArray());
+        Assert.AreEqual(response.GetProperty("tripId").GetString(), row.GetProperty("id").GetString());
+        Assert.AreEqual("owner", row.GetProperty("role").GetString());
+
         var trip = response.GetProperty("tripId").GetString();
         var document = Request("PUT", $"/api/v1/trips/{trip}/documents/opaque", "private bytes");
         document.Request.ContentType = "application/octet-stream";
@@ -455,6 +464,8 @@ public sealed class TravelHttpTests
             }
             if (sql == Sql.Session && sessionHash == (string)parameters[0]!)
                 return Task.FromResult(Rows(new { id = sessionId, user_id = userId, csrf_hash = csrfHash, is_owner = true }));
+            if (sql == Sql.Memberships && userId == (string)parameters[0]!)
+                return Task.FromResult(Rows(new { id = tripId, role = "owner" }));
             if (sql == Sql.Member && tripId == (string)parameters[0]!)
                 return Task.FromResult(Rows(new { role = "owner" }));
             if (sql.StartsWith("INSERT INTO mcp_grants", StringComparison.Ordinal))
