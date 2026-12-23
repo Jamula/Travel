@@ -34,6 +34,7 @@ async function collaboration(page) {
     holdArchiveKind: null, archiveStarted: false, archiveReleased: false, releaseArchive: null,
     holdArchiveOnce: false, holdRead: null, readStarted: false, readReleased: false, releaseRead: null,
     holdSecondItinerary: false, secondItineraryStarted: false, releaseSecondItinerary: null,
+    holdReadStatus: 401, holdSession: false, sessionStarted: false, releaseSession: null,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
@@ -49,6 +50,12 @@ async function collaboration(page) {
     const offline = () => route.abort("internetdisconnected");
     if (path === "/api/v1/auth/session") {
       state.sessionRequests++;
+      if (state.holdSession) {
+        state.holdSession = false;
+        state.sessionStarted = true;
+        await new Promise(resolve => { state.releaseSession = resolve; });
+        return denied(401);
+      }
       return state.session === 200
         ? json({ userId: state.sessionUser, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
         : denied(state.session);
@@ -58,7 +65,8 @@ async function collaboration(page) {
       state.readStarted = true;
       await new Promise(resolve => { state.releaseRead = resolve; });
       state.readReleased = true;
-      return denied(401);
+      if (state.holdReadStatus === 200) return path.endsWith("/itinerary") ? json({ itinerary }) : denied(404);
+      return denied(state.holdReadStatus);
     }
     if (path === "/api/v1/trips/dashboard") return json({ trips: [], upcoming: [], active: [], archived: [], unscheduled: [], past: [] });
     if (path.startsWith(`/api/v1/trips/${secondTripId}`)) {
@@ -668,6 +676,71 @@ test("an account switch during stale A 401 invalidates B private state and reval
   await expect(page.getByText("Second trip memory body", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Second trip lesson body", { exact: true })).toHaveCount(0);
   expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, secondTripId)).toBeNull();
+});
+
+for (const phase of ["session", "parent", "opt-in"]) {
+  test(`a stale ${phase} 401 revalidates the current session before hiding A's private state`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    if (phase === "session") {
+      state.holdSession = true;
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect.poll(() => state.sessionStarted).toBe(true);
+    } else if (phase === "parent") {
+      state.holdRead = "parent";
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect.poll(() => state.readStarted).toBe(true);
+    } else {
+      state.holdRead = "itinerary";
+      await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+      await expect.poll(() => state.readStarted).toBe(true);
+    }
+    state.sessionUser = renewedUser;
+    await navigateTrip(page);
+    await seedSecondTrip(page, renewedUser);
+    const previousSessions = state.sessionRequests;
+    if (phase === "session") state.releaseSession(); else state.releaseRead();
+    await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessions);
+    await assertSecondTrip(page, renewedUser);
+  });
+}
+
+for (const read of ["history", "itinerary"]) {
+  test(`a stale ${read} 404 from an older same-route refresh preserves newer offline data`, async ({ page }) => {
+    const state = await collaboration(page);
+    await openArchive(page, state);
+    await optIn(page);
+    state.holdRead = read;
+    state.holdReadStatus = 404;
+    await sendMessage(page, "Synthetic older refresh");
+    await expect.poll(() => state.readStarted).toBe(true);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+    const previousReads = state.tripRequests;
+    state.releaseRead();
+    await expect.poll(() => state.readReleased).toBe(true);
+    await expect.poll(() => state.tripRequests).toBeGreaterThan(previousReads);
+    await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+    expect(await page.evaluate(trip => window.Travel.itinerary(trip), tripId)).toEqual({ user, trip: tripId, entries: itinerary });
+  });
+}
+
+test("an account transition rejects A's pending opt-in before storage switches to B", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  state.holdRead = "itinerary";
+  state.holdReadStatus = 200;
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect.poll(() => state.readStarted).toBe(true);
+  state.sessionUser = renewedUser;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(() => state.sessionRequests).toBeGreaterThan(1);
+  state.releaseRead();
+  await expect.poll(() => state.readReleased).toBe(true);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
+  expect(await page.evaluate(() => window.Travel.offlineState("synthetic"))).toEqual({ enabled: false, pending: 0, conflict: false });
 });
 
 test("navigation during an asynchronous denied cleanup cannot clear the next trip", async ({ page }) => {
