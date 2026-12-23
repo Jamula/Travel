@@ -1,11 +1,14 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)]
-    [string] $OutputDirectory
+    [string] $OutputDirectory,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')]
+    [string] $ExpectedCommit
 )
 
 $ErrorActionPreference = 'Stop'
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+if ($ExpectedCommit) { $ExpectedCommit = $ExpectedCommit.ToLowerInvariant() }
 
 function Invoke-DotNet {
     & dotnet @args
@@ -13,7 +16,7 @@ function Invoke-DotNet {
 }
 
 function Get-CleanHead {
-    $changes = @(git status --porcelain)
+    $changes = @(git status --porcelain --untracked-files=all)
     if ($LASTEXITCODE -ne 0 -or $changes.Count -gt 0) {
         throw 'Coverage requires a clean Travel checkout.'
     }
@@ -21,13 +24,38 @@ function Get-CleanHead {
     if ($LASTEXITCODE -ne 0 -or $head -cnotmatch '^[0-9a-f]{64}$') {
         throw 'Could not resolve the full Travel commit OID.'
     }
+    if ($ExpectedCommit -and $head -cne $ExpectedCommit) {
+        throw "Coverage checkout does not match expected commit: expected $ExpectedCommit, got $head."
+    }
     return $head
+}
+
+function Get-Run {
+    if ($env:GITHUB_ACTIONS -cne 'true') { return $null }
+    if (-not $env:GITHUB_SERVER_URL -or -not $env:GITHUB_REPOSITORY -or
+        -not $env:GITHUB_RUN_ID -or $env:GITHUB_RUN_ID -notmatch '^\d+$' -or
+        -not $env:GITHUB_RUN_ATTEMPT -or $env:GITHUB_RUN_ATTEMPT -notmatch '^\d+$' -or
+        -not $env:GITHUB_WORKFLOW -or -not $env:GITHUB_JOB -or -not $env:GITHUB_EVENT_NAME) {
+        throw 'GitHub Actions coverage provenance is incomplete.'
+    }
+    return [ordered]@{
+        repository = $env:GITHUB_REPOSITORY
+        id = $env:GITHUB_RUN_ID
+        attempt = [int] $env:GITHUB_RUN_ATTEMPT
+        workflow = $env:GITHUB_WORKFLOW
+        job = $env:GITHUB_JOB
+        event = $env:GITHUB_EVENT_NAME
+        eventSha = $env:GITHUB_SHA
+        url = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/attempts/$($env:GITHUB_RUN_ATTEMPT)"
+    }
 }
 
 Push-Location (Join-Path $PSScriptRoot '..' '..')
 try {
     if ($env:TRAVEL_TEST_COSMOS) { throw 'Unset TRAVEL_TEST_COSMOS to run synthetic tests only.' }
     $head = Get-CleanHead
+    $run = Get-Run
+    if ($run -and $run.repository -cne 'Jamula/Travel') { throw 'GitHub Actions coverage must run in Jamula/Travel.' }
     $sdks = @(Invoke-DotNet --list-sdks)
     $sdk = $sdks | ForEach-Object {
         if ($_ -match '^(10\.\d+\.\d+) \[(.+)\]$') {
@@ -88,23 +116,45 @@ try {
     if ((Get-CleanHead) -cne $head) { throw 'Travel HEAD changed during coverage collection.' }
 
     $receipt = Join-Path $out 'coverage-receipt.json'
+    $cobertura = "$stem.cobertura.xml"
+    $hash = (Get-FileHash -LiteralPath $cobertura -Algorithm SHA256).Hash.ToLowerInvariant()
+    $lines = [ordered]@{ covered = [long] $report.coverage.'lines-covered'; total = [long] $report.coverage.'lines-valid' }
+    $branches = [ordered]@{ covered = [long] $report.coverage.'branches-covered'; total = [long] $report.coverage.'branches-valid' }
     [ordered]@{
-        schemaVersion = 1
+        schemaVersion = 2
         repository = 'Jamula/Travel'
         commitOid = $head
-        classification = 'LOCAL_SYNTHETIC_NOT_LIVE'
+        classification = if ($run) { 'HOSTED_SYNTHETIC_NOT_LIVE' } else { 'LOCAL_SYNTHETIC_NOT_LIVE' }
         completedAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
         producer = @{ tool = 'coverlet.console'; version = $coverletVersion; dotnetSdk = $sdk.Version.ToString() }
+        run = $run
         configuration = 'Release'
         assemblies = $packages
-        cobertura = [IO.Path]::GetFileName("$stem.cobertura.xml")
+        cobertura = [IO.Path]::GetFileName($cobertura)
+        coberturaSha256 = $hash
         tests = $testResults
-        lines = @{ covered = [long] $report.coverage.'lines-covered'; total = [long] $report.coverage.'lines-valid' }
-        branches = @{ covered = [long] $report.coverage.'branches-covered'; total = [long] $report.coverage.'branches-valid' }
+        lines = $lines
+        branches = $branches
         floorPercent = 95
+        floors = @{ lines = 95; branches = 95 }
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
 
     Write-Output "Coverage receipt: $receipt"
+    if ($env:GITHUB_STEP_SUMMARY) {
+        @(
+            '### Exact-head synthetic .NET coverage'
+            ''
+            '| Metric | Evidence |'
+            '| --- | ---: |'
+            "| Commit | $head |"
+            "| Lines | $($lines.covered)/$($lines.total) |"
+            "| Branches | $($branches.covered)/$($branches.total) |"
+            '| Independent floors | 95% lines; 95% branches |'
+            '| Native GitHub rule | 98% minimum; zero drop (separate from this producer) |'
+            ''
+            'See the `travel-coverage` artifact for the receipt, raw reports and negative gate fixtures.'
+        ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+    }
     & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head
 } finally {
     Pop-Location
