@@ -1,0 +1,474 @@
+import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const revisionPattern = /^[0-9a-f]{64}$/i;
+const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ownerPattern = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const defaultOrigin = "https://travel.jamula.net";
+const productionOrigins = new Set([defaultOrigin, "https://blue-flower-061bd8910.5.azurestaticapps.net"]);
+const alertTitle = "M01 operational monitoring alert";
+const alertMarker = "<!-- travel-monitoring-alert:v1 -->";
+const syntheticMarker = "<!-- travel-monitoring-synthetic -->";
+const failedConclusions = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
+const statusNames = new Set(["passed", "failed", "skipped", "not-configured", "unavailable"]);
+const publicCheckNames = new Set(["public", "pwa", "static-build", "api-live", "anonymous-auth", "anonymous-mcp", "build-match", "expected-revision"]);
+const gateText = {
+  public: "Public liveness and build identity",
+  authenticated: "Owner-approved synthetic authenticated readiness",
+  otel: "Azure OTel collection and privacy-safe export",
+  recovery: "Recovery and a verified production baseline",
+  approvals: "Owner approvals, notification access and external gates",
+};
+
+const revision = value => typeof value === "string" && revisionPattern.test(value) ? value.toLowerCase() : null;
+const timestamp = value => typeof value === "string" && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString() : null;
+const positive = value => /^\d+$/.test(String(value ?? "")) && Number(value) > 0 && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+const result = (status, reason) => ({ status, reason });
+const publicFailed = checks => Object.entries(checks ?? {}).some(([key, check]) => publicCheckNames.has(key) && check.status === "failed");
+
+export function publicOrigin(value = defaultOrigin) {
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) return null;
+  return productionOrigins.has(url.origin) ? url.origin : null;
+}
+
+function safeFetch(fetchImpl, url, options) {
+  return fetchImpl(url, { ...options, redirect: "manual", signal: AbortSignal.timeout(10000) });
+}
+
+export async function request(fetchImpl, origin, path, { method = "GET", headers = {}, body, json = true } = {}) {
+  let response;
+  try {
+    response = await safeFetch(fetchImpl, `${origin}${path}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  } catch { return { status: 0, data: null }; }
+  if (!json) {
+    try { await response.body?.cancel(); } catch { /* The public status is sufficient. */ }
+    return { status: response.status, data: null };
+  }
+  let data = null;
+  try { data = await response.json(); } catch { /* Only fixed outcome codes are published. */ }
+  return { status: response.status, data };
+}
+
+function checkResponse(response, expected, label) {
+  if (response.status !== expected)
+    throw new Error(`${label}: ${response.status >= 100 && response.status <= 599 ? `HTTP ${response.status}` : "network or timeout"}`);
+  return response.data;
+}
+
+function jsonCondition(value, label) {
+  if (!value) throw new Error(`${label}: unexpected response`);
+}
+
+const rpc = (id, method, params) => ({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+const mcpHeaders = { "Content-Type": "application/json", Accept: "application/json" };
+
+async function publicChecks(origin, fetchImpl, checks) {
+  const probe = async (key, fn) => {
+    try { await fn(); checks[key] = result("passed", "verified"); }
+    catch (error) { checks[key] = result("failed", error.message); }
+  };
+  let staticBuild = null;
+  let apiBuild = null;
+  await probe("pwa", async () => {
+    checkResponse(await request(fetchImpl, origin, "/", { json: false }), 200, "PWA");
+  });
+  await probe("static-build", async () => {
+    const data = checkResponse(await request(fetchImpl, origin, "/build.json"), 200, "Static build");
+    staticBuild = revision(data?.buildId);
+    jsonCondition(staticBuild, "Static build identifier");
+  });
+  await probe("api-live", async () => {
+    const data = checkResponse(await request(fetchImpl, origin, "/api/live"), 200, "API liveness");
+    jsonCondition(data?.status === "alive", "API liveness");
+    apiBuild = revision(data?.buildId);
+    jsonCondition(apiBuild, "API build identifier");
+  });
+  await probe("anonymous-auth", async () => {
+    checkResponse(await request(fetchImpl, origin, "/api/v1/auth/session"), 401, "Anonymous session");
+  });
+  await probe("anonymous-mcp", async () => {
+    checkResponse(await request(fetchImpl, origin, "/api/mcp", { method: "POST", headers: mcpHeaders, body: rpc(1, "tools/list") }), 401, "Anonymous MCP");
+  });
+  if (staticBuild && apiBuild) {
+    checks["build-match"] = staticBuild === apiBuild ? result("passed", "matching static and API revision") : result("failed", "static and API revisions differ");
+  } else checks["build-match"] = result("failed", "one or both public revisions unavailable");
+  return { staticBuild, apiBuild };
+}
+
+async function authenticatedChecks(origin, credentials, fetchImpl) {
+  const { session, csrf, tripId } = credentials;
+  if (!session || !csrf || !tripId) return result("failed", "owner-approved mode requires synthetic session, CSRF and trip ID");
+  if (!tokenPattern.test(session) || !tokenPattern.test(csrf) || !uuidPattern.test(tripId))
+    return result("failed", "invalid synthetic credential or trip ID format");
+  const cookie = `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`;
+  const cookieHeaders = { Cookie: cookie };
+  const mutationHeaders = { ...cookieHeaders, ...mcpHeaders, Origin: origin, "X-Travel-CSRF": csrf };
+  let grant = null;
+  let failure = null;
+  try {
+    const account = checkResponse(await request(fetchImpl, origin, "/api/v1/auth/session", { headers: cookieHeaders }), 200, "Synthetic session");
+    jsonCondition(typeof account?.userId === "string" && typeof account?.sessionId === "string" && account.csrfToken === csrf, "Synthetic session identity");
+    const readiness = checkResponse(await request(fetchImpl, origin, "/api/v1/health", { headers: cookieHeaders }), 200, "Persistence readiness");
+    jsonCondition(readiness?.status === "ok", "Persistence readiness");
+    const issued = checkResponse(await request(fetchImpl, origin, "/api/v1/mcp/authorizations", {
+      method: "POST", headers: mutationHeaders, body: { tripId, scope: "read" },
+    }), 201, "Synthetic MCP grant");
+    if (typeof issued?.id === "string" && uuidPattern.test(issued.id)) grant = issued.id;
+    jsonCondition(grant && typeof issued?.token === "string" && tokenPattern.test(issued.token) &&
+      issued.tripId === tripId && issued.scope === "read", "Synthetic MCP grant");
+    const bearer = { ...mcpHeaders, Authorization: `Bearer ${issued.token}` };
+    const tools = checkResponse(await request(fetchImpl, origin, "/api/mcp", {
+      method: "POST", headers: bearer, body: rpc(2, "tools/list"),
+    }), 200, "Synthetic MCP tools");
+    jsonCondition(tools?.jsonrpc === "2.0" && tools.id === 2 && !tools.error &&
+      Array.isArray(tools.result?.tools) && tools.result.tools.some(tool => tool.name === "travel.get_trip"), "Synthetic MCP tools");
+    const trip = checkResponse(await request(fetchImpl, origin, "/api/mcp", {
+      method: "POST", headers: bearer, body: rpc(3, "tools/call", { name: "travel.get_trip", arguments: { tripId } }),
+    }), 200, "Synthetic MCP trip");
+    jsonCondition(trip?.jsonrpc === "2.0" && trip.id === 3 && !trip.error && trip.result?.isError === false &&
+      trip.result?.structuredContent?.tripId === tripId, "Synthetic MCP trip");
+  } catch (error) {
+    failure = error.message;
+  } finally {
+    if (grant) {
+      try {
+        const revoked = checkResponse(await request(fetchImpl, origin, `/api/v1/mcp/authorizations/${grant}`, {
+          method: "DELETE", headers: mutationHeaders,
+        }), 200, "Synthetic MCP revocation");
+        jsonCondition(revoked?.revoked === true && revoked.id === grant, "Synthetic MCP revocation");
+      } catch (error) { failure ??= error.message; }
+    }
+  }
+  return failure ? result("failed", failure) : result("passed", "synthetic session, persistence and read-only MCP verified");
+}
+
+export async function collectEvidence({
+  origin = defaultOrigin, expectedRevision, authenticatedEnabled = false, session, csrf, tripId,
+  syntheticFailure = false, runAttempt = 1, workflowRevision, runId, event, now = new Date().toISOString(), fetchImpl = fetch,
+}) {
+  const root = publicOrigin(origin);
+  const expected = revision(expectedRevision);
+  const requested = syntheticFailure === true || syntheticFailure === "true";
+  const attempt = positive(runAttempt) ?? 1;
+  const evidence = {
+    schema: 1, workflowRevision: revision(workflowRevision), runId: positive(runId), attempt, event: event === "schedule" ? "schedule" : "workflow_dispatch",
+    observedAt: timestamp(now), origin: root, staticBuild: null, apiBuild: null, expectedRevision: expected,
+    checks: {}, syntheticFailureRequested: requested, gates: {},
+  };
+  if (!root) {
+    evidence.checks.public = result("failed", "public origin is not an approved HTTPS production origin");
+  } else {
+    const builds = await publicChecks(root, fetchImpl, evidence.checks);
+    evidence.staticBuild = builds.staticBuild;
+    evidence.apiBuild = builds.apiBuild;
+  }
+  const enabled = authenticatedEnabled === true || authenticatedEnabled === "true";
+  if (authenticatedEnabled && authenticatedEnabled !== true && authenticatedEnabled !== "true" && authenticatedEnabled !== "false")
+    evidence.checks.authenticated = result("failed", "authenticated enablement must be true or false");
+  else if (!enabled) evidence.checks.authenticated = result("skipped", "owner approval and synthetic environment credentials not enabled");
+  else if (!root) evidence.checks.authenticated = result("skipped", "approved public origin unavailable");
+  else evidence.checks.authenticated = await authenticatedChecks(root, { session, csrf, tripId }, fetchImpl);
+  if (expected && evidence.staticBuild && evidence.apiBuild)
+    evidence.checks["expected-revision"] = evidence.staticBuild === expected && evidence.apiBuild === expected ?
+      result("passed", "matches the expected production revision") : result("failed", "public revision differs from expected production revision");
+  else if (expected) evidence.checks["expected-revision"] = result("failed", "expected production revision cannot be compared");
+  else if (expectedRevision) evidence.checks["expected-revision"] = result("failed", "configured expected revision is invalid");
+  else evidence.checks["expected-revision"] = result("skipped", "no verified production baseline or explicit expected revision");
+  if (requested)
+    evidence.checks.synthetic = attempt === 1 ? result("failed", "intentional synthetic failure; rerun this same run to clear it") :
+      result("passed", "synthetic failure cleared by rerun");
+  else evidence.checks.synthetic = result("skipped", "not requested");
+  evidence.status = Object.values(evidence.checks).some(check => check.status === "failed") ? "failed" : "passed";
+  evidence.gates = {
+    public: publicFailed(evidence.checks) ? "failed" : "observed",
+    authenticated: enabled ? (evidence.checks.authenticated.status === "passed" ? "live-verified" : "failed") : "owner-blocked",
+    otel: "not-verified",
+    recovery: "not-verified",
+    approvals: "owner-action-required",
+  };
+  return evidence;
+}
+
+export class GitHub {
+  constructor(repository, token, fetchImpl = fetch) {
+    if (!repositoryPattern.test(repository ?? "") || !token) throw new Error("GitHub repository and token are required");
+    this.repository = repository;
+    this.token = token;
+    this.fetch = fetchImpl;
+  }
+  async request(path, { method = "GET", body, allowNotFound = false } = {}) {
+    let response;
+    try {
+      response = await safeFetch(this.fetch, `https://api.github.com/repos/${this.repository}${path}`, {
+        method, headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${this.token}`,
+          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Travel-monitoring",
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    } catch { throw new Error("GitHub API network or timeout"); }
+    if (allowNotFound && response.status === 404) return null;
+    if (!response.ok) throw new Error(`GitHub API HTTP ${response.status}`);
+    if (response.status === 204) return null;
+    try { return await response.json(); } catch { throw new Error("GitHub API invalid JSON"); }
+  }
+  async pages(path, key, max = 4) {
+    const all = [];
+    for (let page = 1; page <= max; page++) {
+      const response = await this.request(`${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`);
+      const values = Array.isArray(response) ? response : response?.[key];
+      if (!Array.isArray(values)) throw new Error("GitHub API invalid list");
+      all.push(...values);
+      if (values.length < 100) break;
+    }
+    return all;
+  }
+}
+
+function workflowRun(run) {
+  return {
+    id: positive(run?.id), attempt: positive(run?.run_attempt), revision: revision(run?.head_sha),
+    event: run?.event, conclusion: typeof run?.conclusion === "string" ? run.conclusion : null,
+    at: timestamp(run?.updated_at ?? run?.created_at), branch: typeof run?.head_branch === "string" ? run.head_branch : null,
+  };
+}
+
+function uniqueRuns(runs) {
+  return [...new Map(runs.filter(run => run.id).map(run => [`${run.id}:${run.attempt ?? 1}`, run])).values()]
+    .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? "") || b.id - a.id || (b.attempt ?? 1) - (a.attempt ?? 1));
+}
+
+export async function history(github, { branch = "main", currentId, attempt = 1 }) {
+  const [scheduled, manual] = await Promise.all([
+    github.pages(`/actions/workflows/monitoring.yml/runs?branch=${encodeURIComponent(branch)}&event=schedule`, "workflow_runs"),
+    github.pages(`/actions/workflows/monitoring.yml/runs?branch=${encodeURIComponent(branch)}&event=workflow_dispatch`, "workflow_runs"),
+  ]);
+  const runs = uniqueRuns([...scheduled, ...manual].map(workflowRun).filter(run => run.id !== currentId && run.conclusion));
+  const previousAttempts = [];
+  if (currentId && attempt > 1) {
+    for (let prior = attempt - 1; prior >= Math.max(1, attempt - 3); prior--) {
+      const data = await github.request(`/actions/runs/${currentId}/attempts/${prior}`, { allowNotFound: true });
+      if (data?.conclusion) previousAttempts.push(workflowRun(data));
+    }
+  }
+  const all = uniqueRuns([...runs, ...previousAttempts]);
+  return {
+    lastSuccess: all.find(run => run.conclusion === "success") ?? null,
+    failures: all.filter(run => failedConclusions.has(run.conclusion)).slice(0, 5),
+  };
+}
+
+export async function releaseBaseline(github) {
+  const runs = await github.pages("/actions/workflows/azure-deploy.yml/runs?event=workflow_dispatch&status=success", "workflow_runs", 3);
+  for (const candidate of runs) {
+    const run = workflowRun(candidate);
+    if (!run.id || !run.revision || !(run.branch === "main" || /^v[0-9A-Za-z._-]+$/.test(run.branch ?? ""))) continue;
+    const jobs = await github.pages(`/actions/runs/${run.id}/jobs`, "jobs", 2);
+    const production = jobs.find(job => job.name === "production" && job.conclusion === "success" &&
+      job.steps?.some(step => step.name === "Verify production Azure surface" && step.conclusion === "success") &&
+      job.steps?.some(step => step.name === "Save verified production artifact for recovery" && step.conclusion === "success"));
+    if (production) return run;
+  }
+  return null;
+}
+
+export function applyBaseline(evidence, baseline) {
+  if (!evidence || evidence.expectedRevision || !baseline?.revision || evidence.checks["expected-revision"]?.status !== "skipped") return evidence;
+  evidence.expectedRevision = baseline.revision;
+  if (evidence.staticBuild && evidence.apiBuild) {
+    evidence.checks["expected-revision"] = evidence.staticBuild === baseline.revision && evidence.apiBuild === baseline.revision ?
+      result("passed", "matches the latest verified production revision") : result("failed", "public revision differs from latest verified production revision");
+    if (evidence.checks["expected-revision"].status === "failed") evidence.status = "failed";
+  }
+  return evidence;
+}
+
+async function findAlert(github, openOnly = false) {
+  const issues = await github.pages("/issues?state=all&sort=created&direction=desc", "issues", 10);
+  const matching = issues.filter(issue => !issue.pull_request && issue.title === alertTitle &&
+    typeof issue.body === "string" && issue.body.includes(alertMarker));
+  return matching.find(issue => issue.state === "open") ?? (openOnly ? null : matching.find(issue => issue.state === "closed") ?? null);
+}
+
+export const openAlert = github => findAlert(github, true);
+
+function actionUrl(repository, id, attempt) {
+  return `https://github.com/${repository}/actions/runs/${id}${attempt ? `/attempts/${attempt}` : ""}`;
+}
+
+function safeText(value) {
+  return typeof value === "string" && value.length <= 160 ? value.replace(/[`|<>\r\n]/g, "") : "unavailable";
+}
+
+export function dashboard(evidence, { repository, baseline = null, lastSuccess = null, failures = [], alert = null, warnings = [] } = {}) {
+  const known = evidence ?? { status: "failed", checks: {}, gates: {}, workflowRevision: null, staticBuild: null, apiBuild: null };
+  const current = known.runId ? { id: known.runId, attempt: known.attempt, revision: known.workflowRevision, at: known.observedAt, conclusion: known.status === "passed" ? "checks-passed" : "failed" } : null;
+  const allFailures = uniqueRuns([...failures, ...(known.status === "failed" && current ? [current] : [])]).slice(0, 5);
+  const latestSuccess = known.status === "passed" && current ? current : lastSuccess;
+  const lines = [
+    "# M01 operational monitoring",
+    "",
+    `Current checks: **${known.status === "passed" ? "passed" : "failed"}**. Refreshed: ${known.observedAt ?? "unavailable"}.`,
+    "",
+    "| Evidence | Value |",
+    "| --- | --- |",
+    `| Workflow revision | ${known.workflowRevision ?? "unavailable"} |`,
+    `| Public origin | ${known.origin ?? "unavailable"} |`,
+    `| Public static revision | ${known.staticBuild ?? "unavailable"} |`,
+    `| Public API revision | ${known.apiBuild ?? "unavailable"} |`,
+    `| Expected production revision | ${known.expectedRevision ?? baseline?.revision ?? "unverified; public revisions must still match"} |`,
+    `| Latest verified production baseline | ${baseline ? `[run ${baseline.id}](${actionUrl(repository, baseline.id, baseline.attempt)}) (${baseline.revision})` : "unverified; no saved baseline found"} |`,
+    `| Last successful check | ${latestSuccess ? `[run ${latestSuccess.id}, attempt ${latestSuccess.attempt ?? 1}](${actionUrl(repository, latestSuccess.id, latestSuccess.attempt)}) (${latestSuccess.at ?? "unavailable"})` : "none observed in available GitHub history"} |`,
+    `| Current workflow run | ${current ? `[run ${current.id}, attempt ${current.attempt}](${actionUrl(repository, current.id, current.attempt)})` : "unavailable"} |`,
+    `| Native owner alert | ${alert ? `[issue #${alert.number}](https://github.com/${repository}/issues/${alert.number}) (open when checked${known.status === "passed" ? "; recovery closes it if notification succeeds" : ""})` : `none open when checked${known.status === "failed" ? "; failure notification follows if available" : ""}`} |`,
+    "",
+    "## Checks",
+    "",
+    "| Check | Outcome | Safe evidence |",
+    "| --- | --- | --- |",
+  ];
+  for (const [key, value] of Object.entries(known.checks ?? {}))
+    lines.push(`| ${safeText(key)} | ${statusNames.has(value.status) ? value.status : "unavailable"} | ${safeText(value.reason)} |`);
+  if (!Object.keys(known.checks ?? {}).length) lines.push("| checks | unavailable | workflow evidence could not be collected |");
+  lines.push("", "## Failures (latest five, GitHub history)", "");
+  if (allFailures.length) for (const failure of allFailures)
+    lines.push(`- [Run ${failure.id}, attempt ${failure.attempt ?? 1}](${actionUrl(repository, failure.id, failure.attempt)}): ${safeText(failure.conclusion)} (${failure.at ?? "unavailable"}).`);
+  else lines.push("- None observed in available GitHub history.");
+  lines.push("", "## External gates", "", "| Gate | State |", "| --- | --- |");
+  for (const [key, value] of Object.entries(gateText))
+    lines.push(`| ${value} | ${safeText(known.gates?.[key] ?? "not-verified")} |`);
+  lines.push("", "Public checks do not prove authenticated readiness, Azure OTel or recovery. Local tests are not live evidence.");
+  lines.push("", "Refresh: every six hours at minute 17 UTC plus manual dispatch; GitHub scheduling can be delayed. Artifact retention: 14 days; GitHub workflow/issue history follows repository policy. No Azure monitoring service, external collector or paid dashboard is used.");
+  if (warnings.length) lines.push("", `Evidence lookup warnings: ${warnings.map(safeText).join("; ")}.`);
+  lines.push("", `[Monitoring workflow](https://github.com/${repository}/actions/workflows/monitoring.yml) · [Monitoring documentation](https://github.com/${repository}/blob/main/docs/m01-monitoring.md) · [M01 evidence](https://github.com/${repository}/blob/main/docs/m01-evidence.md) · [#45](https://github.com/${repository}/issues/45) · [#109](https://github.com/${repository}/issues/109) · [#110](https://github.com/${repository}/issues/110)`);
+  return lines.join("\n") + "\n";
+}
+
+function alertBody(evidence, repository, owner) {
+  const failures = Object.entries(evidence.checks ?? {}).filter(([, check]) => check.status === "failed").map(([key]) => key);
+  const lines = [alertMarker, "", "M01 operational monitoring detected a failure.", "",
+    `Owner: @${owner}`, "", `Run: ${actionUrl(repository, evidence.runId, evidence.attempt)}`,
+    `Observed: ${evidence.observedAt}`, `Failed checks: ${failures.join(", ") || "workflow evidence unavailable"}.`,
+    "", "The synthetic failure, when requested, occurs only on attempt 1. Rerun the same workflow run to clear it if public and owner-approved checks pass.",
+    "", "No credentials or trip data are published. [Monitoring dashboard](https://github.com/" + repository + "/actions/workflows/monitoring.yml)."];
+  if (evidence.checks?.synthetic?.status === "failed") lines.push("", syntheticMarker);
+  return lines.join("\n");
+}
+
+export async function notify(github, evidence, { owner = "cyrusjamula" } = {}) {
+  if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
+  if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
+  const issue = await findAlert(github);
+  if (evidence.status === "passed") {
+    if (issue?.state === "open") {
+      await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
+        body: `Recovery verified: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). @${owner}, this alert is cleared. No trip data or credentials are included.`,
+      } });
+      await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { state: "closed", state_reason: "completed" } });
+      return { action: "closed", number: issue.number };
+    }
+    return { action: "none" };
+  }
+  const body = alertBody(evidence, github.repository, owner);
+  if (issue?.state === "open") {
+    const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.checks?.synthetic?.status === "failed");
+    if (changedSynthetic || !issue.body.includes(actionUrl(github.repository, evidence.runId, evidence.attempt))) {
+      await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
+        body: `Monitoring failure remains active: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). ${evidence.checks?.synthetic?.status === "failed" ? "This is an intentional synthetic failure." : "See the workflow dashboard for safe failure categories."}`,
+      } });
+    }
+    await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { body } });
+    return { action: "updated", number: issue.number };
+  }
+  if (issue?.state === "closed") {
+    await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { body, state: "open", assignees: [owner] } });
+    await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
+      body: `Monitoring failure reopened this alert: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). @${owner}`,
+    } });
+    return { action: "reopened", number: issue.number };
+  }
+  const created = await github.request("/issues", { method: "POST", body: { title: alertTitle, body, assignees: [owner] } });
+  if (!positive(created?.number)) throw new Error("GitHub alert creation returned no issue number");
+  return { action: "created", number: created.number };
+}
+
+async function load(path) {
+  if (!path) return null;
+  try { return JSON.parse(await readFile(path, "utf8")); }
+  catch (error) { if (error.code === "ENOENT") return null; throw new Error("Monitoring evidence is invalid"); }
+}
+
+async function main() {
+  const mode = process.argv[2];
+  const env = process.env;
+  if (mode === "check") {
+    const evidence = await collectEvidence({
+      origin: env.MONITORING_ORIGIN || defaultOrigin, expectedRevision: env.MONITORING_EXPECTED_REVISION,
+      authenticatedEnabled: env.MONITORING_AUTHENTICATED_ENABLED, session: env.MONITORING_SESSION, csrf: env.MONITORING_CSRF,
+      tripId: env.MONITORING_TRIP_ID, syntheticFailure: env.SYNTHETIC_FAILURE, runAttempt: env.GITHUB_RUN_ATTEMPT,
+      workflowRevision: env.GITHUB_SHA, runId: env.GITHUB_RUN_ID, event: env.GITHUB_EVENT_NAME,
+    });
+    if (!env.EVIDENCE_FILE) throw new Error("EVIDENCE_FILE is required");
+    await writeFile(env.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    if (evidence.status !== "passed") process.exitCode = 1;
+    return;
+  }
+  const github = new GitHub(env.GITHUB_REPOSITORY, env.GH_TOKEN);
+  if (mode === "report") {
+    const stored = await load(env.EVIDENCE_FILE);
+    const evidence = stored ?? {
+      schema: 1, workflowRevision: revision(env.GITHUB_SHA), runId: positive(env.GITHUB_RUN_ID),
+      attempt: positive(env.GITHUB_RUN_ATTEMPT) ?? 1, observedAt: timestamp(new Date().toISOString()),
+      status: "failed", checks: {}, gates: {},
+    };
+    const warnings = [];
+    const lookup = async (name, fn) => {
+      try { return await fn(); } catch { warnings.push(`${name} lookup unavailable`); return null; }
+    };
+    const [past, baseline, alert] = await Promise.all([
+      lookup("workflow history", () => history(github, { branch: env.GITHUB_REF_NAME ?? "main", currentId: positive(env.GITHUB_RUN_ID), attempt: positive(env.GITHUB_RUN_ATTEMPT) ?? 1 })),
+      lookup("release baseline", () => releaseBaseline(github)),
+      lookup("owner alert", () => openAlert(github)),
+    ]);
+    applyBaseline(evidence, baseline);
+    if (evidence && (warnings.length || env.CHECKS_OUTCOME !== "success" || env.TESTS_OUTCOME !== "success")) evidence.status = "failed";
+    if (evidence) {
+      evidence.gates.public = publicFailed(evidence.checks) ? "failed" : "observed";
+      evidence.gates.recovery = baseline ? "baseline-verified; owner recovery unverified" : "not-verified";
+    }
+    const content = dashboard(evidence, { repository: github.repository, baseline, lastSuccess: past?.lastSuccess, failures: past?.failures, alert, warnings });
+    if (!env.REPORT_FILE || !env.REPORT_JSON) throw new Error("REPORT_FILE and REPORT_JSON are required");
+    await writeFile(env.REPORT_FILE, content, { mode: 0o600 });
+    await writeFile(env.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
+    if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, content);
+    if (evidence) await writeFile(env.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    if (warnings.length || !stored || evidence.status !== "passed" || env.TESTS_OUTCOME !== "success" || env.CHECKS_OUTCOME !== "success") process.exitCode = 1;
+    return;
+  }
+  if (mode === "notify") {
+    const evidence = await load(env.EVIDENCE_FILE);
+    if (!evidence) throw new Error("Monitoring evidence is unavailable");
+    const change = await notify(github, evidence, { owner: env.MONITORING_OWNER });
+    console.log(`Monitoring owner alert: ${change.action}${change.number ? ` #${change.number}` : ""}`);
+    const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.\n`;
+    if (env.REPORT_FILE) await appendFile(env.REPORT_FILE, line);
+    if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, line);
+    if (env.REPORT_JSON) {
+      const report = await load(env.REPORT_JSON);
+      if (report) {
+        report.alert = change.number ? { number: change.number, state: change.action === "closed" ? "closed" : "open" } : null;
+        await writeFile(env.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+      }
+    }
+    return;
+  }
+  throw new Error("Monitoring mode must be check, report or notify");
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await main().catch(error => { console.error(error.message); process.exitCode = 1; });
+}
