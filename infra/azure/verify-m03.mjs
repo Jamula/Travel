@@ -142,10 +142,9 @@ export async function verifyM03({
     const unsafe = (value, titleAllowed = true) => {
       if (Array.isArray(value)) return value.some(item => unsafe(item, titleAllowed));
       if (value !== null && typeof value === "object") {
-        const ownSummary = typeof value.id === "string" && typeof own.id === "string" && value.id.toLowerCase() === own.id.toLowerCase();
         return Object.entries(value).some(([key, child]) => {
           const field = key.toLowerCase().replaceAll("_", "");
-          return matches(key, true) || unsafe(child, !schemaFields.has(field) && !(field === "title" && ownSummary));
+          return matches(key, true) || unsafe(child, !schemaFields.has(field));
         });
       }
       return matches(value, false, titleAllowed);

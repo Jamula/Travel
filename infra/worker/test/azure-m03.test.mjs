@@ -77,6 +77,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "cross-dashboard-title-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.title };
       if (fault === "cross-dashboard-title-schema-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: b.title };
       if (fault === "cross-dashboard-title-state-leak" && user === userA) dashboard.upcoming[0].metadata = { title: b.title };
+      if (fault === "cross-dashboard-row-title" && user === userA) dashboard.upcoming[0].title = b.title;
       if (fault === "cross-dashboard-private" && user === userA) dashboard.upcoming[0].metadata = { private_document: privateValues[1] };
       if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
       if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
@@ -121,6 +122,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
         const summary = view(target, user);
         if (fault === "summary-cross" && target === a && user === userA) summary.related = { id: tripB, slug: b.slug, title: b.title };
         if (fault === "summary-alias-cross" && target === a && user === userA && pathParts[4] === "details") summary.related = { id: tripB };
+        if (fault === "summary-title-cross" && target === a && user === userA && pathParts[4] === "details") summary.title = b.title;
         if (fault === "summary-private" && target === b && user === userB) summary.preferences = { bookingReference: privateValues[0] };
         result = ok(summary);
       }
@@ -446,6 +448,7 @@ test("M03 rejects inaccessible IDs, slugs and titles anywhere in dashboard summa
     ["cross-dashboard-title-prefix-leak", {}, "B dashboard"],
     ["cross-dashboard-title-schema-leak", {}, "A dashboard"],
     ["cross-dashboard-title-state-leak", {}, "A dashboard"],
+    ["cross-dashboard-row-title", {}, "A dashboard"],
   ]) {
     const fixture = mock(fault, states);
     await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
@@ -465,6 +468,7 @@ test("M03 fails closed for missing dashboard groups, missing own summaries and p
     ["cross-dashboard-private-value", /B dashboard: private sentinel leaked/],
     ["summary-cross", /Synthetic trip A: inaccessible trip disclosed/],
     ["summary-alias-cross", /Synthetic trip A details: inaccessible trip disclosed/],
+    ["summary-title-cross", /Synthetic trip A details: inaccessible trip disclosed/],
     ["summary-private", /Synthetic trip B: private sentinel leaked/],
   ]) {
     const fixture = mock(fault);
