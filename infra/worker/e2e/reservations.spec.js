@@ -6,7 +6,7 @@ const row = { id: "reservation", key: "manual", title: "Synthetic hotel", catego
 
 async function setup(page, role) {
   const state = { revision: 1 };
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5181/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${new URL(route.request().url()).origin}/` } } }));
   await page.route("**/api/v1/**", route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
