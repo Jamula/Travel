@@ -18,7 +18,7 @@ Use an identity with data-plane item read/query/write and container metadata rea
 
 | Area | SQL constants |
 | --- | --- |
-| M01 | `Sql.Health`, `Session`, `Bootstrap`, `Invite`, `InviteTarget`, `Redeem`, `Recovery`, `RotateRecovery`, `RevokeSession`, `RevokeMemberSession`, `Trips`, `Trip`, `Member`, `EditTrip`, `Members`, `ChangeMember`, `RemoveMember`, `Document`, `SaveDocument` |
+| M01 | `Sql.Health`, `Session`, `Bootstrap`, `Invite`, `InviteTarget`, `Redeem`, `Recovery`, `RotateRecovery`, `RevokeSession`, `RevokeMemberSession`, `Trips`, `Memberships`, `Trip`, `Member`, `EditTrip`, `Members`, `ChangeMember`, `RemoveMember`, `Document`, `SaveDocument` |
 | M02 | `ImportSql.Import`, `Itinerary`, `Reservations`, `Sources`, `Source`, `UpdateSource`, `ClearStale`, `Documents`, `Document`, `Conflicts`, `Transportation`, `Readiness` |
 | M03 | `M03Sql.Trips`, `Trip`, `TripCreate`, `Settings`, `Lifecycle`, `Member`, `Templates`, `Template`, `TemplateEntries`, `TemplateCreate`, `TemplateUpdate`, `TemplateDelete`, `Clone`, `ClonedEntries`, `RollbackClone` |
 | M04 | `M04Sql.Messages`, `Message`, `Trip`, `Command`, `Conflicts`, `Conflict`, `History`, `Identities`, `Identity`, `IdentityLink`, `IdentityUnlink`, `Create`, `EditMessage`, `EditTrip` |

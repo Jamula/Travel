@@ -105,6 +105,53 @@ public sealed class MultiTripTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task Trip_memberships_expose_only_own_trip_ids_and_roles(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var dedicated = await host.Create(owner, "dedicated");
+        var second = await host.Create(owner, "second", "2026-12-22", "2026-12-23");
+        var viewer = await host.User("Viewer", "viewer", owner, dedicated);
+        var outsider = await host.User("Outsider", "viewer", owner, owner.Trip);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", "/api/v1/auth/session/trips")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{dedicated}/settings", owner,
+            new { revision = 1, budget = 125.50m, currency = "USD", timeZone = "UTC", preferences = new { pace = "relaxed" } })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{dedicated}/archive", owner)).StatusCode);
+        var response = await host.Send("GET", "/api/v1/auth/session/trips", viewer);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("no-store", response.Headers.CacheControl?.ToString());
+        var minimal = await host.Body(response);
+        CollectionAssert.AreEqual(new[] { "trips" }, minimal.EnumerateObject().Select(property => property.Name).ToArray());
+        var row = minimal.GetProperty("trips").EnumerateArray().Single();
+        CollectionAssert.AreEquivalent(new[] { "id", "role" }, row.EnumerateObject().Select(property => property.Name).ToArray());
+        Assert.AreEqual(dedicated, row.GetProperty("id").GetString());
+        Assert.AreEqual("viewer", row.GetProperty("role").GetString());
+        var dashboard = await host.Body(await host.Send("GET", "/api/v1/trips", viewer));
+        Assert.AreEqual("dedicated", dashboard.GetProperty("trips")[0].GetProperty("title").GetString());
+        Assert.AreEqual(125.50m, dashboard.GetProperty("trips")[0].GetProperty("budget").GetDecimal());
+        var other = await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", outsider));
+        Assert.AreEqual(owner.Trip, other.GetProperty("trips").EnumerateArray().Single().GetProperty("id").GetString());
+
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{second}/members", owner,
+            new { userId = viewer.UserId, role = "editor" })).StatusCode);
+        var multiple = await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", viewer));
+        var rows = multiple.GetProperty("trips").EnumerateArray().ToArray();
+        Assert.AreEqual(2, rows.Length);
+        Assert.IsTrue(rows.All(item => item.EnumerateObject().Count() == 2));
+        Assert.AreEqual("viewer", rows.Single(item => item.GetProperty("id").GetString() == dedicated).GetProperty("role").GetString());
+        Assert.AreEqual("editor", rows.Single(item => item.GetProperty("id").GetString() == second).GetProperty("role").GetString());
+        var ownerRows = (await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", owner))).GetProperty("trips").EnumerateArray();
+        Assert.IsTrue(ownerRows.All(item => item.GetProperty("role").GetString() == "owner"));
+        Assert.AreEqual(3, ownerRows.Count());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{dedicated}/members/{viewer.UserId}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{second}/members/{viewer.UserId}", owner)).StatusCode);
+        var empty = await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", viewer));
+        Assert.AreEqual(0, empty.GetProperty("trips").GetArrayLength());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Templates_exclude_sensitive_inputs_and_clone_independent_ids(bool cosmos)
     {
         await using var host = await Host.Start(cosmos);
