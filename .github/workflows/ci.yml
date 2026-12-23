@@ -84,17 +84,22 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            if [[ ! "$GITHUB_REF_NAME" =~ ^([0-9]+)/merge$ ]]; then echo "A pull request merge ref is required" >&2; exit 1; fi
-            PULL_ID="${BASH_REMATCH[1]}"
-            EVENT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PULL_ID}" --jq '.head.sha')"
-            if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character pull request head is required" >&2; exit 1; fi
+            if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "$GITHUB_EVENT_PATH" ]]; then echo "A pull request event payload is required" >&2; exit 1; fi
+            snapshot="$(node -e 'const fs = require("node:fs"); const e = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); const p = e.pull_request; if (!p || !p.head || typeof p.head.sha !== "string" || !Number.isSafeInteger(p.number) || p.number < 1) throw Error("Missing pull request event head or number"); process.stdout.write(`${p.head.sha}\n${p.number}`);' "$GITHUB_EVENT_PATH")"
+            EVENT_SHA="${snapshot%%$'\n'*}"
+            PULL_ID="${snapshot##*$'\n'}"
+            if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ || ! "$PULL_ID" =~ ^[1-9][0-9]*$ ]]; then echo "A 64-character pull request event head and number are required" >&2; exit 1; fi
             EVENT_SHA="${EVENT_SHA,,}"
+            current="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PULL_ID}" --jq '.head.sha')"
+            if [[ ! "$current" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character current pull request head is required" >&2; exit 1; fi
+            if [[ "${current,,}" != "$EVENT_SHA" ]]; then echo "Pull request head changed since the event; refusing to measure a different commit ($EVENT_SHA != ${current,,})" >&2; exit 1; fi
           else
             if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character event SHA is required" >&2; exit 1; fi
             EVENT_SHA="${EVENT_SHA,,}"
           fi
           git fetch --no-tags origin "$EVENT_SHA"
-          git checkout --detach "$EVENT_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$EVENT_SHA"
+          git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$EVENT_SHA"
           echo "Verified exact coverage commit $EVENT_SHA"
           printf 'sha=%s\n' "$EVENT_SHA" >> "$GITHUB_OUTPUT"
@@ -105,6 +110,7 @@ jobs:
       - name: Run independent coverage gate fixtures
         run: |
           mkdir -p "$RUNNER_TEMP/travel-coverage"
+          bash infra/coverage/exact-head.test.sh
           pwsh -NoProfile -File infra/coverage/verify.test.ps1 -Report "$RUNNER_TEMP/travel-coverage/coverage-gate-tests.json"
       - name: Measure exact-head line and branch coverage
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.sdk.outcome == 'success' }}
