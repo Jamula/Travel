@@ -76,7 +76,12 @@ internal static class M07Sql
         FROM itinerary_entries i WHERE i.trip_id=? ORDER BY i.position,i.key
         """;
     internal const string Reservations = """
-        SELECT id,key,title,category,status,source_reference,starts_at_utc,ends_at_utc,time_zone
-        FROM reservations WHERE trip_id=? ORDER BY key
+        SELECT r.id,r.key,COALESCE(v.title,r.title) AS title,COALESCE(v.category,r.category) AS category,
+          COALESCE(v.status,r.status) AS status,r.source_reference,
+          CASE WHEN v.revision>1 THEN v.starts_at_utc ELSE r.starts_at_utc END AS starts_at_utc,
+          CASE WHEN v.revision>1 THEN v.ends_at_utc ELSE r.ends_at_utc END AS ends_at_utc,
+          CASE WHEN v.revision>1 THEN v.time_zone ELSE r.time_zone END AS time_zone
+        FROM reservations r LEFT JOIN m02_reservation_revisions v ON v.trip_id=r.trip_id AND v.reservation_id=r.id
+        WHERE r.trip_id=? ORDER BY r.key
         """;
 }

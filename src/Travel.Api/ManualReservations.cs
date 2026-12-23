@@ -13,7 +13,7 @@ public static class ManualReservations
     internal const string SourceKey = "manual-reservation";
     internal const string SourceReference = "manual:reservation";
     private static readonly Regex KeyPattern = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
-    private static readonly Regex Private = new(@"\b(?:passport|booking\s*(?:reference|number|code)|confirmation\s*(?:number|code)|record\s*locator|private\s*document)\b|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
+    private static readonly Regex Private = new(@"\b(?:passport|booking\s*(?:reference|number|code)|confirmation\s*(?:number|code)|record\s*locator|private\s*document)\b|\bconfirmation\s*[:=]\s*\S+|\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|session[_ -]?token|private[_ -]?token|bearer|authorization|booking[_ -]?(?:reference|number|code)|private[_ -]?document)\s*[:=]\s*\S+|\bBearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static RouteGroupBuilder MapManualReservations(this RouteGroupBuilder api)
@@ -56,8 +56,9 @@ public static class ManualReservations
         if (role is null) return Http.Error(Http.NotFound);
         if (role == "viewer") { Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "reservation")); return Http.Error(Http.Forbidden); }
         var create = key is null;
-        if (create) key = body.Key ?? "manual-" + Guid.NewGuid().ToString("N")[..12];
-        if (!KeyPattern.IsMatch(key!) || create && body.Key is not null && body.Key.Length > 64 || body.Extra is { Count: > 0 } ||
+        if (create && body.Key is not null) return Http.Error(Http.Invalid);
+        if (create) key = "manual-" + Guid.NewGuid().ToString("N")[..12];
+        if (!KeyPattern.IsMatch(key!) || body.Extra is { Count: > 0 } ||
             !Text(body.Title, 120) || !Text(body.Category, 40) || body.Status is not (null or "optional" or "unverified") ||
             body.Revision is < 1 || !create && body.Revision is null || !Times(body.StartsAtUtc, body.EndsAtUtc, body.TimeZone))
             return Http.Error(Http.Invalid);
@@ -65,8 +66,8 @@ public static class ManualReservations
         if (create && current is not null) return Http.Error(Http.Conflict);
         if (!create && current is null) return Http.Error(Http.NotFound);
         if (!create && body.Status is not null && current!.Value.OptionalText("source_key") != SourceKey &&
-            body.Status != current.Value.Text("status")) return Http.Error(Http.Invalid);
-        if (body.Key is not null && !create && body.Key != key) return Http.Error(Http.Invalid);
+            body.Status != current.Value.Text("status") && (current.Value.Text("status") != "confirmed" || body.Status != "unverified")) return Http.Error(Http.Invalid);
+        if (body.Key is not null && body.Key != key) return Http.Error(Http.Invalid);
         if (create && body.Revision is not (null or 1)) return Http.Error(Http.Invalid);
         var id = current?.Text("id") ?? TokenService.NewId();
         var revision = current is { } existing ? existing.Number("revision") : 0;
@@ -94,14 +95,22 @@ public static class ManualReservations
         var freshness = ReliabilityService.SourceState(source, checkedAt, row, "source_stale", "source_max_age_seconds",
             context.RequestServices.GetRequiredService<TimeProvider>());
         var key = row.OptionalText("source_key");
+        var revision = row.Number("revision");
+        var original = revision > 1 && key != SourceKey ? new
+        {
+            title = row.OptionalText("original_title"), category = row.OptionalText("original_category"), status = row.OptionalText("original_status"),
+            startsAtUtc = row.OptionalText("original_starts_at_utc"), endsAtUtc = row.OptionalText("original_ends_at_utc"), timeZone = row.OptionalText("original_time_zone")
+        } : null;
+        var status = row.Text("status");
+        var confirmed = status == "confirmed" && revision == 1 && freshness.Status == "confirmed";
         return new
         {
             id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), category = row.Text("category"),
-            reference = row.OptionalText("reference"), status = row.Text("status"), sourceId = row.Text("source_id"),
+            status = status == "confirmed" && revision > 1 ? "unverified" : status, sourceId = row.Text("source_id"),
             sourceReference = row.Text("source_reference"), sourceStatus = freshness.Status, sourceCheckedAt = checkedAt,
             sourceStale = freshness.Stale, sourceUrl = row.OptionalText("source_url"), startsAtUtc = row.OptionalText("starts_at_utc"),
-            endsAtUtc = row.OptionalText("ends_at_utc"), timeZone = row.OptionalText("time_zone"), revision = row.Number("revision"),
-            editableStatus = key == SourceKey, confirmed = row.Text("status") == "confirmed" && freshness.Status == "confirmed"
+            endsAtUtc = row.OptionalText("ends_at_utc"), timeZone = row.OptionalText("time_zone"), revision,
+            editableStatus = key == SourceKey, confirmed, original
         };
     }
 
@@ -123,8 +132,7 @@ public static class ManualReservations
     {
         if (value is null) return null;
         var utc = TripImport.ToUtc(value);
-        return utc.Ticks % TimeSpan.TicksPerSecond == 0 ? TripImport.UtcText(utc) :
-            utc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+        return utc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
     }
 }
 
