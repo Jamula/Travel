@@ -7,8 +7,9 @@ export const roadmap = [
   ["M03", "Multi-trip, templates and membership", "Local implementation; production verification gate", "active"],
   ["M04", "PWA, collaboration and OIDC identity", "Local implementation; OIDC and device E2E gates", "active"],
   ["M05", "MCP and ChatGPT integration", "Local MCP; ChatGPT integration gate", "active"],
-  ["M06", "Integrations and travel rewards", "Local foundations; live provider access gate", "active"],
+  ["M06", "Integrations and travel rewards", "Manual-only; live provider access is separately out of scope", "active"],
   ["M07", "Reminders, freshness and archive", "Local foundations; notification delivery gate", "active"],
+  ["M08", "Import existing trips from TripIt and documents", "Planned; calendar/PDF import and optional TripIt API qualification", "active"],
 ];
 
 const markers = {
@@ -16,8 +17,10 @@ const markers = {
   gantt: ["<!-- roadmap:gantt:start -->", "<!-- roadmap:gantt:end -->"],
 };
 
+const milestoneRange = `${roadmap[0][0]}-${roadmap.at(-1)[0]}`;
+
 function ids(text) {
-  return new Set((String(text ?? "").match(/\bM0[1-7]\b/gi) ?? []).map(id => id.toUpperCase()));
+  return new Set((String(text ?? "").match(/\bM\d{2}\b/gi) ?? []).map(id => id.toUpperCase()));
 }
 
 function date(value) {
@@ -81,7 +84,7 @@ export function statusBlock(summary) {
   const issueLinks = issues => [...issues].sort((a, b) => a.number - b.number)
     .map(issue => `[#${issue.number}](https://github.com/${summary.repository}/issues/${issue.number})`).join(", ") || "—";
   const lines = [
-    `Last GitHub refresh: **${summary.refreshed}**. ${summary.unmapped} issue(s) are not mapped to M01-M07${summary.unmappedIssues?.length ? `: ${issueLinks(summary.unmappedIssues)}` : ""}.`,
+    `Last GitHub refresh: **${summary.refreshed}**. ${summary.unmapped} issue(s) are not mapped to ${milestoneRange}${summary.unmappedIssues?.length ? `: ${issueLinks(summary.unmappedIssues)}` : ""}.`,
     "",
     "| Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |",
     "| --- | --- | --- | --- | --- | --- |",
@@ -117,11 +120,12 @@ export function ganttBlock(summary) {
     `    M05 MCP and ChatGPT :${tag("M05")}m05, after m03, 10d`,
     `    M06 Five fixture-tested adapters in parallel :${tag("M06")}m06, after m03, 21d`,
     `    M07 Reminders and archive :${tag("M07")}m07, after m03, 14d`,
+    `    M08 TripIt calendar and PDF import :${tag("M08")}m08, after m01, 14d`,
     "    section External gates",
     "    Singapore real-data approval and import :sg, after m02, 7d",
     "    Travel notification delivery and live gate :notify, after m07, 7d",
     "    section Release",
-    "    End-to-end integration, QA and release :crit, qa, after m06 notify, 10d",
+    "    End-to-end integration, QA and release :crit, qa, after m06 notify m08, 10d",
     "```",
   ].join("\n");
 }

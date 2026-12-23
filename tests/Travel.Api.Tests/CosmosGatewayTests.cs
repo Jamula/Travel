@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Azure.Cosmos;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Api.Data;
 
@@ -412,7 +413,8 @@ public sealed class CosmosGatewayTests
     [TestMethod]
     public async Task Oidc_sign_in_creates_only_sessions_for_existing_linked_users()
     {
-        var gateway = new CosmosGateway(new FakeCosmosStore());
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
         var owner = TokenService.NewId();
         var trip = TokenService.NewId();
         var now = "2026-12-21T00:00:00Z";
@@ -433,8 +435,148 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(session, "third"), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "second"), default)).Rows.Count);
         var unlink = SqlText("M04Sql", "IdentityUnlink");
-        Assert.IsNotNull((await gateway.Query(unlink, [owner, "oidc"], default)).First);
+        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First!.Value.Boolean("linked"));
+        Assert.AreEqual(0, (await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).Rows.Count);
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "oidc-unlink"));
         Assert.AreEqual(0, (await gateway.Query(signIn, Args(TokenService.NewId(), "fourth"), default)).Rows.Count);
+        var commits = store.Commits;
+        Assert.AreEqual(0, (await gateway.Query(unlink, [TokenService.NewId(), owner, "unknown", now], default)).Rows.Count);
+        Assert.AreEqual(commits, store.Commits);
+    }
+
+    [TestMethod]
+    public async Task Oidc_continuations_are_consumed_once_and_unlink_invalidates_outstanding_flows()
+    {
+        var gateway = new CosmosGateway(new FakeCosmosStore());
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var flow = TokenService.NewToken();
+        var subject = TokenService.Hash("oidc:synthetic-subject");
+        var create = SqlText("M04Sql", "ContinuationCreate");
+        var bind = SqlText("M04Sql", "ContinuationBind");
+        var complete = SqlText("M04Sql", "ContinuationComplete");
+        var unlink = SqlText("M04Sql", "IdentityUnlink");
+        object?[] Create(string value) => [TokenService.Hash(value), owner, "oidc", session, expiry, now, owner, "oidc", session, owner, now];
+        object?[] Bind(string value) => [subject, TokenService.NewId(), expiry, TokenService.Hash(value), owner, "oidc", session, now, owner, "oidc"];
+        object?[] Complete(string value) => [now, "oidc", subject, owner, "oidc", subject, owner, "oidc", TokenService.Hash(value), owner, "oidc", session, subject, now, session, owner, now, owner, "oidc"];
+        Assert.IsNotNull((await gateway.Query(create, Create(flow), default)).First);
+        Assert.IsNotNull((await gateway.Query(bind, Bind(flow), default)).First);
+        Assert.AreEqual("linked", (await gateway.Query(complete, Complete(flow), default)).First!.Value.Text("result"));
+        Assert.AreEqual(0, (await gateway.Query(complete, Complete(flow), default)).Rows.Count);
+        var pending = TokenService.NewToken();
+        Assert.IsNotNull((await gateway.Query(create, Create(pending), default)).First);
+        Assert.IsNotNull((await gateway.Query(bind, Bind(pending), default)).First);
+        Assert.IsTrue((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First!.Value.Boolean("linked"));
+        Assert.AreEqual(0, (await gateway.Query(complete, Complete(pending), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(complete, Complete(flow), default)).Rows.Count);
+        var identities = await gateway.Query(SqlText("M04Sql", "Identities"), [owner], default);
+        Assert.AreEqual(0, identities.Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Oidc_cleanup_and_unlink_stay_within_cosmos_transaction_limits()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, TokenService.NewId(), session, TokenService.Hash("recovery"), now, expiry);
+        var expired = Enumerable.Range(0, 120).Select(index => new CosmosWrite(new CosmosItem("oidc-continuation-" +
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("expired-" + index))).ToLowerInvariant(),
+            "oidc-continuation", null, JsonSerializer.SerializeToElement(new { id = "expired-" + index, user_id = owner, provider = "oidc",
+                session_id = session, expires_at = "2020-01-01T00:00:00Z", created_at = now, generation = "initial" })))).ToArray();
+        Assert.IsTrue(await store.Commit(expired[..60], default));
+        Assert.IsTrue(await store.Commit(expired[60..], default));
+        store.BatchSizes.Clear();
+        var flow = TokenService.NewToken();
+        var create = SqlText("M04Sql", "ContinuationCreate");
+        var bind = SqlText("M04Sql", "ContinuationBind");
+        var subject = TokenService.Hash("oidc:synthetic-subject");
+        Assert.IsNotNull((await gateway.Query(create, [TokenService.Hash(flow), owner, "oidc", session, expiry, now, owner, "oidc", session, owner, now], default)).First);
+        Assert.AreEqual(100, store.BatchSizes.Last());
+        Assert.AreEqual(1, store.ContinuationQueries);
+        Assert.AreEqual(0, store.ContinuationListReads);
+        store.BatchSizes.Clear();
+        var unlink = SqlText("M04Sql", "IdentityUnlink");
+        Assert.IsFalse((await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First!.Value.Boolean("linked"));
+        Assert.IsTrue(store.BatchSizes.Last() <= 100);
+        Assert.AreEqual(0, (await gateway.Query(bind, [subject, TokenService.NewId(), expiry, TokenService.Hash(flow), owner, "oidc", session, now, owner, "oidc"], default)).Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Cosmos_active_continuation_query_reads_past_empty_pages()
+    {
+        var method = typeof(CosmosStore).GetMethod("HasAnyPage", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var pages = new Queue<bool>([false, false, true, false]);
+        var found = await (Task<bool>)method.Invoke(null, [new Func<bool>(() => pages.Count > 0),
+            new Func<CancellationToken, Task<bool>>(_ => Task.FromResult(pages.Dequeue())), default(CancellationToken)])!;
+        Assert.IsTrue(found);
+        Assert.AreEqual(1, pages.Count);
+        pages = new Queue<bool>([false, false]);
+        found = await (Task<bool>)method.Invoke(null, [new Func<bool>(() => pages.Count > 0),
+            new Func<CancellationToken, Task<bool>>(_ => Task.FromResult(pages.Dequeue())), default(CancellationToken)])!;
+        Assert.IsFalse(found);
+    }
+
+    [TestMethod]
+    public void Cosmos_continuation_queries_and_projections_use_indexed_fields()
+    {
+        var expired = typeof(CosmosStore).GetMethod("ExpiredContinuationQuery", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var active = typeof(CosmosStore).GetMethod("ActiveContinuationQuery", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var expiry = (QueryDefinition)expired.Invoke(null, ["user", "oidc", "now", 98])!;
+        var current = (QueryDefinition)active.Invoke(null, ["user", "oidc", "generation", "now"])!;
+        StringAssert.Contains(expiry.QueryText, "SELECT TOP @limit");
+        StringAssert.Contains(expiry.QueryText, "c.oidcUserId = @user");
+        StringAssert.Contains(expiry.QueryText, "c.oidcProvider = @provider");
+        StringAssert.Contains(expiry.QueryText, "c.oidcExpiresAt < @now");
+        StringAssert.Contains(current.QueryText, "c.oidcGeneration = @generation");
+        StringAssert.Contains(current.QueryText, "c.oidcExpiresAt > @now");
+        StringAssert.Contains(current.QueryText, "NOT IS_DEFINED(c.oidcConsumedAt)");
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)98), ("@type", (object)"oidc-continuation"), ("@user", (object)"user"),
+            ("@provider", (object)"oidc"), ("@now", (object)"now") }, expiry.GetQueryParameters().ToArray());
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)1), ("@type", (object)"oidc-continuation"), ("@user", (object)"user"),
+            ("@provider", (object)"oidc"), ("@generation", (object)"generation"), ("@now", (object)"now") }, current.GetQueryParameters().ToArray());
+        var encode = typeof(CosmosStore).GetMethod("Encode", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var data = JsonSerializer.SerializeToElement(new { user_id = "user", provider = "oidc", expires_at = "expiry", generation = "generation", consumed_at = (string?)null });
+        var encoded = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("id", "oidc-continuation", null, data)])!;
+        Assert.AreEqual("user", encoded["oidcUserId"]);
+        Assert.AreEqual("oidc", encoded["oidcProvider"]);
+        Assert.AreEqual("expiry", encoded["oidcExpiresAt"]);
+        Assert.AreEqual("generation", encoded["oidcGeneration"]);
+        Assert.IsFalse(encoded.ContainsKey("oidcConsumedAt"));
+        data = JsonSerializer.SerializeToElement(new { user_id = "user", provider = "oidc", expires_at = "expiry", generation = "generation", consumed_at = "consumed" });
+        encoded = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("id", "oidc-continuation", null, data)])!;
+        Assert.AreEqual("consumed", encoded["oidcConsumedAt"]);
+    }
+
+    [TestMethod]
+    public async Task Oidc_noop_unlink_rechecks_the_coordinator_after_concurrent_linking()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, TokenService.NewId(), TokenService.NewId(), TokenService.Hash("recovery"), now, expiry);
+        var subject = TokenService.Hash("oidc:synthetic-subject");
+        var link = SqlText("M04Sql", "IdentityLink");
+        var calls = 0;
+        store.OnActiveContinuation = async () =>
+        {
+            calls++;
+            Assert.IsNotNull((await gateway.Query(link, [TokenService.NewId(), owner, "oidc", subject, now, "oidc", subject, owner, "oidc"], default)).First);
+        };
+        var unlink = SqlText("M04Sql", "IdentityUnlink");
+        var result = (await gateway.Query(unlink, [TokenService.NewId(), owner, "oidc", now], default)).First;
+        Assert.IsTrue(result!.Value.Boolean("linked"));
+        Assert.AreEqual(1, calls);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("M04Sql", "Identities"), [owner], default)).Rows.Count);
     }
 
     [TestMethod]
@@ -505,6 +647,10 @@ public sealed class CosmosGatewayTests
         public bool HideGrantList { get; set; }
         public int Reads { get; private set; }
         public int GrantListReads { get; private set; }
+        public int ContinuationQueries { get; private set; }
+        public int ContinuationListReads { get; private set; }
+        public int ActiveContinuationQueries { get; private set; }
+        public Func<Task>? OnActiveContinuation { get; set; }
         public int Commits { get; private set; }
         public List<int> BatchSizes { get; } = [];
 
@@ -519,8 +665,25 @@ public sealed class CosmosGatewayTests
         {
             if (!Available) throw new DataUnavailableException();
             if (type == "grant") GrantListReads++;
+            if (type == "oidc-continuation") ContinuationListReads++;
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+        }
+        public Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
+        {
+            ContinuationQueries++;
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "oidc-continuation" &&
+                item.Data.GetProperty("user_id").GetString() == user && item.Data.GetProperty("provider").GetString() == provider &&
+                string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) < 0).Take(limit).ToArray());
+        }
+        public async Task<bool> HasActiveOidcContinuation(string user, string provider, string generation, string now, CancellationToken token)
+        {
+            ActiveContinuationQueries++;
+            if (OnActiveContinuation is { } hook) { OnActiveContinuation = null; await hook(); }
+            return items.Values.Any(item => item.Type == "oidc-continuation" && item.Data.GetProperty("user_id").GetString() == user &&
+                item.Data.GetProperty("provider").GetString() == provider && item.Data.GetProperty("generation").GetString() == generation &&
+                string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) > 0 &&
+                (!item.Data.TryGetProperty("consumed_at", out var consumed) || consumed.ValueKind == JsonValueKind.Null));
         }
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {

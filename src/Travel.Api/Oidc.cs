@@ -1,8 +1,11 @@
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.WebUtilities;
@@ -19,6 +22,7 @@ public static class OidcRegistration
     public static IServiceCollection AddTravelOidc(this IServiceCollection services, OidcOptions options, IHostEnvironment environment)
     {
         services.AddAuthentication();
+        services.AddDataProtection();
         services.AddScoped<OidcService>();
         if (!options.Enabled) return services;
         services.AddSingleton<IExternalIdentityProvider, OidcIdentityProvider>();
@@ -60,7 +64,7 @@ public static class OidcRegistration
                     provider.Authority! + "/.well-known/openid-configuration", new OidcConfigurationRetriever(oidc.Configuration));
             }
             oidc.Scope.Clear();
-            oidc.Scope.Add("openid");
+            foreach (var scope in provider.Scopes ?? ["openid"]) oidc.Scope.Add(scope);
             oidc.TokenValidationParameters.ValidIssuer = provider.Issuer ?? provider.Authority;
             oidc.TokenValidationParameters.ValidateIssuer = true;
             if (provider.Issuer is { } issuer && issuer != provider.Authority)
@@ -134,6 +138,10 @@ public static class OidcRegistration
             .WithMetadata(new OperationName("identity.oidc.link")).RequireRateLimiting("public-auth");
         api.MapPost("/auth/oidc/link/{provider}", (string provider, HttpContext context, OidcService service) => service.Start(context, true, provider))
             .WithMetadata(new OperationName("identity.oidc.link")).RequireRateLimiting("public-auth");
+        api.MapPost("/auth/oidc/complete", (HttpContext context, OidcService service) => service.Complete(context))
+            .WithMetadata(new OperationName("identity.oidc.complete")).RequireRateLimiting("public-auth");
+        api.MapPost("/auth/oidc/complete/{provider}", (string provider, HttpContext context, OidcService service) => service.Complete(context, provider))
+            .WithMetadata(new OperationName("identity.oidc.complete")).RequireRateLimiting("public-auth");
         api.MapMethods("/auth/oidc/callback", ["GET", "POST"], (OidcService service) => service.Callback())
             .WithMetadata(new OperationName("identity.oidc.callback"));
         api.MapMethods("/auth/oidc/callback/{provider}", ["GET", "POST"], (string provider, OidcService service) => service.Callback(provider))
@@ -191,18 +199,22 @@ internal sealed class OidcConfigurationRetriever(OpenIdConnectConfiguration conf
     }
 }
 
-public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway data, TimeProvider clock)
+public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway data, TimeProvider clock, IDataProtectionProvider protection)
 {
     public const string CallbackPath = "/api/v1/auth/oidc/callback";
     private const string Mode = "travel-mode";
     private const string User = "travel-user";
     private const string Session = "travel-session";
+    private const string Flow = "travel-flow";
+    private const string LinkPurpose = "Travel.Oidc.Link.v1";
     private OidcOptions Settings => options.Value.Oidc;
+    private ITimeLimitedDataProtector LinkProtector => protection.CreateProtector(LinkPurpose).ToTimeLimitedDataProtector();
 
     public static bool ValidProvider(string value) => value is { Length: >= 1 and <= 64 } && Regex.IsMatch(value, "^[a-z][a-z0-9_.-]{0,63}$", RegexOptions.CultureInvariant);
     public static string ProviderCallback(string provider) => CallbackPath + "/" + provider;
     public static bool IsCallback(string path) => string.Equals(path, CallbackPath, StringComparison.Ordinal) ||
         path.StartsWith(CallbackPath + "/", StringComparison.Ordinal) && ValidProvider(path[(CallbackPath.Length + 1)..]);
+    public static string LinkCookie(string provider, string? flow = null) => ".Travel.Oidc.Link." + provider + (flow is null ? "" : "." + flow);
 
     public IResult Availability() => Http.Json(new { enabled = Settings.Enabled,
         provider = Settings.Enabled && Settings.ConfiguredProviders().Count(provider => provider.Value.Enabled) == 1 ?
@@ -224,6 +236,12 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
             if (!context.Items.TryGetValue(typeof(Principal), out var value) || value is not Principal principal) return Http.Error(Http.Unauthorized);
             properties.Items[User] = principal.UserId;
             properties.Items[Session] = principal.SessionId;
+            properties.Items[Flow] = TokenService.NewToken();
+            var now = clock.GetUtcNow();
+            var registered = (await data.Query(M04Sql.ContinuationCreate, [TokenService.Hash(properties.Items[Flow]!), principal.UserId, provider,
+                principal.SessionId, Http.Stamp(now.AddMinutes(15)), Http.Stamp(now), principal.UserId, provider, principal.SessionId,
+                principal.UserId, Http.Stamp(now)], context.RequestAborted)).First;
+            if (registered is null) return Http.Error(Http.Unauthorized);
         }
         try { await context.ChallengeAsync(OidcRegistration.SchemeName(provider), properties); }
         catch (InvalidOperationException exception) when (exception.InnerException is IOException) { return Http.Error(Http.Unavailable); }
@@ -245,17 +263,30 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
             !properties.Items.TryGetValue(Mode, out var mode))
         { Redirect(context.HttpContext, "failed"); return; }
         var provider = context.Scheme.Name[(OidcRegistration.Scheme.Length + 1)..];
-        var identity = new ExternalIdentity(provider, subject);
         var token = context.HttpContext.RequestAborted;
         if (mode == "link")
         {
-            if (!properties.Items.TryGetValue(User, out var user) || !properties.Items.TryGetValue(Session, out var session) ||
-                !await Http.Authenticate(context.HttpContext, data, clock) || Http.Principal(context.HttpContext) is not { } principal ||
-                principal.UserId != user || principal.SessionId != session)
+            if (!properties.Items.TryGetValue(User, out var user) || user is not { Length: > 0 } ||
+                !properties.Items.TryGetValue(Session, out var session) || session is not { Length: > 0 } ||
+                !properties.Items.TryGetValue(Flow, out var flow) || flow is null || !TokenService.IsToken(flow))
             { Redirect(context.HttpContext, "failed"); return; }
-            var result = await new CollaborationService(data, clock).LinkIdentity(identity, principal.UserId, token);
-            var status = (result as IStatusCodeHttpResult)?.StatusCode;
-            Redirect(context.HttpContext, status is 200 or 201 ? "linked" : status == 409 ? "conflict" : "failed");
+            var registeredAt = clock.GetUtcNow();
+            var expiresAt = registeredAt.AddMinutes(5);
+            var bound = (await data.Query(M04Sql.ContinuationBind, [TokenService.Hash(provider + ":" + subject), TokenService.NewId(),
+                Http.Stamp(expiresAt), TokenService.Hash(flow), user, provider, session, Http.Stamp(registeredAt), user, provider], token)).First;
+            if (bound is null) { Redirect(context.HttpContext, "failed"); return; }
+            if (Http.Cookie(context.HttpContext, Http.SessionCookie) is not null)
+            {
+                if (!await Http.Authenticate(context.HttpContext, data, clock) || Http.Principal(context.HttpContext) is not { } direct ||
+                    direct.UserId != user || direct.SessionId != session)
+                { Redirect(context.HttpContext, "failed"); return; }
+                Redirect(context.HttpContext, await CompleteFlow(provider, flow, subject, direct, token) ?? "failed");
+                return;
+            }
+            var proof = new LinkProof(provider, subject, user, session, flow);
+            var encoded = LinkProtector.Protect(JsonSerializer.Serialize(proof), TimeSpan.FromMinutes(5));
+            context.HttpContext.Response.Cookies.Append(LinkCookie(provider, flow), encoded, LinkCookieOptions(expiresAt));
+            Redirect(context.HttpContext, "continue", provider, flow);
             return;
         }
         if (mode != "signin") { Redirect(context.HttpContext, "failed"); return; }
@@ -273,6 +304,45 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         Redirect(context.HttpContext, "signed-in");
     }
 
+    public async Task<IResult> Complete(HttpContext context, string? provider = null)
+    {
+        if (!Settings.Enabled) return Http.Error(Http.Unavailable);
+        var providers = Settings.ConfiguredProviders().Where(item => item.Value.Enabled).ToArray();
+        if (provider is null && providers.Length == 1) provider = providers[0].Key;
+        if (provider is null || !ValidProvider(provider) || !providers.Any(item => item.Key == provider)) return Http.Error(Http.NotFound);
+        var flow = context.Request.Query["flow"].ToString();
+        if (!TokenService.IsToken(flow)) return Http.Error(Http.Invalid);
+        var cookie = Http.Cookie(context, LinkCookie(provider, flow));
+        context.Response.Cookies.Delete(LinkCookie(provider, flow), LinkCookieOptions());
+        if (!context.Items.TryGetValue(typeof(Principal), out var value) || value is not Principal principal) return Http.Error(Http.Unauthorized);
+        if (cookie is null) return Http.Error(Http.Invalid);
+        LinkProof? proof;
+        try { proof = JsonSerializer.Deserialize<LinkProof>(LinkProtector.Unprotect(cookie)); }
+        catch (CryptographicException) { return Http.Error(Http.Invalid); }
+        catch (JsonException) { return Http.Error(Http.Invalid); }
+        if (proof is null || proof.Provider != provider || proof.Flow != flow || proof.User != principal.UserId || proof.Session != principal.SessionId ||
+            proof.Subject is not { Length: > 0 and <= 256 } || string.IsNullOrWhiteSpace(proof.Subject)) return Http.Error(Http.Forbidden);
+        var outcome = await CompleteFlow(provider, flow, proof.Subject, principal, context.RequestAborted);
+        return outcome is null ? Http.Error(Http.Invalid) : Http.Json(new { outcome }, outcome == "conflict" ? 409 : 200);
+    }
+
+    private async Task<string?> CompleteFlow(string provider, string flow, string subject, Principal principal, CancellationToken token)
+    {
+        var now = Http.Stamp(clock.GetUtcNow());
+        var hash = TokenService.Hash(provider + ":" + subject);
+        var row = (await data.Query(M04Sql.ContinuationComplete, [now, provider, hash, principal.UserId, provider, hash, principal.UserId, provider,
+            TokenService.Hash(flow), principal.UserId, provider, principal.SessionId, hash, now, principal.SessionId, principal.UserId, now,
+            principal.UserId, provider], token)).First;
+        return row?.OptionalText("result");
+    }
+
+    private static CookieOptions LinkCookieOptions(DateTimeOffset? expires = null) => new()
+    {
+        Path = "/api/v1/auth/oidc", Secure = true, SameSite = SameSiteMode.Strict, HttpOnly = true, IsEssential = true, Expires = expires
+    };
+
+    private sealed record LinkProof(string Provider, string Subject, string User, string Session, string Flow);
+
     public Task Failure(AccessDeniedContext context)
     {
         context.HandleResponse();
@@ -287,10 +357,11 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
         return Task.CompletedTask;
     }
 
-    private void Redirect(HttpContext context, string outcome)
+    private void Redirect(HttpContext context, string outcome, string? provider = null, string? flow = null)
     {
         var origin = Settings.UiOrigin!.TrimEnd('/');
-        context.Response.Redirect(origin + "/login?oidc=" + outcome);
+        context.Response.Redirect(origin + "/login?oidc=" + outcome + (provider is null ? "" : "&provider=" + Uri.EscapeDataString(provider)) +
+            (flow is null ? "" : "&flow=" + Uri.EscapeDataString(flow)));
     }
 
 }
