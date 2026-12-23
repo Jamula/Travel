@@ -44,6 +44,20 @@ else if (trip is not null)
         @Itinerary
     </section>
     <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" />
+    <section aria-labelledby="archive-entries-heading">
+        <h2 id="archive-entries-heading">Memories and lessons</h2>
+        @if (trip.ArchivedAt is not null) { <p>This trip is archived. Its memories and lessons remain available to trip members.</p> }
+        @if (archiveError is not null) { <p role="alert">@archiveError</p> }
+        else if (archiveMemories is not null && archiveLessons is not null)
+        {
+            <h3>Memories</h3>
+            @if (archiveMemories.Length == 0) { <p>No memories yet.</p> }
+            else { <ul>@foreach (var item in archiveMemories) { <li><strong>@item.Title</strong><p>@item.Body</p></li> }</ul> }
+            <h3>Lessons</h3>
+            @if (archiveLessons.Length == 0) { <p>No lessons yet.</p> }
+            else { <ul>@foreach (var item in archiveLessons) { <li><strong>@item.Title</strong><p>@item.Body</p></li> }</ul> }
+        }
+    </section>
     <section aria-labelledby="messages-heading">
         <h2 id="messages-heading">Trip messages and suggestions</h2>
         @if (messages is not null)
@@ -96,6 +110,8 @@ else if (trip is not null)
     private CollaborationMessages? messages;
     private CollaborationHistory? history;
     private CollaborationConflicts? conflicts;
+    private ArchiveEntry[]? archiveMemories, archiveLessons;
+    private string? archiveError;
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
         @if (itinerary is not null)
@@ -115,6 +131,9 @@ else if (trip is not null)
         messages = null;
         history = null;
         conflicts = null;
+        archiveMemories = null;
+        archiveLessons = null;
+        archiveError = null;
         var session = await Api.SessionAsync();
         user = session.Value?.UserId;
         if (session.Status == 401)
@@ -154,9 +173,33 @@ else if (trip is not null)
         offline = await Api.OfflineStateAsync(Id);
         var itineraryResult = await Api.ItineraryAsync(Id);
         if (itineraryResult.IsSuccess) itinerary = itineraryResult.Value;
+        await RefreshArchiveEntries();
         messages = (await Api.MessagesAsync(Id)).Value;
         history = (await Api.HistoryAsync(Id)).Value;
         conflicts = (await Api.ConflictsAsync(Id)).Value;
+    }
+    private async Task RefreshArchiveEntries()
+    {
+        archiveMemories = null;
+        archiveLessons = null;
+        archiveError = null;
+        var tripId = Id;
+        var archived = trip?.ArchivedAt is not null;
+        var memories = await Api.ArchiveMemoriesAsync(tripId, archived);
+        var lessons = await Api.ArchiveLessonsAsync(tripId, archived);
+        if (Id != tripId) return;
+        if (memories.Status is 401 or 403 or 404 || lessons.Status is 401 or 403 or 404)
+        {
+            archiveError = "Memories and lessons are unavailable for this trip.";
+            return;
+        }
+        if (!memories.IsSuccess || memories.Value?.Memories is null || !lessons.IsSuccess || lessons.Value?.Lessons is null)
+        {
+            archiveError = "Memories and lessons could not be loaded. Please try again.";
+            return;
+        }
+        archiveMemories = memories.Value.Memories;
+        archiveLessons = lessons.Value.Lessons;
     }
     private async Task OptIn()
     {
