@@ -585,6 +585,39 @@ public sealed class TripImportTests
         import.Data.EnumerateObject().Where(field => field.Name is "sources" or "reservations" or "itinerary" or "documents" or "conflicts" or "transportation")
             .ToDictionary(field => field.Name, field => field.Value.EnumerateArray().Select(row => row.Get("id")).Order(StringComparer.Ordinal).ToArray());
 
+    [TestMethod]
+    public async Task Calendar_preview_is_owner_only_stateless_and_detects_known_duplicate_keys()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var editor = await factory.Member(owner, "editor");
+        var viewer = await factory.Member(owner, "viewer");
+        var path = $"/api/v1/trips/{owner.Trip}/imports/icalendar/preview";
+        const string calendar = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:synthetic-calendar\nDTSTART;TZID=Asia/Singapore:20270402T093000\nSUMMARY:Synthetic flight\nEND:VEVENT\nEND:VCALENDAR";
+        HttpContent Content(string value, string type = "text/calendar") => new StringContent(value, System.Text.Encoding.UTF8, type);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("POST", path, body: Content(calendar))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", path, editor, Content(calendar))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", path, viewer, Content(calendar))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("POST", $"/api/v1/trips/{Guid.NewGuid()}/imports/icalendar/preview", owner, Content(calendar))).StatusCode);
+        var first = await factory.Send("POST", path, owner, Content(calendar));
+        Assert.AreEqual(HttpStatusCode.OK, first.StatusCode, await first.Content.ReadAsStringAsync());
+        var result = await Body(first);
+        Assert.AreEqual("TripItCalendar", result.GetProperty("source").Get("type"));
+        var item = result.GetProperty("items")[0];
+        var key = item.Get("key");
+        Assert.AreEqual("2027-04-02T01:30:00Z", item.GetProperty("time").Get("startsAtUtc"));
+        Assert.AreEqual(0, result.GetProperty("duplicates").GetArrayLength());
+        var second = await Body(await factory.Send("POST", path + "?knownKey=" + key, owner, Content(calendar)));
+        Assert.AreEqual(key, second.GetProperty("knownDuplicates")[0].GetString());
+        Assert.AreEqual(key, second.GetProperty("items")[0].Get("key"));
+        Assert.AreEqual(0, await factory.Count("trip_imports"));
+        var bad = await factory.Send("POST", path, owner, Content("private-sentinel"));
+        Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode);
+        Assert.IsFalse((await bad.Content.ReadAsStringAsync()).Contains("private-sentinel", StringComparison.Ordinal));
+        Assert.AreEqual(HttpStatusCode.UnsupportedMediaType, (await factory.Send("POST", path, owner, Content(calendar, "application/json"))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, (await factory.Send("POST", path, owner, Content(new string(' ', TripItCalendarParser.MaximumBytes + 1)))).StatusCode);
+    }
+
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 
     private sealed record Session(string Trip, string SessionId, string UserId, string Token, string Csrf);
@@ -649,7 +682,7 @@ public sealed class TripImportTests
             string origin = Origin, bool csrf = true, string? secret = null)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
-            if (body is not null) request.Content = JsonContent.Create(body);
+            if (body is not null) request.Content = body as HttpContent ?? JsonContent.Create(body);
             if (origin.Length != 0) request.Headers.Add("Origin", origin);
             if (session is not null)
             {
