@@ -425,6 +425,26 @@ public sealed class ReminderDeliveryTests
     }
 
     [TestMethod]
+    public async Task Fault_gateway_forwards_document_availability_when_finish_is_suppressed()
+    {
+        using var inner = new TestGateway();
+        var gateway = new FaultGateway(inner) { SuppressFinish = true };
+        using var cancellation = new CancellationTokenSource();
+        var calls = 0;
+        inner.Availability = (key, token) =>
+        {
+            calls++;
+            Assert.AreEqual("synthetic-document", key);
+            Assert.AreEqual(cancellation.Token, token);
+            return Task.FromResult(calls == 1);
+        };
+
+        Assert.IsTrue(await gateway.DocumentExists("synthetic-document", cancellation.Token));
+        Assert.IsFalse(await gateway.DocumentExists("synthetic-document", cancellation.Token));
+        Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
     [DataRow("sqlite", "missing")]
     [DataRow("cosmos", "missing")]
     [DataRow("sqlite", "lower")]
@@ -608,6 +628,7 @@ public sealed class ReminderDeliveryTests
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token) =>
             sql == Finish && suppressFinish ? Task.FromResult(new QueryResult([])) : gateway.Query(sql, parameters, token);
         public Task<bool> Health(CancellationToken token) => gateway.Health(token);
+        public Task<bool> DocumentExists(string key, CancellationToken token) => gateway.DocumentExists(key, token);
         public Task<byte[]?> GetDocument(string key, CancellationToken token) => gateway.GetDocument(key, token);
         public Task PutDocument(string key, byte[] content, CancellationToken token) => gateway.PutDocument(key, content, token);
     }
