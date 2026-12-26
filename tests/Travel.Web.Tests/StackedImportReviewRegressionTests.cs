@@ -79,6 +79,26 @@ public sealed class StackedImportReviewRegressionTests
         Assert.IsTrue(host.Requests.Count(path => path.EndsWith("/history")) > 1);
     }
 
+    [TestMethod]
+    public async Task Review_only_draft_keeps_restart_available_and_old_trip_responses_are_discarded()
+    {
+        await using var host = new PageHost();
+        await host.Render();
+        host.CanCommit = false;
+        host.Set("importSource", "icalendar");
+        host.Set("importCalendar", "synthetic");
+        await host.Invoke("PreviewImport");
+        var html = await host.Render();
+        StringAssert.Contains(html, "Start a new preview");
+        StringAssert.Contains(html, "import-calendar");
+        var old = host.Field<ImportDraft>("importDraft")!;
+        var generation = host.Field<int>("importGeneration");
+        await host.Trip("second");
+        await host.ApplyOld("trip", generation, old);
+        Assert.IsNull(host.Field<ImportDraft>("importDraft"));
+        Assert.IsFalse((await host.Render()).Contains("Draft: draft", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static bool Has(object value, string text)
     {
         if (value is JsonElement json) return json.GetRawText().Contains(text, StringComparison.OrdinalIgnoreCase);
@@ -88,10 +108,10 @@ public sealed class StackedImportReviewRegressionTests
         return value.GetType().GetProperties().Any(property => property.GetValue(value) is { } field && Has(field, text));
     }
 
-    private static string Draft(string state) => JsonSerializer.Serialize(new
+    private static string Draft(string state, bool canCommit = true) => JsonSerializer.Serialize(new
     {
         draftId = "draft", tripId = "trip", revision = state == "draft" ? 1 : state == "confirmed" ? 2 : 3, state,
-        imported = state == "committed", warnings = new[] { "calendar-snapshot-one-time" },
+        imported = state == "committed", warnings = new[] { "calendar-snapshot-one-time" }, canCommit,
         sources = new[] { new { id = "source", key = "icalendar", reference = "tripit-calendar", type = "TripItCalendar", status = "unverified", unknowns = Array.Empty<string>() } },
         changes = new[]
         {
@@ -115,6 +135,7 @@ public sealed class StackedImportReviewRegressionTests
         private Microsoft.AspNetCore.Components.Web.HtmlRendering.HtmlRootComponent? root;
         private bool committed;
         public List<string> Requests { get; } = [];
+        public bool CanCommit { get; set; } = true;
 
         public PageHost()
         {
@@ -123,7 +144,7 @@ public sealed class StackedImportReviewRegressionTests
                 var path = request.RequestUri!.AbsolutePath;
                 Requests.Add(path);
                 if (path == "/api/v1/auth/session") return Response("""{"userId":"owner","csrfToken":"synthetic"}""");
-                if (path.EndsWith("/preview")) return Response(Draft("draft"), HttpStatusCode.Created);
+                if (path.EndsWith("/preview")) return Response(Draft("draft", CanCommit), HttpStatusCode.Created);
                 if (path.EndsWith("/confirm")) return Response(Draft("confirmed"));
                 if (path.EndsWith("/commit")) { committed = true; return Response(Draft("committed")); }
                 if (path.EndsWith("/itinerary")) return Response(committed ? """{"itinerary":[{"title":"Committed itinerary entry","kind":"activity","status":"unverified","day":"2027-04-02","position":1}]}""" : """{"itinerary":[]}""");
@@ -161,6 +182,8 @@ public sealed class StackedImportReviewRegressionTests
         });
         public T? Field<T>(string name) => (T?)typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(activator.Instance);
         public void Set(string name, string value) => typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(activator.Instance, value);
+        public Task ApplyOld(string trip, int generation, ImportDraft draft) => renderer.Dispatcher.InvokeAsync(() =>
+            (Task)typeof(Trip).GetMethod("ApplyImport", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instance, [new ApiResult<ImportDraft>(200, draft, null), trip, generation])!);
         public async ValueTask DisposeAsync() { await renderer.DisposeAsync(); await services.DisposeAsync(); }
     }
     private sealed class Activator : IComponentActivator

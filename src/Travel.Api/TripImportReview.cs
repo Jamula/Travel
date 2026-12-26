@@ -310,6 +310,7 @@ public static class TripImportReview
         {
             if (item.Time?.LocalStart is { } wall && wall.Length >= 10) date = wall[..10];
         }
+        if (starts is not null && item.Time?.LocalStart is { } sourceWall && sourceWall.Length >= 10) date = sourceWall[..10];
         if (starts is not null && zone is null) zone = "UTC";
         if (item.Time?.AllDay == true && item.Time.LocalEnd is { } endDate && date is not null &&
             DateOnly.TryParse(date, out var startDay) && DateOnly.TryParse(endDate, out var lastDay) && lastDay > startDay.AddDays(1))
