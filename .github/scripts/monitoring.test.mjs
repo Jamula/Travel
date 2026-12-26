@@ -129,6 +129,8 @@ test("partial or invalid owner-approved configuration fails closed and cleanup f
   assert.match(missing.checks.authenticated.reason, /requires synthetic/);
   const invalid = await collectEvidence({ ...options, authenticatedEnabled: "invalid", fetchImpl });
   assert.equal(invalid.checks.authenticated.status, "failed");
+  const cannotBypass = await collectEvidence({ ...options, authenticatedEnabled: false, session, csrf, tripId, fetchImpl });
+  assert.equal(cannotBypass.checks.authenticated.status, "passed");
   const wrongTrip = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: fixture({ trip: grant }).fetchImpl });
   assert.equal(wrongTrip.checks.authenticated.status, "failed");
   const cleanup = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: fixture({ revoke: 503 }).fetchImpl });
