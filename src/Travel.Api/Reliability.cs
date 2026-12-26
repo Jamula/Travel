@@ -408,8 +408,12 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         var stale = row.TryGetProperty(staleField, out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
         var age = OptionalNumber(row, ageField);
         var valid = Timestamp(verifiedAt, out var verified);
-        if (valid && verified > clock.GetUtcNow()) valid = false;
-        if (valid && age is { } seconds && clock.GetUtcNow() - verified >= TimeSpan.FromSeconds(seconds)) stale = true;
+        if (valid)
+        {
+            var now = clock.GetUtcNow();
+            if (verified > now) valid = false;
+            if (valid && age is { } seconds && now - verified >= TimeSpan.FromSeconds(seconds)) stale = true;
+        }
         return (stale ? "stale" : status == "confirmed" && valid ? "confirmed" : status is "conflicted" or "suggested" ? status : "unverified", stale);
     }
 
