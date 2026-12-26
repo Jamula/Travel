@@ -1,6 +1,8 @@
-# Travel API: M01-M02
+# Travel API
 
 ASP.NET Core on .NET 10 (LTS), MSTest, and OpenTelemetry. M01 provides invite-based family access (A), not external identity (B). M02 supports synthetic Singapore reconciliation only. No real data or secrets belong in this repository. The Worker and PWA live in separate project paths.
+
+M08 adds an optional read-only TripIt OAuth 1.0 adapter. It never calls the M02 synthetic import path or silently writes travel records. The owner explicitly selects a TripIt trip to save a private review draft; a separate future confirmation/commit operation is not part of this adapter. The API is opt-in and does not register a provider or contact TripIt without owner configuration and authorization.
 
 For user-facing setup, see [traveler access and trip setup](../../docs/traveler-setup.md), [MCP connection instructions](../../docs/mcp-setup.md), and [Azure hosting](../../docs/azure-hosting.md).
 
@@ -57,6 +59,16 @@ The separate public `GET /healthz` readiness route checks D1 and returns `200` o
 | `GET /trips/{tripId}/reservations` | Member | `200`: reservations and explicit source status |
 | `GET /trips/{tripId}/sources` | Member | `200`: source inventory; owner-only mutations are available |
 | `GET /trips/{tripId}/readiness` | Member | `200`: dietary options, transfer buffers and sourced entry readiness |
+| `POST /trips/{tripId}/integrations/tripit/authorization` | Trip owner | `201`: `{authorizationUrl,expiresAt}`; the owner opens this TripIt-hosted URL |
+| `GET /integrations/tripit/callback` | Public OAuth callback; state proof required | `200`: `{authorized,tripId}`; returns sanitized errors for denial/expiry |
+| `GET /trips/{tripId}/integrations/tripit/status` | Trip owner | `200`: `{configured,authorized}` |
+| `DELETE /trips/{tripId}/integrations/tripit/authorization` | Trip owner | `200`: local token revocation is immediate; optional remote revocation outcome is explicit |
+| `GET /trips/{tripId}/integrations/tripit/trips?page=1&past=false` | Trip owner, authorized | `200`: `{trips,page,maxPage,past,warnings}` |
+| `GET /trips/{tripId}/integrations/tripit/trips/{providerTripId}` | Trip owner, authorized | `200`: normalized preview; does not store a draft |
+| `GET /trips/{tripId}/integrations/tripit/objects/{type}/{objectId}` | Trip owner, authorized | `200`: provider object response; `type` is one of the documented read-only object types |
+| `POST /trips/{tripId}/integrations/tripit/drafts` | Trip owner, authorized; `{providerTripId}` | `201`: `{draft,committed:false}`; upserts the owner's private review draft |
+| `GET /trips/{tripId}/integrations/tripit/drafts/{providerTripId}` | Trip owner | `200`: `{draft,committed:false}`; `404` if absent |
+| `DELETE /trips/{tripId}/integrations/tripit/drafts/{providerTripId}` | Trip owner | `200`: `{discarded:true,committed:false}`; never deletes committed itinerary |
 
 Session token is an opaque 256-bit value in the `__Host-travel_session` Secure/HttpOnly/SameSite=Strict cookie. The companion `__Host-travel_csrf` cookie is Secure/SameSite=Strict but not HttpOnly; the same token is in JSON. For authenticated cookie mutations send exact allowlisted `Origin` **and** `X-Travel-CSRF` from `csrfToken`; missing/wrong values are denied. The token is hashed in D1 and bound to the session. `GET /auth/session` can recover the CSRF value after a reload. Anonymous browser flows validate `Origin` when provided; no cookie means CLI/no-origin bootstrap, invite and recovery requests are accepted (bootstrap still needs its separate key). A stale/revoked cookie does not block anonymous recovery/invite flows when origin is valid. Public flows are rate limited; session cookies expire by default after 14 days, invite tokens after 60 minutes, and recovery tokens after 365 days. Recovery/invite tokens are random single-use bearer proofs; share them through a separate trusted family channel, never logs or a URL. Rotate recovery tokens from an active owner session if lost; the original owner is the only global recovery account. The API does not provide an email/identity provider in M01.
 
@@ -73,3 +85,11 @@ M01 migration: `infra/d1/migrations/0001_m01.sql`. From `infra/worker` (once Wor
 M02 migration: `infra/d1/migrations/0002_m02.sql`. Apply it after M01 to a disposable D1 using `wrangler d1 execute <database> --local --file ../d1/migrations/0002_m02.sql`. The synthetic import is owner-only and repeatable; real Singapore source data remains blocked pending owner access and approval.
 
 OTel emits request and gateway spans, request/denial/gateway counters, durations and structured request logs. Only operation names/outcomes/statuses are retained; URL paths, raw queries, headers, credentials, SQL parameters, names and document keys are stripped from spans/logs. W3C context is propagated by standard .NET HTTP instrumentation. No OTLP collector/retention policy is assumed.
+
+## TripIt configuration and boundaries
+
+Set `Travel:TripIt:Enabled=true`, `ConsumerKey`, `ConsumerSecret`, `CallbackUrl` (the exact public HTTPS `/api/v1/integrations/tripit/callback` endpoint), and `TokenProtectionKey` (base64-encoded 32 random bytes) via protected runtime configuration. Consumer credentials and protection keys are never supplied by the browser, committed, returned, or logged. The protection key must remain stable across instances and restarts; retain and rotate it through an owner-approved secret-management process. Losing it invalidates stored OAuth credentials and requires fresh owner authorization. The adapter encrypts token and secret separately with AES-GCM and binds each to its state ID; raw provider data is never stored.
+
+The official v1 documentation describes OAuth 1.0 HMAC-SHA1 and instructs the consumer to discard tokens when the user asks it to forget; it does not document a remote revocation endpoint. Revocation therefore deletes local credentials and owner-selected drafts immediately and reports `local_only` by default; the owner can separately revoke an application's authorization from their TripIt account's applications page. An optional `Travel:TripIt:RevocationUrl` can be set only to an owner-qualified HTTPS `api.tripit.com/oauth/` endpoint; when configured it is signed and called after local deletion. If remote revocation fails, the response still reports local `revoked:true` and `providerRevocation:"failed"` with `warning:"provider_revocation_failed"`. No remote endpoint is guessed or contacted in tests. Provider qualification and live verification are separate owner-authorized gates.
+
+Reservations map air to `Flight`, lodging to `Lodging`, car/parking/rail/transport to `GroundTransport`, and cruise/restaurant/activity to `Itinerary`, preserving `providerType`. Directions, map, notes and weather are read-only `Unknown` items with explicit warnings when fields are missing; no unrecognized provider fields are committed. A `Warning` from TripIt is surfaced as `provider_warning`, without reflecting provider text. Throttling returns `429` and a sanitized `retryAfter` when supplied; denied or expired provider access returns `403` with `tripit_authorization_denied` for provider `401`, preserving the valid Travel session. Provider failures never reflect raw bodies. OpenTelemetry emits only fixed TripIt operations/outcomes and coarse request duration; no provider IDs, tokens, private fields or URLs are telemetry tags.

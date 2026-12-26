@@ -24,6 +24,7 @@ public static class Api
         services.AddScoped<FeedbackService>();
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
         services.AddIntegrations();
+        services.AddTripIt();
         services.AddReliability();
         services.AddPdfImport();
         services.AddTravelOidc(options.Oidc, environment);
@@ -69,6 +70,7 @@ public static class Api
         api.MapCollaboration();
         api.MapOidc();
         api.MapIntegrations();
+        api.MapTripIt();
         api.MapReliability();
         api.MapFallback(() => Http.Error(Http.NotFound)).WithMetadata(new OperationName("unmatched"));
         api.MapPost("/auth/bootstrap", (BootstrapRequest body, HttpContext context, AccessService service, CancellationToken token) =>
@@ -169,6 +171,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
             TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now)], token);
         if (result.First is not { } row) return Http.Error(Http.Forbidden);
+        if (invite.Value.OptionalText("target_user_id") is { } target && invite.Value.Text("role") != "owner")
+            await TripItService.CleanupOwnership(data, invite.Value.Text("trip_id"), target, token);
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }
 
@@ -282,6 +286,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.ChangeMember, [TokenService.NewId(), principal.UserId, tripId, userId, body.Role, Now,
             tripId, principal.UserId, tripId, userId, body.Role, tripId, userId, tripId], token);
+        if (result.First is not null && body.Role != "owner") await TripItService.CleanupOwnership(data, tripId, userId, token);
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = body.Role });
     }
 
@@ -295,6 +300,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.RemoveMember, [TokenService.NewId(), principal.UserId, tripId, userId, Now,
             tripId, principal.UserId, tripId, userId, tripId, userId, tripId], token);
+        if (result.First is not null) await TripItService.CleanupOwnership(data, tripId, userId, token);
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, removed = true });
     }
 
