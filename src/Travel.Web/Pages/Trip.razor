@@ -697,7 +697,7 @@ else if (trip is not null)
                 if (currentSession.Status == 401 && CurrentRequest(tripId, navigation, probeRefresh, probeAuthorization))
                 {
                     await Api.ClearPrivateAsync();
-                    return await AccessDenied(tripId, 401, navigation, true, probeRefresh, probeAuthorization);
+                    return await AccessDenied(tripId, 401, navigation, true, probeRefresh, Api.AuthorizationGeneration);
                 }
                 if (currentSession.Status == 401 && Current(tripId, navigation)) return await AccessDenied(tripId, 401, navigation, false, refreshVersion, Api.AuthorizationGeneration);
                 if (currentSession.Status == 401 && !Current(tripId, navigation)) return true;
@@ -706,12 +706,19 @@ else if (trip is not null)
                     user = currentUser;
                     await OnParametersSetAsync();
                 }
+                else if (currentSession.IsSuccess && loading && CurrentRequest(tripId, navigation, probeRefresh, probeAuthorization))
+                {
+                    loading = false;
+                    message = "Travel could not load this trip. Please try again.";
+                }
                 return true;
             }
             if (disposed)
             {
+                var probeAuthorization = Api.AuthorizationGeneration;
                 var session = await Api.SessionAsync(false);
-                if (session.Status == 401)
+                if (probeAuthorization != Api.AuthorizationGeneration) return await AccessDenied(tripId, 401, navigation);
+                if (session.Status == 401 && probeAuthorization == Api.AuthorizationGeneration)
                 {
                     await Api.ClearPrivateAsync();
                     Api.NotifySessionRevoked();
