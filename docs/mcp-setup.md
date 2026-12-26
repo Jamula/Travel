@@ -133,13 +133,19 @@ Remove-Variable token
 | Tool | Scope | Notes |
 | --- | --- | --- |
 | `travel.get_trip` | Read | Returns title, slug, revision, role and dates for the selected trip. |
-| `travel.suggest_itinerary` | Read | Returns sourced suggestions; never confirms or books a reservation. |
+| `travel.suggest_itinerary` | Read | Returns sourced planning suggestions; never confirms or books a reservation. Reservation-linked exclusions are pending; see the contract below. |
 | `travel.update_trip` | Write | Changes trip title; requires editor/owner, current revision and an idempotency key. |
 | `travel.approve_action` | Write | Approves/rejects one exact action/target; approval expires after ten minutes and is single-use. |
 | `travel.external_action` | Write | Simulates `booking`, `payment` or `seat_change` only. Requires exact approval and an idempotency key; never performs a real external action. |
 | `travel.send_feedback` | Authenticated, including read grants | Creates a public GitHub issue. Requires `kind`, `title`, `details` and explicit `publish:true`; no `tripId` is accepted or attached. |
 
 Trip tools require `tripId` in `tools/call` arguments. A grant is trip-bound; mint separate grants for separate trips. `read` permits read tools and global feedback; it does not permit trip writes. A cookie session defaults to read-only for trip tools; mint a `write` grant to enable trip writes. A viewer remains read-only for trip data regardless of scope.
+
+`travel.suggest_itinerary` accepts `tripId` plus optional `sourceKey` (a trip-local source key) and `prompt` (up to 500 characters to narrow matching suggestions). It is read-only: viewers can call it, but cannot write even with a `write` grant. Each suggestion currently includes `title`, `sourceId`, `sourceReference` and `sourceStatus`: the ID and reference identify the source, while status describes its freshness. The source's freshness is not a reservation confirmation. If there are no sourced suggestions (for example, for an unknown source key), the result is `unverified` with an empty `suggestions` array. If a prompt has no matching titles but the source has other suggestions, the current implementation returns those unfiltered suggestions instead.
+
+The result and each suggestion have `confirmed=false`; each suggestion has `status="suggested"`. The overall status is `suggested` when suggestions are returned. Even a source with `sourceStatus="confirmed"` does not confirm a reservation: these suggestions are planning only. No suggestion changes trip data or performs a booking, and a viewer cannot write trip data.
+
+The [#93 implementation in PR #129](https://github.com/Jamula/Travel/pull/129) is separate and pending. Its intended contract excludes itinerary entries linked to reservations, adds nullable `sourceCheckedAt` to identify the last check (a missing timestamp is `null`, not proof of freshness), and returns `unverified` with an empty array when no matching source or prompt yields suggestions. Until that change lands, reservation-linked entries can still appear, `sourceCheckedAt` is not returned, and an unmatched prompt can return unfiltered suggestions. Stale or missing provenance never silently books anything; these are planning suggestions, not bookings.
 
 Feedback is an explicit public side effect, not a trip operation. Call `travel.send_feedback` only after the user approves publication; use `kind` `Bug`, `Feature` or `General`, a 3–120 character title and 10–4,000 character details. Do not include private trip data, names, booking references or access tokens. Authenticated MCP feedback does not require a browser Turnstile challenge; it uses the same GitHub issue capture as the PWA and returns `{issueUrl}`. If GitHub capture is unavailable, the tool returns `503` with the direct issue link. A retry after an unconfirmed GitHub response can duplicate an issue; check GitHub before retrying.
 
