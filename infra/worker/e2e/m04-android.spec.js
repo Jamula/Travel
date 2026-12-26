@@ -10,18 +10,24 @@ const title = "Synthetic Android itinerary sentinel";
 const shared = "Synthetic Android shared message sentinel";
 const queued = "Synthetic Android queued message sentinel";
 const document = "Synthetic Android protected document sentinel";
+const readiness = "Synthetic Android readiness sentinel";
 const privateCache = "travel-private-android-fixture";
 const itinerary = [{ title, kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
 const timestamp = "2027-04-02T12:00:00Z";
 const failure = (code, message) => ({ error: { code, message } });
 
 async function fixture(context) {
-  const state = { authenticated: true, offline: false, messageOffline: false, logout: 0, privateAtLogout: null, privateCacheAtLogout: null, readinessReads: 0, documentReads: 0 };
+  const state = { authenticated: true, offline: false, messageOffline: false, logout: 0, privateAtLogout: null, privateCacheAtLogout: null, readinessReads: 0, documentReads: 0, apiOrigins: new Set() };
   const origin = new URL(test.info().project.use.baseURL).origin;
+  await context.route("**/appsettings.Development.json", route => route.fulfill({
+    json: { Travel: { ApiUrl: `${origin}/` } },
+  }));
   await context.route("**/api/v1/**", async route => {
     const request = route.request();
-    const path = new URL(request.url()).pathname;
+    const url = new URL(request.url());
+    const path = url.pathname;
     const method = request.method();
+    state.apiOrigins.add(url.origin);
     const headers = {
       "access-control-allow-origin": request.headers().origin ?? origin,
       "access-control-allow-credentials": "true",
@@ -49,7 +55,7 @@ async function fixture(context) {
     if (path === `/api/v1/trips/${trip}/itinerary`) return json({ itinerary });
     if (path === `/api/v1/trips/${trip}/readiness`) {
       state.readinessReads++;
-      return json({ tripId: trip, entryStatus: "unverified", entryEligibility: "unverified" });
+      return json({ tripId: trip, entryRequirement: readiness, entryStatus: "unverified", entryEligibility: "unverified" });
     }
     if (path === `/api/v1/trips/${trip}/documents`) {
       state.documentReads++;
@@ -80,6 +86,7 @@ async function openTrip(page) {
   await expect(page.getByRole("heading", { name: "Synthetic Android trip" })).toBeVisible();
   await expect(page.getByText(shared, { exact: false })).toBeVisible();
   await expect(page.getByText(document, { exact: false })).toBeVisible();
+  await expect(page.getByText(readiness, { exact: false })).toBeVisible();
   await ready(page);
 }
 
@@ -129,7 +136,7 @@ async function publicCaches(page) {
       }
     }
     return { names, publicNames, urls, shell, privateMatches, inspected };
-  }, [title, shared, queued, document]);
+  }, [title, shared, queued, document, readiness, trip, user]);
 }
 
 test("Android install metadata and service worker expose only a public shell", async ({ page, context, request }) => {
@@ -184,6 +191,7 @@ test("Android offline reopen shows only an explicitly approved itinerary", async
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: false, pending: 0, conflict: false });
   expect(await privateContents(page)).toEqual({ state: [user], itineraries: [], queue: [] });
   expect([state.readinessReads, state.documentReads]).toEqual([1, 1]);
+  expect(state.apiOrigins).toEqual(new Set([new URL(page.url()).origin]));
   const defaultCache = await publicCaches(page);
   expect(defaultCache.names).toEqual(defaultCache.publicNames);
   expect(defaultCache.urls.filter(url => /\/api\/|\/documents/.test(new URL(url).pathname))).toEqual([]);
@@ -194,17 +202,21 @@ test("Android offline reopen shows only an explicitly approved itinerary", async
   expect(await page.evaluate(trip => window.Travel.itinerary(trip), trip)).toEqual({ user, trip, entries: itinerary });
   expect(JSON.stringify(await privateContents(page))).not.toContain(shared);
   expect(JSON.stringify(await privateContents(page))).not.toContain(document);
+  expect(JSON.stringify(await privateContents(page))).not.toContain(readiness);
   expect((await publicCaches(page)).privateMatches).toEqual([]);
 
   const probe = "/synthetic-android-cache-probe.json";
-  await page.evaluate(async ({ path, sentinel }) => {
+  await page.evaluate(async ({ path, sentinels }) => {
     const name = (await caches.keys()).find(name => name.startsWith("travel-shell-"));
     const cache = await caches.open(name);
-    await cache.put(path, new Response(JSON.stringify({ sentinel }), { headers: { "Content-Type": "application/json" } }));
-  }, { path: probe, sentinel: shared });
+    await cache.put(path, new Response(JSON.stringify({ sentinels }), { headers: { "Content-Type": "application/json" } }));
+  }, { path: probe, sentinels: [shared, readiness] });
   try {
     const cache = await publicCaches(page);
-    expect(cache.privateMatches).toEqual([{ url: new URL(probe, page.url()).href, sentinel: shared }]);
+    expect(cache.privateMatches).toEqual([
+      { url: new URL(probe, page.url()).href, sentinel: shared },
+      { url: new URL(probe, page.url()).href, sentinel: readiness },
+    ]);
     expect(cache.inspected).toBe(cache.urls.length);
   } finally {
     await page.evaluate(async path => {
@@ -213,17 +225,24 @@ test("Android offline reopen shows only an explicitly approved itinerary", async
     }, probe);
   }
 
+  const tripUrl = page.url();
   state.offline = true;
   await context.setOffline(true);
-  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.close();
+  expect(context.pages()).toHaveLength(0);
+  page = await context.newPage();
+  await page.goto(tripUrl, { waitUntil: "domcontentloaded" });
+  await ready(page);
   await expect(page.getByText("You are offline. Only your opted-in itinerary is shown; shared messages and protected documents are not cached.")).toBeVisible();
   await expect(page.getByText(title, { exact: false })).toBeVisible();
   await expect(page.getByText(shared, { exact: false })).toHaveCount(0);
   await expect(page.getByText(document, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(readiness, { exact: false })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Trip messages and suggestions" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Travel documents" })).toHaveCount(0);
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: true, pending: 0, conflict: false });
   expect((await publicCaches(page)).privateMatches).toEqual([]);
+  expect(state.apiOrigins).toEqual(new Set([new URL(page.url()).origin]));
 });
 
 test("Android logout clears approved and queued private data before the request", async ({ page, context }) => {
