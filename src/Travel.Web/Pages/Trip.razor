@@ -31,12 +31,19 @@ else if (trip is not null)
 {
     @if (trip.Slug is not null) { <p>@trip.Slug</p> }
     @if (trip.Role is not null) { <p>Your trip role: @trip.Role</p> }
-    @if (trip.Role == "owner")
+    @if (trip.Role == "owner" && importErrorStatus is not (401 or 403))
     {
         <section aria-labelledby="import-heading">
             <h2 id="import-heading">Import trip data</h2>
             <p>Preview the synthetic SG-TEST fixture before making any changes. Review suggestions and conflicts, then explicitly confirm and commit.</p>
-            @if (importDraft is null || importDraft.State == "committed" || importErrorStatus is 404 or 409)
+            @if (importCapability == false) { <p role="status">Import review is not available on this API yet. No trip data was changed.</p> }
+            else if (importCapabilityError is not null)
+            {
+                <p role="alert">@importCapabilityError</p>
+                <button type="button" @onclick="RetryImportCapability" disabled="@importCapabilityBusy">Check import availability again</button>
+            }
+            else if (importCapabilityBusy) { <p role="status">Checking import availability…</p> }
+            @if (importCapability == true && (importDraft is null || importDraft.State == "committed" || importErrorStatus is 404 or 409))
             {
                 <button type="button" @onclick="PreviewImport" disabled="@importBusy">@(importDraft is null ? "Preview import" : "Start a new preview")</button>
             }
@@ -209,6 +216,7 @@ else if (trip is not null)
 {
     <DietaryTransferReadiness @key="Id" TripId="@Id" Unavailable="true" RetryTrip="ReloadTrip" />
 }
+@if (importErrorStatus is 401 or 403 && importError is not null) { <p role="alert">@importError</p> }
 @if (notice is not null) { <p role="status">@notice</p> }
 <p><a href="/trips">Back to trips</a></p>
 
@@ -233,9 +241,10 @@ else if (trip is not null)
     private ImportDraft? importDraft;
     private readonly Dictionary<string, string> importSelections = new();
     private readonly Dictionary<string, string> importCandidates = new();
-    private string? importTripId, importUserId, importCalendar, importSource, importError, importNotice;
+    private string? importTripId, importUserId, importCalendar, importSource, importError, importNotice, importCapabilityError;
     private int importErrorStatus, importGeneration, pageGeneration;
-    private bool importBusy;
+    private bool importBusy, importCapabilityBusy;
+    private bool? importCapability;
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
         @if (itinerary is not null)
@@ -296,6 +305,7 @@ else if (trip is not null)
         if (trip is not null) await Refresh();
         if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(tripId)).Value;
         if (generation != pageGeneration || Id != tripId) return;
+        if (trip?.Role == "owner" && importErrorStatus is not (401 or 403)) await CheckImportCapability(tripId, user, importGeneration);
         loading = false;
     }
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -458,13 +468,46 @@ else if (trip is not null)
         importError = null;
         importNotice = null;
         importErrorStatus = 0;
-        if (clearContext) { importCalendar = null; importSource = null; }
+        if (clearContext)
+        {
+            importCalendar = null;
+            importSource = null;
+            importCapability = null;
+            importCapabilityError = null;
+            importCapabilityBusy = false;
+        }
     }
     private bool CurrentImport(string tripId, string? owner, int generation) =>
         generation == importGeneration && Id == tripId && importTripId == tripId && user == owner && importUserId == owner;
+    private Task RetryImportCapability() => trip?.Role == "owner" && importErrorStatus is not (401 or 403)
+        ? CheckImportCapability(Id, user, importGeneration) : Task.CompletedTask;
+    private async Task CheckImportCapability(string tripId, string? owner, int generation)
+    {
+        if (importCapabilityBusy) return;
+        importCapabilityBusy = true;
+        importCapabilityError = null;
+        try
+        {
+            var result = await Api.ImportCapabilityAsync(tripId);
+            if (!CurrentImport(tripId, owner, generation)) return;
+            if (result.Status is 401 or 403)
+            {
+                await HandleImportAuthorization(result.Status, tripId);
+                return;
+            }
+            if (result.Status == 404) importCapability = false;
+            else if (result.IsSuccess && result.Value is { } capability) importCapability = capability.Available;
+            else
+            {
+                importCapability = null;
+                importCapabilityError = result.Error ?? "Import availability could not be checked. Please try again.";
+            }
+        }
+        finally { if (CurrentImport(tripId, owner, generation)) importCapabilityBusy = false; }
+    }
     private async Task PreviewImport()
     {
-        if (trip?.Role != "owner" || importBusy) return;
+        if (trip?.Role != "owner" || importBusy || importCapability != true || importErrorStatus is 401 or 403) return;
         ResetImport(clearContext: false);
         var tripId = Id;
         var owner = user;
@@ -479,7 +522,7 @@ else if (trip is not null)
     }
     private async Task ConfirmImport()
     {
-        if (trip?.Role != "owner" || importBusy || importDraft?.State != "draft" || !AllImportConflictsResolved) return;
+        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 || importDraft?.State != "draft" || !AllImportConflictsResolved) return;
         var tripId = Id;
         var owner = user;
         var generation = ++importGeneration;
@@ -495,7 +538,7 @@ else if (trip is not null)
     }
     private async Task CommitImport()
     {
-        if (trip?.Role != "owner" || importBusy || importDraft?.State != "confirmed") return;
+        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 || importDraft?.State != "confirmed") return;
         var tripId = Id;
         var owner = user;
         var generation = ++importGeneration;
@@ -509,12 +552,15 @@ else if (trip is not null)
     }
     private async Task ApplyImport(ApiResult<ImportDraft> result, string tripId, string? owner, int generation)
     {
+        if (result.Status is 401 or 403)
+        {
+            await HandleImportAuthorization(result.Status, tripId);
+            return;
+        }
         importErrorStatus = result.Status;
         importError = result.Status switch
         {
             409 => "The import draft changed. Start a new preview before confirming or committing; no changes were applied by this request.",
-            401 => "Sign in again to manage imports.",
-            403 => "Only a trip owner can preview, confirm or commit an import.",
             404 => "The import draft is no longer available. Start a new preview.",
             _ => result.Error
         };
@@ -542,6 +588,44 @@ else if (trip is not null)
             }
         }
         else if (result.IsSuccess) importError = "The import service did not return a draft. Please try again.";
+    }
+    private async Task HandleImportAuthorization(int status, string tripId)
+    {
+        var error = status == 401 ? "Sign in again to manage imports." : "Only a trip owner can preview, confirm or commit an import.";
+        ResetImport();
+        importErrorStatus = status;
+        importError = error;
+        if (trip is not null) trip = trip with { Role = null };
+        StateHasChanged();
+        await RevalidateImportAccess(tripId, generation: importGeneration, pageGeneration);
+    }
+    private async Task RevalidateImportAccess(string tripId, int generation, int page)
+    {
+        bool Current() => generation == importGeneration && page == pageGeneration && Id == tripId && importTripId == tripId;
+        var session = await Api.SessionAsync();
+        if (!Current()) return;
+        user = session.Value?.UserId;
+        importUserId = user;
+        if (session.Status == 401 || (session.IsSuccess && user is null))
+        {
+            status = 401;
+            offline = new(false, 0, false);
+            trip = null;
+        }
+        var result = await Api.TripAsync(tripId);
+        if (!Current()) return;
+        if (session.Status == 401 || (session.IsSuccess && user is null)) return;
+        if (!session.IsSuccess)
+        {
+            trip = null;
+            status = session.Status;
+            message = session.Error;
+            return;
+        }
+        status = result.Status;
+        trip = result.Value;
+        message = result.Error;
+        title = trip?.Title;
     }
     private static string ChangeLabel(ImportChange change)
     {

@@ -131,6 +131,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         await ClearDeniedAsync(trip, result.Status);
         return result;
     }
+    public Task<ApiResult<ImportCapability>> ImportCapabilityAsync(string trip) =>
+        GetAsync<ImportCapability>($"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/capability");
     public Task<ApiResult<ImportDraft>> PreviewImportAsync(string trip) =>
         SendAsync<ImportDraft>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/preview", new { fixture = "SG-TEST" });
     public Task<ApiResult<ImportDraft>> ConfirmImportAsync(string trip, string draft, long revision, ImportSelection[] selections) =>
@@ -374,6 +376,7 @@ public sealed record CollaborationHistory(CollaborationHistoryItem[] History);
 public sealed record CollaborationHistoryItem(string Id, string? ActorId, string Action, long? Revision, string CreatedAt);
 public sealed record CollaborationConflicts(CollaborationConflict[] Conflicts);
 public sealed record CollaborationConflict(string Id, string ResourceId, string Operation, long ExpectedRevision, long CurrentRevision, string CreatedAt);
+public sealed record ImportCapability(bool Available);
 public sealed record ImportDraft(string DraftId, string TripId, long Revision, string State, string? TargetTripId = null, string? ProposedTargetTripId = null,
     string? ProposedTripId = null, string? ImportId = null, bool? Imported = null, int? Duplicates = null)
 {

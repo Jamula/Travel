@@ -26,6 +26,9 @@ public static class TripImport
     // The parent composes this inside the authenticated /api/v1 group; no service registration is required.
     public static RouteGroupBuilder MapTripImport(this RouteGroupBuilder api)
     {
+        api.MapGet("/trips/{tripId}/imports/capability", (string tripId, HttpContext context, IWorkerGateway data,
+            EndpointDataSource endpoints, CancellationToken token) => ImportCapability(tripId, context, data, endpoints, token))
+            .WithMetadata(new OperationName("trip.import.capability"));
         api.MapPost("/trips/{tripId}/import", (string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
             TimeProvider clock, CancellationToken token) => Import(tripId, body, context, data, clock, token))
             .WithMetadata(new OperationName("trip.import"));
@@ -83,6 +86,30 @@ public static class TripImport
             .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     public static string UtcText(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+
+    private static async Task<IResult> ImportCapability(string tripId, HttpContext context, IWorkerGateway data,
+        EndpointDataSource endpoints, CancellationToken token)
+    {
+        var access = await Access(tripId, context, data, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (access != "owner") return Denied("import");
+        var staged = endpoints.Endpoints.OfType<RouteEndpoint>()
+            .Where(endpoint => endpoint.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods.Contains("POST") == true)
+            .Select(endpoint => endpoint.RoutePattern.RawText).ToArray();
+        var available = staged.Any(path => StagedRoute(path, "preview")) && staged.Any(path => StagedRoute(path, "confirm")) &&
+            staged.Any(path => StagedRoute(path, "commit"));
+        return Http.Json(new { available });
+    }
+
+    private static bool StagedRoute(string? path, string action)
+    {
+        if (path is null) return false;
+        var imports = path.IndexOf("/imports/", StringComparison.OrdinalIgnoreCase);
+        if (imports < 0 || !path[..imports].Contains("/trips/{", StringComparison.OrdinalIgnoreCase) || !path[..imports].EndsWith('}')) return false;
+        var suffix = path[(imports + "/imports/".Length)..].TrimEnd('/');
+        return action == "preview" ? suffix.Equals(action, StringComparison.OrdinalIgnoreCase) :
+            suffix.StartsWith('{') && suffix.EndsWith("}/" + action, StringComparison.OrdinalIgnoreCase) && suffix.Count(character => character == '/') == 1;
+    }
 
     private static async Task<IResult> Import(string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
         TimeProvider clock, CancellationToken token)
