@@ -187,9 +187,11 @@ public sealed class TripImportTests
         Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action IN ('document.write','import.synthetic')", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action='owner.bootstrap'", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
-        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
-        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
+        var readiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, readiness.StatusCode);
+        var emptyReadiness = await Body(readiness);
+        Assert.AreEqual("unverified", emptyReadiness.Get("entryStatus"));
+        Assert.AreEqual(0, emptyReadiness.GetProperty("transferBuffers").GetArrayLength());
 
         await factory.Gateway.Query("DROP TRIGGER test_late_import_failure", [], default);
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
@@ -217,9 +219,11 @@ public sealed class TripImportTests
         Assert.AreEqual("unavailable", (await Body(failed)).GetProperty("error").Get("code"));
         CollectionAssert.AreEqual(baseline, store.Snapshot().Select(item => item.Id).Order(StringComparer.Ordinal).ToArray());
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
-        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
-        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
+        var readinessResponse = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, readinessResponse.StatusCode);
+        var emptyReadiness = await Body(readinessResponse);
+        Assert.AreEqual("unverified", emptyReadiness.Get("entryStatus"));
+        Assert.AreEqual(0, emptyReadiness.GetProperty("transferBuffers").GetArrayLength());
 
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
         Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
