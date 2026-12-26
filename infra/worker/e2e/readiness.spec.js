@@ -182,13 +182,15 @@ test("readiness and documents render independently when either request stalls", 
   state.holdDocuments = true;
   state.expiresIn = 1000;
   state.entry.sourceType = "synthetic-research";
+  state.entry.sourceUrl = "https://example.test/entry";
+  state.entry.officialLink = { url: state.entry.sourceUrl, status: "unverified", confirmed: false, provenance: "unverified" };
   state.entry.sourceStatus = "confirmed";
   state.entry.entryEligibility = "confirmed";
   await page.reload();
   await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
   await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
-  await expect(checklist.getByRole("link", { name: "Entry guidance" })).toBeVisible();
-  await expect(checklist.getByRole("link", { name: "Official entry guidance" })).toHaveCount(0);
+  await expect(checklist.getByRole("link", { name: "Entry guidance", exact: true })).toBeVisible();
+  await expect(checklist.getByRole("link", { name: "Official entry guidance", exact: true })).toHaveCount(0);
   await expect(checklist.getByText("Loading travel documents…")).toBeVisible();
   await expect.poll(() => typeof state.releaseDocuments).toBe("function");
   await expect(checklist.getByText("Confirmed", { exact: true })).toBeVisible();
