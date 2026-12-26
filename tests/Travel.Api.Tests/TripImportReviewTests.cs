@@ -167,7 +167,7 @@ public sealed class TripImportReviewTests
         var command = (string)typeof(TripImport).Assembly.GetType("Travel.Api.Data.ImportSql")!.GetField("Command",
             System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
         await Assert.ThrowsExactlyAsync<SqliteException>(() => host.Query(command, [Guid.NewGuid().ToString(), owner.Trip, id, owner.UserId, 2, "commit",
-            now, id, owner.Trip, 2, "confirmed", owner.Trip, owner.UserId, id, owner.Trip, id, owner.Trip]));
+            now, id, owner.Trip, 2, "confirmed", owner.Trip, owner.UserId, id, owner.Trip, id, owner.Trip, owner.Trip, id, owner.Trip, id]));
         Assert.AreEqual(0, await host.Count("m08_import_commands"));
         Assert.AreEqual(0, await host.Count("m08_import_records"));
         Assert.AreEqual(0, await host.Count("sources"));

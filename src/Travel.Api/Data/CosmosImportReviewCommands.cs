@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace Travel.Api.Data;
@@ -72,7 +74,7 @@ internal static class CosmosImportReviewCommands
                     .ToDictionary(item => (string)item["key"]!, item => item.GetValueOrDefault("draftId") as string, StringComparer.Ordinal) : [];
                 if (snapshots.Any(pair => pair.Value != records.GetValueOrDefault(pair.Key)?.Text("draft_id"))) return [];
                 var selected = current.Text("selections") is { } text ? JsonSerializer.Deserialize<ImportSelection[]>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [] : [];
-                var candidates = ((object?[])fields["candidates"]!).Cast<Dictionary<string, object?>>().ToArray();
+                var candidates = fields.GetValueOrDefault("candidates") is object?[] supplied ? supplied.Cast<Dictionary<string, object?>>().ToArray() : [];
                 var added = false;
                 var rollback = new Dictionary<string, object?>(StringComparer.Ordinal);
                 var entrySnapshots = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -270,7 +272,9 @@ internal static class CosmosCalendar
     {
         if (records.TryGetValue(key, out var existing) && !string.IsNullOrEmpty(existing.Key))
             return (await c.List("import-calendar-page", trip)).First(page => page.Key == existing.Key);
-        var shard = (Convert.ToInt32(key[..1], 16) * 2 + (Convert.ToInt32(key.AsSpan(1, 1).ToString(), 16) < 8 ? 0 : 1)).ToString();
+        var prefix = key.Length >= 2 && key[..2].All(character => character is >= '0' and <= '9' or >= 'A' and <= 'F' or >= 'a' and <= 'f')
+            ? key[..2] : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..2];
+        var shard = (Convert.ToInt32(prefix[..1], 16) * 2 + (Convert.ToInt32(prefix.AsSpan(1, 1).ToString(), 16) < 8 ? 0 : 1)).ToString();
         var pages = (await c.List("import-calendar-page", trip)).Where(page => page.Text("shard") == shard).OrderBy(page => page.Number("page")).ToArray();
         var latest = pages.LastOrDefault();
         var next = latest is null ? 0 : latest.Number("page") + 1;
