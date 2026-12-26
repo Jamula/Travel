@@ -88,7 +88,8 @@ internal static class CosmosImportCommands
         {
             var sources = Items(import, "sources").Concat(CosmosTemplateItinerary.Sources(state)).ToArray();
             if (n == "suggestions")
-                list = list.Where(item => Text(item, "reservation_id") is null && !string.IsNullOrWhiteSpace(Text(item, "source_reference")) &&
+                list = list.Where(item => Text(item, "reservation_id") is null && !string.IsNullOrWhiteSpace(Text(item, "source_id")) &&
+                    !string.IsNullOrWhiteSpace(Text(item, "source_reference")) &&
                     sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "reference") == Text(item, "source_reference") &&
                         (a[1] is null || Text(value, "key") == S(a[1])))).ToArray();
             list = list.Select(item =>
@@ -108,7 +109,13 @@ internal static class CosmosImportCommands
         }
         if (n is "itinerary" or "suggestions" or "archive-itinerary")
             list = list.OrderBy(item => Number(item, "position")).ThenBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
-        if (n == "suggestions" && a[2] is null) list = list.Take(20).ToArray();
+        if (n == "suggestions")
+        {
+            if (a.Length == 5)
+                list = list.Where(item => Number(item, "position") > CosmosCommands.N(a[3]) ||
+                    Number(item, "position") == CosmosCommands.N(a[3]) && string.CompareOrdinal(Text(item, "key"), S(a[4])) > 0).ToArray();
+            list = list.Where(item => McpService.MatchesSuggestion(Text(item, "title") ?? "", S(a[2]))).Take(20).ToArray();
+        }
         if (n is "reservations" or "archive-reservations" or "import-documents" or "transportation")
             list = list.OrderBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
         if (n == "import-conflicts") list = list.OrderBy(item => Text(item, "target_id"), StringComparer.Ordinal).ThenBy(item => Text(item, "source_id"), StringComparer.Ordinal).ToArray();
@@ -123,7 +130,7 @@ internal static class CosmosImportCommands
             "import-conflicts" => ["id", "target_type", "target_id", "source_id", "other_source_id", "detail"],
             "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
                 "time_zone", "buffer_minutes", "required_buffer_minutes", "status"],
-            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
+            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds", "position", "key"],
             "archive-itinerary" => ["id", "key", "title", "kind", "status", "source_reference", "local_date", "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position"],
             "archive-reservations" => ["id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone"],
             _ => []

@@ -1138,6 +1138,70 @@ public sealed class McpTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task Suggestion_prompt_paging_stops_after_twenty_matches(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2027-06-30", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 70)
+            .Select(index => new TemplateEntry(index is >= 21 and <= 45 ? $"Match {index}" : $"Other {index}", index - 1, index)).ToArray(), default);
+        var initial = (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "template", "match"], default)).Rows;
+        Assert.AreEqual(20, initial.Count);
+        if (cosmos)
+            Assert.IsTrue(initial.All(row => row.Text("title").StartsWith("Match", StringComparison.Ordinal)));
+        else
+        {
+            Assert.IsTrue(initial.All(row => row.Text("title").StartsWith("Other", StringComparison.Ordinal)));
+            var page = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", "match", initial[^1].Number("position"), initial[^1].Text("key")], default)).Rows;
+            Assert.AreEqual(20, page.Count);
+            Assert.AreEqual("Match 21", page[0].Text("title"));
+        }
+        var initialCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions"));
+        var pageCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage"));
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "mAtCh" });
+        var suggestions = result.Structured.GetProperty("suggestions").EnumerateArray().ToArray();
+        Assert.AreEqual(20, suggestions.Length);
+        Assert.AreEqual("Match 21", suggestions[0].GetProperty("title").GetString());
+        Assert.AreEqual("Match 40", suggestions[^1].GetProperty("title").GetString());
+        if (!cosmos)
+        {
+            Assert.AreEqual(initialCalls + 1, host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions")));
+            Assert.AreEqual(pageCalls + 1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
+        }
+        var absent = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "absent" });
+        Assert.AreEqual("unverified", absent.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, absent.Structured.GetProperty("suggestions").GetArrayLength());
+    }
+
+    [TestMethod]
+    [DataRow(false, "")]
+    [DataRow(true, "")]
+    [DataRow(false, "\t\u00a0")]
+    [DataRow(true, "\t\u00a0")]
+    public async Task Suggestion_sources_reject_blank_ids_before_paging(bool cosmos, string id)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.Created, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner,
+            new { fixture = "SG-TEST" })).StatusCode);
+        await host.ChangeItinerarySourceId(owner.Trip, "optional", id);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        Assert.AreEqual(0, (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "blank-source", null], default)).Rows.Count);
+        var filtered = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "blank-source" });
+        Assert.AreEqual("unverified", filtered.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, filtered.Structured.GetProperty("suggestions").GetArrayLength());
+        var all = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual(1, all.Structured.GetProperty("suggestions").GetArrayLength());
+        Assert.AreEqual("Synthetic unverified planning", all.Structured.GetProperty("suggestions")[0].GetProperty("title").GetString());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Suggestion_sources_reject_unicode_whitespace_provenance_on_both_backends(bool cosmos)
     {
         await using var host = await Host.Start(cosmos: cosmos);
@@ -1424,6 +1488,25 @@ public sealed class McpTests
             var entry = data["itinerary"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
             entry["source_reference"] = reference;
             if (source) data["sources"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!["reference"] = reference;
+            Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task ChangeItinerarySourceId(string trip, string key, string id)
+        {
+            if (Cosmos is null)
+            {
+                await Gateway.Query("INSERT INTO sources(id,trip_id,key,reference,type,status) VALUES(?,?,'blank-source','SG-TEST:optional','synthetic-suggestion','suggested')",
+                    [id, trip], default);
+                await Gateway.Query("UPDATE itinerary_entries SET source_id=? WHERE trip_id=? AND key=?", [id, trip, key], default);
+                return;
+            }
+            var item = Cosmos.Snapshot().Single(value => value.Type == "import" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!;
+            var entry = data["itinerary"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
+            var sourceId = entry["source_id"]!.GetValue<string>();
+            entry["source_id"] = id;
+            var source = data["sources"]!.AsArray().Single(value => value!["id"]!.GetValue<string>() == sourceId)!;
+            source["id"] = id; source["key"] = "blank-source";
             Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
         }
 
