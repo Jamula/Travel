@@ -441,29 +441,6 @@ test("open incidents persist reduced requirements and closed incidents do not ca
     return response(201, {});
   });
 
-  test("synthetic tracking provenance survives scheduled failures and cannot reconstruct a different run", async () => {
-    let issue = null;
-    const mutations = [];
-    const github = githubMock(async (path, init) => {
-      if (init.method === "GET") return response(200, issue ? [issue] : []);
-      const data = JSON.parse(init.body);
-      mutations.push(data);
-      if (path.endsWith("/issues") && init.method === "POST") { issue = { ...data, number: 333, state: "open", user: bot }; return response(201, issue); }
-      if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
-      return response(201, {});
-    });
-    const injected = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
-    await notify(github, injected);
-    assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
-    assert.match(issue.body, /travel-monitoring-tracking:123/);
-    const scheduled = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
-    await notify(github, scheduled);
-    assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
-    assert.match(issue.body, /travel-monitoring-tracking:123/);
-    const different = await collectEvidence({ ...options, runId: 125, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
-    assert.deepEqual(await notifyTrackingIssue(github, different, "cyrusjamula", issue), { action: "missing-failure", number: 109 });
-    assert.equal(mutations.some(data => data.body?.includes("125:failure")), false);
-  });
   const partial = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
   assert.deepEqual(await notify(github, partial), { action: "pending", number: 333, remaining: ["authenticated"] });
   assert.match(issue.body, /travel-monitoring-required:authenticated -->/);
@@ -472,6 +449,30 @@ test("open incidents persist reduced requirements and closed incidents do not ca
   const failed = await collectEvidence({ ...options, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
   await notify(github, failed);
   assert.doesNotMatch(issue.body, /required:.*authenticated/);
+});
+
+test("synthetic tracking provenance survives scheduled failures and cannot reconstruct a different run", async () => {
+  let issue = null;
+  const mutations = [];
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const data = JSON.parse(init.body);
+    mutations.push(data);
+    if (path.endsWith("/issues") && init.method === "POST") { issue = { ...data, number: 333, state: "open", user: bot }; return response(201, issue); }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const injected = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, injected);
+  assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
+  assert.match(issue.body, /travel-monitoring-tracking:123/);
+  const scheduled = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, scheduled);
+  assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
+  assert.match(issue.body, /travel-monitoring-tracking:123/);
+  const different = await collectEvidence({ ...options, runId: 125, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notifyTrackingIssue(github, different, "cyrusjamula", issue), { action: "missing-failure", number: 109 });
+  assert.equal(mutations.some(data => data.body?.includes("125:failure")), false);
 });
 
 test("lookup failures add a named check and revocation failures preserve primary probe errors", async () => {
