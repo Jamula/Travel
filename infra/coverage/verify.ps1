@@ -4,7 +4,9 @@ param(
     [string] $Receipt,
     [Parameter(Mandatory)]
     [ValidatePattern('^[0-9a-fA-F]{64}$')]
-    [string] $ExpectedCommit
+    [string] $ExpectedCommit,
+    [string] $ExpectedRun,
+    [switch] $CurrentRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,18 +64,85 @@ if ($report.DocumentElement.Name -cne 'coverage' -or
     (Compare-Object $assemblies @($report.coverage.packages.package.name | Sort-Object) -CaseSensitive)) {
     throw 'Missing or invalid Cobertura coverage assemblies.'
 }
-if ($env:GITHUB_ACTIONS -ceq 'true') {
-    if ($data.run -isnot [hashtable] -or $data.run.repository -cne $env:GITHUB_REPOSITORY -or
-        $data.run.id -cne $env:GITHUB_RUN_ID -or $data.run.attempt -ne $env:GITHUB_RUN_ATTEMPT -or
-        $data.run.workflow -cne $env:GITHUB_WORKFLOW -or $data.run.job -cne $env:GITHUB_JOB -or
-        $data.run.event -cne $env:GITHUB_EVENT_NAME -or $data.run.url -cne "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/attempts/$($env:GITHUB_RUN_ATTEMPT)") {
+function Get-Integer($value) {
+    if ($value -is [int] -or $value -is [long]) { return [long] $value }
+    throw 'Expected integer coverage count.'
+}
+
+function Get-RunMetadata {
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_SERVER_URL -cne 'https://github.com' -or
+        $env:GITHUB_REPOSITORY -cne 'Jamula/Travel' -or $env:GITHUB_RUN_ID -notmatch '^[1-9]\d*$' -or
+        $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9]\d*$' -or -not $env:GITHUB_WORKFLOW -or
+        -not $env:GITHUB_JOB -or -not $env:GITHUB_EVENT_NAME) {
+        throw 'Missing or stale GitHub Actions coverage provenance.'
+    }
+    $metadata = @{
+        repository = $env:GITHUB_REPOSITORY; id = $env:GITHUB_RUN_ID; attempt = [long] $env:GITHUB_RUN_ATTEMPT
+        workflow = $env:GITHUB_WORKFLOW; job = $env:GITHUB_JOB; event = $env:GITHUB_EVENT_NAME
+        url = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/attempts/$($env:GITHUB_RUN_ATTEMPT)"
+    }
+    if ($env:GITHUB_SHA) { $metadata.eventSha = $env:GITHUB_SHA }
+    return $metadata
+}
+
+function Test-RunMetadata($run) {
+    if ($run -isnot [hashtable] -or $run.repository -cne 'Jamula/Travel' -or
+        $run.id -isnot [string] -or $run.id -cnotmatch '^[1-9]\d*$' -or
+        ($run.attempt -isnot [int] -and $run.attempt -isnot [long]) -or $run.attempt -le 0 -or
+        $run.workflow -isnot [string] -or [string]::IsNullOrWhiteSpace($run.workflow) -or
+        $run.job -isnot [string] -or [string]::IsNullOrWhiteSpace($run.job) -or
+        $run.event -isnot [string] -or [string]::IsNullOrWhiteSpace($run.event) -or
+        $run.url -cne "https://github.com/Jamula/Travel/actions/runs/$($run.id)/attempts/$($run.attempt)" -or
+        ($run.eventSha -and ($run.eventSha -isnot [string] -or $run.eventSha -cnotmatch '^[0-9a-fA-F]{64}$'))) {
         throw 'Missing or stale GitHub Actions coverage provenance.'
     }
 }
 
-function Get-Integer($value) {
-    if ($value -is [int] -or $value -is [long]) { return [long] $value }
-    throw 'Expected integer coverage count.'
+function Test-ExpectedRun($expected) {
+    $fields = @('repository', 'id', 'attempt', 'workflow', 'job', 'event', 'eventSha', 'url')
+    if ($expected -isnot [hashtable] -or $expected.Count -eq 0 -or
+        @($expected.Keys | Where-Object { $_ -notin $fields }).Count) {
+        throw 'Missing or invalid expected GitHub Actions coverage provenance.'
+    }
+    foreach ($key in $expected.Keys) {
+        if ($key -eq 'attempt') {
+            if (($expected[$key] -isnot [int] -and $expected[$key] -isnot [long]) -or $expected[$key] -ne $data.run[$key]) {
+                throw 'Missing or stale GitHub Actions coverage provenance.'
+            }
+        } elseif ($key -eq 'eventSha') {
+            if ($expected[$key] -isnot [string] -or $expected[$key] -cnotmatch '^[0-9a-fA-F]{64}$' -or
+                $data.run[$key] -isnot [string] -or $expected[$key].ToLowerInvariant() -cne $data.run[$key].ToLowerInvariant()) {
+                throw 'Missing or stale GitHub Actions coverage provenance.'
+            }
+        } elseif ($expected[$key] -isnot [string] -or $expected[$key] -cne $data.run[$key]) {
+            throw 'Missing or stale GitHub Actions coverage provenance.'
+        }
+    }
+}
+
+if ($CurrentRun -and $ExpectedRun) { throw 'Use either ExpectedRun or CurrentRun, not both.' }
+if ($data.classification -cne 'HOSTED_SYNTHETIC_NOT_LIVE' -and $data.classification -cne 'LOCAL_SYNTHETIC_NOT_LIVE' -and
+    ($data.schemaVersion -eq 2 -or $data.classification)) {
+    throw 'Missing or invalid coverage classification.'
+}
+if ($data.classification -ceq 'LOCAL_SYNTHETIC_NOT_LIVE' -and $null -ne $data.run) {
+    throw 'Missing or stale GitHub Actions coverage provenance.'
+}
+if ($data.classification -ceq 'HOSTED_SYNTHETIC_NOT_LIVE' -or $null -ne $data.run) {
+    Test-RunMetadata $data.run
+}
+if ($CurrentRun -or $ExpectedRun) {
+    if ($data.classification -ceq 'LOCAL_SYNTHETIC_NOT_LIVE' -or $null -eq $data.run) {
+        throw 'Missing or stale GitHub Actions coverage provenance.'
+    }
+    if ($CurrentRun) { Test-ExpectedRun (Get-RunMetadata) }
+    else {
+        try {
+            $expected = if ($ExpectedRun.TrimStart().StartsWith('{')) { $ExpectedRun | ConvertFrom-Json -AsHashtable }
+            else { Get-Content -Raw -LiteralPath $ExpectedRun | ConvertFrom-Json -AsHashtable }
+        } catch { throw "Invalid expected GitHub Actions coverage provenance: $($_.Exception.Message)" }
+        Test-ExpectedRun $expected
+    }
 }
 
 function Get-RawInteger($value) {

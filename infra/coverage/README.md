@@ -38,11 +38,21 @@ pwsh -File infra/coverage/verify.test.ps1 -Report path-to-new-coverage-gate-test
 independently prove below-floor failure for lines and branches, exact floors,
 missing/stale receipts and raw reports, and receipt/raw count integrity. The
 schema-2 receipt requires a raw SHA-256; regenerate older receipts that lack it.
+Hosted receipts are validated independently of the verifier's Actions
+environment. To also pin a recheck to a known producer, pass `-ExpectedRun`
+with inline JSON or a JSON file, for example
+`-ExpectedRun '{"id":"123","attempt":1,"workflow":"M01 checks","job":"coverage"}'`.
+Supported fields are `repository`, `id`, `attempt`, `workflow`, `job`, `event`,
+`eventSha` and `url`; at least one must be supplied. The producer alone passes
+`-CurrentRun` to require an exact match with its own Actions environment. A
+hosted classification always requires valid run metadata; a local classification
+must not carry it.
 
 In `M01 checks`, the separate `coverage` job runs these fixtures and measures
 the exact PR head (not the merge commit), or the exact push/dispatch SHA. The
 `travel-coverage` artifact retains `measurement/coverage-receipt.json`, raw
-reports and `coverage-gate-tests.json` for 14 days, including below-floor runs.
+reports and `coverage-gate-tests.json` for 5 days (the effective repository
+retention cap), including below-floor runs.
 Hosted receipts add the GitHub repository, run ID, attempt, workflow/job, event,
 and exact attempt URL; a local receipt does not claim a hosted run. The raw
 report is validated against its receipt hash and counts; a missing or stale
@@ -60,5 +70,10 @@ PR checkout reads `pull_request.head.sha` from the saved event payload and
 compares it to the current PR head returned by GitHub before fetching. If the
 head changed (including on a rerun), the job fails closed rather than
 associating another commit with that event. It verifies both `FETCH_HEAD` and
-the checked-out `HEAD`. Run the shell fixture locally with
+the checked-out `HEAD`. It captures the executing workflow revision's checkout
+script and fixture/measurement tools separately from the PR checkout, so an
+unrebased head cannot change which checkout script is tested or remove the gate
+tooling. The measurement tool uses the PR checkout as its repository directory. The shell
+and receipt fixtures run independently, so a shell failure does not suppress
+the receipt fixture report. Run the shell fixture locally with
 `bash infra/coverage/exact-head.test.sh`.

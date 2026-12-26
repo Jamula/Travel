@@ -2,26 +2,28 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+checkout="${1:-$root/infra/coverage/exact-head.sh}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-awk '
-  /^  coverage:$/ { coverage=1 }
-  coverage && /id: checkout$/ { checkout=1 }
-  checkout && /run: \|$/ { run=1; next }
-  run && /^      - / { exit }
-  run { sub(/^          /, ""); print }
-' "$root/.github/workflows/ci.yml" > "$tmp/workflow.sh"
-if [[ ! -s "$tmp/workflow.sh" ]]; then echo "Coverage checkout script not found" >&2; exit 1; fi
+if [[ ! -s "$checkout" ]]; then echo "Coverage checkout script not found" >&2; exit 1; fi
 
-export MOCK_CALLS="$tmp/calls" GITHUB_OUTPUT="$tmp/output" GITHUB_EVENT_PATH="$tmp/event.json"
+export MOCK_CALLS="$tmp/calls" GITHUB_OUTPUT="$tmp/output" GITHUB_EVENT_PATH="$tmp/event.json" RUNNER_TEMP="$tmp/runner"
 export GH_TOKEN=synthetic GITHUB_REPOSITORY=Jamula/Travel
+mkdir -p "$RUNNER_TEMP/travel-coverage-tooling"
+cp "$checkout" "$RUNNER_TEMP/travel-coverage-tooling/exact-head.sh"
+checkout="$RUNNER_TEMP/travel-coverage-tooling/exact-head.sh"
 
 git() {
   printf 'git %s\n' "$*" >> "$MOCK_CALLS"
   if [[ "$1" == "rev-parse" && "$2" == "FETCH_HEAD" ]]; then printf '%s\n' "${MOCK_FETCH_HEAD:-$EVENT_SHA}"; fi
   if [[ "$1" == "rev-parse" && "$2" == "HEAD" ]]; then printf '%s\n' "${MOCK_CHECKOUT_HEAD:-$EVENT_SHA}"; fi
   if [[ "$1" == "fetch" && "${MOCK_FETCH_FAIL:-}" == "1" ]]; then return 1; fi
+  if [[ "$1" == "cat-file" && "${MOCK_WORKFLOW_MISSING:-}" == "1" ]]; then
+    if grep -Fq "git fetch --no-tags origin $WORKFLOW_SHA" "$MOCK_CALLS"; then return 0; fi
+    return 1
+  fi
+  if [[ "$1" == "show" ]]; then printf 'mock %s\n' "$2"; fi
   return 0
 }
 
@@ -40,14 +42,14 @@ merge="$(printf 'c%.0s' {1..64})"
 reset() {
   : > "$MOCK_CALLS"
   : > "$GITHUB_OUTPUT"
-  export EVENT_NAME=pull_request EVENT_SHA="$merge" MOCK_CURRENT_HEAD="$head" GITHUB_RUN_ATTEMPT=1
-  unset MOCK_FETCH_HEAD MOCK_CHECKOUT_HEAD MOCK_API_FAIL MOCK_FETCH_FAIL
+  export EVENT_NAME=pull_request EVENT_SHA="$merge" WORKFLOW_SHA="$head" MOCK_CURRENT_HEAD="$head" GITHUB_RUN_ATTEMPT=1
+  unset MOCK_FETCH_HEAD MOCK_CHECKOUT_HEAD MOCK_API_FAIL MOCK_FETCH_FAIL MOCK_WORKFLOW_MISSING
   printf '{"pull_request":{"number":142,"head":{"sha":"%s"}}}\n' "$head" > "$GITHUB_EVENT_PATH"
 }
 
 run() {
   local expected="$1" error="$2" status=0
-  bash -euo pipefail "$tmp/workflow.sh" > "$tmp/log" 2>&1 || status=$?
+  bash -euo pipefail "$checkout" > "$tmp/log" 2>&1 || status=$?
   if [[ "$expected" == pass && "$status" -ne 0 ]] || [[ "$expected" == fail && "$status" -eq 0 ]]; then
     cat "$tmp/log" >&2; echo "Unexpected status $status ($expected)" >&2; exit 1
   fi
@@ -61,6 +63,10 @@ assert_fetch() {
   grep -Fxq 'git checkout --detach FETCH_HEAD' "$MOCK_CALLS"
   grep -Fxq 'git rev-parse HEAD' "$MOCK_CALLS"
   grep -Fxq "sha=$expected" "$GITHUB_OUTPUT"
+  grep -Fxq "tooling=$RUNNER_TEMP/travel-coverage-tooling" "$GITHUB_OUTPUT"
+  for file in exact-head.sh exact-head.test.sh verify.test.ps1 verify.ps1 measure.ps1; do
+    test -s "$RUNNER_TEMP/travel-coverage-tooling/$file"
+  done
 }
 
 assert_no_fetch() {
@@ -80,6 +86,30 @@ export MOCK_CURRENT_HEAD="$other"
 run fail 'Pull request head changed since the event'
 assert_no_fetch
 echo 'different current head fails before fetch'
+
+reset
+export WORKFLOW_SHA="$other"
+run pass ''
+assert_fetch "$head"
+grep -Fxq "git cat-file -e $other^{commit}" "$MOCK_CALLS"
+grep -Fxq "git show $other:infra/coverage/exact-head.test.sh" "$MOCK_CALLS"
+grep -Fxq "git show $other:infra/coverage/verify.test.ps1" "$MOCK_CALLS"
+grep -Fxq "git show $other:infra/coverage/verify.ps1" "$MOCK_CALLS"
+grep -Fxq "git show $other:infra/coverage/measure.ps1" "$MOCK_CALLS"
+echo 'distinct executing revision tooling is captured separately from PR head'
+
+reset
+export WORKFLOW_SHA="$other" MOCK_WORKFLOW_MISSING=1
+run pass ''
+assert_fetch "$head"
+grep -Fxq "git fetch --no-tags origin $other" "$MOCK_CALLS"
+echo 'missing executing revision is fetched separately from PR head'
+
+reset
+export WORKFLOW_SHA=invalid
+run fail 'A 64-character executing workflow SHA is required'
+assert_no_fetch
+echo 'missing or invalid executing workflow SHA fails closed'
 
 reset
 export GITHUB_RUN_ATTEMPT=2
@@ -148,14 +178,14 @@ assert_no_fetch
 echo 'invalid current head fails closed'
 
 reset
-export EVENT_NAME=push EVENT_SHA="$merge"
+export EVENT_NAME=push EVENT_SHA="$merge" WORKFLOW_SHA="$merge"
 run pass ''
 assert_fetch "$merge"
 if grep -Fq 'gh ' "$MOCK_CALLS"; then exit 1; fi
 echo 'push uses exact event SHA without PR API'
 
 reset
-export EVENT_NAME=workflow_dispatch EVENT_SHA="$other"
+export EVENT_NAME=workflow_dispatch EVENT_SHA="$other" WORKFLOW_SHA="$other"
 run pass ''
 assert_fetch "$other"
 echo 'dispatch uses exact event SHA'

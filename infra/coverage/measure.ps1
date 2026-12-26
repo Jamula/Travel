@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)]
     [string] $OutputDirectory,
     [ValidatePattern('^[0-9a-fA-F]{64}$')]
-    [string] $ExpectedCommit
+    [string] $ExpectedCommit,
+    [string] $RepositoryDirectory = (Join-Path $PSScriptRoot '..' '..')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,7 +51,7 @@ function Get-Run {
     }
 }
 
-Push-Location (Join-Path $PSScriptRoot '..' '..')
+Push-Location $RepositoryDirectory
 try {
     if ($env:TRAVEL_TEST_COSMOS) { throw 'Unset TRAVEL_TEST_COSMOS to run synthetic tests only.' }
     $head = Get-CleanHead
@@ -155,7 +156,8 @@ try {
             'See the `travel-coverage` artifact for the receipt, raw reports and negative gate fixtures.'
         ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
     }
-    & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head
+    if ($run) { & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head -CurrentRun }
+    else { & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head }
 } finally {
     Pop-Location
 }
