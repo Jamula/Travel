@@ -140,7 +140,7 @@ public sealed class ArchiveOwnerVerificationTests
         var sources = export.GetProperty("sources").EnumerateArray().ToArray();
         Assert.HasCount(3, itinerary);
         Assert.HasCount(2, reservations);
-        Assert.HasCount(6, sources);
+        Assert.HasCount(7, sources);
         Assert.AreEqual("[redacted]", itinerary.Single(item => item.GetProperty("key").GetString() == "arrival").GetProperty("title").GetString());
         Assert.AreEqual("[redacted]", reservations.Single(item => item.GetProperty("key").GetString() == "hotel").GetProperty("title").GetString());
         Assert.AreEqual("[redacted]", export.GetProperty("memories")[1].GetProperty("title").GetString());

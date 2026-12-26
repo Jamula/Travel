@@ -253,6 +253,48 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Dietary_and_transfer_provenance_and_conflicts_are_trip_scoped()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var other = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, "2027-01-01T00:00:00Z");
+        var dietary = TokenService.NewId();
+        var transfer = TokenService.NewId();
+        var reservation = TokenService.NewId();
+        var payload = JsonSerializer.Serialize(new
+        {
+            sources = new[] {
+                new { id = dietary, key = "dietary", reference = "synthetic-dietary", type = "synthetic", status = "suggested", checkedAt = now, url = (string?)null },
+                new { id = transfer, key = "transfer", reference = "synthetic-transfer", type = "synthetic", status = "confirmed", checkedAt = now, url = (string?)null } },
+            reservations = new[] { new { id = reservation, key = "reservation", title = "Synthetic reservation", category = "flight",
+                reference = "synthetic", status = "conflicted", sourceId = transfer, sourceReference = "synthetic-transfer" } },
+            itinerary = Array.Empty<object>(), documents = Array.Empty<object>(),
+            conflicts = new[] { new { id = TokenService.NewId(), targetId = reservation, sourceId = transfer, otherSourceId = dietary, detail = "Synthetic conflict" } },
+            transportation = new[] { new { id = TokenService.NewId(), key = "transfer", title = "Synthetic transfer", sourceId = transfer,
+                sourceReference = "synthetic-transfer", reservationId = reservation, origin = "Synthetic origin", destination = "Synthetic destination",
+                startsAtUtc = now, endsAtUtc = now, timeZone = "UTC", bufferMinutes = 30, requiredBufferMinutes = 90, status = "unverified" } },
+            readiness = new { displayTimeZone = "UTC", dietaryRequirement = "synthetic", suitableOptions = new[] { "synthetic option" },
+                entryRequirement = "synthetic", entryStatus = "unverified", sourceId = (string?)null, sourceReference = (string?)null, sourceUrl = (string?)null, checkedAt = (string?)null }
+        });
+        await gateway.Query(SqlText("ImportSql", "Import", "Travel.Api.Data"), [TokenService.NewId(), trip, "SG-TEST", owner, now, payload], default);
+        var source = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [trip, "dietary"], default)).First!.Value;
+        Assert.AreEqual("suggested", source.Text("status"));
+        Assert.AreEqual(now, source.Text("checked_at"));
+        var leg = (await gateway.Query(SqlText("ImportSql", "Transportation", "Travel.Api.Data"), [trip], default)).First!.Value;
+        Assert.AreEqual("confirmed", leg.Text("source_status"));
+        Assert.AreEqual("synthetic-transfer", leg.Text("source_matched_reference"));
+        Assert.AreEqual(now, leg.Text("source_checked_at"));
+        Assert.AreEqual("conflicted", leg.Text("reservation_status"));
+        Assert.AreEqual(1L, leg.Number("reservation_conflict"));
+        Assert.AreEqual(0, (await gateway.Query(SqlText("ImportSql", "Transportation", "Travel.Api.Data"), [other], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [other, "dietary"], default)).Rows.Count);
+    }
+
+    [TestMethod]
     public async Task Mcp_external_binding_is_trip_scoped_and_requires_live_grant_and_session()
     {
         var store = new FakeCosmosStore();

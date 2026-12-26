@@ -159,7 +159,8 @@
     {
         var result = await request;
         if (current != generation || trip != TripId) return;
-        if (result.Status is 401 or 403 or 404) { await DenyAccess(result.Status); return; }
+        if (result.AccessStatus is { } access) { await DenyAccess(access); return; }
+        if (result.Status is 401 or 403) { await DenyAccess(result.Status); return; }
         if (accessDenied) return;
         readiness = result.IsSuccess && result.Value is not null ? ReadinessEvidence.Normalize(result.Value) : null;
         readinessError = result.IsSuccess && readiness is not null ? null : ReadError(result.Status, result.Error);
