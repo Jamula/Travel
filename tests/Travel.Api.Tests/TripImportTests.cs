@@ -69,8 +69,8 @@ public sealed class TripImportTests
         for (var count = 0; count <= 3; count++)
         {
             await using var factory = await Factory.Start(stagedRoutes: count);
-            var owner = await factory.Bootstrap();
-            var capability = await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/imports/capability", owner);
+            var testOwner = await factory.Bootstrap();
+            var capability = await factory.Send("GET", $"/api/v1/trips/{testOwner.Trip}/imports/capability", testOwner);
             Assert.AreEqual(HttpStatusCode.OK, capability.StatusCode, await capability.Content.ReadAsStringAsync());
             Assert.AreEqual(count == 3, (await Body(capability)).GetProperty("available").GetBoolean(), $"registered routes: {count}");
         }
