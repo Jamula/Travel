@@ -49,6 +49,13 @@ async function fixture(page) {
     }
     if (path === prefix && method === "GET") return state.access === 200 ? json(trip()) : denied(state.access);
     if (path === `${prefix}/itinerary` && method === "GET") return state.access === 200 ? json({ itinerary }) : denied(state.access);
+    if (path === `${prefix}/readiness` && method === "GET") {
+      return !state.network ? offline() : state.access === 200
+        ? json({ tripId, entryStatus: "unverified", entryEligibility: "unverified" }) : denied(state.access);
+    }
+    if (path === `${prefix}/documents` && method === "GET") {
+      return !state.network ? offline() : state.access === 200 ? json({ documents: [] }) : denied(state.access);
+    }
     if (path === `${prefix}/messages` && method === "GET") {
       return state.access === 200 ? json({ messages: state.messages, suggestions: [] }) : denied(state.access);
     }
