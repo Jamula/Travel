@@ -19,6 +19,7 @@ public static class TripItRegistration
             client.Timeout = TimeSpan.FromSeconds(15);
         }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddScoped<TripItService>();
+        services.AddHostedService<TripItCleanupService>();
         return services;
     }
 
@@ -52,8 +53,9 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
 {
     internal static async Task CleanupOwnership(IWorkerGateway data, string trip, string user, CancellationToken token)
     {
-        while ((await data.Query(TripItSql.DeleteOwnerState, [trip, user], token)).Rows.Count == 25) { }
-        while ((await data.Query(TripItSql.DeleteOwnerDrafts, [trip, user], token)).Rows.Count == 25) { }
+        var generation = (await data.Query(TripItSql.Generation, [trip, user], token)).First?.Number("generation") ?? 0;
+        while ((await data.Query(TripItSql.DeleteOwnerState, [trip, user, generation], token)).Rows.Count == 25) { }
+        while ((await data.Query(TripItSql.DeleteOwnerDrafts, [trip, user, generation], token)).Rows.Count == 25) { }
     }
 
     public async Task<IResult> Start(string trip, string user, HttpContext context, CancellationToken token) => await Run(async () =>
@@ -67,7 +69,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var request = await client.RequestToken(token);
         var id = StateId(state);
         var binding = TokenService.NewToken();
-        if (!await Save(id, trip, user, "request", request, now.AddMinutes(10), now, generation, TokenService.Hash(binding), token))
+        if (!await Save(id, trip, user, "request", request, now.AddMinutes(10), now, generation, TokenService.Hash(binding), Http.Principal(context).SessionId, token))
             return Http.Error(Http.Conflict);
         context.Response.Cookies.Append(CookieName(state), binding, CookieOptions());
         var callback = options.Value.TripIt.CallbackUrl + "?state=" + Uri.EscapeDataString(state);
@@ -91,6 +93,9 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         if (request is null || !TokenService.Equal(request.Token, providerToken!))
             return Http.Error(new ApiError(403, "tripit_access_denied", "TripIt denied authorization or the request token did not match."));
         var generation = current.Number("generation");
+        var session = current.OptionalText("session_id");
+        if (session is null || (await data.Query(TripItSql.SessionActive, [session, current.Text("owner_id"), Http.Stamp(clock.GetUtcNow())], token)).First is null)
+            return Http.Error(Http.Conflict);
         var access = await client.AccessToken(request, token);
         var trip = current.Text("trip_id");
         var user = current.Text("owner_id");
@@ -100,8 +105,18 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var accessId = AccessId(trip, user);
         var completed = (await data.Query(TripItSql.Complete, [id, accessId, trip, user, generation,
             TripItProtection.Encrypt(key, access.Token, accessId + ":token"), TripItProtection.Encrypt(key, access.Secret, accessId + ":secret"),
-            Http.Stamp(now.AddYears(10)), Http.Stamp(now), id, trip, user, generation, Http.Stamp(now), trip, user, trip, user, generation], token)).First;
-        if (completed is null) return Http.Error(Http.Conflict);
+            Http.Stamp(now.AddYears(10)), Http.Stamp(now), id, trip, user, generation, Http.Stamp(now), trip, user, trip, user, generation,
+            id, user, Http.Stamp(now)], token)).First;
+        if (completed is null)
+        {
+            if (options.Value.TripIt.RevocationUrl is not null &&
+                (await Generation(trip, user, token) != generation || (await data.Query(TripItSql.SessionActive, [session, user, Http.Stamp(clock.GetUtcNow())], token)).First is null))
+            {
+                try { await client.Revoke(access, CancellationToken.None); }
+                catch (TripItException) { return Http.Error(new ApiError(502, "tripit_provider_revocation_failed", "TripIt could not revoke the discarded authorization.")); }
+            }
+            return Http.Error(Http.Conflict);
+        }
         context.Response.Cookies.Delete(CookieName(state!), CookieOptions(false));
         return Http.Json(new { authorized = true, tripId = trip });
     });
@@ -224,11 +239,11 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     }
 
     private async Task<bool> Save(string id, string trip, string user, string kind, TripItToken value, DateTimeOffset expires, DateTimeOffset now,
-        long generation, string? binding, CancellationToken token)
+        long generation, string? binding, string? session, CancellationToken token)
     {
         var key = options.Value.TripIt.TokenProtectionKey!;
         return (await data.Query(TripItSql.SaveState, [id, trip, user, kind, TripItProtection.Encrypt(key, value.Token, id + ":token"),
-            TripItProtection.Encrypt(key, value.Secret, id + ":secret"), Http.Stamp(expires), Http.Stamp(now), generation, binding,
+            TripItProtection.Encrypt(key, value.Secret, id + ":secret"), Http.Stamp(expires), Http.Stamp(now), generation, binding, session,
             trip, user, trip, user, generation], token)).First is not null;
     }
 
@@ -260,7 +275,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     private static string AccessId(string trip, string user) => TokenService.Hash("tripit:access:" + trip + "\0" + user);
     private static string GenerationId(string trip, string user) => TokenService.Hash("tripit:generation:" + trip + "\0" + user);
     private static string CookieName(string state) => TripItRegistration.CookiePrefix + state;
-    private static CookieOptions CookieOptions(bool set = true) => new() { Path = TripItRegistration.CallbackPath, Secure = true, HttpOnly = true,
+    private static CookieOptions CookieOptions(bool set = true) => new() { Path = "/", Secure = true, HttpOnly = true,
         SameSite = SameSiteMode.Lax, MaxAge = set ? TimeSpan.FromMinutes(10) : null, IsEssential = true };
     private async Task<long> Generation(string trip, string user, CancellationToken token) =>
         (await data.Query(TripItSql.Generation, [trip, user], token)).First?.Number("generation") ?? 0;

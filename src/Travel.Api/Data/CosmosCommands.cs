@@ -64,10 +64,12 @@ internal static class CosmosCommands
         (M07Sql.AddEntry, new("add-entry", false, 9)), (M07Sql.Itinerary, new("archive-itinerary", true, 1)),
         (M07Sql.Reservations, new("archive-reservations", true, 1)),
         (TripItSql.State, new("tripit-state", true, 1)), (TripItSql.Generation, new("tripit-generation", true, 2)),
-        (TripItSql.SaveState, new("tripit-save-state", false, 15)), (TripItSql.Complete, new("tripit-complete", false, 19)),
+        (TripItSql.SessionActive, new("tripit-session-active", true, 3)),
+        (TripItSql.SaveState, new("tripit-save-state", false, 16)), (TripItSql.Complete, new("tripit-complete", false, 22)),
         (TripItSql.Revoke, new("tripit-revoke", false, 7)),
         (TripItSql.DeleteState, new("tripit-delete-state", false, 1)), (TripItSql.DeleteRequests, new("tripit-delete-requests", false, 4)),
-        (TripItSql.DeleteOwnerState, new("tripit-delete-owner-state", false, 2)), (TripItSql.DeleteOwnerDrafts, new("tripit-delete-owner-drafts", false, 2)),
+        (TripItSql.DeleteOwnerState, new("tripit-delete-owner-state", false, 3)), (TripItSql.DeleteOwnerDrafts, new("tripit-delete-owner-drafts", false, 3)),
+        (TripItSql.PendingCleanup, new("tripit-cleanup-pending", true, 0)), (TripItSql.CleanupOwner, new("tripit-cleanup-owner", false, 3)),
         (TripItSql.Draft, new("tripit-draft", true, 3)),
         (TripItSql.SaveDraft, new("tripit-save-draft", false, 13)), (TripItSql.DeleteDraft, new("tripit-delete-draft", false, 3))
     ];
