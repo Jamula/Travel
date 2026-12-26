@@ -34,7 +34,7 @@ async function fixture(page, context) {
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic-member", sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" });
     if (path === `/api/v1/trips/${tripId}`) return state.trip === 200
       ? json({ id: tripId, title: "Synthetic readiness trip", revision: 1, role: state.role })
-      : route.abort("internetdisconnected");
+      : state.trip === 0 ? route.abort("internetdisconnected") : json({ error: { message: "Trip unavailable." } }, state.trip);
     if (path.endsWith("/itinerary")) return json({ itinerary: [] });
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
@@ -214,6 +214,7 @@ for (const status of [401, 403, 404]) {
     await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
     if (status === 403) state.documents = status;
     else state.readiness = status;
+    if (status === 404) state.trip = 404;
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(page.getByRole("region", { name: "Travel readiness checklist" })).toHaveCount(0);
     await expect(page.getByRole("region", { name: "Trip messages and suggestions" })).toHaveCount(0);
