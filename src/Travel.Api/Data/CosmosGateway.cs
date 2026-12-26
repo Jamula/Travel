@@ -309,7 +309,12 @@ public static class CosmosRegistration
             return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
         services.AddSingleton<CosmosClient>(_ =>
         {
-            var clientOptions = new CosmosClientOptions { ApplicationName = "Travel" };
+            Observability.EnableCosmosTracing();
+            var clientOptions = new CosmosClientOptions
+            {
+                ApplicationName = "Travel",
+                CosmosClientTelemetryOptions = new() { DisableDistributedTracing = false }
+            };
             if (emulator)
             {
                 clientOptions.ConnectionMode = ConnectionMode.Gateway;
