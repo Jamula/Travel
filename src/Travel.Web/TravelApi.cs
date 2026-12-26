@@ -151,7 +151,14 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     public async Task<ApiResult<bool>> OptInAsync(string user, string trip, bool clearDenied = true)
     {
-        var generation = AuthorizationGeneration;
+        await authorizationGate.WaitAsync();
+        int generation;
+        try
+        {
+            if (observedUser is not null && observedUser != user) return new(401, false, "A valid session is required.");
+            generation = AuthorizationGeneration;
+        }
+        finally { authorizationGate.Release(); }
         var result = await ItineraryAsync(trip, false);
         if (!result.IsSuccess || result.Value is null)
         {
@@ -162,7 +169,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         await authorizationGate.WaitAsync();
         try
         {
-            if (generation != AuthorizationGeneration) return new(401, false, "A valid session is required.");
+            if (generation != AuthorizationGeneration || observedUser is not null && observedUser != user) return new(401, false, "A valid session is required.");
             await PrivateAsync<object?>("saveItinerary", user, trip, result.Value.Entries);
             var saved = await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
             return new(200, saved, saved ? null : "Offline storage is unavailable.");
@@ -195,7 +202,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public async Task<bool> QueueMessageEditAsync(string user, string trip, string message, string body, long revision, string key) =>
         js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "message.edit", new { message, body, revision });
     public async Task DiscardAsync(string user, string trip, string key) => await PrivateAsync<object?>("dequeue", user, trip, key);
-    public async Task<int> ReplayAsync(string user, string trip)
+    public async Task<int> ReplayAsync(string user, string trip, bool clearDenied = true)
     {
         if (js is null) return 0;
         var start = Stopwatch.GetTimestamp();
@@ -217,7 +224,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (result.Status is 401 or 403 or 404)
             {
                 if (result.Status == 403) await PrivateAsync<object?>("clearQueue", user, trip);
-                else await ClearDeniedAsync(trip, result.Status);
+                else if (clearDenied) await ClearDeniedAsync(trip, result.Status);
                 return ReplayResult(result.Status, start);
             }
             return ReplayResult(result.Status, start);

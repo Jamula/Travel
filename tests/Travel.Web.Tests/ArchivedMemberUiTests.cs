@@ -247,6 +247,30 @@ public sealed class ArchivedMemberUiTests
         CollectionAssert.AreEqual(new[] { "synthetic-user", "renewed-user" }, userCalls);
     }
 
+    [TestMethod]
+    public async Task Opt_in_rejects_an_old_supplied_user_even_if_generation_was_captured_after_account_switch()
+    {
+        var fixture = new Fixture { SessionUser = "renewed-user" };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var result = await api.OptInAsync("synthetic-user", "trip", false);
+        Assert.AreEqual(401, result.Status);
+        Assert.IsFalse(result.Value);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary"));
+    }
+
+    [TestMethod]
+    public async Task Replay_can_defer_unauthorized_cleanup_for_the_current_page()
+    {
+        var fixture = new Fixture { MutationStatus = 401 };
+        fixture.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false)];
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        Assert.AreEqual(401, await api.ReplayAsync("synthetic-user", "trip", false));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
     private static async Task<string> Render(Fixture fixture)
     {
         using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
@@ -273,6 +297,7 @@ public sealed class ArchivedMemberUiTests
         public int SessionStatus { get; set; } = 200;
         public string SessionUser { get; set; } = "synthetic-user";
         public int CollaborationStatus { get; set; } = 200;
+        public int MutationStatus { get; set; } = 200;
         public int TripRequests { get; private set; }
         public bool RestoreAfterArchiveRead { get; set; }
         public bool HoldItinerary { get; set; }
@@ -305,6 +330,7 @@ public sealed class ArchivedMemberUiTests
             if (path.EndsWith("/messages", StringComparison.Ordinal) || path.EndsWith("/history", StringComparison.Ordinal) || path.EndsWith("/conflicts", StringComparison.Ordinal))
                 if (CollaborationStatus != 200) return Response(CollaborationStatus, "{}");
             if (path == "/api/v1/auth/session" && SessionStatus != 200) return Response(SessionStatus, "{}");
+            if (request.Method != HttpMethod.Get && MutationStatus != 200) return Response(MutationStatus, "{}");
             var body = path switch
             {
                 "/api/v1/auth/session" => JsonSerializer.Serialize(new { userId = SessionUser, csrfToken = "synthetic-csrf" }),
@@ -329,11 +355,13 @@ public sealed class ArchivedMemberUiTests
     {
         public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
         public bool StoreItinerary { get; set; } = true;
+        public QueuedMutation[] Queue { get; set; } = [];
         private OfflineItinerary? itinerary;
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
             Calls.Add((identifier, args ?? []));
+            if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return ValueTask.FromResult((TValue)(object)Queue);
             if (identifier == "Travel.saveItinerary" && StoreItinerary) itinerary = new OfflineItinerary((string)args![1]!, (OfflineEntry[])args[2]!);
             if (identifier == "Travel.itinerary" && typeof(TValue) == typeof(OfflineItinerary))
                 return ValueTask.FromResult(StoreItinerary && itinerary is not null ? (TValue)(object)itinerary : default(TValue)!);
