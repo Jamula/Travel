@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.JSInterop;
@@ -64,6 +64,77 @@ public sealed class TravelApiTests
         var result = await api.TripsAsync();
         Assert.AreEqual("Synthetic", result.Value!.Single().Name);
         Assert.AreEqual("viewer", result.Value!.Single().Role);
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_contract_is_read_only_and_never_cached()
+    {
+        var requests = new List<(string Path, string Method)>();
+        var js = new PrivateRuntime();
+        var response = HttpStatusCode.OK;
+        var tripStatus = HttpStatusCode.OK;
+        var handler = new StubHandler((request, _) =>
+        {
+            requests.Add((request.RequestUri!.AbsolutePath, request.Method.Method));
+            var body = """{"tripId":"trip","dietaryRequirement":"vegetarian","suitableOptions":["Synthetic option"],"dietaryStatus":"suggested","dietaryEligibility":"unverified","dietarySourceReference":"SG-TEST:dietary","dietaryCheckedAt":"2026-12-21T00:00:00Z","dietaryExpiresAt":"2026-12-21T00:01:00Z","transferStatus":"unverified","transferBuffers":[{"id":"leg","key":"transfer","title":"Synthetic transfer","sourceReference":"SG-TEST:hotel","bufferMinutes":30,"requiredBufferMinutes":90,"bufferStatus":"unverified","evidenceStatus":"conflicted","verificationStatus":"unverified","bookingConfirmed":false,"stale":true,"expiresAt":"2026-12-21T00:01:00Z"}]}""";
+            return new HttpResponseMessage(request.RequestUri.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal) ? response : tripStatus)
+                { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var data = await api.ReadinessAsync("id with space");
+        Assert.IsTrue(data.IsSuccess);
+        Assert.AreEqual("suggested", data.Value!.DietaryStatus);
+        Assert.AreEqual("unverified", data.Value.DietaryEligibility);
+        Assert.AreEqual("SG-TEST:dietary", data.Value.DietarySourceReference);
+        Assert.AreEqual("2026-12-21T00:01:00Z", data.Value.DietaryExpiresAt);
+        var transfer = data.Value.TransferBuffers!.Single();
+        Assert.AreEqual("conflicted", transfer.EvidenceStatus);
+        Assert.IsFalse(transfer.BookingConfirmed);
+        Assert.IsTrue(transfer.Stale);
+        Assert.AreEqual("2026-12-21T00:01:00Z", transfer.ExpiresAt);
+        CollectionAssert.AreEqual(new[] { ("/api/v1/trips/id%20with%20space/readiness", "GET") }, requests);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue" or "Travel.forgetTrip" or "Travel.clearPrivate"));
+        response = HttpStatusCode.NotFound;
+        var endpointOnly = await api.ReadinessAsync("missing");
+        Assert.AreEqual(404, endpointOnly.Status);
+        Assert.IsNull(endpointOnly.AccessStatus);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        tripStatus = HttpStatusCode.NotFound;
+        var denied = await api.ReadinessAsync("missing");
+        Assert.AreEqual(404, denied.Status);
+        Assert.AreEqual(404, denied.AccessStatus);
+        Assert.AreEqual("missing", js.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
+        response = HttpStatusCode.Unauthorized;
+        var revoked = await api.ReadinessAsync("revoked");
+        Assert.AreEqual(401, revoked.Status);
+        Assert.AreEqual(401, revoked.AccessStatus);
+        Assert.IsTrue(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        response = HttpStatusCode.Forbidden;
+        var forbidden = await api.ReadinessAsync("forbidden");
+        Assert.AreEqual(403, forbidden.Status);
+        Assert.AreEqual(403, forbidden.AccessStatus);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
+    public async Task Readiness_invalidation_cancels_pending_work_and_does_not_clear_new_session_data()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var js = new PrivateRuntime();
+        var handler = new AsyncStubHandler((request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness") && ++requests == 1)
+                return pending.Task;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"tripId":"trip"}""", Encoding.UTF8, "application/json") });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var first = api.ReadinessAsync("trip");
+        api.InvalidateReadiness();
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        Assert.AreEqual(0, (await first).Status);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsTrue((await api.ReadinessAsync("trip")).IsSuccess);
     }
 
     [TestMethod]
@@ -348,5 +419,10 @@ public sealed class TravelApiTests
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> respond) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(respond(request, cancellationToken));
+    }
+
+    private sealed class AsyncStubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request, cancellationToken);
     }
 }

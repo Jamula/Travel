@@ -73,8 +73,14 @@ internal static class ImportSql
         """;
 
     internal const string Transportation = """
-        SELECT id,key,title,source_id,source_reference,reservation_id,origin,destination,starts_at_utc,ends_at_utc,
-          time_zone,buffer_minutes,required_buffer_minutes,status FROM transportation_legs WHERE trip_id=? ORDER BY key
+        SELECT l.id,l.key,l.title,l.source_id,l.source_reference,l.reservation_id,l.origin,l.destination,l.starts_at_utc,l.ends_at_utc,
+          l.time_zone,l.buffer_minutes,l.required_buffer_minutes,l.status,s.status AS source_status,s.reference AS source_matched_reference,
+          s.checked_at AS source_checked_at,s.url AS source_url,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          r.status AS reservation_status,EXISTS(SELECT 1 FROM conflicts c WHERE c.trip_id=l.trip_id AND c.target_id=l.reservation_id) AS reservation_conflict
+        FROM transportation_legs l LEFT JOIN sources s ON s.trip_id=l.trip_id AND s.id=l.source_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        LEFT JOIN reservations r ON r.trip_id=l.trip_id AND r.id=l.reservation_id
+        WHERE l.trip_id=? ORDER BY l.key
         """;
 
     internal const string Readiness = """
