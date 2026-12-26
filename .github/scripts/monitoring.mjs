@@ -184,8 +184,10 @@ async function publicChecks(origin, fetchImpl, checks) {
   return { staticBuild, apiBuild };
 }
 
-async function authenticatedChecks(origin, credentials, fetchImpl) {
+async function authenticatedChecks(origin, credentials, fetchImpl, required = false) {
   const { session, csrf, tripId } = credentials;
+  if (!origin) return result("skipped", "approved public origin unavailable");
+  if (!session && !csrf && !tripId && !required) return result("skipped", "owner approval and synthetic environment credentials not configured");
   if (!session || !csrf || !tripId) return result("failed", "owner-approved mode requires synthetic session, CSRF and trip ID");
   if (!tokenPattern.test(session) || !tokenPattern.test(csrf) || !uuidPattern.test(tripId))
     return result("failed", "invalid synthetic credential or trip ID format");
@@ -253,12 +255,11 @@ export async function collectEvidence({
     evidence.staticBuild = builds.staticBuild;
     evidence.apiBuild = builds.apiBuild;
   }
-  const enabled = authenticatedEnabled === true || authenticatedEnabled === "true";
-  if (authenticatedEnabled && authenticatedEnabled !== true && authenticatedEnabled !== "true" && authenticatedEnabled !== "false")
+  const explicit = authenticatedEnabled === true || authenticatedEnabled === "true";
+  const invalid = authenticatedEnabled && authenticatedEnabled !== true && authenticatedEnabled !== "true" && authenticatedEnabled !== "false";
+  evidence.checks.authenticated = await authenticatedChecks(root, { session, csrf, tripId }, fetchImpl, explicit);
+  if (invalid)
     evidence.checks.authenticated = result("failed", "authenticated enablement must be true or false");
-  else if (!enabled) evidence.checks.authenticated = result("skipped", "owner approval and synthetic environment credentials not enabled");
-  else if (!root) evidence.checks.authenticated = result("skipped", "approved public origin unavailable");
-  else evidence.checks.authenticated = await authenticatedChecks(root, { session, csrf, tripId }, fetchImpl);
   if (expected && evidence.staticBuild && evidence.apiBuild)
     evidence.checks["expected-revision"] = evidence.staticBuild === expected && evidence.apiBuild === expected ?
       result("passed", "matches the expected production revision") : result("failed", "public revision differs from expected production revision");
@@ -277,7 +278,8 @@ export async function collectEvidence({
   evidence.status = Object.values(evidence.checks).some(check => check.status === "failed") ? "failed" : "passed";
   evidence.gates = {
     public: publicGate(evidence.checks),
-    authenticated: enabled ? (evidence.checks.authenticated.status === "passed" ? "live-verified" : "failed") : "owner-blocked",
+    authenticated: evidence.checks.authenticated.status === "skipped" ? "owner-blocked" :
+      evidence.checks.authenticated.status === "passed" ? "live-verified" : "failed",
     otel: "not-verified",
     recovery: "not-verified",
     approvals: "owner-action-required",
@@ -603,7 +605,7 @@ async function main() {
   if (mode === "check") {
     const evidence = await collectEvidence({
       origin: env.MONITORING_ORIGIN || defaultOrigin, expectedRevision: env.MONITORING_EXPECTED_REVISION,
-      authenticatedEnabled: env.MONITORING_AUTHENTICATED_ENABLED, session: env.MONITORING_SESSION, csrf: env.MONITORING_CSRF,
+      session: env.MONITORING_SESSION, csrf: env.MONITORING_CSRF,
       tripId: env.MONITORING_TRIP_ID, syntheticFailure: env.SYNTHETIC_FAILURE, runAttempt: env.GITHUB_RUN_ATTEMPT,
       owner: env.MONITORING_OWNER || "cyrusjamula", actor: env.SYNTHETIC_ACTOR,
       workflowRevision: env.GITHUB_SHA, runId: env.GITHUB_RUN_ID, event: env.GITHUB_EVENT_NAME,
