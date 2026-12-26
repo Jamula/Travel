@@ -299,6 +299,49 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    public async Task External_subject_binding_only_authenticates_the_exact_subject_on_advertised_MCP_routes()
+    {
+        await using var host = await Host.Start(oauth: true, external: true, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "read", subject: "bound-subject");
+        var proof = host.OAuth.Jwt("bound-subject", "travel:read");
+        foreach (var path in new[] { "/mcp", "/api/mcp", "/MCP/", "/API/MCP/" })
+        {
+            Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(proof, "travel.get_trip", new { tripId = owner.Trip }, path)).Status, path);
+        }
+        var binding = await host.Send("PUT", $"/api/v1/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "bound-subject", proof });
+        Assert.AreEqual(HttpStatusCode.OK, binding.StatusCode);
+        foreach (var path in new[] { "/api/v1/mcp", "/api/v1/mcp/" })
+        {
+            Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(proof, "ping", new { }, path)).Status, path);
+            var request = new { jsonrpc = "2.0", id = 1, method = "ping" };
+            Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("POST", path, owner, request, authorization: "Bearer " + proof)).StatusCode, path);
+            Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Rpc(grant, "ping", new { }, path)).Status, path);
+            Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", path, owner, request, authorization: "Bearer " + grant.Token)).StatusCode, path);
+            Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(owner, "ping", new { }, path)).Status, path);
+        }
+        var invalid = new[]
+        {
+            host.OAuth.Jwt("different-subject", "travel:read", claims: new() { ["email"] = "bound-subject", ["preferred_username"] = "bound-subject" }),
+            host.OAuth.Jwt("bound-subject", "travel:read", claims: new() { ["sub"] = null }),
+            host.OAuth.Jwt("bound-subject", "travel:read", claims: new() { ["sub"] = "" }),
+            host.OAuth.Jwt("bound-subject", "travel:read", claims: new() { ["sub"] = " " }),
+            host.OAuth.Jwt("bound-subject", "travel:read", claims: new() { ["sub"] = "bound-subject\n" }),
+            host.OAuth.Jwt("bound-subject", "travel:read", claims: new() { ["sub"] = new string('x', 257) }),
+            host.OAuth.Jwt("bound-subject", "travel:read", claims: new() { ["sub"] = 42 }),
+            host.OAuth.Jwt("bound-subject", "travel:read", issuer: "https://issuer.test/tenant/"),
+            host.OAuth.Jwt("bound-subject", "travel:read", expiry: host.Clock.GetUtcNow().ToUnixTimeSeconds())
+        };
+        foreach (var token in invalid)
+            Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip })).Status);
+        var unbound = await host.Send("PUT", $"/mcp/authorizations/{grant.Id}/binding", owner,
+            new { issuer = "https://issuer.test/tenant", subject = "bound-subject", proof = invalid[0] });
+        Assert.AreEqual(HttpStatusCode.BadRequest, unbound.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(proof, "travel.get_trip", new { tripId = owner.Trip })).Status);
+    }
+
+    [TestMethod]
     public async Task Per_issuer_token_audience_is_exact_while_resource_and_proof_path_stay_canonical()
     {
         const string canonical = "https://travel.test/api/mcp";
@@ -359,6 +402,67 @@ public sealed class McpTests
         Assert.AreEqual(HttpStatusCode.MethodNotAllowed, (await host.Send("GET", "/mcp", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Rpc(owner, "tools/list", new { }, "/api/v1/mcp")).Status);
         await host.Gateway.Query(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "migrations", "0005_m05.sql")), [], default);
+    }
+
+    [TestMethod]
+    public async Task ChatGPT_synthetic_connection_discovers_tools_and_reads_the_bound_trip_over_Azure_MCP()
+    {
+        const string endpoint = "/api/mcp";
+        const string resource = "https://travel.test/api/mcp";
+        await using var host = await Host.Start(oauth: true, external: true, audience: resource, jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var trip = await host.Create(owner, "m05-synthetic-chatgpt");
+        await host.Grant(owner, trip, "read", subject: "synthetic-chatgpt-subject");
+        var token = host.OAuth.Jwt("synthetic-chatgpt-subject", "travel:read", audience: resource);
+
+        using var discovery = await host.Send("GET", "/api/mcp/.well-known/oauth-protected-resource", null);
+        Assert.AreEqual(HttpStatusCode.OK, discovery.StatusCode);
+        var metadata = await discovery.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual(resource, metadata.GetProperty("resource").GetString());
+        CollectionAssert.AreEqual(new[] { "https://issuer.test/tenant" }, metadata.GetProperty("authorization_servers").EnumerateArray().Select(value => value.GetString()).ToArray());
+        CollectionAssert.AreEqual(new[] { "header" }, metadata.GetProperty("bearer_methods_supported").EnumerateArray().Select(value => value.GetString()).ToArray());
+        CollectionAssert.AreEqual(new[] { "travel:read", "travel:write" }, metadata.GetProperty("scopes_supported").EnumerateArray().Select(value => value.GetString()).ToArray());
+
+        using var anonymous = await host.Send("POST", endpoint, null, new { jsonrpc = "2.0", id = 1, method = "initialize",
+            @params = new { protocolVersion = "2025-11-25", capabilities = new { }, clientInfo = new { name = "synthetic-chatgpt", version = "1" } } });
+        Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        Assert.AreEqual("Bearer resource_metadata=\"https://travel.test/api/mcp/.well-known/oauth-protected-resource\", scope=\"travel:read travel:write\"",
+            anonymous.Headers.WwwAuthenticate.ToString());
+        var anonymousBody = await anonymous.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual(-32001, anonymousBody.GetProperty("error").GetProperty("code").GetInt32());
+
+        var init = await host.Rpc(token, "initialize", new { protocolVersion = "2025-11-25", capabilities = new { },
+            clientInfo = new { name = "synthetic-chatgpt", version = "1" } }, endpoint);
+        Assert.AreEqual(HttpStatusCode.OK, init.Status);
+        Assert.AreEqual("2.0", init.Body.GetProperty("jsonrpc").GetString());
+        Assert.AreEqual("2025-11-25", init.Body.GetProperty("result").GetProperty("protocolVersion").GetString());
+        Assert.AreEqual("Travel", init.Body.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString());
+        Assert.AreEqual("1.0.0", init.Body.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
+        Assert.AreEqual(HttpStatusCode.Accepted, (await host.Rpc(token, "notifications/initialized", new { }, endpoint, notification: true)).Status);
+
+        var list = await host.Rpc(token, "tools/list", new { }, endpoint);
+        Assert.AreEqual(HttpStatusCode.OK, list.Status);
+        var tools = list.Body.GetProperty("result").GetProperty("tools").EnumerateArray().ToArray();
+        CollectionAssert.AreEquivalent(new[] { "travel.get_trip", "travel.update_trip", "travel.suggest_itinerary",
+            "travel.approve_action", "travel.external_action", "travel.send_feedback" }, tools.Select(tool => tool.GetProperty("name").GetString()).ToArray());
+        var read = tools.Single(tool => tool.GetProperty("name").GetString() == "travel.get_trip");
+        Assert.IsTrue(read.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
+        CollectionAssert.AreEqual(new[] { "tripId" }, read.GetProperty("inputSchema").GetProperty("required").EnumerateArray().Select(value => value.GetString()).ToArray());
+
+        var result = await host.Tool(token, "travel.get_trip", new { tripId = trip }, endpoint);
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        Assert.IsFalse(result.Body.GetProperty("result").GetProperty("isError").GetBoolean());
+        Assert.AreEqual(trip, result.Structured.GetProperty("tripId").GetString());
+        Assert.AreEqual("m05-synthetic-chatgpt", result.Structured.GetProperty("slug").GetString());
+        Assert.AreEqual("m05-synthetic-chatgpt", result.Structured.GetProperty("title").GetString());
+        Assert.AreEqual("owner", result.Structured.GetProperty("role").GetString());
+        Assert.AreEqual(1, result.Structured.GetProperty("revision").GetInt32());
+        var content = result.Body.GetProperty("result").GetProperty("content")[0];
+        Assert.AreEqual("text", content.GetProperty("type").GetString());
+        using var text = JsonDocument.Parse(content.GetProperty("text").GetString()!);
+        Assert.AreEqual("m05-synthetic-chatgpt", text.RootElement.GetProperty("slug").GetString());
+        Assert.AreEqual(trip, text.RootElement.GetProperty("tripId").GetString());
+        Assert.IsFalse(result.Body.GetRawText().Contains(token, StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -810,6 +914,212 @@ public sealed class McpTests
         var fresh = await host.Grant(owner, owner.Trip, "read");
         await host.Send("POST", "/api/v1/auth/logout", owner);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Tool(fresh, "travel.get_trip", new { tripId = owner.Trip })).Status);
+    }
+
+    [TestMethod]
+    public async Task Security_gate_wrong_trip_and_wrong_subject_denials_do_not_disclose_trip_data()
+    {
+        const string path = "/api/mcp";
+        await using var host = await Host.Start(oauth: true, external: true, audience: "https://travel.test/api/mcp", jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var other = await host.Create(owner, "other");
+        var outsider = await host.User("Outsider", "viewer", owner, owner.Trip);
+        var grant = await host.Grant(owner, owner.Trip, "write", subject: "owner-subject");
+        var token = host.OAuth.Jwt("owner-subject", "travel:write", audience: host.Audience);
+        var wrongSubject = host.OAuth.Jwt("unbound-subject", "travel:write", audience: host.Audience);
+        await host.Grant(owner, other, "read", subject: "other-subject");
+        var otherSubject = host.OAuth.Jwt("other-subject", "travel:read", audience: host.Audience);
+        var read = await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, path);
+        Assert.AreEqual(HttpStatusCode.OK, read.Status);
+        Assert.AreEqual(owner.Trip, read.Structured.GetProperty("tripId").GetString());
+        Assert.AreEqual("Owner trip", read.Structured.GetProperty("title").GetString());
+        foreach (var auth in new object[] { grant, token })
+        {
+            var wrongRead = await host.Tool(auth, "travel.get_trip", new { tripId = other }, path);
+            AssertRpcError(wrongRead, HttpStatusCode.Forbidden, -32003, "The MCP authorization does not cover this trip.");
+            var wrongWrite = await host.Tool(auth, "travel.update_trip",
+                new { tripId = other, title = "Not allowed", revision = 1, idempotencyKey = "wrong-trip" }, path);
+            AssertRpcError(wrongWrite, HttpStatusCode.Forbidden, -32003, "The MCP authorization does not cover this trip.");
+            foreach (var response in new[] { wrongRead, wrongWrite })
+            {
+                Assert.IsFalse(response.Body.GetRawText().Contains(other, StringComparison.Ordinal));
+                Assert.IsFalse(response.Body.GetRawText().Contains("Not allowed", StringComparison.Ordinal));
+            }
+        }
+        var outsiderGrant = await host.Grant(outsider, owner.Trip, "read");
+        var inaccessible = await host.Tool(outsiderGrant, "travel.get_trip", new { tripId = other }, path);
+        var unknown = await host.Tool(outsiderGrant, "travel.get_trip", new { tripId = Guid.NewGuid().ToString() }, path);
+        AssertRpcError(inaccessible, HttpStatusCode.NotFound, -32004, "The trip was not found.");
+        Assert.AreEqual(inaccessible.Body.GetProperty("error").GetRawText(), unknown.Body.GetProperty("error").GetRawText());
+        var unbound = await host.Tool(wrongSubject, "travel.get_trip", new { tripId = owner.Trip }, path);
+        AssertRpcError(unbound, HttpStatusCode.Unauthorized, -32001, "A valid session or MCP authorization is required.");
+        var unboundWrite = await host.Tool(wrongSubject, "travel.update_trip",
+            new { tripId = owner.Trip, title = "Not allowed", revision = 1, idempotencyKey = "wrong-subject" }, path);
+        AssertRpcError(unboundWrite, HttpStatusCode.Unauthorized, -32001, "A valid session or MCP authorization is required.");
+        AssertRpcError(await host.Tool(otherSubject, "travel.get_trip", new { tripId = owner.Trip }, path),
+            HttpStatusCode.Forbidden, -32003, "The MCP authorization does not cover this trip.");
+        var otherRead = await host.Tool(otherSubject, "travel.get_trip", new { tripId = other }, path);
+        Assert.AreEqual(HttpStatusCode.OK, otherRead.Status);
+        Assert.AreEqual(other, otherRead.Structured.GetProperty("tripId").GetString());
+        foreach (var response in new[] { unbound, unboundWrite })
+        {
+            Assert.IsFalse(response.Body.GetRawText().Contains(wrongSubject, StringComparison.Ordinal));
+            Assert.IsFalse(response.Body.GetRawText().Contains("unbound-subject", StringComparison.Ordinal));
+            Assert.IsFalse(response.Body.GetRawText().Contains(owner.Trip, StringComparison.Ordinal));
+        }
+        var unchanged = await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, path);
+        Assert.AreEqual("Owner trip", unchanged.Structured.GetProperty("title").GetString());
+        Assert.AreEqual(1, unchanged.Structured.GetProperty("revision").GetInt32());
+        var otherTrip = await host.Send("GET", $"/api/v1/trips/{other}", owner);
+        Assert.AreEqual(HttpStatusCode.OK, otherTrip.StatusCode);
+        Assert.AreEqual("other", (await otherTrip.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("title").GetString());
+        Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_commands WHERE trip_id IN (?,?)", [owner.Trip, other], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0, host.Fake.Calls);
+    }
+
+    [TestMethod]
+    public async Task Security_gate_viewer_cannot_write_even_with_static_or_external_write_grants()
+    {
+        const string path = "/api/mcp";
+        await using var host = await Host.Start(oauth: true, external: true, audience: "https://travel.test/api/mcp", jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
+        var grant = await host.Grant(viewer, owner.Trip, "write", subject: "viewer-subject");
+        var token = host.OAuth.Jwt("viewer-subject", "travel:write", audience: host.Audience);
+        foreach (var auth in new object[] { grant, token })
+        {
+            var read = await host.Tool(auth, "travel.get_trip", new { tripId = owner.Trip }, path);
+            Assert.AreEqual(HttpStatusCode.OK, read.Status);
+            Assert.AreEqual("viewer", read.Structured.GetProperty("role").GetString());
+            var update = await host.Tool(auth, "travel.update_trip",
+                new { tripId = owner.Trip, title = "Viewer mutation", revision = 1, idempotencyKey = "viewer-update" }, path);
+            AssertRpcError(update, HttpStatusCode.Forbidden, -32003, "The trip role does not permit writes.");
+            var approval = await host.Tool(auth, "travel.approve_action",
+                new { tripId = owner.Trip, action = "booking", target = "hotel", idempotencyKey = "viewer-approval" }, path);
+            AssertRpcError(approval, HttpStatusCode.Forbidden, -32003, "The trip role does not permit writes.");
+            var external = await host.Tool(auth, "travel.external_action",
+                new { tripId = owner.Trip, action = "booking", target = "hotel", approvalId = Guid.NewGuid().ToString(), idempotencyKey = "viewer-effect" }, path);
+            AssertRpcError(external, HttpStatusCode.Forbidden, -32003, "The trip role does not permit writes.");
+        }
+        var unchanged = await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, path);
+        Assert.AreEqual("Owner trip", unchanged.Structured.GetProperty("title").GetString());
+        Assert.AreEqual(1, unchanged.Structured.GetProperty("revision").GetInt32());
+        Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_commands WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_approvals WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_effects WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0, host.Fake.Calls);
+    }
+
+    [TestMethod]
+    public async Task Security_gate_grant_revocation_denies_the_next_protected_request_for_static_and_external_tokens()
+    {
+        const string path = "/api/mcp";
+        await using var host = await Host.Start(oauth: true, external: true, audience: "https://travel.test/api/mcp", jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "write", subject: "owner-subject");
+        var token = host.OAuth.Jwt("owner-subject", "travel:write", audience: host.Audience);
+        var args = new { tripId = owner.Trip, title = "Revoked mutation", revision = 1, idempotencyKey = "revoked-write" };
+        var binding = $"/mcp/authorizations/{grant.Id}/binding";
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, path)).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(grant, "travel.get_trip", new { tripId = owner.Trip }, path)).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", binding, owner)).StatusCode);
+        AssertRpcError(await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, path),
+            HttpStatusCode.Unauthorized, -32001, "A valid session or MCP authorization is required.");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(grant, "travel.get_trip", new { tripId = owner.Trip }, path)).Status);
+        var rebound = await host.Send("PUT", binding, owner, new { issuer = "https://issuer.test/tenant", subject = "owner-subject", proof = token });
+        Assert.AreEqual(HttpStatusCode.OK, rebound.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, path)).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/mcp/authorizations/{grant.Id}", owner)).StatusCode);
+        foreach (var auth in new object[] { grant, token })
+        {
+            AssertRpcError(await host.Tool(auth, "travel.get_trip", new { tripId = owner.Trip }, path),
+                HttpStatusCode.Unauthorized, -32001, "A valid session or MCP authorization is required.");
+            AssertRpcError(await host.Tool(auth, "travel.update_trip", args, path),
+                HttpStatusCode.Unauthorized, -32001, "A valid session or MCP authorization is required.");
+        }
+        var trip = await host.Send("GET", $"/api/v1/trips/{owner.Trip}", owner);
+        Assert.AreEqual(HttpStatusCode.OK, trip.StatusCode);
+        var unchanged = await trip.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual("Owner trip", unchanged.GetProperty("title").GetString());
+        Assert.AreEqual(1, unchanged.GetProperty("revision").GetInt32());
+        Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_commands WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM audit_events WHERE trip_id=? AND action='trip.edit'", [owner.Trip], default)).First!.Value.Number("n"));
+        var fresh = await host.Grant(owner, owner.Trip, "write");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(fresh, "travel.get_trip", new { tripId = owner.Trip }, path)).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(fresh, "travel.update_trip", args, path)).Status);
+    }
+
+    [TestMethod]
+    public async Task Security_gate_replay_preserves_results_and_never_duplicates_writes_or_effects()
+    {
+        const string path = "/api/mcp";
+        await using var host = await Host.Start(oauth: true, external: true, audience: "https://travel.test/api/mcp", jwks: "https://issuer.test/keys");
+        var owner = await host.Bootstrap();
+        var grant = await host.Grant(owner, owner.Trip, "write", subject: "owner-subject");
+        var token = host.OAuth.Jwt("owner-subject", "travel:write", audience: host.Audience);
+        var edit = new { tripId = owner.Trip, title = "Replayed title", revision = 1, idempotencyKey = "edit" };
+        var first = await host.Tool(token, "travel.update_trip", edit, path);
+        Assert.AreEqual(HttpStatusCode.OK, first.Status);
+        Assert.AreEqual(2, first.Structured.GetProperty("revision").GetInt32());
+        var replay = await host.Tool(grant, "travel.update_trip", edit, path);
+        Assert.AreEqual(HttpStatusCode.OK, replay.Status);
+        Assert.AreEqual(first.Structured.GetRawText(), replay.Structured.GetRawText());
+        AssertRpcError(await host.Tool(token, "travel.update_trip",
+            new { tripId = owner.Trip, title = "Different", revision = 1, idempotencyKey = "edit" }, path),
+            HttpStatusCode.Conflict, -32009, "The idempotency key was used for a different request.");
+        AssertRpcError(await host.Tool(grant, "travel.update_trip",
+            new { tripId = owner.Trip, title = "Stale", revision = 1, idempotencyKey = "stale" }, path),
+            HttpStatusCode.Conflict, -32009, "The operation conflicts with the current state.");
+        var approvalArgs = new { tripId = owner.Trip, action = "booking", target = "hotel", idempotencyKey = "approval" };
+        var approval = await host.Tool(token, "travel.approve_action", approvalArgs, path);
+        Assert.AreEqual(HttpStatusCode.OK, approval.Status);
+        var approvalId = approval.Structured.GetProperty("approvalId").GetString();
+        var approvalReplay = await host.Tool(grant, "travel.approve_action", approvalArgs, path);
+        Assert.AreEqual(HttpStatusCode.OK, approvalReplay.Status);
+        Assert.AreEqual(owner.Trip, approvalReplay.Structured.GetProperty("tripId").GetString());
+        Assert.AreEqual(approvalId, approvalReplay.Structured.GetProperty("approvalId").GetString());
+        Assert.AreEqual(approval.Structured.GetRawText(), approvalReplay.Structured.GetRawText());
+        var args = new { tripId = owner.Trip, action = "booking", target = "hotel", approvalId, idempotencyKey = "effect" };
+        host.Fake.FailOnce = true;
+        AssertRpcError(await host.Tool(token, "travel.external_action", args, path),
+            HttpStatusCode.ServiceUnavailable, -32000, "The simulated action is durable; retry the same idempotency key.");
+        var retry = await host.Tool(grant, "travel.external_action", args, path);
+        Assert.AreEqual(HttpStatusCode.OK, retry.Status);
+        Assert.IsTrue(retry.Structured.GetProperty("simulated").GetBoolean());
+        var effectId = retry.Structured.GetProperty("effectId").GetString();
+        var retryAgain = await host.Tool(token, "travel.external_action", args, path);
+        Assert.AreEqual(HttpStatusCode.OK, retryAgain.Status);
+        Assert.AreEqual(effectId, retryAgain.Structured.GetProperty("effectId").GetString());
+        Assert.AreEqual(retry.Structured.GetRawText(), retryAgain.Structured.GetRawText());
+        AssertRpcError(await host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel", approvalId, idempotencyKey = "other-effect" }, path),
+            HttpStatusCode.Forbidden, -32003, "An unconsumed exact approval from this actor is required.");
+        var state = await host.Tool(token, "travel.get_trip", new { tripId = owner.Trip }, path);
+        Assert.AreEqual("Replayed title", state.Structured.GetProperty("title").GetString());
+        Assert.AreEqual(2, state.Structured.GetProperty("revision").GetInt32());
+        Assert.AreEqual(3, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_commands WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_approvals WHERE trip_id=? AND consumed_at IS NOT NULL", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_effects WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM audit_events WHERE trip_id=? AND action='trip.edit'", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM audit_events WHERE trip_id=? AND action='mcp.external_action'", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, host.Fake.Calls);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/mcp/authorizations/{grant.Id}", owner)).StatusCode);
+        foreach (var auth in new object[] { grant, token })
+            AssertRpcError(await host.Tool(auth, "travel.external_action", args, path),
+                HttpStatusCode.Unauthorized, -32001, "A valid session or MCP authorization is required.");
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM mcp_effects WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM audit_events WHERE trip_id=? AND action='mcp.external_action'", [owner.Trip], default)).First!.Value.Number("n"));
+        Assert.AreEqual(1, host.Fake.Calls);
+    }
+
+    private static void AssertRpcError(Response response, HttpStatusCode status, int code, string message)
+    {
+        Assert.AreEqual(status, response.Status);
+        Assert.AreEqual("2.0", response.Body.GetProperty("jsonrpc").GetString());
+        Assert.AreEqual(1, response.Body.GetProperty("id").GetInt32());
+        Assert.AreEqual(code, response.Body.GetProperty("error").GetProperty("code").GetInt32());
+        Assert.AreEqual(message, response.Body.GetProperty("error").GetProperty("message").GetString());
+        Assert.IsFalse(response.Body.TryGetProperty("result", out _));
     }
 
     [TestMethod]

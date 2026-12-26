@@ -229,7 +229,8 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private async Task<bool> Proves(string issuer, string subject, string proof, CancellationToken token)
     {
         if (options.Value.McpOAuthAudience is not { } audience) return false;
-        var verified = await jwt.Validate(proof, new Uri(audience).AbsolutePath, token);
+        var path = new Uri(audience).AbsolutePath;
+        var verified = await jwt.Validate(proof, path == "/" ? "/mcp" : path, token);
         return verified is not null && verified.Issuer == issuer && verified.Subject == subject;
     }
 
