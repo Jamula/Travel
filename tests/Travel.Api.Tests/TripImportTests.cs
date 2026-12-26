@@ -1082,9 +1082,11 @@ public sealed class TripImportTests
             "booking ABC123", "confirmation ABC123", "reservation ABC123", "ticket ABC123",
             "Please use booking ABC123", "BOOKING  abc123", "booking ABC-123", "confirmation 12A3",
             "booking-ABC123", "booking_ABC123", "confirmation - ABC123", "confirmation ABCDEF",
-            "booking: ABC", "confirmation #ABC", "ticket=ABC", "reservation: ABC123"
+            "booking: ABC", "confirmation #ABC", "ticket=ABC", "reservation: ABC123",
+            "PNR_ABC123", "Record-locator: ABC123", "record_locator ABC123", "PNR-ABC123"
         };
-        var kinds = new[] { "booking-abc123", "confirmation_abc123", "reservation-abc123", "ticket-abc123" };
+        var kinds = new[] { "booking-abc123", "confirmation_abc123", "reservation-abc123", "ticket-abc123", "booking-abc-123",
+            "pnr_abc123", "record-locator-abc123" };
         foreach (var title in titles)
         {
             var failed = await factory.Send("POST", path, owner, new { title, localDate = "2027-04-02" });
