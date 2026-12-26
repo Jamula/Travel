@@ -252,6 +252,7 @@ public sealed class ManualReservationTests
         private readonly ConcurrentDictionary<string, CosmosItem> items = new();
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
         public Task<CosmosItem?> Get(string id, CancellationToken token) => Task.FromResult(items.GetValueOrDefault(id));
+        public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(items.ContainsKey(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
         public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
