@@ -16,6 +16,7 @@ $hosted = [ordered]@{
     GITHUB_WORKFLOW = 'M01 checks'
     GITHUB_JOB = 'coverage'
     GITHUB_EVENT_NAME = 'pull_request'
+    GITHUB_SHA = $head
 }
 $expectedRun = Join-Path $dir.FullName 'expected-run.json'
 $original = @{}
@@ -47,6 +48,7 @@ function New-Fixture($lines = 9500, $branches = 9500, $commit = $head, $total = 
             workflow = $hosted.GITHUB_WORKFLOW
             job = $hosted.GITHUB_JOB
             event = $hosted.GITHUB_EVENT_NAME
+            eventSha = $hosted.GITHUB_SHA
             url = "$($hosted.GITHUB_SERVER_URL)/$($hosted.GITHUB_REPOSITORY)/actions/runs/$($hosted.GITHUB_RUN_ID)/attempts/$($hosted.GITHUB_RUN_ATTEMPT)"
         }
         floorPercent = 95
