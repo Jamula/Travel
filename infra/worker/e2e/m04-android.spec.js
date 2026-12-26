@@ -243,14 +243,23 @@ test("Android logout clears approved and queued private data before the request"
   expect(before.queue).toEqual([expect.objectContaining({ user, trip, operation: "message", payload: { kind: "message", body: queued } })]);
   expect((await publicCaches(page)).names).toContain(privateCache);
 
+  state.offline = true;
+  await context.setOffline(true);
   await page.getByRole("navigation").getByRole("link", { name: "Traveler access" }).click();
+  await expect(page.getByRole("heading", { name: "Traveler access" })).toBeVisible();
+  state.offline = false;
+  await context.setOffline(false);
+  await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByText("You are signed in.")).toBeVisible();
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: true, pending: 1, conflict: false });
+  expect((await privateContents(page)).queue).toHaveLength(1);
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("button", { name: "Accept invitation" })).toBeVisible();
   expect(state.logout).toBe(1);
   expect(state.privateAtLogout).toEqual({ state: [], itineraries: [], queue: [] });
   expect(state.privateCacheAtLogout).toBe(false);
   expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: false, pending: 0, conflict: false });
   const cache = await publicCaches(page);
   expect(cache.names).not.toContain(privateCache);
   expect(cache.publicNames).toHaveLength(1);
