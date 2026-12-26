@@ -38,9 +38,10 @@ internal static class McpOAuthConfiguration
     {
         if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
         var canonical = uri.GetLeftPart(UriPartial.Authority);
-        if (audience == canonical) return true;
-        if (path is null) return false;
+        if (path is null) return audience == canonical;
         path = path.TrimEnd('/');
+        if (audience == canonical) return string.Equals(path, "/mcp", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, "/api/mcp", StringComparison.OrdinalIgnoreCase);
         return (string.Equals(path, "/mcp", StringComparison.OrdinalIgnoreCase) && audience == canonical + "/mcp") ||
             (string.Equals(path, "/api/mcp", StringComparison.OrdinalIgnoreCase) && audience == canonical + "/api/mcp");
     }
