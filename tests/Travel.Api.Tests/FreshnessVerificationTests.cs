@@ -394,6 +394,12 @@ public sealed class FreshnessVerificationTests
         Assert.AreEqual("official", scheduled.GetProperty("sourceKey").GetString());
         Assert.AreEqual("unverified", scheduled.GetProperty("sourceStatus").GetString());
         AssertLink(scheduled, "unverified", "unverified", null);
+        host.FailQuery(Sql("Source"));
+        var replay = await host.Schedule(owner, "linked", "official");
+        Assert.AreEqual(scheduled.GetProperty("id").GetString(), replay.GetProperty("id").GetString());
+        Assert.AreEqual("pending", replay.GetProperty("state").GetString());
+        Assert.AreEqual("unverified", replay.GetProperty("sourceStatus").GetString());
+        AssertLink(replay, "unverified", "unverified", null);
         host.FailQuery(null);
         var stored = await host.Get(trip, $"reminders/{scheduled.GetProperty("id").GetString()}", owner);
         Assert.AreEqual("pending", stored.GetProperty("state").GetString());
@@ -447,6 +453,7 @@ public sealed class FreshnessVerificationTests
         foreach (var url in new[] { "https://user:synthetic@example.test/path", "https://www.ica.gov.sg/path?token=synthetic" })
         {
             await host.SetSourceUrl(trip, "hotel", url);
+            await host.SetSourceUrl(trip, "dietary", url);
             var documents = (await host.Get(trip, "documents", owner)).GetProperty("documents");
             var document = documents.EnumerateArray().Single(item => item.GetProperty("key").GetString() == "sg-test-itinerary");
             Assert.AreEqual(JsonValueKind.Null, document.GetProperty("sourceUrl").ValueKind);
@@ -455,6 +462,10 @@ public sealed class FreshnessVerificationTests
             Assert.AreEqual(JsonValueKind.Null, metadata.GetProperty("sourceUrl").ValueKind);
             AssertLink(metadata, "unverified", "unverified", null);
             Assert.IsFalse(metadata.GetRawText().Contains("synthetic", StringComparison.Ordinal) && metadata.GetRawText().Contains("https://", StringComparison.Ordinal));
+            var readinessWithUnsafeSources = await host.Get(trip, "readiness", owner);
+            Assert.AreEqual(JsonValueKind.Null, readinessWithUnsafeSources.GetProperty("dietarySourceUrl").ValueKind);
+            var transfer = readinessWithUnsafeSources.GetProperty("transferBuffers")[0];
+            Assert.AreEqual(JsonValueKind.Null, transfer.GetProperty("sourceUrl").ValueKind);
         }
     }
 

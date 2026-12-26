@@ -134,7 +134,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (body.Extra is { Count: > 0 } || body.Key is null || !Key.IsMatch(body.Key) || body.Kind is null || !Kind.IsMatch(body.Kind) ||
             !Text(body.Message, 500) || !Timestamp(body.DueAt, out var due) || body.SourceKey is not null && !Key.IsMatch(body.SourceKey)) return Http.Error(Http.Invalid);
         var existing = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
-        if (existing is { } prior) return await Match(prior, body, due, token) ? Http.Json(await ReminderView(prior, token)) : Http.Error(Http.Conflict);
+        if (existing is { } prior) return await Match(prior, body, due, token) ? Http.Json(await ReminderView(prior, token, preserveCommitted: true)) : Http.Error(Http.Conflict);
         if (body.SourceKey is not null && (await data.Query(M07Sql.Source, [tripId, body.SourceKey], token)).First is null) return Http.Error(Http.NotFound);
         var id = TokenService.NewId();
         var now = Now;

@@ -363,8 +363,7 @@ public static class TripImport
         return (label, isStale, expiry is { } sourceExpiry ? ExpiryText(sourceExpiry) : null);
     }
 
-    private static string? SafeUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
-        uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
+    private static string? SafeUrl(string? value) => ReliabilityService.SafeUrl(value);
 
     private static bool Timestamp(string value)
     {
