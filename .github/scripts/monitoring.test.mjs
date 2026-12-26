@@ -215,7 +215,7 @@ test("tracking issue ignores spoofed bot markers and requires a trusted failure 
   const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl });
   comments.push({ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: untrusted });
   comments.push({ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: { login: "github-actions[bot]", type: "User" } });
-  assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "none" });
+  assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "missing-failure", number: 109 });
   assert.deepEqual(await notifyTrackingIssue(github, failed), { action: "failure-commented", number: 109 });
   comments.push({ body: "<!-- travel-monitoring-synthetic-run:123:recovery -->", user: untrusted });
   assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "recovery-commented", number: 109 });
@@ -393,9 +393,16 @@ test("discovered baseline mismatch is pending during active rollout but explicit
   assert.equal(explicit.status, "failed");
   const github = githubMock(async (path, init, params) => {
     if (path.endsWith("/runs") && params.get("status") === "in_progress") return response(200, { workflow_runs: [{ id: 7, head_branch: "main", run_attempt: 1 }] });
+    if (path.endsWith("/7/jobs")) return response(200, { jobs: [{ name: "production", status: "in_progress", conclusion: null }] });
     return response(200, { workflow_runs: [] });
   });
   assert.equal(await releaseRollout(github), true);
+  const preview = githubMock(async (path, init, params) => {
+    if (path.endsWith("/runs") && params.get("status") === "in_progress") return response(200, { workflow_runs: [{ id: 7, head_branch: "main", run_attempt: 1 }] });
+    if (path.endsWith("/7/jobs")) return response(200, { jobs: [{ name: "production", status: "completed", conclusion: "skipped" }] });
+    return response(200, { workflow_runs: [] });
+  });
+  assert.equal(await releaseRollout(preview), false);
 });
 
 test("skipping a previously failed check cannot close an alert; a positive check can", async () => {
@@ -418,6 +425,24 @@ test("skipping a previously failed check cannot close an alert; a positive check
   assert.equal(issue.state, "open");
   const passed = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: fixture().fetchImpl });
   assert.deepEqual(await notify(github, passed), { action: "closed", number: 333 });
+});
+
+test("open incidents persist reduced requirements and closed incidents do not carry them into new failures", async () => {
+  let issue = { number: 333, state: "open", title: "Travel operational monitoring alert", body: "<!-- travel-monitoring-alert:v1 -->\n<!-- travel-monitoring-required:synthetic,authenticated -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [issue]);
+    const data = JSON.parse(init.body);
+    if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const partial = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, partial), { action: "pending", number: 333, remaining: ["authenticated"] });
+  assert.match(issue.body, /travel-monitoring-required:authenticated -->/);
+  assert.doesNotMatch(issue.body, /synthetic,authenticated/);
+  issue.state = "closed";
+  const failed = await collectEvidence({ ...options, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, failed);
+  assert.doesNotMatch(issue.body, /required:.*authenticated/);
 });
 
 test("lookup failures add a named check and revocation failures preserve primary probe errors", async () => {

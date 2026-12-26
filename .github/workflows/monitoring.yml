@@ -50,7 +50,7 @@ jobs:
     environment: monitoring
     timeout-minutes: 10
     concurrency:
-      group: travel-monitoring-${{ github.repository }}-${{ github.event.repository.default_branch }}
+      group: travel-monitoring-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: read

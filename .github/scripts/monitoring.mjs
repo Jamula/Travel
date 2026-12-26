@@ -382,9 +382,11 @@ export async function releaseRollout(github) {
     github.pages(`/actions/workflows/azure-deploy.yml/runs?event=workflow_dispatch&status=${status}`, "workflow_runs", 2)));
   const runs = uniqueRuns(states.flat().map(workflowRun));
   for (const run of runs) {
-    if (run.branch === "main" && run.id) return true;
-    if (run.id && run.revision && /^v[0-9A-Za-z._-]+$/.test(run.branch ?? "") &&
-      await tagRevision(github, run.branch) === run.revision) return true;
+    if (!run.id || !(run.branch === "main" || (run.revision && /^v[0-9A-Za-z._-]+$/.test(run.branch ?? "") &&
+      await tagRevision(github, run.branch) === run.revision))) continue;
+    const jobs = await github.pages(`/actions/runs/${run.id}/jobs`, "jobs", 2);
+    if (jobs.some(job => job.name === "production" && !job.conclusion &&
+      ["queued", "in_progress", "waiting", "requested", "pending"].includes(job.status))) return true;
   }
   return false;
 }
@@ -514,18 +516,27 @@ const previousRequirements = issue => {
 };
 const satisfied = (key, evidence) => key === "public" ? publicGate(evidence.checks) === "observed" :
   evidence.checks?.[key]?.status === "passed";
+const outstanding = (issue, evidence) => issue?.state === "open" ?
+  previousRequirements(issue).filter(key => !satisfied(key, evidence)) : [];
+
+function setRequirements(body, requirements) {
+  const marker = `<!-- ${requiredMarker}${requirements.join(",")} -->`;
+  return /<!-- travel-monitoring-required:[a-z0-9,-]+ -->/.test(body) ?
+    body.replace(/<!-- travel-monitoring-required:[a-z0-9,-]+ -->/, marker) : `${body}\n\n${marker}`;
+}
 
 export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
   const issue = await findAlert(github);
-  const required = [...new Set([...previousRequirements(issue).filter(key => !satisfied(key, evidence)), ...currentFailures(evidence)])];
+  const required = [...new Set([...outstanding(issue, evidence), ...currentFailures(evidence)])];
   evidence.requiredChecks = required;
   if (evidence.status === "passed") {
     if (issue?.state === "open") {
       const remaining = required.filter(key => !satisfied(key, evidence));
       if (remaining.length) {
-        if (issue.title !== alertTitle) await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle } });
+        const body = setRequirements(issue.body, remaining);
+        if (issue.title !== alertTitle || body !== issue.body) await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body } });
         return { action: "pending", number: issue.number, remaining };
       }
       await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
@@ -569,8 +580,8 @@ export async function notifyTrackingIssue(github, evidence, owner = defaultOwner
   if (!failure && !recovery) return { action: "none" };
   const comments = await github.pages(`/issues/${trackingIssue}/comments`, "comments", Infinity);
   if (failure && comments.some(comment => marked(comment, failureMarker))) return { action: "none" };
-  if (recovery && (!comments.some(comment => marked(comment, failureMarker)) ||
-    comments.some(comment => marked(comment, recoveryMarker)))) return { action: "none" };
+  if (recovery && comments.some(comment => marked(comment, recoveryMarker))) return { action: "none" };
+  if (recovery && !comments.some(comment => marked(comment, failureMarker))) return { action: "missing-failure", number: trackingIssue };
   const url = actionUrl(github.repository, evidence.runId, evidence.attempt);
   const body = failure ?
     `${failureMarker}\n@${owner}: owner-approved synthetic monitoring failure on [run ${evidence.runId}, attempt ${evidence.attempt}](${url}). The real checks are reported separately. Rerun this same workflow run to verify recovery. No credentials or trip data are included.` :
@@ -623,6 +634,11 @@ async function main() {
     applyBaseline(evidence, baseline, rollout === true);
     if (evidence && (warnings.length || env.CHECKS_OUTCOME !== "success" || env.TESTS_OUTCOME !== "success")) evidence.status = "failed";
     if (evidence) evidence.checks["evidence-lookup"] = warnings.length ? result("failed", warnings.join("; ")) : result("passed", "GitHub evidence lookups available");
+    if (evidence) {
+      evidence.checks.workflow = env.TESTS_OUTCOME === "success" && env.CHECKS_OUTCOME === "success" ?
+        result("passed", "monitoring tests and public checks completed") : result("failed", "monitoring workflow did not complete its checks");
+      evidence.checks.report = result("passed", "monitoring evidence report finalized");
+    }
     if (evidence && !stored) {
       evidence.checks.workflow = result("failed", env.TESTS_OUTCOME === "failure" ?
         "monitoring tests failed; public checks did not run" : "public checks did not produce evidence");
@@ -663,9 +679,14 @@ async function main() {
     let alertResult;
     let trackingResult;
     if (recovery) {
-      [trackingResult] = await Promise.allSettled([notifyTrackingIssue(github, evidence, owner)]);
-      if (trackingResult.status === "fulfilled") evidence.checks["notification-tracking"] = result("passed", "tracking notification delivered");
-      const alertEvidence = trackingResult.status === "rejected" ? { ...evidence, status: "failed", checks: {
+      const incident = await openAlert(github);
+      const remaining = outstanding(incident, evidence).filter(key => key !== "notification-tracking");
+      [trackingResult] = remaining.length ? [{ status: "fulfilled", value: { action: "pending", remaining } }] :
+        await Promise.allSettled([notifyTrackingIssue(github, evidence, owner)]);
+      const missing = trackingResult.status === "fulfilled" && trackingResult.value.action === "missing-failure";
+      if (trackingResult.status === "fulfilled" && !missing && trackingResult.value.action !== "pending")
+        evidence.checks["notification-tracking"] = result("passed", "tracking notification delivered");
+      const alertEvidence = trackingResult.status === "rejected" || missing ? { ...evidence, status: "failed", checks: {
         ...evidence.checks, "notification-tracking": result("failed", "tracking notification failed; alert remains open"),
       } } : evidence;
       [alertResult] = await Promise.allSettled([notify(github, alertEvidence, { owner })]);
@@ -674,25 +695,30 @@ async function main() {
         notify(github, evidence, { owner }), notifyTrackingIssue(github, evidence, owner),
       ]);
     }
-    if (alertResult.status === "rejected" || trackingResult.status === "rejected") {
+    const failed = alertResult.status === "rejected" || trackingResult.status === "rejected" ||
+      trackingResult.value?.action === "missing-failure";
+    if (failed) {
       if (alertResult.status === "rejected") console.error(`Native alert: ${alertResult.reason.message}`);
       if (trackingResult.status === "rejected") console.error(`Tracking issue: ${trackingResult.reason.message}`);
-      throw new Error("Monitoring owner notification failed");
+      if (trackingResult.value?.action === "missing-failure") console.error("Tracking issue: trusted failure notification is missing");
     }
-    const change = alertResult.value;
+    evidence.checks.notification = failed ? result("failed", "owner notification could not be completed") : result("passed", "owner notification completed");
+    if (failed) evidence.status = "failed";
+    const change = alertResult.status === "fulfilled" ? alertResult.value : { action: "failed" };
     console.log(`Monitoring owner alert: ${change.action}${change.number ? ` #${change.number}` : ""}`);
-    const tracking = trackingResult.value;
-    const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""}\n`;
+    const tracking = trackingResult.status === "fulfilled" ? trackingResult.value : { action: "failed" };
+    const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""} Notification: ${evidence.checks.notification.status}.\n`;
     if (paths.REPORT_FILE) await appendFile(paths.REPORT_FILE, line);
     if (paths.GITHUB_STEP_SUMMARY) await appendFile(paths.GITHUB_STEP_SUMMARY, line);
     if (paths.REPORT_JSON) {
       const report = await load(paths.REPORT_JSON);
       if (report) {
         report.alert = change.number ? { number: change.number, state: change.action === "closed" ? "closed" : "open" } : null;
+        report.evidence = evidence;
         await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
       }
     }
-    if (incomplete) process.exitCode = 1;
+    if (incomplete || failed) process.exitCode = 1;
     return;
   }
   throw new Error("Monitoring mode must be check, report or notify");
