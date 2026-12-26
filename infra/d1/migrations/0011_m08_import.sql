@@ -77,6 +77,17 @@ BEGIN
     FROM m08_import_drafts d,json_each(d.payload,'$.itinerary') i
     WHERE d.id=NEW.draft_id AND d.source='icalendar' AND EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.record_key=json_extract(i.value,'$.key') AND v.draft_id=NEW.draft_id)
     ON CONFLICT(trip_id,record_key) DO UPDATE SET draft_id=excluded.draft_id,import_id=excluded.import_id,candidate_id=excluded.candidate_id,payload=excluded.payload;
+  UPDATE m08_itinerary_owners SET draft_id=(SELECT json_extract(v.prior_record,'$.draft_id') FROM m08_import_versions v
+      WHERE v.trip_id=m08_itinerary_owners.trip_id AND v.draft_id=NEW.draft_id AND v.record_key=(
+        SELECT key FROM itinerary_entries WHERE trip_id=m08_itinerary_owners.trip_id AND id=m08_itinerary_owners.entry_id)),
+    snapshot=(SELECT json_object('title',json_extract(v.prior_entry,'$.title'),'kind',json_extract(v.prior_entry,'$.kind'),'status',json_extract(v.prior_entry,'$.status'),
+      'source',json_extract(v.prior_entry,'$.source_id'),'reference',json_extract(v.prior_entry,'$.source_reference'),'reservation',json_extract(v.prior_entry,'$.reservation_id'),
+      'date',json_extract(v.prior_entry,'$.local_date'),'start',json_extract(v.prior_entry,'$.starts_at_utc'),'end',json_extract(v.prior_entry,'$.ends_at_utc'),
+      'zone',json_extract(v.prior_entry,'$.time_zone'),'dateOnly',json_extract(v.prior_entry,'$.date_only'),'position',json_extract(v.prior_entry,'$.position'))
+      FROM m08_import_versions v WHERE v.trip_id=m08_itinerary_owners.trip_id AND v.draft_id=NEW.draft_id AND v.record_key=(
+        SELECT key FROM itinerary_entries WHERE trip_id=m08_itinerary_owners.trip_id AND id=m08_itinerary_owners.entry_id))
+    WHERE trip_id=NEW.trip_id AND draft_id=NEW.draft_id AND EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.draft_id=NEW.draft_id AND
+      v.prior_record IS NOT NULL AND v.record_key=(SELECT key FROM itinerary_entries WHERE trip_id=NEW.trip_id AND id=m08_itinerary_owners.entry_id));
   INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,reservation_id,local_date,starts_at_utc,ends_at_utc,time_zone,date_only,position)
     SELECT json_extract(value,'$.id'),NEW.trip_id,json_extract(value,'$.key'),json_extract(value,'$.title'),
       json_extract(value,'$.kind'),json_extract(value,'$.status'),json_extract(value,'$.sourceId'),json_extract(value,'$.sourceReference'),
