@@ -156,6 +156,7 @@ public sealed class ItineraryAtomicTests
             return await raw.Query(sql, parameters, token);
         }
         public Task<bool> Health(CancellationToken token) => raw.Health(token);
+        public Task<bool> DocumentExists(string key, CancellationToken token) => raw.DocumentExists(key, token);
         public Task<byte[]?> GetDocument(string key, CancellationToken token) => raw.GetDocument(key, token);
         public Task PutDocument(string key, byte[] content, CancellationToken token) => raw.PutDocument(key, content, token);
     }
@@ -166,6 +167,7 @@ public sealed class ItineraryAtomicTests
         public int Races { get; private set; }
         public Task<bool> Health(CancellationToken token) => raw.Health(token);
         public Task<CosmosItem?> Get(string id, CancellationToken token) => raw.Get(id, token);
+        public Task<bool> Exists(string id, CancellationToken token) => raw.Exists(id, token);
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? trip, CancellationToken token) => raw.List(type, trip, token);
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
