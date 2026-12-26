@@ -1,5 +1,6 @@
 @inject TravelApi Api
 @implements IDisposable
+@using System.Diagnostics
 
 <section aria-labelledby="dietary-transfer-heading">
     <h2 id="dietary-transfer-heading">Dietary and transfer options</h2>
@@ -18,7 +19,11 @@
         <p role="status">Dietary and transfer options are unavailable offline. Reconnect to check their evidence.</p>
         <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
     }
-    else if (status is 401 or 403 or 404)
+    else if (status is 401 or 403)
+    {
+        <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
+    }
+    else if (status == 404 && accessDenied)
     {
         <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
     }
@@ -33,8 +38,8 @@
         @if (readiness.DietaryRequirement is { Length: > 0 } requirement) { <p>Dietary requirement: @requirement</p> }
         <p><strong>@Label(DietaryStatus)</strong> — dietary eligibility: unverified.</p>
         @if (readiness.DietaryEvidenceStatus == "conflicted") { <p>Dietary sources conflict; these options are not verified.</p> }
-        else if (readiness.DietaryEvidenceStatus == "stale") { <p>Dietary source evidence is stale; check it again before relying on it.</p> }
-        @if (DietaryStatus != "unverified" && readiness.SuitableOptions is { Length: > 0 } options)
+        @if (readiness.DietaryStale || readiness.DietaryEvidenceStatus == "stale" || Expired(readiness.DietaryExpiresAt)) { <p>Dietary source evidence is stale; check it again before relying on it.</p> }
+        @if (DietaryStatus is "confirmed" or "suggested" && readiness.SuitableOptions is { Length: > 0 } options)
         {
             <ul>@foreach (var option in options) { <li>@option</li> }</ul>
         }
@@ -84,6 +89,9 @@
     private CancellationTokenSource? expiry;
     private bool unavailable;
     private bool retrying;
+    private bool accessDenied;
+    private DateTimeOffset serverAtReceipt;
+    private long received;
 
     protected override async Task OnParametersSetAsync()
     {
@@ -114,8 +122,11 @@
         var result = await Api.ReadinessAsync(trip);
         if (trip != TripId || current != request || Unavailable) return;
         status = result.Status;
+        accessDenied = result.AccessStatus is not null;
         readiness = result.Value;
         error = result.Error;
+        received = Stopwatch.GetTimestamp();
+        serverAtReceipt = Deadline(readiness?.ServerTime) ?? DateTimeOffset.UtcNow;
         if (result.IsSuccess && readiness is null) error = "The service returned an unreadable response.";
         loading = false;
         if (result.AccessStatus is { } access && AccessDenied is not null) await AccessDenied(trip, access);
@@ -147,27 +158,27 @@
     private void ScheduleExpiry()
     {
         if (readiness is null) return;
-        var deadlines = new List<DateTimeOffset>();
-        if (Deadline(readiness.DietaryExpiresAt) is { } dietary) deadlines.Add(dietary);
+        var deadlines = new List<TimeSpan>();
+        if (Remaining(readiness.DietaryExpiresAt) is { } dietary) deadlines.Add(dietary);
         if (readiness.TransferBuffers is { } transfers)
             foreach (var transfer in transfers)
-                if (Deadline(transfer.ExpiresAt) is { } deadline) deadlines.Add(deadline);
-        var now = DateTimeOffset.UtcNow;
-        if (!deadlines.Any(deadline => deadline > now)) return;
-        var next = deadlines.Where(deadline => deadline > now).Min();
+                if (Remaining(transfer.ExpiresAt) is { } deadline) deadlines.Add(deadline);
+        var next = deadlines.Where(deadline => deadline > TimeSpan.Zero).DefaultIfEmpty(TimeSpan.FromMinutes(1)).Min();
         var cancellation = new CancellationTokenSource();
         expiry = cancellation;
         _ = Expire(next, cancellation.Token);
     }
 
-    private async Task Expire(DateTimeOffset deadline, CancellationToken token)
+    private async Task Expire(TimeSpan delay, CancellationToken token)
     {
         try
         {
-            while (DateTimeOffset.UtcNow < deadline)
+            var started = Stopwatch.GetTimestamp();
+            var remaining = delay - Stopwatch.GetElapsedTime(started);
+            while (remaining > TimeSpan.Zero)
             {
-                var remaining = deadline - DateTimeOffset.UtcNow;
                 await Task.Delay(remaining > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : remaining, token);
+                remaining = delay - Stopwatch.GetElapsedTime(started);
             }
             await InvokeAsync(async () =>
             {
@@ -183,11 +194,12 @@
     }
 
     private static DateTimeOffset? Deadline(string? value) => DateTimeOffset.TryParse(value, out var result) ? result : null;
-    private static bool Expired(string? value) => Deadline(value) is { } deadline && deadline <= DateTimeOffset.UtcNow;
+    private TimeSpan? Remaining(string? value) => Deadline(value) is { } deadline ? deadline - (serverAtReceipt + Stopwatch.GetElapsedTime(received)) : null;
+    private bool Expired(string? value) => Remaining(value) is { } remaining && remaining <= TimeSpan.Zero;
     private string? DietaryStatus => Expired(readiness?.DietaryExpiresAt) ? "unverified" : readiness?.DietaryStatus;
     private string? TransferStatus => readiness?.TransferBuffers is { } transfers && transfers.Any(transfer => Expired(transfer.ExpiresAt)) ? "unverified" : readiness?.TransferStatus;
-    private static string? Verification(TransferBuffer transfer) => Expired(transfer.ExpiresAt) ? "unverified" : transfer.VerificationStatus;
-    private static string Buffer(TransferBuffer transfer) => Expired(transfer.ExpiresAt) ? "buffer unverified" : transfer.BufferStatus switch
+    private string? Verification(TransferBuffer transfer) => Expired(transfer.ExpiresAt) ? "unverified" : transfer.VerificationStatus;
+    private string Buffer(TransferBuffer transfer) => Expired(transfer.ExpiresAt) ? "buffer unverified" : transfer.BufferStatus switch
     {
         "sufficient" => "buffer meets the stated requirement",
         "insufficient" => "buffer is below the stated requirement",
@@ -206,7 +218,11 @@
     private static bool SafeUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
         uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo);
 
-    public void Dispose() => Invalidate();
+    public void Dispose()
+    {
+        Invalidate();
+        Api.InvalidateReadiness();
+    }
 
     private static RenderFragment Source(string? reference, string? url, string? checkedAt) => @<p class="muted">
         @if (reference is not null) { <span>Source: @reference. </span> }

@@ -109,7 +109,32 @@ public sealed class TravelApiTests
         Assert.AreEqual(401, revoked.Status);
         Assert.AreEqual(401, revoked.AccessStatus);
         Assert.IsTrue(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        response = HttpStatusCode.Forbidden;
+        var forbidden = await api.ReadinessAsync("forbidden");
+        Assert.AreEqual(403, forbidden.Status);
+        Assert.AreEqual(403, forbidden.AccessStatus);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
+    public async Task Readiness_invalidation_cancels_pending_work_and_does_not_clear_new_session_data()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var js = new PrivateRuntime();
+        var handler = new AsyncStubHandler((request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness") && ++requests == 1)
+                return pending.Task;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"tripId":"trip"}""", Encoding.UTF8, "application/json") });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var first = api.ReadinessAsync("trip");
+        api.InvalidateReadiness();
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        Assert.AreEqual(0, (await first).Status);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsTrue((await api.ReadinessAsync("trip")).IsSuccess);
     }
 
     [TestMethod]
@@ -383,5 +408,10 @@ public sealed class TravelApiTests
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> respond) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(respond(request, cancellationToken));
+    }
+
+    private sealed class AsyncStubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request, cancellationToken);
     }
 }

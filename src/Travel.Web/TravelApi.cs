@@ -12,6 +12,9 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     private string? csrfToken;
     private string? readinessTrip;
     private Task<ApiResult<TripReadiness>>? readinessRequest;
+    private CancellationTokenSource? readinessCancellation;
+    private int readinessGeneration;
+    private string? activeUser;
     public string McpEndpoint
     {
         get
@@ -29,6 +32,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public async Task<ApiResult<SessionInfo>> SessionAsync()
     {
         var result = await GetAsync<SessionInfo>("api/v1/auth/session");
+        if (result.Value?.UserId is { } user && activeUser != user) { activeUser = user; InvalidateReadiness(); }
         if (result.Status == 401) await ClearPrivateAsync();
         return result;
     }
@@ -72,22 +76,38 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         if (readinessRequest is { IsCompleted: false } && readinessTrip == trip) return readinessRequest;
         readinessTrip = trip;
-        var pending = ReadinessCore(trip);
+        readinessCancellation?.Cancel();
+        readinessCancellation?.Dispose();
+        readinessCancellation = new();
+        var pending = ReadinessCore(trip, readinessCancellation.Token, readinessGeneration);
         readinessRequest = pending;
         return pending;
     }
 
-    private async Task<ApiResult<TripReadiness>> ReadinessCore(string trip)
+    public void InvalidateReadiness()
     {
-        var result = await GetAsync<TripReadiness>($"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness");
+        readinessGeneration++;
+        readinessCancellation?.Cancel();
+        readinessCancellation?.Dispose();
+        readinessCancellation = null;
+        readinessRequest = null;
+    }
+
+    private async Task<ApiResult<TripReadiness>> ReadinessCore(string trip, CancellationToken token, int generation)
+    {
+        var result = await SendAsync<TripReadiness>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness", token: token);
+        if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
         if (result.Status == 401)
         {
             await ClearPrivateAsync();
             return new(result.Status, result.Value, result.Error, 401);
         }
+        if (result.Status == 403) return new(result.Status, result.Value, result.Error, 403);
         if (result.Status == 404)
         {
-            var access = await TripAsync(trip);
+            var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
+            if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
+            await ClearDeniedAsync(trip, access.Status);
             if (access.Status is 401 or 404) return new(result.Status, result.Value, result.Error, access.Status);
         }
         return result;
@@ -212,7 +232,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
 
     private Task<ApiResult<T>> GetAsync<T>(string path) => SendAsync<T>(HttpMethod.Get, path);
 
-    private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null)
+    private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null, CancellationToken token = default)
     {
         if (method != HttpMethod.Get && csrfToken is null && path != "api/v1/auth/session")
         {
@@ -233,13 +253,13 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         var start = Stopwatch.GetTimestamp();
         try
         {
-            using var response = await http.SendAsync(request);
+            using var response = await http.SendAsync(request, token);
             if (response.IsSuccessStatusCode)
             {
                 if (response.StatusCode == HttpStatusCode.NoContent) return Complete<T>(path, (int)response.StatusCode, default, null, start);
                 try
                 {
-                    var value = await response.Content.ReadFromJsonAsync<T>();
+                    var value = await response.Content.ReadFromJsonAsync<T>(token);
                     if (value is SessionInfo session)
                     {
                         csrfToken = session.CsrfToken;
@@ -256,7 +276,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
                 catch (JsonException) { return Complete<T>(path, (int)response.StatusCode, default, "The service returned an unreadable response.", start); }
             }
             ErrorEnvelope? error = null;
-            try { error = await response.Content.ReadFromJsonAsync<ErrorEnvelope>(new JsonSerializerOptions(JsonSerializerDefaults.Web)); }
+            try { error = await response.Content.ReadFromJsonAsync<ErrorEnvelope>(new JsonSerializerOptions(JsonSerializerDefaults.Web), token); }
             catch (JsonException) { }
             return Complete<T>(path, (int)response.StatusCode, default, error?.Error?.Message ?? error?.Message ?? "The request could not be completed.", start);
         }
@@ -264,10 +284,11 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         {
             return Complete<T>(path, 0, default, "Travel is unavailable. Please try again.", start);
         }
-        catch (TaskCanceledException)
+        catch (TaskCanceledException) when (!token.IsCancellationRequested)
         {
             return Complete<T>(path, 0, default, "Travel took too long to respond. Please try again.", start);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return new(0, default, null); }
     }
 
     private ApiResult<T> Complete<T>(string path, int status, T? value, string? error, long start)
@@ -304,7 +325,8 @@ public sealed record TripReadiness(string TripId, string? EntryRequirement, stri
     string? SourceId, string? SourceReference, string? SourceUrl, string? SourceStatus, string? CheckedAt, string? SourceExpiresAt = null, string? SourceType = null,
     string? DisplayTimeZone = null, string? DietaryRequirement = null, string[]? SuitableOptions = null, string? DietaryStatus = null,
     string? DietaryEvidenceStatus = null, string? DietaryEligibility = null, string? DietarySourceId = null, string? DietarySourceReference = null,
-    string? DietarySourceUrl = null, string? DietaryCheckedAt = null, string? TransferStatus = null, TransferBuffer[]? TransferBuffers = null, string? DietaryExpiresAt = null);
+    string? DietarySourceUrl = null, string? DietaryCheckedAt = null, string? TransferStatus = null, TransferBuffer[]? TransferBuffers = null, string? DietaryExpiresAt = null,
+    bool DietaryStale = false, string? ServerTime = null);
 public sealed record TravelDocuments(TravelDocument[] Documents);
 public sealed record TravelDocument(string Id, string Key, string Title, string? MediaType, string? Status, string? SourceId,
     string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null, string? SourceType = null);

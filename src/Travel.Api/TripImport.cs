@@ -285,6 +285,7 @@ public static class TripImport
         {
             tripId, displayTimeZone = Field("display_time_zone"), dietaryRequirement = Field("dietary_requirement"),
             suitableOptions = dietaryStatus == "unverified" ? [] : options, dietaryStatus, dietaryEvidenceStatus = dietaryEvidence.Status,
+            dietaryStale = dietaryEvidence.Stale, serverTime = UtcText(clock.GetUtcNow()),
             dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
             dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"), dietaryExpiresAt = dietaryEvidence.ExpiresAt,
             entryRequirement = Field("entry_requirement"), entryStatus = status,
@@ -309,6 +310,8 @@ public static class TripImport
         var source = Evidence(row, "source_status", "source_checked_at", "source_stale", "source_max_age_seconds", clock);
         var conflict = row.OptionalText("status") == "conflicted" || source.Status == "conflicted" || row.OptionalText("reservation_status") == "conflicted" ||
             row.TryGetProperty("reservation_conflict", out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() != 0;
+        var linked = row.OptionalText("reservation_id");
+        var unconfirmedReservation = linked is not null && row.OptionalText("reservation_status") != "confirmed";
         var evidence = conflict ? "conflicted" : source.Status;
         var status = row.OptionalText("status") ?? "unverified";
         var reference = row.OptionalText("source_reference");
@@ -317,8 +320,8 @@ public static class TripImport
         var required = row.TryGetProperty("required_buffer_minutes", out var minimum) && minimum.ValueKind == JsonValueKind.Number ? minimum.GetInt64() : (long?)null;
         var timed = Timestamp(row.OptionalText("starts_at_utc") ?? "") && Timestamp(row.OptionalText("ends_at_utc") ?? "") &&
             ValidTimed(row.OptionalText("starts_at_utc"), row.OptionalText("ends_at_utc"), row.OptionalText("time_zone"));
-        var verified = sourced && evidence == "confirmed" && status is "confirmed" or "optional" && timed && buffer >= 0 && required >= 0;
-        var verification = conflict || !sourced || status == "unverified" || evidence is "stale" or "unverified" || !timed ||
+        var verified = sourced && evidence == "confirmed" && !unconfirmedReservation && status is "confirmed" or "optional" && timed && buffer >= 0 && required >= 0;
+        var verification = conflict || unconfirmedReservation || !sourced || status == "unverified" || evidence is "stale" or "unverified" || !timed ||
             buffer is null || required is null || buffer < 0 || required < 0 ? "unverified" :
             status == "optional" || evidence == "suggested" ? "suggested" : verified ? "confirmed" : "unverified";
         return new(row.Text("id"), row.Text("key"), row.Text("title"), row.OptionalText("source_id"), reference, row.OptionalText("reservation_id"),
