@@ -48,7 +48,7 @@ internal static class CosmosFeatureCommands
                 if (n == "entry") return entries.Where(row => row.Text("id") == S(a[1])).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
                 return entries.Where(row => a[1] is null || row.Text("kind") == S(a[1])).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
-            case "itinerary" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "archive-itinerary" or "archive-reservations" or "freshness-sources" or "freshness-source":
+            case "itinerary" or "itinerary-entry" or "itinerary-command" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "archive-itinerary" or "archive-reservations" or "freshness-sources" or "freshness-source":
                 return await CosmosImportCommands.Read(n, a, c);
             default: return await CosmosCollaborationCommands.Read(n, a, c);
         }
@@ -184,7 +184,7 @@ internal static class CosmosFeatureCommands
                 var entry = c.New("archive", [S(a[1])!, S(a[0])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("kind", a[2]), ("title", a[3]),
                     ("body", a[4]), ("created_at", a[5]), ("updated_at", a[6])), S(a[1]));
                 return [Project(entry, "id", "kind", "title", "body", "created_at", "updated_at")];
-            case "import" or "update-source" or "freshness":
+            case "import" or "update-source" or "freshness" or "itinerary-create" or "itinerary-edit":
                 return await CosmosImportCommands.Write(n, a, c);
             default: return await CosmosCollaborationCommands.Write(n, a, c);
         }

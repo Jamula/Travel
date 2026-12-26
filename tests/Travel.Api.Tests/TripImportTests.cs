@@ -1,6 +1,8 @@
 ﻿using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Builder;
@@ -29,6 +31,8 @@ public sealed class TripImportTests
         ("travel_documents", "id", 1), ("documents", "key", 1), ("conflicts", "id", 1),
         ("transportation_legs", "id", 1), ("travel_readiness", "trip_id", 1)
     ];
+    private static readonly string ImportSql = (string)typeof(TripImport).Assembly.GetType("Travel.Api.Data.ImportSql")!
+        .GetField("Import", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
     [TestMethod]
     public async Task Synthetic_fixture_reconciles_exact_counts_relationships_and_stable_retries()
@@ -183,9 +187,11 @@ public sealed class TripImportTests
         Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action IN ('document.write','import.synthetic')", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action='owner.bootstrap'", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
-        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
-        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
+        var readiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, readiness.StatusCode);
+        var emptyReadiness = await Body(readiness);
+        Assert.AreEqual("unverified", emptyReadiness.Get("entryStatus"));
+        Assert.AreEqual(0, emptyReadiness.GetProperty("transferBuffers").GetArrayLength());
 
         await factory.Gateway.Query("DROP TRIGGER test_late_import_failure", [], default);
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
@@ -213,9 +219,11 @@ public sealed class TripImportTests
         Assert.AreEqual("unavailable", (await Body(failed)).GetProperty("error").Get("code"));
         CollectionAssert.AreEqual(baseline, store.Snapshot().Select(item => item.Id).Order(StringComparer.Ordinal).ToArray());
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
-        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
-        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
+        var readinessResponse = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, readinessResponse.StatusCode);
+        var emptyReadiness = await Body(readinessResponse);
+        Assert.AreEqual("unverified", emptyReadiness.Get("entryStatus"));
+        Assert.AreEqual(0, emptyReadiness.GetProperty("transferBuffers").GetArrayLength());
 
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
         Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
@@ -815,6 +823,313 @@ public sealed class TripImportTests
     private static Dictionary<string, string[]> ImportIds(CosmosItem import) =>
         import.Data.EnumerateObject().Where(field => field.Name is "sources" or "reservations" or "itinerary" or "documents" or "conflicts" or "transportation")
             .ToDictionary(field => field.Name, field => field.Value.EnumerateArray().Select(row => row.Get("id")).Order(StringComparer.Ordinal).ToArray());
+
+    [TestMethod]
+    public async Task Manual_itinerary_allows_owners_and_editors_but_not_viewers_and_replays_without_duplicates()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var editor = await factory.Member(owner, "editor");
+        var viewer = await factory.Member(owner, "viewer");
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var request = new { title = "Synthetic walk", kind = "activity", localDate = "2027-04-02", timeZone = "Asia/Singapore", position = 2, idempotencyKey = "editor-create" };
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", path, viewer, request)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("POST", path, body: request)).StatusCode);
+        var created = await factory.Send("POST", path, editor, request);
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var entry = await Body(created);
+        var id = entry.Get("id");
+        Assert.AreEqual("unverified", entry.Get("status"));
+        Assert.AreEqual("unverified", entry.Get("sourceStatus"));
+        Assert.AreEqual("manual", entry.Get("sourceReference"));
+        Assert.AreEqual("2027-04-02", entry.Get("day"));
+        Assert.AreEqual("Asia/Singapore", entry.Get("timeZone"));
+        Assert.AreEqual(1, entry.GetProperty("revision").GetInt64());
+        Assert.AreEqual(id, (await Body(await factory.Send("POST", path, editor, request))).Get("id"));
+        Assert.AreEqual(HttpStatusCode.Conflict, (await factory.Send("POST", path, editor, request with { title = "Different" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", path + "/" + entry.Get("key"), viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PATCH", path + "/" + id, viewer, new { title = "Denied", revision = 1 })).StatusCode);
+        var edit = new { title = "Synthetic edited walk", revision = 1, idempotencyKey = "editor-edit" };
+        var edited = await factory.Send("PATCH", path + "/" + id, editor, edit);
+        Assert.AreEqual(HttpStatusCode.OK, edited.StatusCode, await edited.Content.ReadAsStringAsync());
+        entry = await Body(edited);
+        Assert.AreEqual("Synthetic edited walk", entry.Get("title"));
+        Assert.AreEqual(2, entry.GetProperty("revision").GetInt64());
+        Assert.AreEqual("unverified", entry.Get("sourceStatus"));
+        Assert.AreEqual(2, (await Body(await factory.Send("PUT", path + "/" + id, editor, edit))).GetProperty("revision").GetInt64());
+        var conflict = await factory.Send("PATCH", path + "/" + id, owner, new { title = "Stale", revision = 1 });
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+        var conflictBody = await Body(conflict);
+        Assert.AreEqual(2, conflictBody.GetProperty("currentRevision").GetInt64());
+        Assert.AreEqual(1, conflictBody.GetProperty("expectedRevision").GetInt64());
+        var ownerEdit = await factory.Send("PATCH", path + "/" + id, owner, new { title = "Synthetic owner edit", revision = 2 });
+        Assert.AreEqual(HttpStatusCode.OK, ownerEdit.StatusCode, await ownerEdit.Content.ReadAsStringAsync());
+        Assert.AreEqual(3, (await Body(ownerEdit)).GetProperty("revision").GetInt64());
+        var list = await Body(await factory.Send("GET", path, viewer));
+        Assert.AreEqual(1, list.GetProperty("itinerary").GetArrayLength());
+        Assert.AreEqual("Synthetic owner edit", list.GetProperty("itinerary")[0].Get("title"));
+        var commands = (await factory.Gateway.Query("SELECT payload FROM m02_itinerary_commands", [], default)).Rows;
+        Assert.IsTrue(commands.All(command => command.GetProperty("payload").ValueKind == JsonValueKind.Null));
+    }
+
+    [TestMethod]
+    public async Task Manual_itinerary_rejects_private_fields_and_invalid_timing_without_changes()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var valid = new { title = "Synthetic timed walk", kind = "activity", status = "optional", dateOnly = false,
+            startsAtUtc = "2027-04-02T09:30:00+08:00", endsAtUtc = "2027-04-02T10:30:00+08:00", timeZone = "Asia/Singapore", position = 0 };
+        foreach (var body in new object[] {
+            new { title = "Private reference sentinel", bookingReference = "private-booking-sentinel", localDate = "2027-04-02" },
+            new { title = "Booking reference: ABC123", localDate = "2027-04-02" },
+            new { title = "Booking ref: ABC123", localDate = "2027-04-02" },
+            new { title = "Confirmation #ABC123", localDate = "2027-04-02" },
+            new { title = "booking_reference=ABC123", localDate = "2027-04-02" },
+            new { title = "Private reference sentinel", confirmationNumber = "private-booking-sentinel", localDate = "2027-04-02" },
+            new { title = "Private reference sentinel", sourceId = Guid.NewGuid().ToString(), localDate = "2027-04-02" },
+            new { title = "Private reference sentinel", reservationId = Guid.NewGuid().ToString(), localDate = "2027-04-02" },
+            new { title = "Synthetic", kind = "pnr-abc123", localDate = "2027-04-02" },
+            new { title = "Synthetic", kind = "ticket-no-abc123", localDate = "2027-04-02" },
+            new { title = "Synthetic", key = "PNR-ABC123", localDate = "2027-04-02" },
+            new { title = "Synthetic", idempotencyKey = "PNR-ABC123", localDate = "2027-04-02" },
+            new { title = "Synthetic", localDate = "2027-04-02", status = "confirmed" },
+            new { title = "Synthetic", localDate = "2027-02-30" },
+            new { title = "Synthetic", startsAtUtc = "2027-04-02T09:30:00", timeZone = "Asia/Singapore" },
+            new { title = "Synthetic", startsAtUtc = "2027-04-02T09:30:00Z", timeZone = "not/a-zone" },
+            new { title = "Synthetic", dateOnly = false, startsAtUtc = "2027-04-02T09:30:00Z" },
+            valid with { endsAtUtc = "2027-04-02T08:30:00+08:00" },
+            valid with { kind = "unsafe kind" }, valid with { position = -1 } })
+        {
+            var failed = await factory.Send("POST", path, owner, body);
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, await failed.Content.ReadAsStringAsync());
+            Assert.IsFalse((await failed.Content.ReadAsStringAsync()).Contains("private-booking-sentinel", StringComparison.Ordinal));
+        }
+        Assert.AreEqual(0, (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary").GetArrayLength());
+        var created = await factory.Send("POST", path, owner, valid);
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var entry = await Body(created);
+        Assert.AreEqual("2027-04-02T01:30:00Z", entry.Get("startsAtUtc"));
+        Assert.AreEqual("2027-04-02T02:30:00Z", entry.Get("endsAtUtc"));
+        Assert.AreEqual("2027-04-02", entry.Get("day"));
+        Assert.AreEqual("optional", entry.Get("status"));
+        var id = entry.Get("id");
+        foreach (var kind in new[] { "pnr-abc123", "ticket-no-abc123" })
+            Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + id, owner, new { kind, revision = 1 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + id, owner,
+            new { title = "Synthetic", revision = 1, idempotencyKey = "PNR-ABC123" })).StatusCode);
+        var changed = await factory.Send("PATCH", path + "/" + id, owner, new { revision = 1, startsAtUtc = "2027-04-03T09:30:00+08:00", endsAtUtc = (string?)null });
+        Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, await changed.Content.ReadAsStringAsync());
+        entry = await Body(changed);
+        Assert.AreEqual("2027-04-03", entry.Get("day"));
+        Assert.AreEqual(JsonValueKind.Null, entry.GetProperty("endsAtUtc").ValueKind);
+        Assert.AreEqual("Asia/Singapore", entry.Get("timeZone"));
+        var date = await factory.Send("PATCH", path + "/" + id, owner, new { revision = 2, dateOnly = true, localDate = "2027-04-04" });
+        Assert.AreEqual(HttpStatusCode.OK, date.StatusCode, await date.Content.ReadAsStringAsync());
+        entry = await Body(date);
+        Assert.IsTrue(entry.GetProperty("dateOnly").GetBoolean());
+        Assert.AreEqual("2027-04-04", entry.Get("day"));
+        Assert.AreEqual(JsonValueKind.Null, entry.GetProperty("startsAtUtc").ValueKind);
+    }
+
+    [TestMethod]
+    public async Task Stale_edits_report_revision_conflict_before_validating_against_new_timing()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var editor = await factory.Member(owner, "editor");
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var created = await factory.Send("POST", path, owner, new { title = "Synthetic date", localDate = "2027-04-02" });
+        var entry = await Body(created);
+        var id = entry.Get("id");
+        var timed = new { revision = 1, dateOnly = false, startsAtUtc = "2027-04-03T09:30:00+08:00",
+            timeZone = "Asia/Singapore", idempotencyKey = "timing-edit" };
+        var changed = await factory.Send("PATCH", path + "/" + id, editor, timed);
+        Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, await changed.Content.ReadAsStringAsync());
+        var stale = await factory.Send("PATCH", path + "/" + id, owner, new { revision = 1, localDate = "2027-04-04" });
+        Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode, await stale.Content.ReadAsStringAsync());
+        var conflict = await Body(stale);
+        Assert.AreEqual(1, conflict.GetProperty("expectedRevision").GetInt64());
+        Assert.AreEqual(2, conflict.GetProperty("currentRevision").GetInt64());
+        var replay = await factory.Send("PATCH", path + "/" + id, editor, timed);
+        Assert.AreEqual(HttpStatusCode.OK, replay.StatusCode, await replay.Content.ReadAsStringAsync());
+        Assert.AreEqual(2, (await Body(replay)).GetProperty("revision").GetInt64());
+    }
+
+    [TestMethod]
+    public async Task Itinerary_key_collisions_cleanup_timezones_and_fractional_intervals_are_safe()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var first = await factory.Send("POST", path, owner, new { title = "Reservation notes", key = "first", localDate = "2027-04-02" });
+        Assert.AreEqual(HttpStatusCode.Created, first.StatusCode, await first.Content.ReadAsStringAsync());
+        var entry = await Body(first);
+        var id = entry.Get("id");
+        Assert.AreEqual(HttpStatusCode.Conflict, (await factory.Send("POST", path, owner, new { title = "Collision", key = id, localDate = "2027-04-02" })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await factory.Send("POST", path, owner, new { title = "Collision", key = "first", localDate = "2027-04-02" })).StatusCode);
+        foreach (var title in new[] { "Booking ref: ABC123", "Confirmation #ABC123", "booking_reference=ABC123" })
+            Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + id, owner, new { title, revision = 1 })).StatusCode);
+        var timed = await factory.Send("POST", path, owner, new { title = "Synthetic timed", key = "timed", startsAtUtc = "2027-04-02T01:30:00Z",
+            endsAtUtc = "2027-04-02T01:30:00.5000000Z", timeZone = "UTC" });
+        Assert.AreEqual(HttpStatusCode.Created, timed.StatusCode, await timed.Content.ReadAsStringAsync());
+        entry = await Body(timed);
+        Assert.AreEqual("2027-04-02T01:30:00.0000000Z", entry.Get("startsAtUtc"));
+        Assert.AreEqual("2027-04-02T01:30:00.5000000Z", entry.Get("endsAtUtc"));
+        var timedId = entry.Get("id");
+        var zone = await factory.Send("PATCH", path + "/" + timedId, owner, new { revision = 1, timeZone = "America/Los_Angeles" });
+        Assert.AreEqual(HttpStatusCode.OK, zone.StatusCode, await zone.Content.ReadAsStringAsync());
+        entry = await Body(zone);
+        Assert.AreEqual("2027-04-01", entry.Get("day"));
+        Assert.AreEqual("America/Los_Angeles", entry.Get("timeZone"));
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + timedId, owner,
+            new { revision = 2, timeZone = "UTC", localDate = "2027-04-01" })).StatusCode);
+        await factory.Gateway.Query("DELETE FROM itinerary_entries WHERE id=?", [id], default);
+        Assert.AreEqual(0, (await factory.Gateway.Query("SELECT revision FROM m02_itinerary_revisions WHERE entry_id=?", [id], default)).Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Manual_key_collision_rejects_first_fixture_import_without_overwriting()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var manual = await factory.Send("POST", path, owner, new { title = "Synthetic manual", key = "arrival", localDate = "2027-04-02" });
+        Assert.AreEqual(HttpStatusCode.Created, manual.StatusCode, await manual.Content.ReadAsStringAsync());
+        var entry = await Body(manual);
+        var imported = await factory.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" });
+        Assert.AreEqual(HttpStatusCode.Conflict, imported.StatusCode, await imported.Content.ReadAsStringAsync());
+        StringAssert.Contains(await imported.Content.ReadAsStringAsync(), "itinerary_collision");
+        var rows = (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary");
+        Assert.AreEqual(1, rows.GetArrayLength());
+        Assert.AreEqual(entry.Get("id"), rows[0].Get("id"));
+        Assert.AreEqual("Synthetic manual", rows[0].Get("title"));
+        Assert.AreEqual(0, await factory.Count("trip_imports"));
+    }
+
+    [TestMethod]
+    public async Task Legacy_cross_collisions_prefer_exact_ids_and_atomic_import_rejects_both_directions()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var manual = await Body(await factory.Send("POST", path, owner, new { title = "Synthetic key", key = "first", localDate = "2027-04-02" }));
+        var source = manual.Get("sourceId");
+        await factory.Gateway.Query("INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,local_date,date_only,position) VALUES(?,?,'second','Synthetic exact','activity','unverified',?,'manual','2027-04-02',1,2)",
+            ["first", owner.Trip, source], default);
+        var exact = await Body(await factory.Send("GET", path + "/first", owner));
+        Assert.AreEqual("first", exact.Get("id"));
+        Assert.AreEqual("second", exact.Get("key"));
+        Assert.AreEqual("Synthetic exact", exact.Get("title"));
+        var edit = await factory.Send("PATCH", path + "/first", owner, new { title = "Synthetic exact edit", revision = 1 });
+        Assert.AreEqual(HttpStatusCode.OK, edit.StatusCode, await edit.Content.ReadAsStringAsync());
+        Assert.AreEqual("second", (await Body(edit)).Get("key"));
+        var fixtureId = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{owner.Trip}:SG-TEST:itinerary:arrival")).AsSpan(0, 16)).ToString("D");
+        await factory.Send("POST", path, owner, new { title = "Synthetic cross", key = fixtureId, localDate = "2027-04-02" });
+        var import = await factory.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" });
+        Assert.AreEqual(HttpStatusCode.Conflict, import.StatusCode, await import.Content.ReadAsStringAsync());
+        StringAssert.Contains(await import.Content.ReadAsStringAsync(), "itinerary_collision");
+        var rawPayload = JsonSerializer.Serialize(new { itinerary = new[] { new { id = fixtureId, key = "arrival" } } });
+        var raw = await factory.Gateway.Query(ImportSql, [Guid.NewGuid().ToString(), owner.Trip, "SG-TEST", owner.UserId, "2026-12-21T00:00:00Z", rawPayload], default);
+        Assert.AreEqual(0, raw.Rows.Count);
+        Assert.AreEqual(0, await factory.Count("trip_imports"));
+        var otherPayload = JsonSerializer.Serialize(new { itinerary = new[] { new { id = "first", key = "unused" } } });
+        raw = await factory.Gateway.Query(ImportSql, [Guid.NewGuid().ToString(), owner.Trip, "SG-TEST", owner.UserId, "2026-12-21T00:00:00Z", otherPayload], default);
+        Assert.AreEqual(0, raw.Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Editing_imported_itinerary_preserves_source_and_reservation_but_never_confirms_an_unverified_source()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var editor = await factory.Member(owner, "editor");
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        await factory.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" });
+        var entries = (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary");
+        var arrival = entries[0];
+        var research = entries[2];
+        Assert.AreEqual(1, arrival.GetProperty("revision").GetInt64());
+        var update = await factory.Send("PATCH", path + "/" + arrival.Get("id"), editor, new { title = "Synthetic edited arrival", revision = 1 });
+        Assert.AreEqual(HttpStatusCode.OK, update.StatusCode, await update.Content.ReadAsStringAsync());
+        var edited = await Body(update);
+        Assert.AreEqual(arrival.Get("sourceId"), edited.Get("sourceId"));
+        Assert.AreEqual(arrival.Get("sourceReference"), edited.Get("sourceReference"));
+        Assert.AreEqual(arrival.Get("reservationId"), edited.Get("reservationId"));
+        Assert.AreEqual("confirmed", edited.Get("status"));
+        Assert.AreEqual("confirmed", edited.Get("sourceStatus"));
+        Assert.AreEqual("Asia/Singapore", edited.Get("timeZone"));
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + research.Get("id"), editor, new { status = "confirmed", revision = 1 })).StatusCode);
+        var manual = await factory.Send("POST", path, editor, new { title = "Synthetic independent", localDate = "2027-04-03" });
+        Assert.AreEqual(HttpStatusCode.Created, manual.StatusCode, await manual.Content.ReadAsStringAsync());
+        var manualEntry = await Body(manual);
+        Assert.AreNotEqual(arrival.Get("sourceId"), manualEntry.Get("sourceId"));
+        Assert.AreEqual("unverified", manualEntry.Get("sourceStatus"));
+        await factory.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" });
+        entries = (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary");
+        Assert.AreEqual(4, entries.GetArrayLength());
+        Assert.AreEqual("Synthetic edited arrival", entries[0].Get("title"));
+        Assert.AreEqual("unverified", entries[2].Get("status"));
+    }
+
+    [TestMethod]
+    public async Task Manual_itinerary_rejects_bare_booking_references_without_rejecting_ordinary_titles()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var titles = new[] {
+            "booking ABC123", "confirmation ABC123", "reservation ABC123", "ticket ABC123",
+            "Please use booking ABC123", "BOOKING  abc123", "booking ABC-123", "confirmation 12A3",
+            "booking-ABC123", "booking_ABC123", "confirmation - ABC123", "confirmation ABCDEF",
+            "booking: ABC", "confirmation #ABC", "ticket=ABC", "reservation: ABC123",
+            "PNR_ABC123", "Record-locator: ABC123", "record_locator ABC123", "PNR-ABC123"
+        };
+        var kinds = new[] { "booking-abc123", "confirmation_abc123", "reservation-abc123", "ticket-abc123", "booking-abc-123",
+            "pnr_abc123", "record-locator-abc123" };
+        foreach (var title in titles)
+        {
+            var failed = await factory.Send("POST", path, owner, new { title, localDate = "2027-04-02" });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, title + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        foreach (var kind in kinds)
+        {
+            var failed = await factory.Send("POST", path, owner, new { title = "Synthetic", kind, localDate = "2027-04-02" });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, kind + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        Assert.AreEqual(0, (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary").GetArrayLength());
+
+        var created = await factory.Send("POST", path, owner, new { title = "Reservation notes", kind = "booking-notes", localDate = "2027-04-02" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var entry = await Body(created);
+        var id = entry.Get("id");
+        Assert.AreEqual("Reservation notes", entry.Get("title"));
+        Assert.AreEqual("booking-notes", entry.Get("kind"));
+        foreach (var title in titles)
+        {
+            var failed = await factory.Send("PATCH", path + "/" + id, owner, new { title, revision = 1 });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, title + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        foreach (var kind in kinds)
+        {
+            var failed = await factory.Send("PATCH", path + "/" + id, owner, new { kind, revision = 1 });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, kind + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        entry = (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary")[0];
+        Assert.AreEqual("Reservation notes", entry.Get("title"));
+        Assert.AreEqual("booking-notes", entry.Get("kind"));
+        Assert.AreEqual(1, entry.GetProperty("revision").GetInt64());
+
+        long revision = 1;
+        foreach (var title in new[] { "Booking details", "Confirmation email", "Ticket pickup", "Booking for dinner", "Reservation at hotel", "Booking FAQ" })
+        {
+            var changed = await factory.Send("PATCH", path + "/" + id, owner, new { title, revision });
+            Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, title + ": " + await changed.Content.ReadAsStringAsync());
+            entry = await Body(changed);
+            Assert.AreEqual(title, entry.Get("title"));
+            Assert.AreEqual(++revision, entry.GetProperty("revision").GetInt64());
+        }
+    }
 
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 

@@ -295,6 +295,109 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Manual_itinerary_revisions_and_source_are_atomic_and_scoped_to_the_trip()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId(); var editor = TokenService.NewId(); var viewer = TokenService.NewId(); var trip = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z"; var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, expiry);
+        await gateway.Query(Sql.Invite, [TokenService.NewId(), trip, owner, null, "editor", TokenService.Hash("editor-invite"), expiry, now, trip, owner, null, null, null, "editor", trip, null, trip], default);
+        await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), TokenService.NewId(), TokenService.Hash("editor-csrf"), "Editor", now, expiry, TokenService.Hash("editor-invite"), now], default);
+        await gateway.Query(Sql.Invite, [TokenService.NewId(), trip, owner, null, "viewer", TokenService.Hash("viewer-invite"), expiry, now, trip, owner, null, null, null, "viewer", trip, null, trip], default);
+        await gateway.Query(Sql.Redeem, [TokenService.NewId(), viewer, TokenService.Hash("viewer-session"), TokenService.NewId(), TokenService.Hash("viewer-csrf"), "Viewer", now, expiry, TokenService.Hash("viewer-invite"), now], default);
+        var create = SqlText("ImportSql", "ItineraryCreate", "Travel.Api.Data");
+        var edit = SqlText("ImportSql", "ItineraryEdit", "Travel.Api.Data");
+        var list = SqlText("ImportSql", "Itinerary", "Travel.Api.Data");
+        var single = SqlText("ImportSql", "ItineraryEntry", "Travel.Api.Data");
+        var command = SqlText("ImportSql", "ItineraryCommand", "Travel.Api.Data");
+        var entry = TokenService.NewId(); var source = TokenService.NewId();
+        var payload = JsonSerializer.Serialize(new { title = "Synthetic", kind = "activity", status = "optional", dateOnly = true, localDate = "2027-04-02", timeZone = "Asia/Singapore", position = 1 });
+        object?[] Create(string actor, string key, string id, string entryKey = "manual-key") => [TokenService.NewId(), trip, actor, key, "fingerprint", id, entryKey, source, payload, now, trip, actor, trip, id, entryKey, entryKey, id, trip, actor, key];
+        Assert.AreEqual(0, (await gateway.Query(create, Create(viewer, "denied", entry), default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(create, Create(editor, "key", entry), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(create, Create(editor, "key", entry), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "another", TokenService.NewId()), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "id-collision", TokenService.NewId(), entry), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(create, Create(owner, "key-collision", TokenService.NewId(), "manual-key"), default)).Rows.Count);
+        var row = (await gateway.Query(single, [trip, entry, "manual-key", entry], default)).First!.Value;
+        Assert.AreEqual(1, row.Number("revision"));
+        Assert.AreEqual("unverified", row.Text("source_status"));
+        Assert.AreEqual("manual", row.Text("source_reference"));
+        Assert.AreEqual("Asia/Singapore", row.Text("time_zone"));
+        var sourceView = (await gateway.Query(SqlText("ImportSql", "Source", "Travel.Api.Data"), [trip, "manual"], default)).First!.Value;
+        Assert.AreEqual(source, sourceView.Text("id"));
+        var import = SqlText("ImportSql", "Import", "Travel.Api.Data");
+        var collision = JsonSerializer.Serialize(new { itinerary = new[] { new { id = TokenService.NewId(), key = "manual-key" } } });
+        Assert.AreEqual(0, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, collision], default)).Rows.Count);
+        collision = JsonSerializer.Serialize(new { itinerary = new[] { new { id = "manual-key", key = "other" } } });
+        Assert.AreEqual(0, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, collision], default)).Rows.Count);
+        collision = JsonSerializer.Serialize(new { itinerary = new[] { new { id = TokenService.NewId(), key = entry } } });
+        Assert.AreEqual(0, (await gateway.Query(import, [TokenService.NewId(), trip, "SG-TEST", owner, now, collision], default)).Rows.Count);
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "import"));
+        var editPayload = JsonSerializer.Serialize(new { title = "Edited", kind = "activity", status = "unverified", dateOnly = true, localDate = "2027-04-03", timeZone = "Asia/Singapore", position = 1 });
+        object?[] Edit(string actor, string key, long revision) => [TokenService.NewId(), trip, actor, key, "edit-fingerprint", entry, "manual-key", revision, editPayload, now, trip, actor, trip, entry, revision, trip, actor, key];
+        Assert.AreEqual(0, (await gateway.Query(edit, Edit(viewer, "denied-edit", 1), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(edit, Edit(owner, "conflict", 3), default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(edit, Edit(owner, "edit", 1), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(edit, Edit(owner, "edit", 1), default)).Rows.Count);
+        Assert.AreEqual("edit-fingerprint", (await gateway.Query(command, [trip, owner, "edit"], default)).First!.Value.Text("fingerprint"));
+        row = (await gateway.Query(list, [trip], default)).First!.Value;
+        Assert.AreEqual("Edited", row.Text("title"));
+        Assert.AreEqual(2, row.Number("revision"));
+        Assert.AreEqual(source, row.Text("source_id"));
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "itinerary-command" && item.Data.GetRawText().Contains("Edited", StringComparison.Ordinal)));
+        Assert.IsTrue(store.Snapshot().Any(item => item.Type == "audit" && item.Data.Text("action") == "itinerary.edit" && item.Data.Number("revision") == 2));
+    }
+
+    [TestMethod]
+    public async Task Itinerary_entry_prefers_exact_id_over_a_lower_position_key_collision()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId(); var trip = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z"; var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, expiry);
+        var source = TokenService.NewId();
+        var create = SqlText("ImportSql", "ItineraryCreate", "Travel.Api.Data");
+        var single = SqlText("ImportSql", "ItineraryEntry", "Travel.Api.Data");
+        var list = SqlText("ImportSql", "Itinerary", "Travel.Api.Data");
+        var edit = SqlText("ImportSql", "ItineraryEdit", "Travel.Api.Data");
+        var exact = "exact-id";
+        var fallback = TokenService.NewId();
+        object?[] Create(string id, string key, string title, int position) => [TokenService.NewId(), trip, owner, "create-" + id, "fingerprint",
+            id, key, source, JsonSerializer.Serialize(new { title, kind = "activity", status = "unverified", dateOnly = true,
+                localDate = "2027-04-02", position }), now, trip, owner, trip, id, key, key, id, trip, owner, "create-" + id];
+        Assert.AreEqual(1, (await gateway.Query(create, Create(exact, "exact-key", "Synthetic exact", 10), default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(create, Create(fallback, "fallback-key", "Synthetic fallback", 1), default)).Rows.Count);
+        var state = store.Snapshot().Single(item => item.Type == "manual-itinerary");
+        var entries = state.Data.GetProperty("entries").EnumerateArray()
+            .Select(item => item.EnumerateObject().ToDictionary(field => field.Name, field => field.Value.Clone())).ToArray();
+        entries.Single(item => item["id"].GetString() == fallback)["key"] = JsonSerializer.SerializeToElement(exact);
+        var data = state.Data.EnumerateObject().ToDictionary(field => field.Name, field => field.Value.Clone());
+        data["entries"] = JsonSerializer.SerializeToElement(entries);
+        await store.Commit([new(state with { Data = JsonSerializer.SerializeToElement(data) })], default);
+        var all = (await gateway.Query(list, [trip], default)).Rows;
+        Assert.AreEqual(fallback, all[0].Text("id"));
+        var found = (await gateway.Query(single, [trip, exact, exact, exact], default)).Rows;
+        Assert.AreEqual(1, found.Count);
+        Assert.AreEqual(exact, found[0].Text("id"));
+        Assert.AreEqual("exact-key", found[0].Text("key"));
+        var payload = JsonSerializer.Serialize(new { title = "Synthetic exact edit", kind = "activity", status = "unverified",
+            dateOnly = true, localDate = "2027-04-02", position = 10 });
+        var edited = (await gateway.Query(edit, [TokenService.NewId(), trip, owner, "edit-exact", "edit-fingerprint", exact, "exact-key", 1, payload,
+            now, trip, owner, trip, exact, 1, trip, owner, "edit-exact"], default)).Rows;
+        Assert.AreEqual(1, edited.Count);
+        var exactRow = (await gateway.Query(single, [trip, exact, exact, exact], default)).First!.Value;
+        Assert.AreEqual(exact, exactRow.Text("id"));
+        Assert.AreEqual("Synthetic exact edit", exactRow.Text("title"));
+        Assert.AreEqual(2, exactRow.Number("revision"));
+        var fallbackRow = (await gateway.Query(single, [trip, fallback, fallback, fallback], default)).First!.Value;
+        Assert.AreEqual("Synthetic fallback", fallbackRow.Text("title"));
+        Assert.AreEqual(1, fallbackRow.Number("revision"));
+    }
+
+    [TestMethod]
     public async Task Mcp_external_binding_is_trip_scoped_and_requires_live_grant_and_session()
     {
         var store = new FakeCosmosStore();
