@@ -8,11 +8,14 @@ namespace Travel.Api;
 
 public static class Api
 {
-    public static void AddTravelApi(this IServiceCollection services, IConfiguration configuration, IHostEnvironment environment)
+    public static void AddTravelApi(this IServiceCollection services, IConfiguration configuration, IHostEnvironment environment, bool azureFunctions = false)
     {
         var section = configuration.GetSection(TravelOptions.SectionName);
         services.AddSingleton<IValidateOptions<TravelOptions>, TravelOptionsValidator>();
         services.AddOptions<TravelOptions>().Bind(section).ValidateDataAnnotations().ValidateOnStart();
+        if (!azureFunctions)
+            services.AddOptions<TravelOptions>().Validate(options => options.ReminderSchedulingHost is null or TravelOptions.StandaloneSchedulingHost,
+                "Travel:ReminderSchedulingHost must be standalone when set in the standalone API.");
         var options = section.Get<TravelOptions>() ?? new TravelOptions();
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<AccessService>();
@@ -22,6 +25,7 @@ public static class Api
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
         services.AddIntegrations();
         services.AddReliability();
+        services.AddPdfImport();
         services.AddTravelOidc(options.Oidc, environment);
         services.AddHostedService<ReminderScheduler>();
         if (environment.IsDevelopment())
@@ -60,6 +64,7 @@ public static class Api
         api.MapPost("/feedback", (HttpContext context, FeedbackService service, CancellationToken token) =>
             service.Submit(context, token)).WithMetadata(new OperationName("feedback.submit")).RequireRateLimiting("public-feedback");
         api.MapTripImport();
+        api.MapPdfImport();
         api.MapMultiTrip();
         api.MapCollaboration();
         api.MapOidc();

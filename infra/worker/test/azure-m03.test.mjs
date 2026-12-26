@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { missingM03Configuration, verifyM03 } from "../../azure/verify-m03.mjs";
 
-const origin = "https://azure.test";
+const origin = "https://travel.jamula.net";
 const sha = "e".repeat(64);
 const tripA = "00000000-0000-4000-8000-000000000001";
 const tripB = "00000000-0000-4000-8000-000000000002";
@@ -52,7 +52,7 @@ function mock(fault) {
     const cookie = options.headers.Cookie?.split(";")[0].split("=")[1];
     const session = sessions.get(cookie); const user = session?.userId;
     const data = options.body === undefined ? undefined : options.headers["Content-Type"] === "application/octet-stream" ? options.body : JSON.parse(options.body);
-    calls.push({ path, method, headers: options.headers, data, options });
+    calls.push({ url, path, method, headers: options.headers, data, options });
     let result;
     const pathParts = path.split("/").filter(Boolean);
     if (fault === "read-transient" && path === "/api/v1/health" && readFailures++ < 2)
@@ -295,6 +295,10 @@ test("M03 fails closed for unsafe configuration and never calls the network for 
     [{ origin: "not a URL containing a secret" }, /HTTPS/],
     [{ origin: "https://user:secret@azure.test" }, /without credentials/],
     [{ origin: "https://azure.test/api" }, /without credentials, path/],
+    [{ origin: "https://attacker.test" }, /approved Travel production or preview origin/],
+    [{ origin: "https://travel.jamula.net:444" }, /without credentials, path/],
+    [{ origin: "https://travel.jamula.net.attacker.test" }, /approved Travel production or preview origin/],
+    [{ origin: "https://attacker.azurestaticapps.net" }, /approved Travel production or preview origin/],
     [{ buildId: "short" }, /64-character/],
     [{ tripB: tripA }, /distinct/],
     [{ accountB: accountA }, /distinct credentials/],
@@ -304,6 +308,17 @@ test("M03 fails closed for unsafe configuration and never calls the network for 
     const fixture = mock();
     await assert.rejects(verifyM03({ ...base, ...change, fetchImpl: fixture.fetchImpl }), message);
     assert.equal(fixture.calls.length, 0);
+  }
+});
+
+test("M03 only forwards protected credentials to approved Travel origins", async () => {
+  for (const origin of ["https://travel.jamula.net", "https://blue-flower-061bd8910.5.azurestaticapps.net",
+    "https://lively-beach-0225d8e10.6.azurestaticapps.net"]) {
+    const fixture = mock();
+    await verifyM03({ ...base, origin, fetchImpl: fixture.fetchImpl });
+    assert.ok(fixture.calls.every(call => call.options.redirect === "manual" && call.headers.Cookie === undefined ||
+      call.headers.Cookie?.includes(accountA.session) || call.headers.Cookie?.includes(accountB.session)));
+    assert.ok(fixture.calls.every(call => call.url.startsWith(origin + "/")));
   }
 });
 

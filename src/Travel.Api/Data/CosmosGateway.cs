@@ -20,6 +20,7 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
+    Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
     async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
     {
@@ -69,6 +70,15 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             return Decode(result.Resource, result.ETag);
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+    }
+
+    public async Task<bool> Exists(string id, CancellationToken token)
+    {
+        var query = new QueryDefinition("SELECT VALUE c.id FROM c WHERE c.id = @id").WithParameter("@id", id);
+        using var iterator = container.GetItemQueryIterator<string>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 });
+        while (iterator.HasMoreResults)
+            if ((await iterator.ReadNextAsync(token)).Count > 0) return true;
+        return false;
     }
 
     public async Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
@@ -429,6 +439,24 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
         }
     }
 
+    public async Task<bool> DocumentExists(string key, CancellationToken cancellationToken)
+    {
+        using var activity = Observability.Data("document_exists");
+        activity?.SetTag("data.system", "cosmos");
+        try
+        {
+            if (string.IsNullOrWhiteSpace(key)) throw new DataUnavailableException();
+            var exists = await store.Exists(CosmosRow.Id("blob", key), cancellationToken);
+            Observability.DataResult(activity, "document_exists", exists ? "ok" : "not_found");
+            return exists;
+        }
+        catch (Exception exception) when (exception is CosmosException or HttpRequestException || exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            Observability.DataResult(activity, "document_exists", "failure");
+            throw new DataUnavailableException();
+        }
+    }
+
     public async Task PutDocument(string key, byte[] content, CancellationToken cancellationToken)
     {
         using var activity = Observability.Data("document_put");
@@ -466,23 +494,19 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
         {
             var context = new CosmosContext(store, token);
             var coordinator = await context.Read("coordinator", "global");
-            var created = false;
             if (coordinator is null)
             {
-                created = true;
                 coordinator = context.New("coordinator", ["global"], CosmosRow.Map(("revision", 0L)));
             }
             var rows = await CosmosCommands.Write(command, args, context);
-            if (context.Writes.Count == 0 || command.Name == "identity-unlink" && created && context.Writes.Count == 1 &&
-                context.Writes[0].Item.Id == coordinator.Key)
+            if (command.Name == "identity-unlink" && rows.Count == 0)
             {
-                if (command.Name == "identity-unlink")
-                {
-                    var latest = await store.Get(coordinator.Key, token);
-                    if (latest?.ETag != coordinator.ETag) continue;
-                }
-                return CosmosRow.Result(rows);
+                // A conditional write fences concurrent continuation creation even when a Session-consistency query misses it.
+                context.Put(coordinator);
+                if (await store.Commit(context.Writes, token)) return CosmosRow.Result(rows);
+                continue;
             }
+            if (context.Writes.Count == 0) return CosmosRow.Result(rows);
             coordinator.Values["revision"] = CosmosRow.Number(coordinator, "revision") + 1;
             context.Put(coordinator);
             if (await store.Commit(context.Writes, token)) return CosmosRow.Result(rows);

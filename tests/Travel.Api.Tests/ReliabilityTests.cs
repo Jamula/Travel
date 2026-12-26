@@ -463,6 +463,10 @@ public sealed class ReliabilityTests
         var privateDocument = await host.Send("GET", path + "/documents/private", owner);
         Assert.AreEqual(HttpStatusCode.OK, privateDocument.StatusCode);
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await privateDocument.Content.ReadAsByteArrayAsync());
+        var storedDocument = (await host.Data.Query(Sql.Document, [owner.Trip, "private"], default)).First;
+        Assert.IsTrue(storedDocument.HasValue);
+        Assert.AreEqual(owner.Trip + ".private", storedDocument.Value.GetProperty("object_key").GetString());
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await host.Data.GetDocument(owner.Trip + ".private", default));
         Assert.AreEqual(memoryId, (await host.Body(await host.Send("GET", path + "/memories", owner))).GetProperty("memories")[0].GetProperty("id").GetString());
         Assert.AreEqual(lessonId, (await host.Body(await host.Send("GET", path + "/lessons", owner))).GetProperty("lessons")[0].GetProperty("id").GetString());
         var unavailable = await host.Send("GET", path + "/archive/export", owner);
@@ -570,6 +574,7 @@ public sealed class ReliabilityTests
         private readonly WebApplication app;
         private readonly HttpClient client;
         public TestGateway Gateway { get; }
+        public IWorkerGateway Data => cosmos is null ? Gateway : new CosmosGateway(cosmos);
         private readonly CosmosGatewayTests.FakeCosmosStore? cosmos;
         public TestClock Clock { get; }
         public FakeDelivery Delivery { get; }

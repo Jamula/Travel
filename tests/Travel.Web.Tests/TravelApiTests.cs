@@ -67,6 +67,97 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Readiness_and_document_contracts_preserve_evidence_and_encode_protected_links()
+    {
+        var requests = new List<string>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            var body = path.EndsWith("/readiness") ? """
+                {"tripId":"trip id","entryStatus":"confirmed","entryEligibility":"unverified","sourceId":"source","sourceStatus":"suggested","sourceUrl":"https://www.ica.gov.sg/","checkedAt":"2026-12-21T00:00:00Z"}
+                """ : """
+                {"documents":[{"id":"document","key":"key with space","title":"Synthetic document","status":"confirmed","sourceStatus":"unverified","sourceUrl":"https://www.ica.gov.sg/","sourceCheckedAt":"2026-12-21T00:00:00Z","contentAvailable":true}]}
+                """;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var readiness = await api.ReadinessAsync("trip id");
+        var documents = await api.DocumentsAsync("trip id");
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip%20id/readiness", "/api/v1/trips/trip%20id/documents" }, requests);
+        Assert.AreEqual("confirmed", readiness.Value!.EntryStatus);
+        Assert.AreEqual("unverified", readiness.Value.EntryEligibility);
+        Assert.AreEqual("suggested", readiness.Value.SourceStatus);
+        Assert.AreEqual("https://travel.test/api/v1/trips/trip%20id/documents/key%20with%20space", api.DocumentUrl("trip id", "key with space"));
+        var document = documents.Value!.Single();
+        Assert.AreEqual("unverified", ReadinessEvidence.DocumentStatus(document));
+        Assert.AreEqual("2026-12-21T00:00:00Z", document.SourceCheckedAt);
+        Assert.IsTrue(document.ContentAvailable);
+        Assert.AreEqual("https://www.ica.gov.sg/", ReadinessEvidence.SafeSourceUrl(document.SourceUrl));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("javascript:alert(1)"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("http://www.ica.gov.sg/"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://user@www.ica.gov.sg/"));
+        Assert.IsFalse(ReadinessEvidence.Official("synthetic-confirmation"));
+        Assert.IsTrue(ReadinessEvidence.Official("synthetic-official-link"));
+        Assert.AreEqual("confirmed", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "confirmed" }));
+        Assert.AreEqual("stale", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "stale" }));
+        Assert.AreEqual("conflicted", ReadinessEvidence.DocumentStatus(document with { Status = "conflicted" }));
+        Assert.AreEqual("Optional", ReadinessEvidence.Label("optional"));
+        Assert.AreEqual("Unverified", ReadinessEvidence.Label(null));
+    }
+
+    [TestMethod]
+    public void Readiness_expiry_downgrades_confirmed_evidence_and_normalizes_both_records()
+    {
+        var past = "2000-01-01T00:00:00Z";
+        var future = "2999-01-01T00:00:00Z";
+        var readiness = new TripReadiness("trip", "synthetic", "confirmed", "confirmed", "source", "reference", null, "confirmed", null);
+        var document = new TravelDocument("id", "key", "Synthetic", null, "confirmed", "source", "reference", "confirmed", null);
+        Assert.AreEqual("stale", ReadinessEvidence.Freshness("confirmed", past));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Freshness("confirmed", future));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Freshness("confirmed", null));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Freshness("confirmed", "invalid"));
+        Assert.AreEqual("unverified", ReadinessEvidence.Freshness(null, past));
+        Assert.AreEqual("suggested", ReadinessEvidence.Freshness("suggested", past));
+        Assert.AreEqual("conflicted", ReadinessEvidence.Freshness("conflicted", past));
+        Assert.AreEqual("confirmed", ReadinessEvidence.EntryEligibility(readiness with { SourceExpiresAt = future }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { SourceExpiresAt = past }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { SourceStatus = "unverified" }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { EntryEligibility = "unverified" }));
+        Assert.AreEqual("unverified", ReadinessEvidence.EntryEligibility(readiness with { SourceStatus = "stale" }));
+        var expired = ReadinessEvidence.Normalize(readiness with { SourceExpiresAt = past });
+        Assert.AreEqual("stale", expired.SourceStatus);
+        Assert.AreEqual("unverified", expired.EntryEligibility);
+        Assert.AreEqual("confirmed", ReadinessEvidence.Normalize(readiness with { SourceExpiresAt = future }).EntryEligibility);
+        Assert.AreEqual("confirmed", ReadinessEvidence.Normalize(readiness with { SourceExpiresAt = "invalid" }).SourceStatus);
+        Assert.AreEqual("stale", ReadinessEvidence.Normalize(document with { SourceExpiresAt = past }).SourceStatus);
+        Assert.AreEqual("stale", ReadinessEvidence.DocumentStatus(document with { SourceExpiresAt = past }));
+        Assert.AreEqual("confirmed", ReadinessEvidence.DocumentStatus(document with { SourceExpiresAt = future }));
+        Assert.AreEqual("confirmed", ReadinessEvidence.Normalize(document with { SourceExpiresAt = "invalid" }).SourceStatus);
+        Assert.AreEqual("unverified", ReadinessEvidence.Normalize(document with { SourceStatus = null }).SourceStatus);
+        Assert.AreEqual("optional", ReadinessEvidence.DocumentStatus(document with { Status = "optional", SourceExpiresAt = past }));
+    }
+
+    [TestMethod]
+    public async Task Readiness_and_documents_clear_only_revoked_or_inaccessible_trip_data()
+    {
+        var status = HttpStatusCode.Unauthorized;
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((_, _) => new HttpResponseMessage(status));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual(401, (await api.ReadinessAsync("first")).Status);
+        Assert.AreEqual(401, (await api.DocumentsAsync("first")).Status);
+        Assert.AreEqual(2, js.Calls.Count(call => call.Identifier == "Travel.clearPrivate"));
+        js.Calls.Clear();
+        status = HttpStatusCode.NotFound;
+        Assert.AreEqual(404, (await api.ReadinessAsync("second")).Status);
+        Assert.AreEqual(404, (await api.DocumentsAsync("third")).Status);
+        CollectionAssert.AreEqual(new[] { "second", "third" }, js.Calls.Where(call => call.Identifier == "Travel.forgetTrip")
+            .Select(call => (string)call.Arguments[0]!).ToArray());
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task McpGrantAndRevocationUseAuthenticatedVersionedRoutes()
     {
         var requests = new List<(string Path, string? Csrf)>();

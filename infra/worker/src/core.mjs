@@ -335,6 +335,10 @@ export async function gatewayFetch(request, env) {
   if (url.pathname.startsWith("/documents/")) {
     const key = documentKey(url);
     if (!key) return error(400, "invalid_key");
+    if (request.method === "HEAD") {
+      const object = await env.DOCUMENTS.head(key);
+      return object ? new Response(null, { headers: { "Cache-Control": "private, no-store" } }) : error(404, "not_found");
+    }
     if (request.method === "GET") {
       const object = await env.DOCUMENTS.get(key);
       if (!object) return error(404, "not_found");

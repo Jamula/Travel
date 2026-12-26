@@ -59,7 +59,7 @@ An empty environment has no existing API/release credentials to probe. Use the m
 
 The M03 verifier is separate from the public rollout and the standard release-account viewer probe. It uses two distinct, non-global-owner synthetic accounts, each owning a dedicated `m03-synthetic-...` trip; the accounts must not have access to each other's trip. The [protected release-account gate #50](https://github.com/Jamula/Travel/issues/50) remains open. Its standard viewer credentials are not sufficient for M03 owner operations; obtain distinct M03 trip-owner accounts through the operator, without sharing credentials in chat or committing them.
 
-Set `M03_PUBLIC_ORIGIN`, `M03_BUILD_ID` (the exact deployed 64-character revision), `M03_A_TRIP_ID`, `M03_B_TRIP_ID`, `M03_A_SESSION`, `M03_A_CSRF`, `M03_B_SESSION` and `M03_B_CSRF` in the operator's protected environment. Then run from the repository root:
+Set `M03_PUBLIC_ORIGIN`, `M03_BUILD_ID` (the exact deployed 64-character revision), `M03_A_TRIP_ID`, `M03_B_TRIP_ID`, `M03_A_SESSION`, `M03_A_CSRF`, `M03_B_SESSION` and `M03_B_CSRF` in the operator's protected environment. `M03_PUBLIC_ORIGIN` must be the approved `https://travel.jamula.net`, `https://blue-flower-061bd8910.5.azurestaticapps.net` or `https://lively-beach-0225d8e10.6.azurestaticapps.net` origin; the verifier refuses other hosts before forwarding protected credentials. Then run from the repository root:
 
 ```powershell
 node infra/azure/verify-m03.mjs --read-only

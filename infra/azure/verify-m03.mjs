@@ -39,8 +39,15 @@ export async function verifyM03({
   check(typeof origin === "string" && origin.length > 0, "M03_PUBLIC_ORIGIN is required");
   let url;
   try { url = new URL(origin); } catch { throw new Error("M03_PUBLIC_ORIGIN must be an HTTPS origin"); }
-  check(url.protocol === "https:" && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash,
+  check(url.protocol === "https:" && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash && !url.port,
     "M03_PUBLIC_ORIGIN must be an HTTPS origin without credentials, path, query or fragment");
+  let root;
+  switch (url.hostname) {
+    case "travel.jamula.net": root = "https://travel.jamula.net"; break;
+    case "blue-flower-061bd8910.5.azurestaticapps.net": root = "https://blue-flower-061bd8910.5.azurestaticapps.net"; break;
+    case "lively-beach-0225d8e10.6.azurestaticapps.net": root = "https://lively-beach-0225d8e10.6.azurestaticapps.net"; break;
+    default: throw new Error("M03_PUBLIC_ORIGIN must be an approved Travel production or preview origin");
+  }
   check(typeof buildId === "string" && build.test(buildId), "M03_BUILD_ID must be the 64-character deployed revision");
   for (const [name, id] of [["M03_A_TRIP_ID", tripA], ["M03_B_TRIP_ID", tripB]])
     check(typeof id === "string" && uuid.test(id), `${name} must be a UUID`);
@@ -50,7 +57,6 @@ export async function verifyM03({
   check(typeof mutate === "boolean", "M03 mutation mode must be boolean");
   check(typeof sleep === "function", "M03 retry sleep must be a function");
 
-  const root = url.origin;
   const call = async (actor, path, method = "GET", body, raw = false) => {
     const headers = { Accept: "application/json" };
     if (actor) headers.Cookie = `__Host-travel_session=${actor.session}; __Host-travel_csrf=${actor.csrf}`;

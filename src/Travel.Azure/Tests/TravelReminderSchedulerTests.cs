@@ -4,6 +4,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Api;
 using Travel.Api.Data;
@@ -14,7 +15,7 @@ namespace Travel.Azure.Tests;
 public sealed class TravelReminderSchedulerTests
 {
     [TestMethod]
-    public async Task Functions_host_runs_scheduler_without_an_http_request_only_when_explicitly_enabled()
+    public async Task Functions_host_runs_scheduler_without_an_http_request_only_when_host_and_enablement_are_explicit()
     {
         var gateway = new SchedulerGateway();
         var builder = Host.CreateApplicationBuilder();
@@ -22,7 +23,8 @@ public sealed class TravelReminderSchedulerTests
         {
             ["Travel:BootstrapSecret"] = "synthetic-azure-scheduler-secret-for-tests",
             ["Travel:ReminderSchedulingSeconds"] = "1",
-            ["Travel:UnattendedRemindersEnabled"] = "true"
+            ["Travel:UnattendedRemindersEnabled"] = "true",
+            ["Travel:ReminderSchedulingHost"] = TravelOptions.AzureFunctionsSchedulingHost
         });
         builder.Services.AddSingleton(provider => new TravelApiPipeline(provider.GetRequiredService<IConfiguration>(),
             provider.GetRequiredService<IHostEnvironment>(), services =>
@@ -102,6 +104,65 @@ public sealed class TravelReminderSchedulerTests
         }
     }
 
+    [TestMethod]
+    public async Task Managed_host_requires_an_explicit_host_selection_when_enabled_and_fails_closed()
+    {
+        foreach (var selection in new string?[] { null, TravelOptions.StandaloneSchedulingHost })
+        {
+            var gateway = new SchedulerGateway();
+            using var host = SchedulerHost(gateway, "true", selection);
+            var failure = await Assert.ThrowsExactlyAsync<OptionsValidationException>(() => host.StartAsync());
+            Assert.IsTrue(failure.Failures.Any(value => value.Contains("Travel:ReminderSchedulingHost", StringComparison.Ordinal)));
+            Assert.AreEqual(0, gateway.Queries);
+            Assert.IsFalse(gateway.Dispatched.Task.IsCompleted);
+        }
+    }
+
+    [TestMethod]
+    public async Task Managed_host_stays_disabled_when_host_is_selected_without_enablement_or_interval_is_zero()
+    {
+        foreach (var (enabled, selection, seconds) in new (string?, string?, string)[]
+        {
+            (null, TravelOptions.AzureFunctionsSchedulingHost, "1"),
+            ("false", TravelOptions.AzureFunctionsSchedulingHost, "1"),
+            ("true", TravelOptions.AzureFunctionsSchedulingHost, "0"),
+            ("true", null, "0"),
+            ("true", TravelOptions.StandaloneSchedulingHost, "0")
+        })
+        {
+            var gateway = new SchedulerGateway();
+            using var host = SchedulerHost(gateway, enabled, selection, seconds);
+            await host.StartAsync();
+            try
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(1200));
+                Assert.AreEqual(0, gateway.Queries);
+                Assert.IsFalse(gateway.Dispatched.Task.IsCompleted);
+            }
+            finally { await host.StopAsync(); }
+        }
+    }
+
+    private static IHost SchedulerHost(SchedulerGateway gateway, string? enabled, string? host, string seconds = "1")
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Travel:BootstrapSecret"] = "synthetic-azure-scheduler-secret-for-tests",
+            ["Travel:ReminderSchedulingSeconds"] = seconds,
+            ["Travel:UnattendedRemindersEnabled"] = enabled,
+            ["Travel:ReminderSchedulingHost"] = host
+        });
+        builder.Services.AddSingleton(provider => new TravelApiPipeline(provider.GetRequiredService<IConfiguration>(),
+            provider.GetRequiredService<IHostEnvironment>(), services =>
+            {
+                services.RemoveAll<IWorkerGateway>();
+                services.AddSingleton<IWorkerGateway>(gateway);
+            }));
+        builder.Services.AddTravelApiPipeline();
+        return builder.Build();
+    }
+
     private sealed class SchedulerGateway : IWorkerGateway
     {
         private int queries;
@@ -125,6 +186,7 @@ public sealed class TravelReminderSchedulerTests
             return Task.FromResult(true);
         }
         public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) => Task.FromResult<byte[]?>(null);
+        public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 }
