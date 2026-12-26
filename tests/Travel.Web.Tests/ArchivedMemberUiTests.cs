@@ -59,7 +59,7 @@ public sealed class ArchivedMemberUiTests
     {
         var fixture = new Fixture
         {
-            Archived = true, LessonStatus = status,
+            Archived = true, LessonStatus = status, SessionStatus = status == 401 ? 401 : 200,
             Memories = """[{"id":"memory","kind":"memory","title":"Do not display","body":"Synthetic private fixture"}]"""
         };
         var html = await Render(fixture);
