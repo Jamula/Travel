@@ -755,6 +755,93 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow("confirm", 404)]
+    [DataRow("confirm", 409)]
+    [DataRow("commit", 404)]
+    [DataRow("commit", 409)]
+    public async Task Import_page_blocks_reusing_expired_or_stale_drafts_until_a_new_preview_succeeds(string phase, int failureStatus)
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests);
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        if (phase == "commit") await host.InvokeAsync("ConfirmImport");
+        if (phase == "confirm") host.ConfirmationStatus = failureStatus;
+        else host.CommitStatus = failureStatus;
+        await host.InvokeAsync(phase == "confirm" ? "ConfirmImport" : "CommitImport");
+        var html = await host.RenderAsync();
+        Assert.Contains("Draft: draft", html);
+        Assert.Contains("synthetic-calendar", html);
+        Assert.Contains("synthetic-source", html);
+        Assert.Contains("candidate-two", html);
+        Assert.Contains("Start a new preview", html);
+        Assert.Contains(phase == "confirm" ? "disabled>Confirm import" : "disabled>Commit import", html);
+        var confirms = requests.Count(path => path.EndsWith("/confirm"));
+        var commits = requests.Count(path => path.EndsWith("/commit"));
+        await host.InvokeAsync("ChooseConflict", "second", "keep-existing");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-one");
+        await host.InvokeAsync("ConfirmImport");
+        await host.InvokeAsync("CommitImport");
+        Assert.AreEqual(confirms, requests.Count(path => path.EndsWith("/confirm")));
+        Assert.AreEqual(commits, requests.Count(path => path.EndsWith("/commit")));
+        Assert.AreEqual("accept-import", host.Field<Dictionary<string, string>>("importSelections")["second"]);
+        Assert.AreEqual("candidate-two", host.Field<Dictionary<string, string>>("importCandidates")["second"]);
+
+        host.ConfirmationStatus = 200;
+        host.CommitStatus = 200;
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-one");
+        html = await host.RenderAsync();
+        Assert.DoesNotContain("disabled>Confirm import", html);
+        await host.InvokeAsync("ConfirmImport");
+        Assert.AreEqual(confirms + 1, requests.Count(path => path.EndsWith("/confirm")));
+    }
+
+    [TestMethod]
+    [DataRow("itinerary", 401)]
+    [DataRow("itinerary", 403)]
+    [DataRow("history", 401)]
+    [DataRow("history", 403)]
+    public async Task Import_page_clears_committed_review_and_revalidates_when_refresh_denies_access(string refresh, int failureStatus)
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests);
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        await host.InvokeAsync("ConfirmImport");
+        if (refresh == "itinerary") host.ItineraryStatus = failureStatus;
+        else host.HistoryStatus = failureStatus;
+        host.Role = "viewer";
+        await host.InvokeAsync("CommitImport");
+        var html = await host.RenderAsync();
+        Assert.AreEqual(1, requests.Count(path => path.EndsWith("/commit")));
+        Assert.AreEqual(2, requests.Count(path => path.EndsWith("/itinerary")));
+        Assert.AreEqual(2, requests.Count(path => path.EndsWith("/history")));
+        Assert.AreEqual(2, requests.Count(path => path == "/api/v1/auth/session"));
+        Assert.AreEqual(2, requests.Count(path => path == "/api/v1/trips/trip"));
+        Assert.Contains("Your trip role: viewer", html);
+        Assert.Contains(failureStatus == 401 ? "Sign in again to manage imports." : "Only a trip owner can preview, confirm or commit an import.", html);
+        Assert.DoesNotContain("Draft: draft", html);
+        Assert.DoesNotContain("synthetic-calendar", html);
+        Assert.DoesNotContain("synthetic-source", html);
+        Assert.DoesNotContain("candidate-two", html);
+        Assert.DoesNotContain("Import trip data", html);
+        Assert.DoesNotContain("Preview import", html);
+        Assert.DoesNotContain("Confirm import", html);
+        Assert.DoesNotContain("Commit import", html);
+        Assert.IsFalse(host.Field<Dictionary<string, string>>("importSelections").Any());
+        Assert.IsFalse(host.Field<Dictionary<string, string>>("importCandidates").Any());
+    }
+
+    [TestMethod]
     [DataRow(401)]
     [DataRow(403)]
     public async Task Import_page_keeps_import_controls_hidden_when_revalidation_still_reports_owner(int failureStatus)
@@ -1043,6 +1130,8 @@ public sealed class TravelApiTests
         public int TripStatus { get; set; } = 200;
         public int CapabilityStatus { get; set; } = 200;
         public bool CapabilityAvailable { get; set; } = true;
+        public int ItineraryStatus { get; set; } = 200;
+        public int HistoryStatus { get; set; } = 200;
 
         public ImportPageHost(string role, List<string> requests, int confirmationStatus = 200, bool imported = false, bool candidates = true, Func<string, Task>? pause = null)
         {
@@ -1057,6 +1146,8 @@ public sealed class TravelApiTests
                 var responseStatus = path == "/api/v1/auth/session" ? SessionStatus :
                     path == "/api/v1/trips/" + tripId ? TripStatus :
                     path.EndsWith("/capability") ? CapabilityStatus :
+                    path.EndsWith("/itinerary") ? ItineraryStatus :
+                    path.EndsWith("/history") ? HistoryStatus :
                     path.EndsWith("/preview") ? PreviewStatus :
                     path.EndsWith("/confirm") ? ConfirmationStatus :
                     path.EndsWith("/commit") ? CommitStatus : 200;

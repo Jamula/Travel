@@ -123,7 +123,7 @@ else if (trip is not null)
                                 </p>
                                 <select id="@($"import-conflict-{item.index}")" aria-describedby="@($"import-conflict-detail-{item.index}")"
                                         value="@ImportChoice(conflict.Id)" @onchange="args => ChooseConflict(conflict.Id, args.Value?.ToString())"
-                                        disabled="@(importBusy || importDraft.State != "draft")">
+                                        disabled="@(importBusy || importDraft.State != "draft" || importErrorStatus is 404 or 409)">
                                     <option value="" selected="@(ImportChoice(conflict.Id) == "")">Choose a resolution</option>
                                     <option value="keep-existing" selected="@(ImportChoice(conflict.Id) == "keep-existing")">Keep existing</option>
                                     <option value="accept-import" selected="@(ImportChoice(conflict.Id) == "accept-import")">Accept import</option>
@@ -133,7 +133,7 @@ else if (trip is not null)
                                     <label for="@($"import-candidate-{item.index}")">Candidate for conflict @(item.index + 1)</label>
                                     <select id="@($"import-candidate-{item.index}")" aria-describedby="@($"import-conflict-detail-{item.index}")"
                                             value="@ImportCandidateChoice(conflict.Id)" @onchange="args => ChooseCandidate(conflict.Id, args.Value?.ToString())"
-                                            disabled="@(importBusy || importDraft.State != "draft" || ImportChoice(conflict.Id) != "accept-import")">
+                                            disabled="@(importBusy || importDraft.State != "draft" || importErrorStatus is 404 or 409 || ImportChoice(conflict.Id) != "accept-import")">
                                         <option value="" selected="@(ImportCandidateChoice(conflict.Id) == "")">Choose a candidate</option>
                                         @foreach (var candidate in conflict.Candidates)
                                         {
@@ -147,12 +147,12 @@ else if (trip is not null)
                 }
                 @if (importDraft.State == "draft")
                 {
-                    <button type="button" @onclick="ConfirmImport" disabled="@(importBusy || !AllImportConflictsResolved)">Confirm import</button>
+                    <button type="button" @onclick="ConfirmImport" disabled="@(importBusy || importErrorStatus is 404 or 409 || !AllImportConflictsResolved)">Confirm import</button>
                 }
                 else if (importDraft.State == "confirmed")
                 {
                     <p>Import confirmed. Nothing has been committed yet.</p>
-                    <button type="button" @onclick="CommitImport" disabled="@importBusy">Commit import</button>
+                    <button type="button" @onclick="CommitImport" disabled="@(importBusy || importErrorStatus is 404 or 409)">Commit import</button>
                 }
                 else if (importDraft.State == "committed")
                 {
@@ -446,14 +446,14 @@ else if (trip is not null)
     private string ImportCandidateChoice(string conflict) => importCandidates.GetValueOrDefault(conflict, "");
     private void ChooseConflict(string conflict, string? choice)
     {
-        if (importDraft?.State != "draft") return;
+        if (importDraft?.State != "draft" || importErrorStatus is 404 or 409) return;
         if (choice is "keep-existing" or "accept-import") importSelections[conflict] = choice;
         else importSelections.Remove(conflict);
         if (choice != "accept-import") importCandidates.Remove(conflict);
     }
     private void ChooseCandidate(string conflict, string? candidate)
     {
-        if (importDraft?.State != "draft" || ImportChoice(conflict) != "accept-import" ||
+        if (importDraft?.State != "draft" || importErrorStatus is 404 or 409 || ImportChoice(conflict) != "accept-import" ||
             importDraft.Conflicts.FirstOrDefault(item => item.Id == conflict) is not { } item) return;
         if (candidate is not null && item.Candidates.Any(value => value.Id == candidate)) importCandidates[conflict] = candidate;
         else importCandidates.Remove(conflict);
@@ -522,7 +522,7 @@ else if (trip is not null)
     }
     private async Task ConfirmImport()
     {
-        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 || importDraft?.State != "draft" || !AllImportConflictsResolved) return;
+        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 or 404 or 409 || importDraft?.State != "draft" || !AllImportConflictsResolved) return;
         var tripId = Id;
         var owner = user;
         var generation = ++importGeneration;
@@ -538,7 +538,7 @@ else if (trip is not null)
     }
     private async Task CommitImport()
     {
-        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 || importDraft?.State != "confirmed") return;
+        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 or 404 or 409 || importDraft?.State != "confirmed") return;
         var tripId = Id;
         var owner = user;
         var generation = ++importGeneration;
@@ -583,6 +583,18 @@ else if (trip is not null)
                 var historyTask = Api.HistoryAsync(tripId);
                 await Task.WhenAll(itineraryTask, historyTask);
                 if (!CurrentImport(tripId, owner, generation)) return;
+                var itineraryStatus = itineraryTask.Result.Status;
+                var historyStatus = historyTask.Result.Status;
+                if (itineraryStatus == 401 || historyStatus == 401)
+                {
+                    await HandleImportAuthorization(401, tripId);
+                    return;
+                }
+                if (itineraryStatus == 403 || historyStatus == 403)
+                {
+                    await HandleImportAuthorization(403, tripId);
+                    return;
+                }
                 if (itineraryTask.Result.IsSuccess) itinerary = itineraryTask.Result.Value;
                 if (historyTask.Result.IsSuccess) history = historyTask.Result.Value;
             }
