@@ -458,6 +458,31 @@ public sealed class FreshnessVerificationTests
         }
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Document_status_and_official_link_use_one_freshness_snapshot_at_expiry(bool cosmos)
+    {
+        var boundary = new BoundaryClock();
+        await using var host = await Host.Start(cosmos, boundary);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        await host.SetSourceUrl(trip, "hotel", OfficialUrl);
+        var update = await host.Send("PATCH", $"/api/v1/trips/{trip}/freshness/hotel", owner,
+            new { checkedAt = "2026-12-21T11:59:00Z", maxAgeSeconds = 60 });
+        Assert.AreEqual(HttpStatusCode.OK, update.StatusCode, await update.Content.ReadAsStringAsync());
+        host.OnQuery(ImportSql("Documents"), boundary.Arm);
+        var list = await host.Get(trip, "documents", owner);
+        var document = list.GetProperty("documents")[0];
+        Assert.AreEqual("confirmed", document.GetProperty("sourceStatus").GetString());
+        AssertLink(document, "confirmed", "official-domain", OfficialUrl);
+        host.OnQuery(ImportSql("Document"), boundary.Arm);
+        var metadata = await host.Get(trip, "documents/sg-test-itinerary/metadata", owner);
+        Assert.AreEqual("confirmed", metadata.GetProperty("sourceStatus").GetString());
+        AssertLink(metadata, "confirmed", "official-domain", OfficialUrl);
+    }
+
     private static void AssertLink(JsonElement row, string status, string provenance, string? url)
     {
         var link = row.GetProperty("officialLink");
@@ -468,6 +493,8 @@ public sealed class FreshnessVerificationTests
     }
 
     private static string Sql(string field) => (string)typeof(Reliability).Assembly.GetType("Travel.Api.M07Sql")!
+        .GetField(field, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
+    private static string ImportSql(string field) => (string)typeof(Reliability).Assembly.GetType("Travel.Api.Data.ImportSql")!
         .GetField(field, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
     private static string PointId(string type, params string[] keys) =>
@@ -480,7 +507,7 @@ public sealed class FreshnessVerificationTests
     {
         public TestClock Clock { get; } = clock;
 
-        public static async Task<Host> Start(bool cosmos)
+        public static async Task<Host> Start(bool cosmos, TimeProvider? time = null)
         {
             var store = cosmos ? new CosmosGatewayTests.FakeCosmosStore() : null;
             var tracking = store is null ? null : new TrackingCosmosStore(store);
@@ -495,7 +522,7 @@ public sealed class FreshnessVerificationTests
             });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
-            builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
+            builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(time ?? clock);
             var delivery = new AcceptedDelivery();
             builder.Services.AddSingleton<ITravelNotificationDelivery>(delivery);
             var app = builder.Build();
@@ -596,6 +623,7 @@ public sealed class FreshnessVerificationTests
         public void FailQuery(string? sql) { gateway.Failure = sql; gateway.FailureAfter = 0; gateway.Calls.Clear(); }
         public void FailQueryAfter(string sql, int count) { gateway.Failure = sql; gateway.FailureAfter = count; }
         public void Delivery(TravelNotificationStatus status) => delivery.Next = status;
+        public void OnQuery(string sql, Action action) => gateway.OnQuery = current => { if (current == sql) action(); };
 
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
         {
@@ -627,9 +655,11 @@ public sealed class FreshnessVerificationTests
         public ConcurrentQueue<(string Sql, object?[] Args)> Calls { get; } = new();
         public string? Failure { get; set; }
         public int FailureAfter { get; set; }
+        public Action<string>? OnQuery { get; set; }
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
         {
             Calls.Enqueue((sql, parameters));
+            OnQuery?.Invoke(sql);
             if (sql == Failure && Calls.Count(call => call.Sql == sql) > FailureAfter) throw new DataUnavailableException();
             return Inner.Query(sql, parameters, cancellationToken);
         }
@@ -656,5 +686,18 @@ public sealed class FreshnessVerificationTests
         public TravelNotificationStatus Next { get; set; } = TravelNotificationStatus.Accepted;
         public Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token) =>
             Task.FromResult(new TravelNotificationResult(Next));
+    }
+
+    private sealed class BoundaryClock : TimeProvider
+    {
+        private readonly DateTimeOffset baseline = new DateTimeOffset(2026, 12, 21, 11, 59, 59, TimeSpan.Zero).AddTicks(TimeSpan.TicksPerSecond - 1);
+        private bool armed;
+        private int reads;
+        public void Arm() { armed = true; reads = 0; }
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (!armed) return baseline;
+            return reads++ == 0 ? baseline : baseline.AddTicks(1);
+        }
     }
 }

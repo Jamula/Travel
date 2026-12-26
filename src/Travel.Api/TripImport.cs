@@ -253,15 +253,20 @@ public static class TripImport
             row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
     }
 
-    private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token) => new
+    private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token)
     {
-        id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
-        sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus = NestedSource(row, clock),
-        sourceUrl = ReliabilityService.SafeUrl(row.OptionalText("source_url")), sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
-        sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
-        officialLink = ReliabilityService.OfficialLinkFor(ReliabilityService.SafeUrl(row.OptionalText("source_url")), NestedSource(row, clock)),
-        contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
-    };
+        var sourceStatus = NestedSource(row, clock);
+        var sourceUrl = ReliabilityService.SafeUrl(row.OptionalText("source_url"));
+        return new
+        {
+            id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
+            sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus,
+            sourceUrl, sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
+            sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
+            officialLink = ReliabilityService.OfficialLinkFor(sourceUrl, sourceStatus),
+            contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
+        };
+    }
 
     private static string? SourceExpiresAt(JsonElement row, string checkedField, string ageField) =>
         row.OptionalText(checkedField) is { } verified && Timestamp(verified) && row.TryGetProperty(ageField, out var age) && age.ValueKind != JsonValueKind.Null
