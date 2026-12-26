@@ -281,7 +281,8 @@ public static class TripItCalendarParser
             if (values.TryGetValue(name, out var field) && field.Split(',').Any(item => !int.TryParse(item, out var n) || n < minimum || n > maximum || !allowZero && n == 0))
                 return false;
         if (values.TryGetValue("BYDAY", out var days) && days.Split(',').Any(day => !Regex.IsMatch(day, @"^([+-]?[1-9][0-9]?)?(SU|MO|TU|WE|TH|FR|SA)$", RegexOptions.CultureInvariant) ||
-            frequency is not ("MONTHLY" or "YEARLY") && day.Length > 2 || frequency == "YEARLY" && values.ContainsKey("BYWEEKNO") && day.Length > 2)) return false;
+            frequency is not ("MONTHLY" or "YEARLY") && day.Length > 2 || frequency == "YEARLY" && values.ContainsKey("BYWEEKNO") && day.Length > 2 ||
+            day.Length > 2 && int.TryParse(day[..^2], out var ordinal) && Math.Abs(ordinal) > (frequency == "MONTHLY" || frequency == "YEARLY" && values.ContainsKey("BYMONTH") ? 5 : 53))) return false;
         if (values.TryGetValue("UNTIL", out var until) && (!Date.IsMatch(until) && !DateTime.IsMatch(until) ||
             !System.DateTime.TryParseExact(until.TrimEnd('Z', 'z'), Date.IsMatch(until) ? ["yyyyMMdd"] : ["yyyyMMdd'T'HHmmss"],
                 CultureInfo.InvariantCulture, DateTimeStyles.None, out _))) return false;

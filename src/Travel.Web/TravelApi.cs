@@ -594,6 +594,9 @@ public sealed record ImportDraft(string DraftId, string TripId, long Revision, s
     public JsonElement? Warnings { get; init; }
     public JsonElement? Calendar { get; init; }
     public JsonElement? Source { get; init; }
+    public ImportChange[] Candidates { get; init; } = [];
+    public JsonElement? Normalized { get; init; }
+    public bool CanCommit { get; init; } = true;
     public string? ProposedTarget => TargetTripId ?? ProposedTargetTripId ?? ProposedTripId ?? TripId;
 }
 public sealed record ImportSource(string Id, string? Key, string? Reference, string? Type, string? Status, string? CheckedAt, JsonElement? Confidence, JsonElement? Unknowns);
@@ -609,12 +612,29 @@ public sealed record ImportChange(string? Kind, string? Key, string? Title, stri
     public JsonElement? Recurrence { get; init; }
     public JsonElement? Cancellation { get; init; }
     public JsonElement? Proposed { get; init; }
+    public string? CandidateId { get; init; }
+    public string? LocalStart { get; init; }
+    public string? LocalEnd { get; init; }
+    public string? EndTimeZone { get; init; }
+    public string? SourceTimeZone { get; init; }
+    public bool AllDay { get; init; }
+    public bool Floating { get; init; }
+    public bool Cancelled { get; init; }
+    public string? RecurrenceRule { get; init; }
+    public string[] RecurrenceDates { get; init; } = [];
+    public string[] ExcludedDates { get; init; } = [];
+    public string? Location { get; init; }
+    public string? Description { get; init; }
+    public string? Reference { get; init; }
+    public JsonElement? UnknownValues { get; init; }
+    public bool ReviewOnly { get; init; }
+    public string[] ReviewReasons { get; init; } = [];
 }
 public sealed record ImportConflict(string Id, string? TargetType, string? TargetId, string? SourceId, string? OtherSourceId, string? Detail)
 {
     public ImportCandidate[] Candidates { get; init; } = [];
 }
-public sealed record ImportCandidate(string Id, string? Title = null, string? LocalDate = null, string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null);
+public sealed record ImportCandidate(string Id, string? Title = null, string? LocalDate = null, string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, string? CandidateId = null);
 public sealed record ImportCounts(int Sources = 0, int Reservations = 0, int Itinerary = 0, int Documents = 0, int Conflicts = 0, int Duplicates = 0);
 public sealed record ImportSelection(string ConflictId, string Choice, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CandidateId = null);
 public sealed record ExternalIdentities(ExternalIdentityView[] Identities);

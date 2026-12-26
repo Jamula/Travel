@@ -17,9 +17,7 @@ internal static class CosmosImportReviewCommands
             var existing = await c.Read("import", trip);
             return existing is null ? [] : [CosmosRow.Map(("id", existing.Text("id")))];
         }
-        var records = await c.Read("import-records", trip);
-        return records?.Values.GetValueOrDefault("records") is Dictionary<string, object?> values ?
-            values.Select(pair => (object?)CosmosRow.Map(("record_key", pair.Key), ("draft_id", ((Dictionary<string, object?>)pair.Value!)["draft_id"]))).ToArray() : [];
+        return (await CosmosCalendar.Records(c, trip)).Select(pair => (object?)CosmosRow.Map(("record_key", pair.Key), ("draft_id", pair.Value.Text("draft_id")))).ToArray();
     }
 
     internal static async Task<IReadOnlyList<object?>> Write(string n, object?[] a, CosmosContext c)
@@ -55,42 +53,83 @@ internal static class CosmosImportReviewCommands
                 current.Values["import_id"] = existing?.Text("id") ?? a[0];
                 current.Values["created_import"] = existing is null ? 1 : 0;
                 if (existing is null)
+                {
                     await CosmosImportCommands.Write("import", [a[0], trip, current.Text("fixture"), actor, now, current.Text("payload")], c);
+                    var created = await c.Read("import", trip);
+                    if (created?.Values.GetValueOrDefault("readiness") is Dictionary<string, object?> readiness)
+                        current.Values["readiness_snapshot"] = readiness;
+                    if (created is not null) current.Values["itinerary_snapshot"] = CosmosCalendar.Items(created, "itinerary");
+                }
             }
             else
             {
                 current.Values["import_id"] = a[0];
                 using var data = JsonDocument.Parse(current.Text("payload")!);
                 var fields = CosmosRow.ValuesOf(data.RootElement);
-                var calendar = await c.Read("import-calendar", trip);
-                if (calendar is null)
-                    calendar = c.New("import-calendar", [trip], CosmosRow.Map(("sources", Array.Empty<object?>()), ("itinerary", Array.Empty<object?>())), trip);
-                var records = await c.Read("import-records", trip);
-                if (records is null) records = c.New("import-records", [trip], CosmosRow.Map(("records", new Dictionary<string, object?>())), trip);
-                var known = (Dictionary<string, object?>)records.Values["records"]!;
+                var items = ((object?[])fields["itinerary"]!).Cast<Dictionary<string, object?>>().ToArray();
+                var records = await CosmosCalendar.Records(c, trip);
+                var snapshots = fields.GetValueOrDefault("knownOwners") is object?[] owners ? owners.Cast<Dictionary<string, object?>>()
+                    .ToDictionary(item => (string)item["key"]!, item => item.GetValueOrDefault("draftId") as string, StringComparer.Ordinal) : [];
+                if (snapshots.Any(pair => pair.Value != records.GetValueOrDefault(pair.Key)?.Text("draft_id"))) return [];
+                var selected = current.Text("selections") is { } text ? JsonSerializer.Deserialize<ImportSelection[]>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [] : [];
+                var candidates = ((object?[])fields["candidates"]!).Cast<Dictionary<string, object?>>().ToArray();
                 var added = false;
-                foreach (var raw in (object?[])fields["itinerary"]!)
+                var rollback = new Dictionary<string, object?>(StringComparer.Ordinal);
+                var entrySnapshots = new Dictionary<string, object?>(StringComparer.Ordinal);
+                var ownedSources = new List<string>();
+                foreach (var item in items)
                 {
-                    var item = (Dictionary<string, object?>)raw!;
                     var key = (string)item["key"]!;
-                    if (known.ContainsKey(key)) continue;
-                    known[key] = CosmosRow.Map(("draft_id", id), ("import_id", a[0]));
-                    var items = ((object?[])calendar.Values["itinerary"]!).ToList();
-                    items.Add(Normalize(item)); calendar.Values["itinerary"] = items.ToArray(); added = true;
+                    var existing = records.GetValueOrDefault(key);
+                    var selection = selected.FirstOrDefault(value => value.ConflictId == "duplicate:" + key);
+                    if (existing is not null && selection?.Choice != "accept-import") continue;
+                    var page = await CosmosCalendar.Page(c, trip, key, records);
+                    var pageRecords = CosmosCalendar.PageRecords(page);
+                    var previous = existing?.Values;
+                    if (previous is null)
+                    {
+                        var legacy = await c.Read("import-calendar", trip);
+                        var old = CosmosCalendar.Items(legacy, "itinerary").FirstOrDefault(entry => (string)entry["key"]! == key);
+                        if (old is not null) previous = CosmosRow.Map(("entry", old));
+                    }
+                    if (previous is not null) rollback[key] = CosmosCalendar.Prior(previous);
+                    var entrySnapshot = Normalize(CosmosCalendar.Entry(item));
+                    var record = CosmosRow.Map(("draft_id", id), ("import_id", a[0]), ("candidate_id", item.GetValueOrDefault("candidateId")),
+                        ("entry", entrySnapshot), ("candidate", candidates.FirstOrDefault(candidate => (string?)candidate.GetValueOrDefault("candidateId") == (string?)item.GetValueOrDefault("candidateId"))),
+                        ("prior", null));
+                    pageRecords[key] = record;
+                    c.Put(page);
+                    records[key] = new("", "", trip, record);
+                    entrySnapshots[key] = entrySnapshot;
+                    added = true;
                 }
                 if (added)
                 {
-                    var sources = ((object?[])calendar.Values["sources"]!).ToList();
+                    var calendar = await c.Read("import-calendar", trip) ?? c.New("import-calendar", [trip], CosmosRow.Map(("sources", Array.Empty<object?>())), trip);
+                    var sources = CosmosCalendar.Items(calendar, "sources").ToList();
                     foreach (var raw in (object?[])fields["sources"]!)
                     {
                         var source = (Dictionary<string, object?>)raw!;
-                        if (!sources.Cast<Dictionary<string, object?>>().Any(item => (string)item["key"]! == (string)source["key"]!))
+                        if (!sources.Any(item => (string)item["key"]! == (string)source["key"]!))
+                        {
                             sources.Add(Normalize(source));
+                            ownedSources.Add((string)source["id"]!);
+                        }
                     }
-                    calendar.Values["sources"] = sources.ToArray();
+                    calendar.Values["sources"] = sources.Cast<object?>().ToArray();
+                    if (calendar.Values.ContainsKey("itinerary")) calendar.Values["itinerary"] = Array.Empty<object?>();
+                    c.Put(calendar);
+                    var legacy = await c.Read("import-records", trip);
+                    if (legacy is not null && legacy.Values.GetValueOrDefault("records") is Dictionary<string, object?> old)
+                    {
+                        foreach (var key in items.Select(item => (string)item["key"]!)) old.Remove(key);
+                        c.Put(legacy);
+                    }
                 }
                 current.Values["created_import"] = added ? 1 : 0;
-                c.Put(records); c.Put(calendar);
+                current.Values["rollback"] = rollback;
+                current.Values["itinerary_snapshot"] = entrySnapshots;
+                current.Values["source_owners"] = ownedSources.Cast<object?>().ToArray();
             }
             current.Values["state"] = "committed";
         }
@@ -102,7 +141,22 @@ internal static class CosmosImportReviewCommands
                 var existing = await c.Read("import", trip);
                 if (existing is not null && existing.Text("id") == current.Text("import_id"))
                 {
-                    foreach (var document in Items(existing, "documents"))
+                    var documents = CosmosCalendar.Items(existing, "documents");
+                    if (current.Values.GetValueOrDefault("readiness_snapshot") is Dictionary<string, object?> snapshot &&
+                        existing.Values.GetValueOrDefault("readiness") is Dictionary<string, object?> readiness && !CosmosCalendar.Same(snapshot, readiness)) return [];
+                    if (current.Values.GetValueOrDefault("itinerary_snapshot") is object?[] imported)
+                        foreach (var raw in imported.Cast<Dictionary<string, object?>>())
+                        {
+                            var actual = CosmosCalendar.Items(existing, "itinerary").FirstOrDefault(item => (string?)item.GetValueOrDefault("id") == (string?)raw.GetValueOrDefault("id"));
+                            if (actual is not null && !CosmosCalendar.Same(raw, actual)) return [];
+                        }
+                    foreach (var document in documents)
+                    {
+                        var key = (string)document["key"]!;
+                        var doc = await c.Read("document", trip, key);
+                        if (doc is not null && doc.Number("revision") > 1) return [];
+                    }
+                    foreach (var document in documents)
                     {
                         var key = (string)document["key"]!;
                         var doc = await c.Read("document", trip, key);
@@ -115,15 +169,38 @@ internal static class CosmosImportReviewCommands
             }
             else
             {
-                var calendar = await c.Read("import-calendar", trip);
-                var records = await c.Read("import-records", trip);
-                if (calendar is not null && records?.Values.GetValueOrDefault("records") is Dictionary<string, object?> known)
+                var records = await CosmosCalendar.Records(c, trip);
+                var rollback = current.Values.GetValueOrDefault("rollback") as Dictionary<string, object?> ?? new();
+                var snapshots = current.Values.GetValueOrDefault("itinerary_snapshot") as Dictionary<string, object?> ?? new();
+                foreach (var item in records.Where(pair => pair.Value.Text("draft_id") == id))
                 {
-                    var keys = known.Where(pair => ((Dictionary<string, object?>)pair.Value!)["draft_id"] as string == id).Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
-                    foreach (var key in keys) known.Remove(key);
-                    calendar.Values["itinerary"] = Items(calendar, "itinerary").Where(item => !keys.Contains((string)item["key"]!)).Cast<object?>().ToArray();
-                    if (Items(calendar, "itinerary").Length == 0) calendar.Values["sources"] = Array.Empty<object?>();
-                    c.Put(calendar); c.Put(records);
+                    if (snapshots.GetValueOrDefault(item.Key) is Dictionary<string, object?> snapshot &&
+                        item.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> actual && !CosmosCalendar.Same(snapshot, actual)) return [];
+                    if (string.IsNullOrEmpty(item.Value.Key))
+                    {
+                        var legacy = await c.Read("import-records", trip);
+                        if (legacy?.Values.GetValueOrDefault("records") is Dictionary<string, object?> old) old.Remove(item.Key);
+                        var oldCalendar = await c.Read("import-calendar", trip);
+                        if (oldCalendar is not null) oldCalendar.Values["itinerary"] = CosmosCalendar.Items(oldCalendar, "itinerary").Where(entry => (string)entry["key"]! != item.Key).Cast<object?>().ToArray();
+                        if (legacy is not null) c.Put(legacy);
+                        if (oldCalendar is not null) c.Put(oldCalendar);
+                        continue;
+                    }
+                    var page = await CosmosCalendar.Page(c, trip, item.Key, records);
+                    var pageRecords = CosmosCalendar.PageRecords(page);
+                    if (rollback.GetValueOrDefault(item.Key) is Dictionary<string, object?> prior) pageRecords[item.Key] = prior;
+                    else pageRecords.Remove(item.Key);
+                    c.Put(page);
+                }
+                var calendar = await c.Read("import-calendar", trip);
+                if (calendar is not null)
+                {
+                    var remaining = (await CosmosCalendar.Entries(c, trip)).Length;
+                    var freshness = calendar.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>;
+                    if (remaining == 0 && freshness is not { Count: > 0 } && current.Values.GetValueOrDefault("source_owners") is object?[] owned)
+                        calendar.Values["sources"] = CosmosCalendar.Items(calendar, "sources").Where(source =>
+                            !owned.Contains(source.GetValueOrDefault("id"))).Cast<object?>().ToArray();
+                    c.Put(calendar);
                 }
             }
             current.Values["state"] = "rolled_back";
@@ -133,7 +210,7 @@ internal static class CosmosImportReviewCommands
         return [CosmosRow.Map(("id", a[0]))];
     }
 
-    private static Dictionary<string, object?> Normalize(Dictionary<string, object?> input)
+    internal static Dictionary<string, object?> Normalize(Dictionary<string, object?> input)
     {
         var row = new Dictionary<string, object?>();
         foreach (var pair in input)
@@ -143,8 +220,68 @@ internal static class CosmosImportReviewCommands
         }
         return row;
     }
-    private static Dictionary<string, object?>[] Items(CosmosRow row, string field) => row.Values.GetValueOrDefault(field) is object?[] items ?
-        items.Cast<Dictionary<string, object?>>().ToArray() : [];
     private static string? S(object? value) => CosmosCommands.S(value);
     private static long N(object? value) => CosmosRow.OptionalNumber(value) ?? 0;
+}
+
+internal static class CosmosCalendar
+{
+    private const int PageRecordsLimit = 8;
+    private const int PageBytesLimit = 256 * 1024;
+    private static readonly string[] EntryFields = ["id", "key", "title", "kind", "status", "sourceId", "sourceReference", "reservationId", "localDate", "startsAtUtc",
+        "endsAtUtc", "timeZone", "dateOnly", "position"];
+
+    internal static Dictionary<string, object?> Entry(Dictionary<string, object?> input) => input.Where(pair => EntryFields.Contains(pair.Key, StringComparer.Ordinal))
+        .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+
+    internal static Dictionary<string, object?> Prior(Dictionary<string, object?> record) =>
+        new(record.Where(pair => pair.Key is "draft_id" or "import_id" or "candidate_id" or "entry" or "candidate"), StringComparer.Ordinal);
+
+    internal static bool Same(Dictionary<string, object?> left, Dictionary<string, object?> right) =>
+        JsonSerializer.Serialize(left.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value)) ==
+        JsonSerializer.Serialize(right.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value));
+
+    internal static async Task<Dictionary<string, CosmosRow>> Records(CosmosContext c, string trip)
+    {
+        var result = new Dictionary<string, CosmosRow>(StringComparer.Ordinal);
+        var legacy = await c.Read("import-records", trip);
+        if (legacy?.Values.GetValueOrDefault("records") is Dictionary<string, object?> old)
+            foreach (var pair in old)
+                if (pair.Value is Dictionary<string, object?> record) result[pair.Key] = new("", "", trip, record);
+        foreach (var page in await c.List("import-calendar-page", trip))
+            foreach (var pair in PageRecords(page))
+                if (pair.Value is Dictionary<string, object?> record) result[pair.Key] = new(page.Key, page.Type, trip, record);
+        return result;
+    }
+
+    internal static async Task<Dictionary<string, object?>[]> Entries(CosmosContext c, string trip)
+    {
+        var legacy = await c.Read("import-calendar", trip);
+        var result = Items(legacy, "itinerary").ToDictionary(item => (string)item["key"]!, item => item, StringComparer.Ordinal);
+        foreach (var pair in await Records(c, trip))
+            if (pair.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> entry) result[pair.Key] = entry;
+        foreach (var page in await c.List("import-calendar-page", trip))
+            foreach (var key in PageRecords(page).Keys)
+                if (PageRecords(page)[key] is null) result.Remove(key);
+        return result.Values.ToArray();
+    }
+
+    internal static async Task<CosmosRow> Page(CosmosContext c, string trip, string key, Dictionary<string, CosmosRow> records)
+    {
+        if (records.TryGetValue(key, out var existing) && !string.IsNullOrEmpty(existing.Key))
+            return (await c.List("import-calendar-page", trip)).First(page => page.Key == existing.Key);
+        var shard = (Convert.ToInt32(key[..1], 16) * 2 + (Convert.ToInt32(key.AsSpan(1, 1).ToString(), 16) < 8 ? 0 : 1)).ToString();
+        var pages = (await c.List("import-calendar-page", trip)).Where(page => page.Text("shard") == shard).OrderBy(page => page.Number("page")).ToArray();
+        var latest = pages.LastOrDefault();
+        var next = latest is null ? 0 : latest.Number("page") + 1;
+        if (latest is null || PageRecords(latest).Count >= PageRecordsLimit || JsonSerializer.SerializeToUtf8Bytes(PageRecords(latest)).Length >= PageBytesLimit)
+            latest = c.New("import-calendar-page", [trip, shard, next.ToString()], CosmosRow.Map(("shard", shard), ("page", next), ("records", new Dictionary<string, object?>())), trip);
+        return latest;
+    }
+
+    internal static Dictionary<string, object?> PageRecords(CosmosRow row) =>
+        row.Values.GetValueOrDefault("records") as Dictionary<string, object?> ?? new();
+
+    internal static Dictionary<string, object?>[] Items(CosmosRow? row, string field) => row?.Values.GetValueOrDefault(field) is object?[] items ?
+        items.Cast<Dictionary<string, object?>>().ToArray() : [];
 }
