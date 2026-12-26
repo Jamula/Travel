@@ -111,7 +111,7 @@ resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2025-04-15' = {
     enableFreeTier: enableCosmosFreeTier
     publicNetworkAccess: 'Enabled'
     consistencyPolicy: {
-      defaultConsistencyLevel: 'Session'
+      defaultConsistencyLevel: 'Strong'
     }
     locations: [
       {

@@ -156,6 +156,7 @@ test("Azure production verifies preview first and restores only a verified produ
   assert.equal([...text.matchAll(/if: \$\{\{ failure\(\) && \(steps\.deploy\.outcome == 'failure' \|\| steps\.verify\.outcome == 'failure'\) && steps\.baseline\.outputs\.available == 'true' \}\}/g)].length, 2);
   assert.match(text, /Preflight production Azure configuration and credentials[\s\S]*?DEPLOYMENT_TOKEN: \$\{\{ secrets\.AZURE_STATIC_WEB_APPS_API_TOKEN \}\}[\s\S]*?RELEASE_MODE: preflight[\s\S]*?Deploy Azure production/);
   assert.match(text, /Preflight preview Azure configuration and credentials[\s\S]*?DEPLOYMENT_TOKEN: \$\{\{ secrets\.AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN \}\}[\s\S]*?RELEASE_MODE: preflight[\s\S]*?Deploy Azure preview/);
+  assert.match(text, /Verify restored Azure surface[\s\S]*?RELEASE_MODE: rollback[\s\S]*?EXPECTED_BUILD_ID: \$\{\{ steps\.baseline\.outputs\.sha \}\}/);
   assert.match(text, /initial_bootstrap:[\s\S]*?type: boolean[\s\S]*?default: false/);
   assert.match(text, /AZURE_PACKAGE_ROOT: \$\{\{ github\.workspace \}\}\/artifacts\/rollback\s+run: bash artifacts\/azure\/deploy\.sh/);
   assert.doesNotMatch(text, /bash artifacts\/rollback\/deploy\.sh/);
@@ -168,6 +169,32 @@ test("Azure production verifies preview first and restores only a verified produ
   assert.match(text, /\.steps\[\] \| select\(\.name == "Verify production Azure surface" and \.conclusion == "success"\)/);
   assert.match(text, /\.steps\[\] \| select\(\.name == "Save verified production artifact for recovery" and \.conclusion == "success"\)/);
   assert.doesNotMatch(text, /travel\.jamula\.(net|com)|custom.?domain/i);
+});
+
+test("Azure release account configuration is scoped to each protected GitHub environment", async () => {
+  const text = (await workflow()).replaceAll("\r", "");
+  const preview = text.split("  preview:\n")[1].split("  production:\n")[0];
+  const production = text.split("  production:\n")[1];
+  for (const [name, job, steps] of [
+    ["preview", preview, ["Preflight preview Azure configuration and credentials", "Verify preview Azure surface"]],
+    ["production", production, ["Preflight production Azure configuration and credentials", "Verify production Azure surface", "Verify restored Azure surface"]]
+  ]) {
+    assert.match(job, new RegExp(`    environment: ${name}\\n`));
+    for (const stepName of steps) {
+      const section = job.split("      - name: ").find(section => section.startsWith(`${stepName}\n`));
+      assert.ok(section, `Missing ${name} step ${stepName}`);
+      assert.match(section, /RELEASE_SESSION: \$\{\{ secrets\.AZURE_TRAVEL_RELEASE_SESSION \}\}/);
+      assert.match(section, /RELEASE_CSRF: \$\{\{ secrets\.AZURE_TRAVEL_RELEASE_CSRF \}\}/);
+      assert.match(section, /RELEASE_TRIP_ID: \$\{\{ vars\.AZURE_TRAVEL_RELEASE_TRIP_ID \}\}/);
+      assert.match(section, /RELEASE_MCP_TOKEN: \$\{\{ secrets\.AZURE_TRAVEL_RELEASE_MCP_TOKEN \}\}/);
+      assert.doesNotMatch(section, /secrets\.[A-Z_]*(?:BOOTSTRAP|RECOVERY|GLOBAL_OWNER|OPERATOR)[A-Z_]*/);
+    }
+    assert.match(job, /RELEASE_MCP_TOKEN_FILE: \$\{\{ runner\.temp \}\}\/azure-(?:preview|production)-mcp-token/);
+  }
+  assert.match(production, /REQUIRE_TRAVEL_API: 'true'/);
+  assert.match(preview, /inputs\.environment == 'production' && 'true' \|\| \(vars\.AZURE_TRAVEL_REQUIRE_API \|\| 'true'\)/);
+  assert.doesNotMatch(preview, /AZURE_STATIC_WEB_APPS_API_TOKEN/);
+  assert.doesNotMatch(production, /AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN/);
 });
 
 test("Azure deployment exits before upload when either required package file is missing", async t => {
@@ -336,11 +363,12 @@ test("Azure recovery accepts successful production runs from approved annotated 
 
 const origin = "https://azure.test";
 const tripId = "8ef3530a-44df-4f39-b35e-f4f6db2d368b";
+const otherTripId = "9ef3530a-44df-4f39-b35e-f4f6db2d368b";
 const credentials = { origin, buildId: sha, session: "session-secret", csrf: "csrf-secret", tripId, mcpToken: "mcp-secret" };
 const noDelay = () => Promise.resolve();
 const quiet = { log() {}, error() {} };
 const response = (status, body) => new Response(body === undefined ? "html" : JSON.stringify(body), { status });
-const mock = (failure = "") => {
+const mock = (failure = "", mintedToken) => {
   const requests = [];
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname;
@@ -350,23 +378,50 @@ const mock = (failure = "") => {
     if (path === "/api/live") return response(200, { status: "alive", buildId: failure === "wrong-api-build" ? otherSha : sha });
     if (path === "/api/v1/auth/session") {
       if (!options.headers?.Cookie) return response(failure === "anonymous-auth" ? 404 : 401);
-      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret" });
+      return response(200, { userId: failure === "empty-user" ? "" : "synthetic", sessionId: failure === "empty-session" ? "" : "session",
+        csrfToken: failure === "wrong-csrf" ? "wrong" : "csrf-secret",
+        isOwner: failure === "global-owner" ? true : failure === "missing-owner" ? undefined : failure === "string-owner" ? "false" : false });
     }
+    if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, title: "private fixture title", budget: 42, preferences: { private: true } }] });
+    if (path === "/api/v1/auth/session/trips") {
+      assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
+      if (failure === "dashboard-unauthorized") return response(403);
+      if (failure === "dashboard-unavailable") return response(503);
+      if (failure === "missing-trips") return response(200, {});
+      if (failure === "invalid-trips") return response(200, { trips: {} });
+      if (failure === "private-top-fields") return response(200, { trips: [{ id: tripId, role: "viewer" }], title: "private fixture title" });
+      const row = { id: failure === "missing-trip-id" ? undefined : failure === "wrong-trip" ? otherTripId :
+        failure === "uppercase-trip" ? tripId.toUpperCase() : tripId,
+        role: failure === "trip-owner" ? "owner" : failure === "trip-editor" ? "editor" : failure === "missing-role" ? undefined : "viewer" };
+      if (failure === "private-fields") Object.assign(row, { title: "private fixture title", budget: 42, preferences: { private: true } });
+      const trips = failure === "no-trips" ? [] : failure === "multiple-trips" ? [row, { id: otherTripId, role: "viewer" }] :
+        failure === "duplicate-trip" ? [row, row] : [row];
+      return response(200, { trips });
+    }
+    if (path === "/api/v1/mcp/authorizations" && mintedToken) return response(201, { token: mintedToken, tripId, scope: "read" });
     if (path === "/api/v1/health") return failure === "readiness" ? response(503, { error: "unavailable" }) : response(200, { status: "ok" });
     if (path === "/api/mcp") {
       if (!options.headers?.Authorization) return response(failure === "anonymous-mcp" ? 404 : 401);
-      assert.equal(options.headers.Authorization, "Bearer mcp-secret");
-      assert.equal(options.headers.Cookie, undefined);
-      assert.equal(options.headers["X-Travel-CSRF"], undefined);
-      assert.equal(options.headers.Origin, undefined);
+      assert.equal(options.headers.Authorization, `Bearer ${mintedToken ?? "mcp-secret"}`);
       const body = JSON.parse(options.body);
-      if (failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32000 } });
-      if (failure === "wrong-rpc-id") return response(200, { jsonrpc: "2.0", id: body.id + 1, result: {} });
-      if (body.method === "tools/list") return failure === "missing-handler" ? response(404) : response(200,
-        { jsonrpc: "2.0", id: body.id, result: { tools: failure === "missing-tool" ? [] :
-          failure === "missing-feedback-tool" ? [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] } });
+      if (options.headers.Cookie) {
+        assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
+        assert.equal(options.headers["X-Travel-CSRF"], "csrf-secret");
+        assert.equal(options.headers.Origin, origin);
+        if (failure === "mismatched-session") return response(401);
+      } else {
+        assert.equal(options.headers["X-Travel-CSRF"], undefined);
+        assert.equal(options.headers.Origin, undefined);
+      }
+      const bearerOnly = !options.headers.Cookie;
+      if (bearerOnly && failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32000 } });
+      if (bearerOnly && failure === "wrong-rpc-id") return response(200, { jsonrpc: "2.0", id: body.id + 1, result: {} });
+      if (body.method === "tools/list") return bearerOnly && failure === "missing-handler" ? response(404) : response(200,
+        { jsonrpc: "2.0", id: body.id, result: { tools: bearerOnly && failure === "missing-tool" ? [] :
+          bearerOnly && failure === "missing-feedback-tool" ? [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] } });
       return response(200, { jsonrpc: "2.0", id: body.id, result: failure === "trip" ? { isError: true } :
-        { isError: false, structuredContent: { tripId } } });
+        { isError: false, structuredContent: { tripId, slug: failure === "operator-slug" ? "operator-selected-synthetic" :
+          failure === "slug-suffix" ? "release-verification-preview" : undefined } } });
     }
     return response(404);
   };
@@ -384,9 +439,103 @@ test("Azure verification allows explicit foundation preview but blocks missing A
   const success = mock();
   await verify({ ...credentials, fetchImpl: success.fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(success.requests.map(item => item.path), ["/", "/build.json", "/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/auth/session/trips", "/api/v1/health", "/api/mcp", "/api/mcp", "/api/mcp"]);
   await assert.rejects(verify({ origin, buildId: sha, requireApi: true, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_SESSION/);
   await assert.rejects(verify({ ...credentials, previewOrigin: origin, fetchImpl, sleep: noDelay, log: quiet }), /distinct/);
+});
+
+test("Azure preflight reports only missing mandatory inputs and treats the MCP token as optional when minting", async t => {
+  const tokenFile = join(fixture(t), "token");
+  const mintedToken = "a".repeat(43);
+  const { requests, fetchImpl } = mock("", mintedToken);
+  const options = { ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
+  for (const [missing, names] of [
+    [{ session: "", csrf: "", tripId: "" }, ["RELEASE_SESSION", "RELEASE_CSRF", "RELEASE_TRIP_ID"]],
+    [{ session: "" }, ["RELEASE_SESSION"]],
+    [{ csrf: "" }, ["RELEASE_CSRF"]],
+    [{ tripId: "" }, ["RELEASE_TRIP_ID"]],
+    [{ session: "", tripId: "" }, ["RELEASE_SESSION", "RELEASE_TRIP_ID"]],
+  ]) {
+    await assert.rejects(verify({ ...options, ...missing }), {
+      message: `Authenticated Azure verification requires ${names.join(", ")}`,
+    });
+  }
+  assert.deepEqual(requests, []);
+  await verify(options);
+  assert.equal(await readFile(tokenFile, "utf8"), mintedToken);
+  const grant = requests.find(item => item.path === "/api/v1/mcp/authorizations");
+  assert.equal(grant.options.headers["X-Travel-CSRF"], credentials.csrf);
+  assert.equal(grant.options.headers.Origin, origin);
+  assert.deepEqual(JSON.parse(grant.options.body), { tripId, scope: "read" });
+  assert.equal(requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization).length, 3);
+});
+
+test("Azure verification reports the static MCP token only when required and missing", async () => {
+  const { requests, fetchImpl } = mock();
+  const options = { ...credentials, fetchImpl, sleep: noDelay, log: quiet };
+  for (const [missing, names] of [
+    [{ mcpToken: "" }, ["RELEASE_MCP_TOKEN"]],
+    [{ session: "", csrf: "", tripId: "", mcpToken: "" }, ["RELEASE_SESSION", "RELEASE_CSRF", "RELEASE_TRIP_ID", "RELEASE_MCP_TOKEN"]],
+    [{ csrf: "", mcpToken: "" }, ["RELEASE_CSRF", "RELEASE_MCP_TOKEN"]],
+    [{ mcpToken: "", mintToken: true }, ["RELEASE_MCP_TOKEN"]],
+  ]) {
+    await assert.rejects(verify({ ...options, ...missing }), {
+      message: `Authenticated Azure verification requires ${names.join(", ")}`,
+    });
+  }
+  assert.deepEqual(requests, []);
+});
+
+test("Azure preflight CLI reports only the missing protected inputs without a token secret", t => {
+  const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
+  const env = { ...process.env, PUBLIC_ORIGIN: origin, PRODUCTION_ORIGIN: "", EXPECTED_BUILD_ID: sha,
+    RELEASE_ENVIRONMENT: "preview", RELEASE_MODE: "preflight", INITIAL_BOOTSTRAP: "false", REQUIRE_TRAVEL_API: "true",
+    RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "",
+    RELEASE_MCP_TOKEN_FILE: join(fixture(t), "token") };
+  const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.trim(), "Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID");
+});
+
+test("Azure release accounts must explicitly lack global privilege and expose only their dedicated viewer trip", async () => {
+  for (const failure of ["global-owner", "missing-owner", "string-owner"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /global-owner privilege/);
+    assert.ok(requests.every(({ path }) => path !== "/api/v1/auth/session/trips" && path !== "/api/v1/mcp/authorizations"));
+  }
+  for (const failure of ["wrong-csrf", "empty-user", "empty-session"]) {
+    const { fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /matching session and CSRF/);
+  }
+  for (const [failure, message] of [
+    ["dashboard-unauthorized", /HTTP 200, got 403/], ["dashboard-unavailable", /HTTP 200, got 503/],
+    ["missing-trips", /expected a trips list/], ["invalid-trips", /expected a trips list/],
+    ["no-trips", /access only to the configured dedicated synthetic trip/],
+    ["wrong-trip", /access only to the configured dedicated synthetic trip/],
+    ["multiple-trips", /access only to the configured dedicated synthetic trip/],
+    ["duplicate-trip", /access only to the configured dedicated synthetic trip/],
+    ["missing-trip-id", /access only to the configured dedicated synthetic trip/],
+    ["private-fields", /membership must expose only trip IDs and roles/],
+    ["private-top-fields", /membership must expose only trip IDs and roles/],
+    ["trip-owner", /requires viewer access/], ["trip-editor", /requires viewer access/], ["missing-role", /requires viewer access/]
+  ]) {
+    const { requests, fetchImpl } = mock(failure);
+    const logs = [];
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: { log() {}, error: message => logs.push(message) } }), message);
+    assert.ok(requests.every(({ path }) => path !== "/api/v1/trips" && path !== "/api/v1/health" && path !== "/api/v1/mcp/authorizations"));
+    assert.ok(requests.filter(({ path }) => path === "/api/mcp").every(({ options }) => !options.headers.Authorization));
+    assert.doesNotMatch(logs.join("\n"), /private fixture title|private other trip|preferences|budget|session-secret|csrf-secret|mcp-secret/);
+  }
+  for (const failure of ["uppercase-trip", "slug-suffix", "missing-slug", "operator-slug"]) {
+    const { fetchImpl } = mock(failure);
+    await verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet });
+  }
+  const { fetchImpl } = mock();
+  await assert.rejects(verify({ ...credentials, tripId: "not-a-uuid", fetchImpl, sleep: noDelay, log: quiet }),
+    /RELEASE_TRIP_ID must be a UUID/);
+  await assert.rejects(verify({ ...credentials, tripId: " ", fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_TRIP_ID/);
+  await verify({ ...credentials, tripId: tripId.toUpperCase(), fetchImpl, sleep: noDelay, log: quiet });
 });
 
 test("Azure verification rejects missing and stale public identifiers in either package", async () => {
@@ -415,6 +564,7 @@ test("Azure infrastructure provisions only Travel-owned Cosmos Free Tier with a 
   const bicep = await readFile(new URL("../../azure/main.bicep", import.meta.url), "utf8");
   assert.match(bicep, /enableCosmosFreeTier bool = true/);
   assert.match(bicep, /cosmosThroughput int = 1000/);
+  assert.match(bicep, /defaultConsistencyLevel: 'Strong'/);
   assert.match(bicep, /totalThroughputLimit: cosmosThroughput/);
   assert.match(bicep, /disableLocalAuth: true/);
   assert.match(bicep, /partitionKey:[\s\S]*paths: \['\/partitionKey'\]/);

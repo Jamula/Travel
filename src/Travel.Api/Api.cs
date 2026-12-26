@@ -84,6 +84,8 @@ public static class Api
         api.MapPost("/auth/recovery/rotate", (HttpContext context, AccessService service, CancellationToken token) =>
             service.RotateRecovery(context, token)).WithMetadata(new OperationName("auth.recovery.rotate"));
         api.MapGet("/auth/session", (HttpContext context) => AccessService.Session(context)).WithMetadata(new OperationName("auth.session"));
+        api.MapGet("/auth/session/trips", (HttpContext context, AccessService service, CancellationToken token) =>
+            service.Memberships(context, token)).WithMetadata(new OperationName("auth.session.trips"));
         api.MapPost("/auth/logout", (HttpContext context, AccessService service, CancellationToken token) =>
             service.Logout(context, token)).WithMetadata(new OperationName("auth.logout"));
         api.MapPost("/trips/{tripId}/sessions/{sessionId}/revoke", (string tripId, string sessionId, HttpContext context, AccessService service, CancellationToken token) =>
@@ -207,6 +209,12 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         return Http.Json(new { userId = principal.UserId, sessionId = principal.SessionId, isOwner = principal.IsOwner,
             csrfToken = context.Request.Cookies[Http.CsrfCookie] });
+    }
+
+    public async Task<IResult> Memberships(HttpContext context, CancellationToken token)
+    {
+        var result = await data.Query(Sql.Memberships, [Http.Principal(context).UserId], token);
+        return Http.Json(new { trips = result.Rows.Select(row => new { id = row.Text("id"), role = row.Text("role") }).ToArray() });
     }
 
     public async Task<IResult> Logout(HttpContext context, CancellationToken token)

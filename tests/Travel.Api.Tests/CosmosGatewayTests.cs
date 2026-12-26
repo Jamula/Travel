@@ -12,6 +12,59 @@ namespace Travel.Api.Tests;
 public sealed class CosmosGatewayTests
 {
     [TestMethod]
+    public async Task Membership_lookup_is_user_indexed_and_sees_writes_from_another_client()
+    {
+        var backing = new ConcurrentDictionary<string, CosmosItem>();
+        var writer = new FakeCosmosStore(backing);
+        var reader = new FakeCosmosStore(backing);
+        var gateway = new CosmosGateway(writer);
+        var otherClient = new CosmosGateway(reader);
+        var owner = TokenService.NewId();
+        var user = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var extra = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        var expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, expiry);
+        await Invite(gateway, TokenService.NewId(), trip, owner, null, "viewer", TokenService.Hash("invite"), now, expiry);
+        await gateway.Query(Sql.Redeem, [TokenService.NewId(), user, TokenService.Hash("session"), TokenService.NewId(),
+            TokenService.Hash("csrf"), "Synthetic", now, expiry, TokenService.Hash("invite"), now], default);
+        var before = (await otherClient.Query(Sql.Memberships, [user], default)).Rows;
+        Assert.AreEqual(trip, before.Single().Text("id"));
+        Assert.IsTrue(await writer.Commit([new(new("member-extra", "member", extra, JsonSerializer.SerializeToElement(
+            new { trip_id = extra, user_id = user, role = "viewer" })))], default));
+        var after = (await otherClient.Query(Sql.Memberships, [user], default)).Rows;
+        CollectionAssert.AreEquivalent(new[] { trip, extra }, after.Select(row => row.Text("id")).ToArray());
+        Assert.AreEqual(2, reader.MembershipReads);
+        Assert.AreEqual(0, reader.MembershipListReads);
+        Assert.AreEqual(0, writer.MembershipReads);
+        reader.FailMemberships = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => otherClient.Query(Sql.Memberships, [user], default));
+    }
+
+    [TestMethod]
+    public void Membership_index_encodes_and_backfills_only_user_ids()
+    {
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var queryMethod = typeof(CosmosStore).GetMethod("MembershipQuery", flags)!;
+        var backfill = typeof(CosmosStore).GetMethod("BackfillMembershipIndex", flags)!;
+        var query = (QueryDefinition)queryMethod.Invoke(null, ["synthetic-user"])!;
+        StringAssert.Contains(query.QueryText, "c.type = @type AND c.memberUserId = @user");
+        CollectionAssert.AreEqual(new[] { ("@type", (object)"member"), ("@user", (object)"synthetic-user") }, query.GetQueryParameters().ToArray());
+        var encode = typeof(CosmosStore).GetMethod("Encode", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var data = JsonSerializer.SerializeToElement(new { trip_id = "trip", user_id = "synthetic-user", role = "viewer" });
+        var encoded = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("id", "member", "trip", data)])!;
+        Assert.AreEqual("synthetic-user", encoded["memberUserId"]);
+        Assert.IsFalse(encoded.ContainsKey("title"));
+        var legacy = new Dictionary<string, string> { ["type"] = "member", ["data"] = data.GetRawText() };
+        Assert.IsTrue((bool)backfill.Invoke(null, [legacy])!);
+        Assert.IsFalse((bool)backfill.Invoke(null, [legacy])!);
+        Assert.AreEqual("synthetic-user", legacy["memberUserId"]);
+        legacy["data"] = "{}";
+        Assert.ThrowsExactly<DataUnavailableException>(() => { try { backfill.Invoke(null, [legacy]); } catch (System.Reflection.TargetInvocationException error) when (error.InnerException is DataUnavailableException) { throw error.InnerException; } });
+    }
+
+    [TestMethod]
     public async Task Health_and_unsupported_commands_fail_closed_without_leaking_arguments()
     {
         var store = new FakeCosmosStore();
@@ -652,15 +705,19 @@ public sealed class CosmosGatewayTests
 
     internal sealed class FakeCosmosStore : ICosmosStore
     {
-        private readonly ConcurrentDictionary<string, CosmosItem> items = new();
+        private readonly ConcurrentDictionary<string, CosmosItem> items;
         private readonly SemaphoreSlim gate = new(1, 1);
         private int revision;
+        public FakeCosmosStore(ConcurrentDictionary<string, CosmosItem>? shared = null) { items = shared ?? new(); }
         public bool Available { get; set; } = true;
         public int Conflicts { get; set; }
         public bool FailTemplateCopy { get; set; }
         public bool HideGrantList { get; set; }
+        public bool FailMemberships { get; set; }
         public int Reads { get; private set; }
         public int GrantListReads { get; private set; }
+        public int MembershipReads { get; private set; }
+        public int MembershipListReads { get; private set; }
         public int ContinuationQueries { get; private set; }
         public int ContinuationListReads { get; private set; }
         public int ActiveContinuationQueries { get; private set; }
@@ -691,9 +748,17 @@ public sealed class CosmosGatewayTests
         {
             if (!Available) throw new DataUnavailableException();
             if (type == "grant") GrantListReads++;
+            if (type == "member") MembershipListReads++;
             if (type == "oidc-continuation") ContinuationListReads++;
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+        }
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token)
+        {
+            MembershipReads++;
+            if (!Available || FailMemberships) throw new DataUnavailableException();
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "member" &&
+                item.Data.Text("user_id") == user).ToArray());
         }
         public Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
         {
