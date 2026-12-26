@@ -384,6 +384,7 @@ public sealed class ReliabilityTests
         Assert.HasCount(2, reservationsBefore.EnumerateArray().ToArray());
         Assert.HasCount(7, sourcesBefore.EnumerateArray().ToArray());
         Assert.HasCount(2, documentsBefore.EnumerateArray().ToArray());
+        Assert.IsTrue(documentsBefore.EnumerateArray().Any(row => row.GetProperty("key").GetString() == "private"));
         var hotel = reservationsBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "hotel");
         var arrival = itineraryBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "arrival");
         Assert.AreEqual(hotel.GetProperty("id").GetString(), arrival.GetProperty("reservationId").GetString());

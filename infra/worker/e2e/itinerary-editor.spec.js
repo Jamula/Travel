@@ -185,6 +185,24 @@ test("a committed mutation saves the offline projection from a successful fresh 
   expect(state.itineraryReads).toBe(1);
 });
 
+test("a server refresh failure keeps the draft and retry key", async ({ page }) => {
+  const state = await setup(page);
+  await page.getByLabel("Itinerary title").fill("Synthetic refresh draft");
+  await page.getByLabel("Local date").fill("2027-04-03");
+  state.loseCreateResponse = "server";
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByRole("alert")).toContainText("It may already have been saved");
+  state.itineraryAccessStatus = 503;
+  await page.getByRole("button", { name: "Refresh itinerary" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Itinerary could not be refreshed. Your draft was kept; reconnect and try again.");
+  await expect(page.getByLabel("Itinerary title")).toHaveValue("Synthetic refresh draft");
+  state.itineraryAccessStatus = 200;
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+  expect(state.requests[0].body).toEqual(state.requests[1].body);
+  expect(state.creates).toHaveLength(1);
+});
+
 test("an uncertain create keeps its key and payload so retry cannot duplicate a saved entry", async ({ page }) => {
   const state = await setup(page);
   state.loseCreateResponse = true;
