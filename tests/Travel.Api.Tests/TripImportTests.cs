@@ -185,8 +185,9 @@ public sealed class TripImportTests
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
         var absent = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
         Assert.AreEqual(HttpStatusCode.OK, absent.StatusCode);
-        Assert.AreEqual("unverified", (await Body(absent)).Get("entryEligibility"));
-        Assert.AreEqual(0, (await Body(absent)).GetProperty("transferBuffers").GetArrayLength());
+        var absentBody = await Body(absent);
+        Assert.AreEqual("unverified", absentBody.Get("entryEligibility"));
+        Assert.AreEqual(0, absentBody.GetProperty("transferBuffers").GetArrayLength());
 
         await factory.Gateway.Query("DROP TRIGGER test_late_import_failure", [], default);
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
@@ -216,8 +217,9 @@ public sealed class TripImportTests
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
         var absent = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
         Assert.AreEqual(HttpStatusCode.OK, absent.StatusCode);
-        Assert.AreEqual("unverified", (await Body(absent)).Get("entryEligibility"));
-        Assert.AreEqual(0, (await Body(absent)).GetProperty("transferBuffers").GetArrayLength());
+        var absentBody = await Body(absent);
+        Assert.AreEqual("unverified", absentBody.Get("entryEligibility"));
+        Assert.AreEqual(0, absentBody.GetProperty("transferBuffers").GetArrayLength());
 
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
         Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
