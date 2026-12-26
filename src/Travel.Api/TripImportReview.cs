@@ -11,6 +11,7 @@ public static class TripImportReview
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private const int MaxContent = 256 * 1024;
+    private const int MaxRequestBytes = 2 * 1024 * 1024;
     private const int MaxItems = 200;
     private static readonly Counter<long> Operations = Observability.Meter.CreateCounter<long>("travel.import.review.count");
     private static readonly Counter<long> Duplicates = Observability.Meter.CreateCounter<long>("travel.import.review.duplicates");
@@ -40,13 +41,13 @@ public static class TripImportReview
     {
         if (await Access(tripId, context, data, token) is not { } access) return Http.Error(Http.NotFound);
         if (access != "owner") return Denied("import");
-        if (context.Request.ContentLength > MaxContent) return Http.Error(new ApiError(413, "calendar_too_large", "The import request exceeds the supported size."));
+        if (context.Request.ContentLength > MaxRequestBytes) return Http.Error(new ApiError(413, "calendar_too_large", "The import request exceeds the supported size."));
         using var buffer = new MemoryStream();
         var chunk = new byte[8192];
         int count;
         while ((count = await context.Request.Body.ReadAsync(chunk, token)) > 0)
         {
-            if (buffer.Length + count > MaxContent) return Http.Error(new ApiError(413, "calendar_too_large", "The import request exceeds the supported size."));
+            if (buffer.Length + count > MaxRequestBytes) return Http.Error(new ApiError(413, "calendar_too_large", "The import request exceeds the supported size."));
             buffer.Write(chunk, 0, count);
         }
         try
@@ -57,6 +58,7 @@ public static class TripImportReview
         }
         catch (Exception exception) when (exception is JsonException or DecoderFallbackException)
         {
+            if (buffer.Length > MaxContent) return Http.Error(new ApiError(413, "calendar_too_large", "The import request exceeds the supported size."));
             return Invalid("invalid_import", "The import request is malformed.");
         }
     }
@@ -74,7 +76,9 @@ public static class TripImportReview
             if ((body.Fixture ?? body.FixtureId) != TripImport.Fixture || body.Fixture is not null && body.FixtureId is not null && body.Fixture != body.FixtureId || body.Content is not null)
                 return Invalid("invalid_fixture", "Only the synthetic SG-TEST fixture is supported.");
         }
-        else if (string.IsNullOrWhiteSpace(body.Content) || body.Content.Length > MaxContent || Encoding.UTF8.GetByteCount(body.Content) > MaxContent || body.Fixture is not null || body.FixtureId is not null)
+        else if (body.Content is not null && (body.Content.Length > MaxContent || Encoding.UTF8.GetByteCount(body.Content) > MaxContent))
+            return Http.Error(new ApiError(413, "calendar_too_large", "The calendar content exceeds the supported size."));
+        else if (string.IsNullOrWhiteSpace(body.Content) || body.Fixture is not null || body.FixtureId is not null)
             return Invalid("invalid_calendar", "A bounded iCalendar source is required.");
         string payload;
         if (source == "synthetic") payload = TripImport.SyntheticPayload(tripId);
@@ -305,7 +309,6 @@ public static class TripImportReview
         if (starts is not null && zone is not null && !TimeZoneInfo.TryFindSystemTimeZoneById(zone, out _))
         {
             if (item.Time?.LocalStart is { } wall && wall.Length >= 10) date = wall[..10];
-            zone = "UTC";
         }
         if (starts is not null && zone is null) zone = "UTC";
         if (item.Time?.AllDay == true && item.Time.LocalEnd is { } endDate && date is not null &&
