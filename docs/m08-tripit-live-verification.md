@@ -7,17 +7,19 @@ call, credentials, live data, a no-go decision, or issue closure. The
 [#83 qualification](https://github.com/Jamula/Travel/issues/83) and
 [#84 adapter](https://github.com/Jamula/Travel/issues/84) are separate gates;
 both were open when this runbook was prepared. The
-[#83 qualification PR](https://github.com/Jamula/Travel/pull/123) records
-**no-go for live access today** pending owner approval; publication does not
-grant access. No live provider registration or credential was requested, and no
-TripIt API request was made for this document.
+[#83 qualification PR](https://github.com/Jamula/Travel/pull/123) historically
+recorded **no-go for live access**; the owner subsequently
+[authorized $0 qualification and registration](https://github.com/Jamula/Travel/issues/83#issuecomment-7996591217),
+not live verification. The owner must still approve credentials, scopes and a
+synthetic live account/trip for #99. No provider registration, credential or
+TripIt API request was performed for this document.
 
 ## 1. Gates and owner decisions
 
 | Gate | Required evidence before proceeding | Current state |
 | --- | --- | --- |
-| #83: qualification | Record the official API and current developer/key access, OAuth 1.0 consumer flow, read-only permission and revocation behavior, trip-list/object access, account requirements, limits and terms. Distinguish owner disconnect/local credential deletion from remote revocation; if remote revocation is required, qualify an official mechanism rather than guessing. Record an explicit **go** decision from @cyrusjamula and a link to sanitized evidence. If access is unavailable, record **no-go** and the blocker; no fixture result substitutes for qualification. | Open; [PR #123](https://github.com/Jamula/Travel/pull/123) records no-go for live access pending owner approval; owner-approved live qualification is not recorded here. |
-| #84: implementation | Record a published PR and exact merged or deployed revision containing the fixture-tested adapter, plus sanitized fixture results for OAuth 1.0, token revocation, selected-trip draft import, provenance, denied access, throttling and missing fields. The [#87 contract](https://github.com/Jamula/Travel/issues/87) is a separate dependency of #84; this lane does not implement or redefine it. | Open; no adapter implementation or fixture results are claimed here. |
+| #83: qualification | Record the official API and current developer/key access, OAuth 1.0 consumer flow, read-only permission and revocation behavior, trip-list/object access, account requirements, limits and terms. Distinguish owner disconnect/local credential deletion from remote revocation; if remote revocation is required, qualify an official mechanism rather than guessing. Record an explicit **go** decision from @cyrusjamula and a link to sanitized evidence. If access is unavailable, record **no-go** and the blocker; no fixture result substitutes for qualification. | Open; [PR #123](https://github.com/Jamula/Travel/pull/123) records historical no-go for live access. The owner now [authorizes $0 qualification and registration](https://github.com/Jamula/Travel/issues/83#issuecomment-7996591217); authenticated portal evidence, current key issuance, fees, terms and an enforceable read-only grant remain unverified. |
+| #84: implementation | Record a published PR and exact merged or deployed revision containing the fixture-tested adapter, plus sanitized fixture results for OAuth 1.0, token revocation, selected-trip draft import, provenance, denied access, throttling and missing fields. The [#87 contract](https://github.com/Jamula/Travel/issues/87) is a separate dependency of #84; this lane does not implement or redefine it. | [PR #143](https://github.com/Jamula/Travel/pull/143) is published; no merged/deployed revision or live fixture result is claimed here. |
 | #99: explicit live authorization | @cyrusjamula must approve the exact environment/revision, disposable/synthetic account and trip, permitted scopes and operations, credential handling and retention/revocation plan, and the sanitized evidence to retain. Record the approval reference and UTC date without copying secrets or private account identifiers. Approval for #83 alone or for the documentation is not blanket permission for #99. | Not approved; no live access or verification performed. |
 | Owner-directed no-go | If #83 records no-go, obtain an **explicit owner decision** to scope out the live gate as **not planned**; record the decision reference and date. Keep #99 open until the owner separately authorizes any closure and required tracking is satisfied. The documented [TripIt `.ics` fallback (#88)](https://github.com/Jamula/Travel/issues/88) and [PDF path (#80)](https://github.com/Jamula/Travel/issues/80) are alternatives, not API sync or live verification. | No owner no-go/closure decision recorded. |
 
@@ -176,6 +178,7 @@ does not waive #99: obtain an explicit owner decision before recording
 | Item | Actual evidence |
 | --- | --- |
 | GitHub state at preparation | [#99](https://github.com/Jamula/Travel/issues/99), [#83](https://github.com/Jamula/Travel/issues/83) and [#84](https://github.com/Jamula/Travel/issues/84) were open. No live provider registration, access, credentials or verification was approved or performed for this runbook. |
+| Owner authorization update | On 2026-12-23, @cyrusjamula [authorized $0 qualification and registration](https://github.com/Jamula/Travel/issues/83#issuecomment-7996591217), including current terms, scopes and credential custody review. This does not authorize paid options, secrets in chat, or #99 live verification. |
 | Local verification | Documentation-only preparation; no adapter or live verification is claimed. The runbook is not a fixture or an executable live aid. |
 | Live verification | `NOT RUN` for L01-L07; no live account, trip, OAuth request, revocation, denied-access response, throttle, missing-field result, telemetry or cleanup is claimed. |
 | Owner gate | @cyrusjamula must approve #99 live access after #83 qualification and #84 implementation. If #83 is no-go, an explicit owner decision is required to scope out the live gate; no such decision is recorded here. |
