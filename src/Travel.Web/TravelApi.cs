@@ -176,7 +176,16 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         finally { authorizationGate.Release(); }
     }
-    public async Task ForgetTripAsync(string trip) => await PrivateAsync<object?>("forgetTrip", trip);
+    public async Task ForgetTripAsync(string trip, int? generation = null)
+    {
+        await authorizationGate.WaitAsync();
+        try
+        {
+            if (generation is not null && generation != AuthorizationGeneration) return;
+            await PrivateAsync<object?>("forgetTrip", trip);
+        }
+        finally { authorizationGate.Release(); }
+    }
     private async Task ClearDeniedAsync(string trip, int status)
     {
         if (status == 401) await ClearPrivateAsync();
@@ -195,12 +204,23 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         finally { authorizationGate.Release(); }
     }
-    public async Task<bool> QueueMessageAsync(string user, string trip, string kind, string body, string key) =>
-        js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "message", new { kind, body });
-    public async Task<bool> QueueTripEditAsync(string user, string trip, string title, long revision, string key) =>
-        js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "trip.edit", new { title, revision });
-    public async Task<bool> QueueMessageEditAsync(string user, string trip, string message, string body, long revision, string key) =>
-        js is not null && !await PrivateAsync<bool>("enqueue", user, trip, key, "message.edit", new { message, body, revision });
+    private async Task<bool> Enqueue(string user, string trip, string key, string operation, object payload)
+    {
+        if (js is null) return false;
+        await authorizationGate.WaitAsync();
+        try
+        {
+            if (observedUser is not null && observedUser != user) return false;
+            return !await PrivateAsync<bool>("enqueue", user, trip, key, operation, payload);
+        }
+        finally { authorizationGate.Release(); }
+    }
+    public Task<bool> QueueMessageAsync(string user, string trip, string kind, string body, string key) =>
+        Enqueue(user, trip, key, "message", new { kind, body });
+    public Task<bool> QueueTripEditAsync(string user, string trip, string title, long revision, string key) =>
+        Enqueue(user, trip, key, "trip.edit", new { title, revision });
+    public Task<bool> QueueMessageEditAsync(string user, string trip, string message, string body, long revision, string key) =>
+        Enqueue(user, trip, key, "message.edit", new { message, body, revision });
     public async Task DiscardAsync(string user, string trip, string key) => await PrivateAsync<object?>("dequeue", user, trip, key);
     public async Task<int> ReplayAsync(string user, string trip, bool clearDenied = true)
     {
