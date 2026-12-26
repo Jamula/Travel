@@ -4,7 +4,11 @@ param(
     [string] $Receipt,
     [Parameter(Mandatory)]
     [ValidatePattern('^[0-9a-fA-F]{64}$')]
-    [string] $ExpectedCommit
+    [string] $ExpectedCommit,
+    [string] $ExpectedProducerRun,
+    [string] $ExpectedProducerAttempt,
+    [string] $ExpectedProducerJob,
+    [switch] $CurrentProducer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,13 +66,35 @@ if ($report.DocumentElement.Name -cne 'coverage' -or
     (Compare-Object $assemblies @($report.coverage.packages.package.name | Sort-Object) -CaseSensitive)) {
     throw 'Missing or invalid Cobertura coverage assemblies.'
 }
-if ($env:GITHUB_ACTIONS -ceq 'true') {
-    if ($data.run -isnot [hashtable] -or $data.run.repository -cne $env:GITHUB_REPOSITORY -or
-        $data.run.id -cne $env:GITHUB_RUN_ID -or $data.run.attempt -ne $env:GITHUB_RUN_ATTEMPT -or
-        $data.run.workflow -cne $env:GITHUB_WORKFLOW -or $data.run.job -cne $env:GITHUB_JOB -or
-        $data.run.event -cne $env:GITHUB_EVENT_NAME -or $data.run.url -cne "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/attempts/$($env:GITHUB_RUN_ATTEMPT)") {
+if ($CurrentProducer -or $ExpectedProducerRun -or $ExpectedProducerAttempt -or $ExpectedProducerJob) {
+    if ($ExpectedProducerRun -and $ExpectedProducerRun -notmatch '^[1-9][0-9]*$' -or
+        $ExpectedProducerAttempt -and $ExpectedProducerAttempt -notmatch '^[1-9][0-9]*$' -or
+        $ExpectedProducerJob -and $ExpectedProducerJob -notmatch '^[A-Za-z0-9_.-]+$') {
+        throw 'Invalid expected GitHub Actions coverage producer.'
+    }
+    $runId = if ($ExpectedProducerRun) { $ExpectedProducerRun } elseif ($CurrentProducer) { $env:GITHUB_RUN_ID } else { $null }
+    $attempt = if ($ExpectedProducerAttempt) { $ExpectedProducerAttempt } elseif ($CurrentProducer) { $env:GITHUB_RUN_ATTEMPT } else { $null }
+    $job = if ($ExpectedProducerJob) { $ExpectedProducerJob } elseif ($CurrentProducer) { $env:GITHUB_JOB } else { $null }
+    if ($runId -and $data.run.id -cne $runId) { throw 'Missing or stale GitHub Actions coverage provenance.' }
+    if ($attempt -and $data.run.attempt -ne $attempt) { throw 'Missing or stale GitHub Actions coverage provenance.' }
+    if ($job -and $data.run.job -cne $job) { throw 'Missing or stale GitHub Actions coverage provenance.' }
+    if ($data.run -isnot [hashtable] -or $data.run.repository -cne 'Jamula/Travel' -or
+        $data.run.workflow -isnot [string] -or -not $data.run.workflow -or
+        $data.run.job -isnot [string] -or -not $data.run.job -or $data.run.id -isnot [string] -or $data.run.id -notmatch '^[1-9][0-9]*$' -or
+        $data.run.attempt -isnot [int] -and $data.run.attempt -isnot [long] -or $data.run.attempt -lt 1 -or
+        $data.run.event -isnot [string] -or -not $data.run.event -or
+        $data.run.url -cne "https://github.com/Jamula/Travel/actions/runs/$($data.run.id)/attempts/$($data.run.attempt)") {
         throw 'Missing or stale GitHub Actions coverage provenance.'
     }
+}
+elseif ($data.ContainsKey('run') -and $null -ne $data.run -and
+    ($data.run -isnot [hashtable] -or $data.run.repository -cne 'Jamula/Travel' -or
+    $data.run.id -isnot [string] -or $data.run.id -notmatch '^[1-9][0-9]*$' -or
+    $data.run.attempt -isnot [int] -and $data.run.attempt -isnot [long] -or $data.run.attempt -lt 1 -or
+    $data.run.workflow -isnot [string] -or -not $data.run.workflow -or $data.run.job -isnot [string] -or -not $data.run.job -or
+    $data.run.event -isnot [string] -or -not $data.run.event -or
+    $data.run.url -cne "https://github.com/Jamula/Travel/actions/runs/$($data.run.id)/attempts/$($data.run.attempt)")) {
+    throw 'Missing or stale GitHub Actions coverage provenance.'
 }
 
 function Get-Integer($value) {

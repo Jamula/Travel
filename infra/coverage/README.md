@@ -56,6 +56,13 @@ with settings authority must protect the exact `coverage` job if required. No
 ruleset or settings are changed by these scripts, and they do not authorize
 deployment or SoftwareFactory activation.
 
+An independent verifier may check a downloaded artifact in a different Actions
+job or run. It validates any supplied hosted provenance without implicitly
+comparing it to its own run. Pass `-ExpectedProducerRun <id>`,
+`-ExpectedProducerAttempt <number>` and/or `-ExpectedProducerJob <job>` to
+require a specific producer; `-CurrentProducer` is reserved for the producing
+job and checks its own run, attempt and job.
+
 PR checkout reads `pull_request.head.sha` from the saved event payload and
 compares it to the current PR head returned by GitHub before fetching. If the
 head changed (including on a rerun), the job fails closed rather than

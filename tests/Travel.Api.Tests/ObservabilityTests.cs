@@ -236,7 +236,9 @@ public sealed class ObservabilityTests
         await Assert.ThrowsExactlyAsync<TaskCanceledException>(() =>
             Observability.AzureRequest(context, () => Task.FromCanceled(cancellation.Token)));
         span = spans.Last();
-        Assert.AreEqual("cancelled", span.GetTagItem("outcome"));
+        Assert.AreEqual("failure", span.GetTagItem("outcome"));
+        Assert.AreEqual(ActivityStatusCode.Error, span.Status);
+        Assert.IsNull(span.GetTagItem("http.response.status_code"));
 
         context.Response.StatusCode = 503;
         await Observability.AzureRequest(context, () => Task.CompletedTask);

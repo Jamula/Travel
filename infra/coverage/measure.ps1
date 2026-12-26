@@ -155,7 +155,11 @@ try {
             'See the `travel-coverage` artifact for the receipt, raw reports and negative gate fixtures.'
         ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
     }
-    & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head
+    if ($run) {
+        & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head -CurrentProducer
+    } else {
+        & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head
+    }
 } finally {
     Pop-Location
 }

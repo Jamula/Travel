@@ -62,13 +62,19 @@ function Write-Fixture($data) {
     $data | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $receipt
 }
 
-function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt) {
+function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt, [switch] $CurrentProducer,
+    [string] $ProducerRun, [string] $ProducerAttempt, [string] $ProducerJob) {
     if ($null -ne $data) { Write-Fixture $data }
     $failure = $null
     if ($BareReceipt) { Push-Location $dir.FullName }
     try {
         $path = if ($BareReceipt) { Split-Path -Leaf $receipt } else { $receipt }
-        & "$PSScriptRoot/verify.ps1" -Receipt $path -ExpectedCommit $head
+        $options = @{ Receipt = $path; ExpectedCommit = $head }
+        if ($CurrentProducer) { $options.CurrentProducer = $true }
+        if ($ProducerRun) { $options.ExpectedProducerRun = $ProducerRun }
+        if ($ProducerAttempt) { $options.ExpectedProducerAttempt = $ProducerAttempt }
+        if ($ProducerJob) { $options.ExpectedProducerJob = $ProducerJob }
+        & "$PSScriptRoot/verify.ps1" @options
     }
     catch { $failure = $_.Exception.Message }
     finally { if ($BareReceipt) { Pop-Location } }
@@ -125,10 +131,21 @@ try {
     Test-Receipt 'invalid-producer-fails' $data 'Missing or invalid coverage producer.'
     $data = New-Fixture
     $data.Remove('run')
-    Test-Receipt 'missing-hosted-provenance-fails' $data 'Missing or stale GitHub Actions coverage provenance.'
+    Test-Receipt 'missing-hosted-provenance-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -CurrentProducer
     $data = New-Fixture
     $data.run.id = '124'
-    Test-Receipt 'stale-hosted-provenance-fails' $data 'Missing or stale GitHub Actions coverage provenance.'
+    Test-Receipt 'stale-hosted-provenance-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -CurrentProducer
+    $data = New-Fixture
+    $data.run.id = '124'
+    $data.run.url = "https://github.com/Jamula/Travel/actions/runs/124/attempts/1"
+    Test-Receipt 'different-producer-allowed-for-independent-verification' $data $null
+    Test-Receipt 'explicit-different-producer-passes' $data $null -ProducerRun 124 -ProducerAttempt 1 -ProducerJob coverage
+    Test-Receipt 'wrong-explicit-producer-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerRun 125
+    Test-Receipt 'wrong-explicit-attempt-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerAttempt 2
+    Test-Receipt 'wrong-explicit-job-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerJob checks
+    $data = New-Fixture
+    $data.run.url = 'https://github.com/untrusted/repo/actions/runs/123/attempts/1'
+    Test-Receipt 'invalid-hosted-url-fails-independent-verification' $data 'Missing or stale GitHub Actions coverage provenance.'
     $data = New-Fixture
     Remove-Item -LiteralPath $raw
     Test-Receipt 'missing-cobertura-fails' $data 'Missing Cobertura coverage report.'

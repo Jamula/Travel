@@ -56,7 +56,7 @@ public static class Observability
                 activity?.SetTag("http.response.status_code", status);
                 activity?.SetTag("outcome", StatusOutcome(status));
             }
-            catch (OperationCanceledException exception) when (context.RequestAborted.IsCancellationRequested || exception.CancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
             {
                 Escaped(activity, context, "cancelled");
                 throw;
