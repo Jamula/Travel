@@ -326,10 +326,12 @@ public sealed record TripReadiness(string TripId, string? EntryRequirement, stri
     string? DisplayTimeZone = null, string? DietaryRequirement = null, string[]? SuitableOptions = null, string? DietaryStatus = null,
     string? DietaryEvidenceStatus = null, string? DietaryEligibility = null, string? DietarySourceId = null, string? DietarySourceReference = null,
     string? DietarySourceUrl = null, string? DietaryCheckedAt = null, string? TransferStatus = null, TransferBuffer[]? TransferBuffers = null, string? DietaryExpiresAt = null,
-    bool DietaryStale = false, string? ServerTime = null);
+    bool DietaryStale = false, string? ServerTime = null, OfficialLink? OfficialLink = null);
 public sealed record TravelDocuments(TravelDocument[] Documents);
 public sealed record TravelDocument(string Id, string Key, string Title, string? MediaType, string? Status, string? SourceId,
-    string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null, string? SourceType = null);
+    string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null, string? SourceType = null,
+    OfficialLink? OfficialLink = null);
+public sealed record OfficialLink(string? Url, string? Status, bool Confirmed, string? Provenance);
 
 public static class ReadinessEvidence
 {
@@ -354,6 +356,8 @@ public static class ReadinessEvidence
     };
     public static TravelDocument Normalize(TravelDocument document) => document with { SourceStatus = Freshness(document.SourceStatus, document.SourceExpiresAt) };
     public static bool Official(string? type) => type is "official" or "synthetic-official-link";
+    public static bool Official(OfficialLink? link, string? sourceUrl) => link?.Provenance == "official-domain" &&
+        link.Url is not null && string.Equals(link.Url, sourceUrl, StringComparison.Ordinal);
     public static string? SafeSourceUrl(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType is UriHostNameType.Dns &&
         string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;

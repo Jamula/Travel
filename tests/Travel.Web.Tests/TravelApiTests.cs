@@ -210,6 +210,17 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public void Official_link_labels_require_matching_provenance_not_source_type_alone()
+    {
+        const string url = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        var official = new OfficialLink(url, "unverified", false, "official-domain");
+        Assert.IsTrue(ReadinessEvidence.Official(official, url));
+        Assert.IsFalse(ReadinessEvidence.Official(official, "https://www.ica.gov.sg.example.test/path"));
+        Assert.IsFalse(ReadinessEvidence.Official(new(url, "unverified", false, "unverified"), url));
+        Assert.IsFalse(ReadinessEvidence.Official(null, url));
+    }
+
+    [TestMethod]
     public async Task Readiness_and_documents_clear_only_revoked_or_inaccessible_trip_data()
     {
         var status = HttpStatusCode.Unauthorized;

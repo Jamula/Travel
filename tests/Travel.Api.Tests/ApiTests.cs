@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Globalization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -157,10 +158,13 @@ public sealed class ApiTests
         var trip = owner.Get("tripId");
         var session = Session(factory, owner);
         var count = (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM schema_migrations", [], default)).First!.Value.Number("count");
-        Assert.AreEqual(10L, count);
+        long[] baseline = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        var expected = Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "migrations"), "*.sql")
+            .Select(path => long.Parse(Path.GetFileName(path)[..4], CultureInfo.InvariantCulture)).Concat(baseline).Distinct().Order().ToArray();
+        Assert.AreEqual((long)expected.Length, count);
         var versions = (await factory.Gateway.Query("SELECT version FROM schema_migrations ORDER BY version", [], default)).Rows
             .Select(row => row.Number("version")).ToArray();
-        CollectionAssert.AreEqual(new long[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, versions);
+        CollectionAssert.AreEqual(expected, versions);
         var tokenHash = (await factory.Gateway.Query("SELECT token_hash FROM sessions", [], default)).First!.Value.Text("token_hash");
         Assert.AreNotEqual(session.Token, tokenHash);
         var command = (await factory.Gateway.Query("SELECT display_name, session_hash, recovery_hash FROM auth_commands", [], default)).First!.Value;

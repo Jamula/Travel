@@ -21,6 +21,7 @@ async function fixture(page, context) {
       tripId, entryRequirement: "Synthetic entry requirement", entryStatus: "confirmed", entryEligibility: "unverified",
       sourceId: "synthetic-official", sourceReference: "SG-TEST:official", sourceUrl: official,
       sourceStatus: "suggested", sourceType: "synthetic-official-link", checkedAt,
+      officialLink: { url: official, status: "unverified", confirmed: false, provenance: "official-domain" },
     },
     documentsData: [document],
   };
@@ -94,6 +95,17 @@ for (const role of ["owner", "editor", "viewer"]) {
     expect(sectionBox.y).toBeLessThan(messagesBox.y);
   });
 }
+
+test("readiness does not label an unverified lookalike URL as official", async ({ page, context }) => {
+  const state = await fixture(page, context);
+  const lookalike = "https://www.ica.gov.sg.example.test/enter-transit-depart/entering-singapore";
+  state.entry.sourceUrl = lookalike;
+  state.entry.officialLink = { url: lookalike, status: "unverified", confirmed: false, provenance: "unverified" };
+  await open(page);
+  const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
+  await expect(checklist.getByRole("link", { name: "Entry guidance" })).toHaveAttribute("href", lookalike);
+  await expect(checklist.getByRole("link", { name: "Official entry guidance" })).toHaveCount(0);
+});
 
 test("readiness shows absent evidence as unverified and never caches protected data", async ({ page, context }) => {
   const state = await fixture(page, context);
@@ -170,13 +182,15 @@ test("readiness and documents render independently when either request stalls", 
   state.holdDocuments = true;
   state.expiresIn = 1000;
   state.entry.sourceType = "synthetic-research";
+  state.entry.sourceUrl = "https://example.test/entry";
+  state.entry.officialLink = { url: state.entry.sourceUrl, status: "unverified", confirmed: false, provenance: "unverified" };
   state.entry.sourceStatus = "confirmed";
   state.entry.entryEligibility = "confirmed";
   await page.reload();
   await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
   await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
-  await expect(checklist.getByRole("link", { name: "Entry guidance" })).toBeVisible();
-  await expect(checklist.getByRole("link", { name: "Official entry guidance" })).toHaveCount(0);
+  await expect(checklist.getByRole("link", { name: "Entry guidance", exact: true })).toBeVisible();
+  await expect(checklist.getByRole("link", { name: "Official entry guidance", exact: true })).toHaveCount(0);
   await expect(checklist.getByText("Loading travel documents…")).toBeVisible();
   await expect.poll(() => typeof state.releaseDocuments).toBe("function");
   await expect(checklist.getByText("Confirmed", { exact: true })).toBeVisible();

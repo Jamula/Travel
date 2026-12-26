@@ -224,9 +224,11 @@ public static class TripImport
         var status = row.Text("status");
         var verified = row.OptionalText("checked_at");
         var freshness = ReliabilityService.SourceState(status, verified, row, "freshness_stale", "freshness_max_age_seconds", clock);
+        var url = ReliabilityService.SafeUrl(row.OptionalText("url"));
         return new { id = row.Text("id"), key = row.Text("key"), reference = row.Text("reference"), type = row.Text("type"),
-            status = freshness.Status, checkedAt = verified, url = row.OptionalText("url"), freshness = freshness.Status,
-            confirmed = freshness.Status == "confirmed", stale = freshness.Stale, lastVerifiedAt = verified };
+            status = freshness.Status, checkedAt = verified, url, freshness = freshness.Status,
+            confirmed = freshness.Status == "confirmed", stale = freshness.Stale, lastVerifiedAt = verified,
+            officialLink = ReliabilityService.OfficialLinkFor(url, freshness.Status) };
     }
 
     private static string NestedSource(JsonElement row, TimeProvider clock) =>
@@ -251,17 +253,23 @@ public static class TripImport
             row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
     }
 
-    private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token) => new
+    private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token)
     {
-        id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
-        sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus = NestedSource(row, clock),
-        sourceUrl = row.OptionalText("source_url"), sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
-        sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
-        contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
-    };
+        var sourceStatus = NestedSource(row, clock);
+        var sourceUrl = ReliabilityService.SafeUrl(row.OptionalText("source_url"));
+        return new
+        {
+            id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
+            sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus,
+            sourceUrl, sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
+            sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
+            officialLink = ReliabilityService.OfficialLinkFor(sourceUrl, sourceStatus),
+            contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
+        };
+    }
 
     private static string? SourceExpiresAt(JsonElement row, string checkedField, string ageField) =>
-        row.OptionalText(checkedField) is { } verified && row.TryGetProperty(ageField, out var age) && age.ValueKind != JsonValueKind.Null
+        row.OptionalText(checkedField) is { } verified && Timestamp(verified) && row.TryGetProperty(ageField, out var age) && age.ValueKind != JsonValueKind.Null
             ? ExpiryText(ToUtc(verified).AddSeconds(age.GetInt64())) : null;
 
     private static string ExpiryText(DateTimeOffset expiry) => expiry.Ticks % TimeSpan.TicksPerSecond == 0 ? UtcText(expiry) :
@@ -275,6 +283,14 @@ public static class TripImport
             ? ReliabilityService.SourceState(sourceStatus, Field("source_checked_at"), readiness!.Value, "source_stale", "source_max_age_seconds", clock).Status
             : "unverified";
         var checkedAt = Field("source_id") is not null ? Field("source_checked_at") : Field("checked_at");
+        var sourceKey = Field("source_key");
+        var url = ReliabilityService.SafeUrl(Field("source_id") is not null ? Field("linked_source_url") : Field("source_url"));
+        var freshness = new SourceFreshness(sourceKey, source, source == "confirmed",
+            readiness is { } staleRow && staleRow.TryGetProperty("source_stale", out var stale) && stale.ValueKind != JsonValueKind.Null && stale.GetInt64() == 1 ||
+                source == "stale", checkedAt, checkedAt,
+            readiness is { } ageRow && ageRow.TryGetProperty("source_max_age_seconds", out var age) && age.ValueKind != JsonValueKind.Null ? age.GetInt32() : null,
+            ReliabilityService.OfficialLinkFor(url, source));
+        var entryStatus = status == "confirmed" && source != "confirmed" ? "unverified" : status;
         var options = Field("suitable_options") is { } encoded ? (JsonSerializer.Deserialize<string[]>(encoded, JsonOptions) ?? [])
             .Where(option => !string.IsNullOrWhiteSpace(option)).ToArray() : [];
         var dietaryEvidence = Evidence(dietary, "status", "checked_at", "freshness_stale", "freshness_max_age_seconds", clock);
@@ -288,10 +304,10 @@ public static class TripImport
             dietaryStale = dietaryEvidence.Stale, serverTime = UtcText(clock.GetUtcNow()),
             dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
             dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"), dietaryExpiresAt = dietaryEvidence.ExpiresAt,
-            entryRequirement = Field("entry_requirement"), entryStatus = status,
-            entryEligibility = status == "confirmed" && source == "confirmed" ? "confirmed" : "unverified",
+            entryRequirement = Field("entry_requirement"), entryStatus,
+            entryEligibility = entryStatus == "confirmed" && source == "confirmed" ? "confirmed" : "unverified",
             sourceId = Field("source_id"), sourceReference = Field("source_reference"),
-            sourceUrl = Field("source_url") ?? Field("linked_source_url"), sourceStatus = source, sourceType = Field("source_type"), checkedAt,
+            sourceUrl = url, sourceStatus = source, sourceType = Field("source_type"), checkedAt, sourceFreshness = freshness, officialLink = freshness.OfficialLink,
             sourceExpiresAt = readiness is { } row ? SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds") : null,
             transferStatus = transfers.Length == 0 || transfers.Any(transfer => transfer.VerificationStatus == "unverified") ? "unverified" :
                 transfers.Any(transfer => transfer.VerificationStatus == "suggested") ? "suggested" : "confirmed",
