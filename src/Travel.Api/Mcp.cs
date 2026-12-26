@@ -430,15 +430,28 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             string? prompt = null;
             if (args.TryGetProperty("prompt", out var promptValue) && (promptValue.ValueKind != JsonValueKind.String ||
                 (prompt = promptValue.GetString()) is null || prompt.Length > 500)) return Invalid();
-            var items = (await data.Query(McpSql.Suggestions, [trip, source, source], token)).Rows;
-            if (!string.IsNullOrWhiteSpace(prompt))
+            var matching = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim();
+            var items = new List<JsonElement>();
+            long? position = null;
+            string? cursor = null;
+            while (items.Count < 20)
             {
-                var matching = items.Where(item => item.Text("title").Contains(prompt.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (matching.Length > 0) items = matching;
+                var page = (await data.Query(position is null ? McpSql.Suggestions : McpSql.SuggestionPage,
+                    position is null ? [trip, source, matching] : [trip, source, matching, position, cursor], token)).Rows;
+                foreach (var item in page)
+                    if (MatchesSuggestion(item.Text("title"), matching))
+                    {
+                        items.Add(item);
+                        if (items.Count == 20) break;
+                    }
+                if (page.Count < 20) break;
+                var last = page[^1];
+                position = last.Number("position"); cursor = last.Text("key");
             }
             var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
                 sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
                     item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
+                sourceCheckedAt = item.OptionalText("source_checked_at"),
                 status = "suggested", confirmed = false }).ToArray();
             return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
         }
@@ -667,6 +680,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private static Invocation Invalid() => new(null, "invalid", new(-32602, "Invalid tool arguments.", 400));
     private static Invocation Ok(object value) => new(value, "ok", null);
     private static Invocation Cached(JsonElement row) => new(JsonSerializer.Deserialize<JsonElement>(row.Text("result")), "ok", null);
+    internal static bool MatchesSuggestion(string title, string? prompt) => prompt is null || title.Contains(prompt, StringComparison.OrdinalIgnoreCase);
 
     private void Measure(string operation, string outcome)
     {
@@ -696,18 +710,19 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 ["revision"] = new { type = "integer", minimum = 1 }, ["idempotencyKey"] = KeySchema() }),
             Schema(["tripId", "title", "revision"], new() { ["tripId"] = IdSchema(), ["title"] = StringSchema(), ["revision"] = new { type = "integer" } }),
             new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-        new("travel.suggest_itinerary", "Read itinerary suggestions", "Read sourced planning suggestions; never confirms or books a reservation. Optional sourceKey is a trip-local source key; prompt can narrow results.", false,
+        new("travel.suggest_itinerary", "Read itinerary suggestions", "Read sourced planning suggestions; never confirms or books a reservation and excludes reservation-linked itinerary entries. Optional sourceKey is a trip-local source key; prompt narrows titles and returns no suggestions if none match.", false,
             Schema(["tripId"], new() { ["tripId"] = IdSchema(), ["sourceKey"] = new { type = "string", maxLength = 64 },
                 ["prompt"] = new { type = "string", maxLength = 500 } }),
             Schema(["tripId", "status", "confirmed", "suggestions"], new()
             {
                 ["tripId"] = IdSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested", "unverified" } },
-                ["confirmed"] = new { type = "boolean" }, ["suggestions"] = new { type = "array", items = Schema(
-                    ["title", "sourceId", "sourceReference", "sourceStatus", "status", "confirmed"], new()
+                ["confirmed"] = new { type = "boolean", @const = false }, ["suggestions"] = new { type = "array", items = Schema(
+                    ["title", "sourceId", "sourceReference", "sourceStatus", "sourceCheckedAt", "status", "confirmed"], new()
                     {
                         ["title"] = StringSchema(), ["sourceId"] = StringSchema(), ["sourceReference"] = StringSchema(),
-                        ["sourceStatus"] = StringSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested" } },
-                        ["confirmed"] = new { type = "boolean" }
+                        ["sourceStatus"] = new { type = "string", @enum = new[] { "confirmed", "suggested", "unverified", "conflicted", "stale" } },
+                        ["sourceCheckedAt"] = new { type = new[] { "string", "null" }, format = "date-time" },
+                        ["status"] = new { type = "string", @enum = new[] { "suggested" } }, ["confirmed"] = new { type = "boolean", @const = false }
                     }) }
             }),
             new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
@@ -748,6 +763,16 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
 
 internal static class McpSql
 {
+    private const string SuggestionWhitespace = "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)";
+    private const string SuggestionColumns = """
+        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
+          f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,i.position,i.key FROM itinerary_entries i
+        JOIN filters p ON i.trip_id=p.trip
+        JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        WHERE (p.source IS NULL OR s.key=p.source) AND i.reservation_id IS NULL
+          AND length(trim(i.source_id,
+        """ + SuggestionWhitespace + "))>0 AND length(trim(i.source_reference," + SuggestionWhitespace + "))>0 AND i.source_reference=s.reference";
     internal const string Grant = """
         INSERT INTO mcp_grants(id,actor_id,trip_id,session_id,token_hash,scope,created_at,expires_at)
         SELECT ?,?,?,?,?,?,?,min(?,s.expires_at) FROM sessions s
@@ -819,11 +844,8 @@ internal static class McpSql
               AND action=? AND target=? AND consumed_at IS NULL AND rejected_at IS NULL AND expires_at>?)))
         ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
         """;
-    internal const string Suggestions = """
-        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
-          f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds FROM itinerary_entries i
-        JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
-        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
-        WHERE i.trip_id=? AND (? IS NULL OR s.key=?) ORDER BY i.position,i.key LIMIT 20
-        """;
+    internal const string Suggestions = "WITH filters(trip,source,prompt) AS (VALUES(?,?,?)) " + SuggestionColumns +
+        " ORDER BY i.position,i.key LIMIT 20";
+    internal const string SuggestionPage = "WITH filters(trip,source,prompt,cursor_position,cursor_key) AS (VALUES(?,?,?,?,?)) " + SuggestionColumns +
+        " AND (i.position>p.cursor_position OR i.position=p.cursor_position AND i.key>p.cursor_key) ORDER BY i.position,i.key LIMIT 20";
 }

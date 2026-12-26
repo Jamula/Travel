@@ -697,6 +697,7 @@ public sealed class CosmosGatewayTests
         private readonly ConcurrentDictionary<string, CosmosItem> items = new();
         private readonly SemaphoreSlim gate = new(1, 1);
         private int revision;
+        private ApprovalReadBarrier? approvalBarrier;
         public bool Available { get; set; } = true;
         public int Conflicts { get; set; }
         public bool FailTemplateCopy { get; set; }
@@ -711,19 +712,23 @@ public sealed class CosmosGatewayTests
         public CosmosItem? StaleCoordinatorOnce { get; set; }
         public int Commits { get; private set; }
         public List<int> BatchSizes { get; } = [];
+        public bool ApprovalReadsOverlapped => approvalBarrier?.Overlapped ?? false;
 
         public Task<bool> Health(CancellationToken token) => Task.FromResult(Available);
-        public Task<CosmosItem?> Get(string id, CancellationToken token)
+        public async Task<CosmosItem?> Get(string id, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
             Reads++;
             if (id.StartsWith("coordinator-", StringComparison.Ordinal) && StaleCoordinatorOnce is { } stale)
             {
                 StaleCoordinatorOnce = null;
-                return Task.FromResult<CosmosItem?>(stale);
+                return stale;
             }
-            return Task.FromResult(items.GetValueOrDefault(id));
+            var item = items.GetValueOrDefault(id);
+            if (approvalBarrier is { } barrier) await barrier.Wait(item, token);
+            return item;
         }
+        public void HoldApprovalReads(string approvalId, int participants) => approvalBarrier = new(approvalId, participants);
         public Task<bool> Exists(string id, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
@@ -774,5 +779,21 @@ public sealed class CosmosGatewayTests
             finally { gate.Release(); }
         }
         public CosmosItem[] Snapshot() => items.Values.ToArray();
+
+        private sealed class ApprovalReadBarrier(string approvalId, int participants)
+        {
+            private readonly TaskCompletionSource reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int reads;
+            public bool Overlapped => reached.Task.IsCompletedSuccessfully;
+
+            public async Task Wait(CosmosItem? item, CancellationToken token)
+            {
+                if (item?.Type != "approval" || item.Data.Text("id") != approvalId) return;
+                var position = Interlocked.Increment(ref reads);
+                if (position > participants) return;
+                if (position == participants) reached.TrySetResult();
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            }
+        }
     }
 }
