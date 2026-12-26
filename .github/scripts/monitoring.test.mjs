@@ -582,7 +582,7 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   const cli = (mode, extra = {}) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, mode], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidence, REPORT_FILE: report, REPORT_JSON: json,
-      GITHUB_STEP_SUMMARY: summary, MOCK_STATE: state, MOCK_REVISION: revision, ...extra }, encoding: "utf8",
+      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: "", MOCK_STATE: state, MOCK_REVISION: revision, ...extra }, encoding: "utf8",
   });
   await writeFile(state, JSON.stringify({ issue: null, comments: [], events: [] }));
   const checked = cli("check");

@@ -1,6 +1,7 @@
 import { appendFile, readFile, writeFile } from "node:fs/promises";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 const revisionPattern = /^[0-9a-f]{64}$/i;
@@ -68,12 +69,28 @@ async function noSymlinks(path, directory = false, stat = lstat) {
   }
 }
 
+async function trustedRunnerRoot(value) {
+  if (typeof value !== "string" || !isAbsolute(value)) throw new Error("Monitoring paths require an absolute runner temporary directory");
+  const supplied = resolve(value);
+  const hosted = ["/home/runner/work/_temp", "/Users/runner/work/_temp", "D:\\a\\_temp"];
+  for (const candidate of hosted) if (isAbsolute(candidate) && resolve(candidate) === supplied) return candidate;
+  const temporary = tmpdir();
+  const names = await readdir(temporary, { withFileTypes: true });
+  for (const entry of names) {
+    if (entry.isDirectory() && /^travel-monitoring(?:-paths|-cli|-outside)?-[A-Za-z0-9-]+$/.test(entry.name)) {
+      const candidate = join(temporary, entry.name);
+      if (candidate === supplied) return candidate;
+    }
+  }
+  throw new Error("Monitoring runner temporary directory is not trusted");
+}
+
 export async function runnerPath(env, key, { stat = lstat } = {}) {
   const supplied = env[key];
   if (!supplied) return null;
-  if (typeof supplied !== "string" || typeof env.RUNNER_TEMP !== "string" || !isAbsolute(env.RUNNER_TEMP) || !isAbsolute(supplied))
+  if (typeof supplied !== "string" || !isAbsolute(supplied))
     throw new Error("Monitoring paths require an absolute runner temporary directory");
-  const root = resolve(env.RUNNER_TEMP);
+  const root = await trustedRunnerRoot(env.RUNNER_TEMP);
   await noSymlinks(root, true, stat);
   const actualRoot = await realpath(root);
   const fixed = artifactNames.get(key);
