@@ -271,6 +271,25 @@ public sealed class ArchivedMemberUiTests
         Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
     }
 
+    [TestMethod]
+    public async Task Queue_writes_are_serialized_with_global_revocation()
+    {
+        var fixture = new Fixture();
+        fixture.Runtime.HoldEnqueue = true;
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var queued = api.QueueMessageAsync("synthetic-user", "trip", "message", "synthetic", "key");
+        await fixture.Runtime.EnqueueStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var revoked = api.ClearPrivateAsync();
+        Assert.IsFalse(revoked.IsCompleted);
+        fixture.Runtime.ReleaseEnqueue.SetResult();
+        Assert.IsTrue(await queued.WaitAsync(TimeSpan.FromSeconds(5)));
+        await revoked.WaitAsync(TimeSpan.FromSeconds(5));
+        var identifiers = fixture.Runtime.Calls.Select(call => call.Identifier).ToArray();
+        Assert.IsTrue(Array.IndexOf(identifiers, "Travel.enqueue") < Array.IndexOf(identifiers, "Travel.clearPrivate"));
+    }
+
     private static async Task<string> Render(Fixture fixture)
     {
         using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
@@ -356,17 +375,21 @@ public sealed class ArchivedMemberUiTests
         public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
         public bool StoreItinerary { get; set; } = true;
         public QueuedMutation[] Queue { get; set; } = [];
+        public bool HoldEnqueue { get; set; }
+        public TaskCompletionSource EnqueueStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseEnqueue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private OfflineItinerary? itinerary;
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
-        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
             Calls.Add((identifier, args ?? []));
-            if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return ValueTask.FromResult((TValue)(object)Queue);
+            if (identifier == "Travel.enqueue" && HoldEnqueue) { EnqueueStarted.TrySetResult(); await ReleaseEnqueue.Task.WaitAsync(cancellationToken); }
+            if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return (TValue)(object)Queue;
             if (identifier == "Travel.saveItinerary" && StoreItinerary) itinerary = new OfflineItinerary((string)args![1]!, (OfflineEntry[])args[2]!);
             if (identifier == "Travel.itinerary" && typeof(TValue) == typeof(OfflineItinerary))
-                return ValueTask.FromResult(StoreItinerary && itinerary is not null ? (TValue)(object)itinerary : default(TValue)!);
-            if (typeof(TValue) == typeof(OfflineState)) return ValueTask.FromResult((TValue)(object)new OfflineState(false, 0, false));
-            return ValueTask.FromResult(default(TValue)!);
+                return StoreItinerary && itinerary is not null ? (TValue)(object)itinerary : default(TValue)!;
+            if (typeof(TValue) == typeof(OfflineState)) return (TValue)(object)new OfflineState(false, 0, false);
+            return default(TValue)!;
         }
     }
 }
