@@ -1,0 +1,157 @@
+name: M01 operational monitoring
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      synthetic_failure:
+        description: Intentionally fail attempt 1 only; rerun the same run to verify recovery
+        type: boolean
+        default: false
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Initialize SHA-256 checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character event SHA is required" >&2; exit 1; fi
+          EVENT_SHA="${EVENT_SHA,,}"
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git fetch --no-tags origin "$EVENT_SHA"
+          git checkout --detach "$EVENT_SHA"
+          test "$(git rev-parse HEAD)" = "$EVENT_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Test monitoring privacy and evidence
+        run: node --test .github/scripts/monitoring.test.mjs
+
+  monitor:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-latest
+    environment: monitoring
+    timeout-minutes: 10
+    concurrency:
+      group: travel-monitoring-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Initialize SHA-256 checkout
+        id: checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character event SHA is required" >&2; exit 1; fi
+          EVENT_SHA="${EVENT_SHA,,}"
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git fetch --no-tags origin "$EVENT_SHA"
+          git checkout --detach "$EVENT_SHA"
+          test "$(git rev-parse HEAD)" = "$EVENT_SHA"
+      - name: Notify owner when checkout fails without repository scripts
+        if: ${{ failure() && steps.checkout.outcome == 'failure' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MONITORING_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ || ! "$GITHUB_RUN_ID" =~ ^[0-9]+$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid monitoring owner or workflow identity"; exit 1
+          fi
+          export MARKER="<!-- travel-monitoring-checkout-failure:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT} -->"
+          existing=$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/issues/109/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains(env.MARKER))) | .id')
+          if [[ -n "$existing" ]]; then exit 0; fi
+          printf '%s\n@%s: Monitoring checkout failed before repository scripts could run. [Run %s, attempt %s](%s/%s/actions/runs/%s/attempts/%s). Public and authenticated evidence was not collected. No credentials or trip data are included.\n' \
+            "$MARKER" "$MONITORING_OWNER" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" |
+            gh api --method POST "/repos/${GITHUB_REPOSITORY}/issues/109/comments" -F body=@-
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Test monitoring privacy and evidence
+        id: tests
+        run: node --test .github/scripts/monitoring.test.mjs
+      - name: Check public and owner-approved synthetic health
+        id: checks
+        continue-on-error: true
+        env:
+          MONITORING_ORIGIN: ${{ vars.MONITORING_ORIGIN || 'https://travel.jamula.net' }}
+          MONITORING_EXPECTED_REVISION: ${{ vars.MONITORING_EXPECTED_REVISION }}
+          MONITORING_SESSION: ${{ secrets.MONITORING_SESSION }}
+          MONITORING_CSRF: ${{ secrets.MONITORING_CSRF }}
+          MONITORING_TRIP_ID: ${{ vars.MONITORING_TRIP_ID }}
+          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
+          SYNTHETIC_FAILURE: ${{ inputs.synthetic_failure }}
+          SYNTHETIC_ACTOR: ${{ github.actor }}
+          EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
+        run: node .github/scripts/monitoring.mjs check
+      - name: Publish dashboard and sanitized evidence
+        id: report
+        if: always() && steps.checkout.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
+          REPORT_FILE: ${{ runner.temp }}/monitoring-report.md
+          REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: node .github/scripts/monitoring.mjs report
+      - name: Notify owner and clear a recovered alert
+        id: notify
+        if: always() && steps.checkout.outcome == 'success' && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure' || steps.report.outcome == 'failure' || steps.report.outputs.evidence_ready == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
+          EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
+          REPORT_FILE: ${{ runner.temp }}/monitoring-report.md
+          REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
+        run: node .github/scripts/monitoring.mjs notify
+      - name: Retain sanitized dashboard artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m01-monitoring-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/monitoring-report.md
+            ${{ runner.temp }}/monitoring-report.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Fail workflow after publishing and notifying
+        if: always()
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
+          NOTIFY_OUTCOME: ${{ steps.notify.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$TESTS_OUTCOME" != "success" || "$CHECKS_OUTCOME" != "success" || "$REPORT_OUTCOME" != "success" || "$NOTIFY_OUTCOME" != "success" ]]; then
+            echo "::error::Monitoring failed; inspect the dashboard and native GitHub alert."
+            exit 1
+          fi
