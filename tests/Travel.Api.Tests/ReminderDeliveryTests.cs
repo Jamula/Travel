@@ -611,7 +611,6 @@ public sealed class ReminderDeliveryTests
         public Task<bool> DocumentExists(string key, CancellationToken token) => gateway.DocumentExists(key, token);
         public Task<byte[]?> GetDocument(string key, CancellationToken token) => gateway.GetDocument(key, token);
         public Task PutDocument(string key, byte[] content, CancellationToken token) => gateway.PutDocument(key, content, token);
-        public Task<bool> DocumentExists(string key, CancellationToken token) => gateway.DocumentExists(key, token);
     }
 
     private sealed class Host(WebApplication app, HttpClient client) : IAsyncDisposable
