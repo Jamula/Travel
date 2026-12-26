@@ -10,6 +10,8 @@ namespace Travel.Web;
 public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
 {
     private string? csrfToken;
+    private string? readinessTrip;
+    private Task<ApiResult<TripReadiness>>? readinessRequest;
     public string McpEndpoint
     {
         get
@@ -66,7 +68,16 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         await ClearDeniedAsync(trip, result.Status);
         return result;
     }
-    public async Task<ApiResult<TripReadiness>> ReadinessAsync(string trip)
+    public Task<ApiResult<TripReadiness>> ReadinessAsync(string trip)
+    {
+        if (readinessRequest is { IsCompleted: false } && readinessTrip == trip) return readinessRequest;
+        readinessTrip = trip;
+        var pending = ReadinessCore(trip);
+        readinessRequest = pending;
+        return pending;
+    }
+
+    private async Task<ApiResult<TripReadiness>> ReadinessCore(string trip)
     {
         var result = await GetAsync<TripReadiness>($"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness");
         if (result.Status == 401)

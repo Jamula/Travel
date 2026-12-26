@@ -41,6 +41,7 @@ async function setup(page, role, initial = readiness, baseURL) {
       return json(dietary || transfer ? { ...state.readiness, dietaryExpiresAt: dietary, transferBuffers: state.readiness.transferBuffers?.map(item => ({ ...item, expiresAt: transfer })) } : state.readiness, state.status);
     }
     if (path.endsWith("/itinerary")) return json({ itinerary: state.itinerary });
+    if (path.endsWith("/documents")) return json({ documents: [] });
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
