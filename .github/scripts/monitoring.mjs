@@ -10,9 +10,12 @@ const ownerPattern = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const defaultOrigin = "https://travel.jamula.net";
 const productionOrigins = new Set([defaultOrigin, "https://blue-flower-061bd8910.5.azurestaticapps.net"]);
-const alertTitle = "M01 operational monitoring alert";
+const defaultOwner = "cyrusjamula";
+const alertTitle = "Travel operational monitoring alert";
+const legacyAlertTitle = "M01 operational monitoring alert";
 const alertMarker = "<!-- travel-monitoring-alert:v1 -->";
 const syntheticMarker = "<!-- travel-monitoring-synthetic -->";
+const requiredMarker = "travel-monitoring-required:";
 const trackingIssue = 109;
 const failedConclusions = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
 const statusNames = new Set(["passed", "failed", "skipped", "not-configured", "unavailable"]);
@@ -206,7 +209,7 @@ async function authenticatedChecks(origin, credentials, fetchImpl) {
           method: "DELETE", headers: mutationHeaders,
         }), 200, "Synthetic MCP revocation");
         jsonCondition(revoked?.revoked === true && revoked.id === grant, "Synthetic MCP revocation");
-      } catch (error) { failure ??= error.message; }
+      } catch (error) { failure = failure ? `${failure}; ${error.message}` : error.message; }
     }
   }
   return failure ? result("failed", failure) : result("passed", "synthetic session, persistence and read-only MCP verified");
@@ -214,7 +217,7 @@ async function authenticatedChecks(origin, credentials, fetchImpl) {
 
 export async function collectEvidence({
   origin = defaultOrigin, expectedRevision, authenticatedEnabled = false, session, csrf, tripId,
-  syntheticFailure = false, runAttempt = 1, owner = "cyrusjamula", actor, workflowRevision, runId, event,
+  syntheticFailure = false, runAttempt = 1, owner = defaultOwner, actor, workflowRevision, runId, event,
   now = new Date().toISOString(), fetchImpl = fetch,
 }) {
   const root = publicOrigin(origin);
@@ -224,7 +227,7 @@ export async function collectEvidence({
   const evidence = {
     schema: 1, workflowRevision: revision(workflowRevision), runId: positive(runId), attempt, event: event === "schedule" ? "schedule" : "workflow_dispatch",
     observedAt: timestamp(now), origin: root, staticBuild: null, apiBuild: null, expectedRevision: expected,
-    checks: {}, syntheticFailureRequested: requested, syntheticFailureTriggered: false, gates: {},
+    checks: {}, syntheticFailureRequested: requested, syntheticFailureTriggered: false, finalized: false, gates: {},
   };
   if (!root) {
     evidence.checks.public = result("failed", "public origin is not an approved HTTPS production origin");
@@ -245,7 +248,8 @@ export async function collectEvidence({
   else if (expected) evidence.checks["expected-revision"] = result("failed", "expected production revision cannot be compared");
   else if (expectedRevision) evidence.checks["expected-revision"] = result("failed", "configured expected revision is invalid");
   else evidence.checks["expected-revision"] = result("skipped", "no verified production baseline or explicit expected revision");
-  if (requested && attempt === 1 && (!ownerPattern.test(owner) || typeof actor !== "string" || !ownerPattern.test(actor) || actor.toLowerCase() !== owner.toLowerCase()))
+  if (requested && attempt === 1 && (!ownerPattern.test(owner) || owner.toLowerCase() !== defaultOwner ||
+    typeof actor !== "string" || actor.toLowerCase() !== defaultOwner))
     evidence.checks.synthetic = result("failed", "synthetic failure requires owner dispatch approval");
   else if (requested && attempt === 1) {
     evidence.syntheticFailureTriggered = true;
@@ -342,6 +346,32 @@ export async function history(github, { branch = "main", currentId, attempt = 1 
   };
 }
 
+async function tagRevision(github, ref) {
+  const first = await github.request(`/git/ref/tags/${encodeURIComponent(ref)}`, { allowNotFound: true });
+  if (!first?.object) return null;
+  let object = first.object;
+  for (let depth = 0; depth < 11; depth++) {
+    if (object.type === "commit") return revision(object.sha);
+    if (object.type !== "tag" || !revision(object.sha)) return null;
+    const tag = await github.request(`/git/tags/${revision(object.sha)}`, { allowNotFound: true });
+    if (!tag?.object) return null;
+    object = tag.object;
+  }
+  return null;
+}
+
+export async function releaseRollout(github) {
+  const states = await Promise.all(["in_progress", "queued"].map(status =>
+    github.pages(`/actions/workflows/azure-deploy.yml/runs?event=workflow_dispatch&status=${status}`, "workflow_runs", 2)));
+  const runs = uniqueRuns(states.flat().map(workflowRun));
+  for (const run of runs) {
+    if (run.branch === "main" && run.id) return true;
+    if (run.id && run.revision && /^v[0-9A-Za-z._-]+$/.test(run.branch ?? "") &&
+      await tagRevision(github, run.branch) === run.revision) return true;
+  }
+  return false;
+}
+
 export async function releaseBaseline(github) {
   const runs = await github.pages("/actions/workflows/azure-deploy.yml/runs?event=workflow_dispatch&status=success", "workflow_runs", 3);
   const candidates = uniqueRuns(runs.map(workflowRun)).filter(run => run.id && run.attempt && run.revision &&
@@ -350,13 +380,15 @@ export async function releaseBaseline(github) {
   for (let index = 0; index < candidates.length; index += 8) {
     const batch = candidates.slice(index, index + 8);
     const jobs = await Promise.all(batch.map(run => github.pages(`/actions/runs/${run.id}/jobs`, "jobs", 2)));
-    const verified = batch.flatMap((run, index) => {
+    const verified = [];
+    for (const [index, run] of batch.entries()) {
+      if (run.branch !== "main" && await tagRevision(github, run.branch) !== run.revision) continue;
       const production = jobs[index].find(job => job.name === "production" && job.conclusion === "success" &&
         (!job.run_attempt || positive(job.run_attempt) === run.attempt) && timestamp(job.completed_at) &&
         job.steps?.some(step => step.name === "Verify production Azure surface" && step.conclusion === "success") &&
         job.steps?.some(step => step.name === "Save verified production artifact for recovery" && step.conclusion === "success"));
-      return production ? [{ run, completedAt: timestamp(production.completed_at) }] : [];
-    });
+      if (production) verified.push({ run, completedAt: timestamp(production.completed_at) });
+    }
     const artifacts = await Promise.all(verified.map(({ run }) => github.pages(`/actions/runs/${run.id}/artifacts`, "artifacts", 2)));
     for (const [index, { run, completedAt }] of verified.entries()) {
       const name = `azure-production-known-good-${run.id}-${run.attempt}`;
@@ -370,20 +402,22 @@ export async function releaseBaseline(github) {
   return qualifying[0] ?? null;
 }
 
-export function applyBaseline(evidence, baseline) {
+export function applyBaseline(evidence, baseline, rollout = false) {
   if (!evidence || evidence.expectedRevision || !baseline?.revision || evidence.checks["expected-revision"]?.status !== "skipped") return evidence;
   evidence.expectedRevision = baseline.revision;
   if (evidence.staticBuild && evidence.apiBuild) {
     evidence.checks["expected-revision"] = evidence.staticBuild === baseline.revision && evidence.apiBuild === baseline.revision ?
-      result("passed", "matches the latest verified production revision") : result("failed", "public revision differs from latest verified production revision");
+      result("passed", "matches the latest verified production revision") : rollout ?
+        result("skipped", "production rollout active; discovered baseline comparison pending") :
+        result("failed", "public revision differs from latest verified production revision");
     if (evidence.checks["expected-revision"].status === "failed") evidence.status = "failed";
   }
   return evidence;
 }
 
 async function findAlert(github, openOnly = false) {
-  const issues = await github.pages("/issues?state=all&sort=created&direction=desc", "issues", 10);
-  const matching = issues.filter(issue => !issue.pull_request && issue.title === alertTitle && marked(issue, alertMarker));
+  const issues = await github.pages("/issues?state=all&sort=created&direction=desc&creator=github-actions%5Bbot%5D", "issues", Infinity);
+  const matching = issues.filter(issue => !issue.pull_request && [alertTitle, legacyAlertTitle].includes(issue.title) && marked(issue, alertMarker));
   return matching.find(issue => issue.state === "open") ?? (openOnly ? null : matching.find(issue => issue.state === "closed") ?? null);
 }
 
@@ -449,37 +483,55 @@ function alertBody(evidence, repository, owner) {
     `Observed: ${evidence.observedAt}`, `Failed checks: ${failures.join(", ") || "workflow evidence unavailable"}.`,
     "", "The synthetic failure, when requested, occurs only on attempt 1. Rerun the same workflow run to clear it if public and owner-approved checks pass.",
     "", "No credentials or trip data are published. [Monitoring dashboard](https://github.com/" + repository + "/actions/workflows/monitoring.yml)."];
-  if (evidence.checks?.synthetic?.status === "failed") lines.push("", syntheticMarker);
+  if (evidence.syntheticFailureTriggered === true) lines.push("", syntheticMarker);
+  if (evidence.requiredChecks?.length) lines.push("", `<!-- ${requiredMarker}${evidence.requiredChecks.join(",")} -->`);
   return lines.join("\n");
 }
 
-export async function notify(github, evidence, { owner = "cyrusjamula" } = {}) {
+const checkKey = /^[a-z][a-z0-9-]*$/;
+const currentFailures = evidence => Object.entries(evidence?.checks ?? {}).filter(([, check]) => check.status === "failed").map(([key]) => key);
+const previousRequirements = issue => {
+  const marker = issue?.body?.match(/<!-- travel-monitoring-required:([a-z0-9,-]+) -->/)?.[1];
+  const legacy = issue?.body?.match(/Failed checks: ([a-z0-9,-]+)\./)?.[1];
+  return [...new Set((marker ?? legacy ?? "").split(",").filter(key => checkKey.test(key)))];
+};
+const satisfied = (key, evidence) => key === "public" ? publicGate(evidence.checks) === "observed" :
+  evidence.checks?.[key]?.status === "passed";
+
+export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
   const issue = await findAlert(github);
+  const required = [...new Set([...previousRequirements(issue).filter(key => !satisfied(key, evidence)), ...currentFailures(evidence)])];
+  evidence.requiredChecks = required;
   if (evidence.status === "passed") {
     if (issue?.state === "open") {
+      const remaining = required.filter(key => !satisfied(key, evidence));
+      if (remaining.length) {
+        if (issue.title !== alertTitle) await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle } });
+        return { action: "pending", number: issue.number, remaining };
+      }
       await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
         body: `Recovery verified: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). @${owner}, this alert is cleared. No trip data or credentials are included.`,
       } });
-      await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { state: "closed", state_reason: "completed" } });
+      await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, state: "closed", state_reason: "completed" } });
       return { action: "closed", number: issue.number };
     }
     return { action: "none" };
   }
   const body = alertBody(evidence, github.repository, owner);
   if (issue?.state === "open") {
-    const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.checks?.synthetic?.status === "failed");
+    const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.syntheticFailureTriggered === true);
     if (changedSynthetic || !issue.body.includes(actionUrl(github.repository, evidence.runId, evidence.attempt))) {
       await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
-        body: `Monitoring failure remains active: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). ${evidence.checks?.synthetic?.status === "failed" ? "This is an intentional synthetic failure." : "See the workflow dashboard for safe failure categories."}`,
+        body: `Monitoring failure remains active: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). ${evidence.syntheticFailureTriggered === true ? "This is an intentional synthetic failure." : "See the workflow dashboard for safe failure categories."}`,
       } });
     }
-    await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { body } });
+    await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body } });
     return { action: "updated", number: issue.number };
   }
   if (issue?.state === "closed") {
-    await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { body, state: "open", assignees: [owner] } });
+    await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body, state: "open", assignees: [owner] } });
     await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
       body: `Monitoring failure reopened this alert: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). @${owner}`,
     } });
@@ -490,7 +542,7 @@ export async function notify(github, evidence, { owner = "cyrusjamula" } = {}) {
   return { action: "created", number: created.number };
 }
 
-export async function notifyTrackingIssue(github, evidence, owner = "cyrusjamula") {
+export async function notifyTrackingIssue(github, evidence, owner = defaultOwner) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.syntheticFailureRequested) return { action: "none" };
   const failureMarker = `<!-- travel-monitoring-synthetic-run:${evidence.runId}:failure -->`;
@@ -498,7 +550,7 @@ export async function notifyTrackingIssue(github, evidence, owner = "cyrusjamula
   const failure = evidence.attempt === 1 && evidence.syntheticFailureTriggered === true && evidence.checks?.synthetic?.status === "failed";
   const recovery = evidence.attempt > 1 && evidence.status === "passed" && evidence.checks?.synthetic?.status === "passed";
   if (!failure && !recovery) return { action: "none" };
-  const comments = await github.pages(`/issues/${trackingIssue}/comments`, "comments", 10);
+  const comments = await github.pages(`/issues/${trackingIssue}/comments`, "comments", Infinity);
   if (failure && comments.some(comment => marked(comment, failureMarker))) return { action: "none" };
   if (recovery && (!comments.some(comment => marked(comment, failureMarker)) ||
     comments.some(comment => marked(comment, recoveryMarker)))) return { action: "none" };
@@ -545,13 +597,15 @@ async function main() {
     const lookup = async (name, fn) => {
       try { return await fn(); } catch { warnings.push(`${name} lookup unavailable`); return null; }
     };
-    const [past, baseline, alert] = await Promise.all([
+    const [past, baseline, alert, rollout] = await Promise.all([
       lookup("workflow history", () => history(github, { branch: env.GITHUB_REF_NAME ?? "main", currentId: positive(env.GITHUB_RUN_ID), attempt: positive(env.GITHUB_RUN_ATTEMPT) ?? 1 })),
       lookup("release baseline", () => releaseBaseline(github)),
       lookup("owner alert", () => openAlert(github)),
+      lookup("release rollout", () => releaseRollout(github)),
     ]);
-    applyBaseline(evidence, baseline);
+    applyBaseline(evidence, baseline, rollout === true);
     if (evidence && (warnings.length || env.CHECKS_OUTCOME !== "success" || env.TESTS_OUTCOME !== "success")) evidence.status = "failed";
+    if (evidence) evidence.checks["evidence-lookup"] = warnings.length ? result("failed", warnings.join("; ")) : result("passed", "GitHub evidence lookups available");
     if (evidence && !stored) {
       evidence.checks.workflow = result("failed", env.TESTS_OUTCOME === "failure" ?
         "monitoring tests failed; public checks did not run" : "public checks did not produce evidence");
@@ -565,19 +619,44 @@ async function main() {
     await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
     if (paths.GITHUB_STEP_SUMMARY) await appendFile(paths.GITHUB_STEP_SUMMARY, content);
-    if (evidence && paths.EVIDENCE_FILE) await writeFile(paths.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    if (evidence && paths.EVIDENCE_FILE) {
+      evidence.finalized = true;
+      await writeFile(paths.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+      if (paths.REPORT_JSON) await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
+    }
     if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence.status !== "passed") process.exitCode = 1;
     return;
   }
   if (mode === "notify") {
-    const evidence = await load(paths.EVIDENCE_FILE);
-    if (!evidence) throw new Error("Monitoring evidence is unavailable");
-    const owner = env.MONITORING_OWNER || "cyrusjamula";
-    const [alertResult, trackingResult] = await Promise.allSettled([
-      notify(github, evidence, { owner }),
-      notifyTrackingIssue(github, evidence, owner),
-    ]);
+    const stored = await load(paths.EVIDENCE_FILE);
+    const evidence = stored ?? {
+      runId: positive(env.GITHUB_RUN_ID), attempt: positive(env.GITHUB_RUN_ATTEMPT) ?? 1,
+      observedAt: timestamp(new Date().toISOString()), status: "failed", checks: {}, gates: {},
+    };
+    const incomplete = evidence.finalized !== true;
+    if (incomplete) {
+      evidence.status = "failed";
+      evidence.checks ??= {};
+      evidence.checks.report = result("failed", "monitoring report did not finalize evidence");
+    }
+    const owner = env.MONITORING_OWNER || defaultOwner;
+    const recovery = evidence.syntheticFailureRequested === true && evidence.attempt > 1 && evidence.status === "passed" &&
+      evidence.checks?.synthetic?.status === "passed";
+    let alertResult;
+    let trackingResult;
+    if (recovery) {
+      [trackingResult] = await Promise.allSettled([notifyTrackingIssue(github, evidence, owner)]);
+      if (trackingResult.status === "fulfilled") evidence.checks["notification-tracking"] = result("passed", "tracking notification delivered");
+      const alertEvidence = trackingResult.status === "rejected" ? { ...evidence, status: "failed", checks: {
+        ...evidence.checks, "notification-tracking": result("failed", "tracking notification failed; alert remains open"),
+      } } : evidence;
+      [alertResult] = await Promise.allSettled([notify(github, alertEvidence, { owner })]);
+    } else {
+      [alertResult, trackingResult] = await Promise.allSettled([
+        notify(github, evidence, { owner }), notifyTrackingIssue(github, evidence, owner),
+      ]);
+    }
     if (alertResult.status === "rejected" || trackingResult.status === "rejected") {
       if (alertResult.status === "rejected") console.error(`Native alert: ${alertResult.reason.message}`);
       if (trackingResult.status === "rejected") console.error(`Tracking issue: ${trackingResult.reason.message}`);
@@ -596,6 +675,7 @@ async function main() {
         await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
       }
     }
+    if (incomplete) process.exitCode = 1;
     return;
   }
   throw new Error("Monitoring mode must be check, report or notify");
