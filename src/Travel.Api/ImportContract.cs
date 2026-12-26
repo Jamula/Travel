@@ -44,7 +44,11 @@ public sealed record ImportField<T>(T? Value, ImportFieldStatus Status);
 
 public sealed record ImportTime(string? LocalDate, DateTimeOffset? StartsAtUtc, DateTimeOffset? EndsAtUtc,
     string? TimeZone, bool AllDay, bool Floating, string? LocalStart = null, string? LocalEnd = null,
-    string? EndTimeZone = null);
+    string? EndTimeZone = null, ImportFieldStatus? LocalDateConfidence = null,
+    ImportFieldStatus? StartsAtUtcConfidence = null, ImportFieldStatus? EndsAtUtcConfidence = null,
+    ImportFieldStatus? TimeZoneConfidence = null, ImportFieldStatus? AllDayConfidence = null,
+    ImportFieldStatus? FloatingConfidence = null, ImportFieldStatus? LocalStartConfidence = null,
+    ImportFieldStatus? LocalEndConfidence = null, ImportFieldStatus? EndTimeZoneConfidence = null);
 
 public sealed record ImportItem(string Key, ImportItemKind Kind, ImportField<string> Title, ImportTime? Time,
     ImportField<string> Status, ImportField<string> Location, ImportField<string> Description,

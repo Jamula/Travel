@@ -71,6 +71,15 @@ public sealed class ImportContractTests
         Assert.IsNull(time.LocalStart);
         Assert.IsNull(time.LocalEnd);
         Assert.IsNull(time.EndTimeZone);
+        Assert.IsNull(time.LocalDateConfidence);
+        Assert.IsNull(time.StartsAtUtcConfidence);
+        Assert.IsNull(time.EndsAtUtcConfidence);
+        Assert.IsNull(time.TimeZoneConfidence);
+        Assert.IsNull(time.AllDayConfidence);
+        Assert.IsNull(time.FloatingConfidence);
+        Assert.IsNull(time.LocalStartConfidence);
+        Assert.IsNull(time.LocalEndConfidence);
+        Assert.IsNull(time.EndTimeZoneConfidence);
         Assert.IsNull(item.RecurrenceRule);
         Assert.IsNull(item.RecurrenceDates);
         Assert.IsNull(item.ExcludedDates);
@@ -115,12 +124,54 @@ public sealed class ImportContractTests
     }
 
     [TestMethod]
+    public void ImportTime_MixedTemporalConfidence_RoundTripsIndependently()
+    {
+        var start = new DateTimeOffset(2027, 4, 2, 1, 30, 0, TimeSpan.Zero);
+        var end = start.AddHours(2);
+        var time = new ImportTime("2027-04-02", start, end, "Asia/Singapore", false, false,
+            "2027-04-02T09:30:00", "2027-04-02T11:30:00", "Asia/Tokyo",
+            LocalDateConfidence: ImportFieldStatus.Confirmed, StartsAtUtcConfidence: ImportFieldStatus.Confirmed,
+            EndsAtUtcConfidence: ImportFieldStatus.Suggested, TimeZoneConfidence: ImportFieldStatus.Confirmed,
+            AllDayConfidence: ImportFieldStatus.Confirmed, FloatingConfidence: ImportFieldStatus.Confirmed,
+            LocalStartConfidence: ImportFieldStatus.Confirmed, LocalEndConfidence: ImportFieldStatus.Conflicted,
+            EndTimeZoneConfidence: ImportFieldStatus.Unverified);
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+        var json = JsonSerializer.Serialize(time, options);
+        using var document = JsonDocument.Parse(json);
+        Assert.AreEqual("Confirmed", document.RootElement.GetProperty("startsAtUtcConfidence").GetString());
+        Assert.AreEqual("Suggested", document.RootElement.GetProperty("endsAtUtcConfidence").GetString());
+        Assert.AreEqual("Conflicted", document.RootElement.GetProperty("localEndConfidence").GetString());
+        var restored = JsonSerializer.Deserialize<ImportTime>(json, options);
+        Assert.AreEqual(time, restored);
+        Assert.IsNotNull(restored);
+        Assert.AreEqual(start, restored.StartsAtUtc);
+        Assert.AreEqual(end, restored.EndsAtUtc);
+        Assert.AreEqual(ImportFieldStatus.Confirmed, restored.LocalDateConfidence);
+        Assert.AreEqual(ImportFieldStatus.Confirmed, restored.StartsAtUtcConfidence);
+        Assert.AreEqual(ImportFieldStatus.Suggested, restored.EndsAtUtcConfidence);
+        Assert.AreEqual(ImportFieldStatus.Confirmed, restored.TimeZoneConfidence);
+        Assert.AreEqual(ImportFieldStatus.Confirmed, restored.AllDayConfidence);
+        Assert.AreEqual(ImportFieldStatus.Confirmed, restored.FloatingConfidence);
+        Assert.AreEqual(ImportFieldStatus.Confirmed, restored.LocalStartConfidence);
+        Assert.AreEqual(ImportFieldStatus.Conflicted, restored.LocalEndConfidence);
+        Assert.AreEqual(ImportFieldStatus.Unverified, restored.EndTimeZoneConfidence);
+        var oldShape = JsonSerializer.Deserialize<ImportTime>("""{"startsAtUtc":"2027-04-02T01:30:00Z","endsAtUtc":"2027-04-02T03:30:00Z","allDay":false,"floating":false}""", options);
+        Assert.IsNotNull(oldShape);
+        Assert.AreEqual(start, oldShape.StartsAtUtc);
+        Assert.AreEqual(end, oldShape.EndsAtUtc);
+        Assert.IsNull(oldShape.StartsAtUtcConfidence);
+        Assert.IsNull(oldShape.EndsAtUtcConfidence);
+    }
+
+    [TestMethod]
     public void ImportDraft_JsonRoundTrip_PreservesStatusNamesAndFieldConfidence()
     {
         var checkedAt = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
         var utc = new DateTimeOffset(2027, 4, 2, 1, 30, 0, TimeSpan.Zero);
         var time = new ImportTime("2027-04-02", utc, null, "Asia/Singapore", false, false,
-            "2027-04-02T09:30:00", null, "Asia/Tokyo");
+            "2027-04-02T09:30:00", null, "Asia/Tokyo", StartsAtUtcConfidence: ImportFieldStatus.Confirmed,
+            EndsAtUtcConfidence: ImportFieldStatus.Unverified);
         var item = new ImportItem("key", ImportItemKind.Flight, new("Synthetic flight", ImportFieldStatus.Suggested), time,
             new("cancelled", ImportFieldStatus.Cancelled), new(null, ImportFieldStatus.Unverified),
             new(null, ImportFieldStatus.Conflicted), new("fixture-item-1", ImportFieldStatus.Confirmed), null, true,
@@ -143,6 +194,8 @@ public sealed class ImportContractTests
         Assert.AreEqual(ImportFieldStatus.Conflicted, restoredItem.Description.Status);
         Assert.AreEqual(utc, restoredItem.Time?.StartsAtUtc);
         Assert.AreEqual("Asia/Tokyo", restoredItem.Time?.EndTimeZone);
+        Assert.AreEqual(ImportFieldStatus.Confirmed, restoredItem.Time?.StartsAtUtcConfidence);
+        Assert.AreEqual(ImportFieldStatus.Unverified, restoredItem.Time?.EndsAtUtcConfidence);
         CollectionAssert.AreEqual(new[] { "first", "second" }, restoredItem.UnknownValues!["X-SYNTHETIC-NOTE"]);
         Assert.AreEqual("key", Assert.ContainsSingle(restored.KnownDuplicates!));
         Assert.AreEqual(new ImportDuplicate("key", null), Assert.ContainsSingle(restored.Duplicates!));

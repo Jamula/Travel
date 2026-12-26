@@ -71,7 +71,20 @@ item kind, including `Unknown`.
 `ImportTime` keeps `LocalDate` (`yyyy-MM-dd` when supplied), `LocalStart` and
 `LocalEnd` (source wall-clock values), known `StartsAtUtc`/`EndsAtUtc` instants,
 and separate `TimeZone`/`EndTimeZone` identifiers when supplied. Preserve an
-explicit end timezone; do not assume it matches the start. For all-day dates
+explicit end timezone; do not assume it matches the start. Optional typed
+`ImportFieldStatus` metadata is available independently for every temporal
+field: `LocalDateConfidence`, `StartsAtUtcConfidence`, `EndsAtUtcConfidence`,
+`TimeZoneConfidence`, `AllDayConfidence`, `FloatingConfidence`,
+`LocalStartConfidence`, `LocalEndConfidence` and `EndTimeZoneConfidence`.
+`null` means the producer supplied no confidence for that field; it must not
+be assumed `Confirmed` or inherited from another field. For example, a
+source-supported departure can be `Confirmed` while an inferred arrival is
+`Suggested`. An absent or ambiguous value remains `Unverified` when assessed;
+conflicting evidence is `Conflicted`, never silently resolved. The statuses
+describe the corresponding raw values; a UTC instant and its wall-clock
+equivalent can have different confidence when conversion is inferred.
+`AllDay`/`Floating` remain booleans so legacy readers can still inspect them.
+For all-day dates
 `AllDay=true`: use a local date, preserve the source end if supplied, and do
 not fabricate midnight UTC. A floating time (`Floating=true`) has no timezone;
 keep wall-clock data without inventing an instant. A timed value with an
@@ -147,7 +160,16 @@ hash of `tripit-calendar`, `fixture-1`, and an empty recurrence:
       "floating": false,
       "localStart": "2027-04-02T09:30:00",
       "localEnd": null,
-      "endTimeZone": null
+      "endTimeZone": null,
+      "localDateConfidence": "Confirmed",
+      "startsAtUtcConfidence": "Confirmed",
+      "endsAtUtcConfidence": "Unverified",
+      "timeZoneConfidence": "Confirmed",
+      "allDayConfidence": "Confirmed",
+      "floatingConfidence": "Confirmed",
+      "localStartConfidence": "Confirmed",
+      "localEndConfidence": null,
+      "endTimeZoneConfidence": null
     },
     "status": { "value": "cancelled", "status": "Cancelled" },
     "location": { "value": null, "status": "Unverified" },
