@@ -29,6 +29,6 @@ If a mutation loses its response or receives a server error, the PWA keeps the d
 - `GET /api/v1/trips/{tripId}/itinerary/{entryIdOrKey}` reads an entry.
 - `PATCH /api/v1/trips/{tripId}/itinerary/{entryIdOrKey}` edits supplied fields (`200`). `PUT` is also accepted as a revision-protected edit; omitted fields are preserved.
 
-The editor displays source status and time zone alongside entries. Freshness can change independently of an entry's saved status; a source that is stale or unverified cannot be used to explicitly confirm an entry. The synthetic `SG-TEST` import is separate and remains owner-only; manual edits survive repeated fixture imports.
+The editor displays source status and time zone alongside entries. Freshness can change independently of an entry's saved status; a source that is stale or unverified cannot be used to explicitly confirm an entry. The mutation rechecks confirmation and max age atomically; a source at or beyond its max age cannot confirm an entry. An edit that omits `status` preserves a previously confirmed entry even if its source has since become stale. The synthetic `SG-TEST` import is separate and remains owner-only; manual edits survive repeated fixture imports.
 
-When an existing entry collides with a fixture ID or key, the import returns `409 itinerary_collision` without overwriting any data. Entry lookups prefer an exact ID over a key fallback.
+When an existing manual or template entry collides with a fixture ID or key, including an exact ID/key pair, the first import returns `409 itinerary_collision` without overwriting any data. An import that already succeeded still retries without duplicating its entries. Entry lookups prefer an exact ID over a key fallback.

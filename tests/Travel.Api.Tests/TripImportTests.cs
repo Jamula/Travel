@@ -1064,6 +1064,63 @@ public sealed class TripImportTests
         Assert.AreEqual("unverified", entries[2].Get("status"));
     }
 
+    [TestMethod]
+    public async Task Manual_itinerary_rejects_bare_booking_references_without_rejecting_ordinary_titles()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/itinerary";
+        var titles = new[] {
+            "booking ABC123", "confirmation ABC123", "reservation ABC123", "ticket ABC123",
+            "Please use booking ABC123", "BOOKING  abc123", "booking ABC-123", "confirmation 12A3",
+            "booking-ABC123", "booking_ABC123", "confirmation - ABC123", "confirmation ABCDEF",
+            "booking: ABC", "confirmation #ABC", "ticket=ABC", "reservation: ABC123"
+        };
+        var kinds = new[] { "booking-abc123", "confirmation_abc123", "reservation-abc123", "ticket-abc123" };
+        foreach (var title in titles)
+        {
+            var failed = await factory.Send("POST", path, owner, new { title, localDate = "2027-04-02" });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, title + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        foreach (var kind in kinds)
+        {
+            var failed = await factory.Send("POST", path, owner, new { title = "Synthetic", kind, localDate = "2027-04-02" });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, kind + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        Assert.AreEqual(0, (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary").GetArrayLength());
+
+        var created = await factory.Send("POST", path, owner, new { title = "Reservation notes", kind = "booking-notes", localDate = "2027-04-02" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var entry = await Body(created);
+        var id = entry.Get("id");
+        Assert.AreEqual("Reservation notes", entry.Get("title"));
+        Assert.AreEqual("booking-notes", entry.Get("kind"));
+        foreach (var title in titles)
+        {
+            var failed = await factory.Send("PATCH", path + "/" + id, owner, new { title, revision = 1 });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, title + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        foreach (var kind in kinds)
+        {
+            var failed = await factory.Send("PATCH", path + "/" + id, owner, new { kind, revision = 1 });
+            Assert.AreEqual(HttpStatusCode.BadRequest, failed.StatusCode, kind + ": " + await failed.Content.ReadAsStringAsync());
+        }
+        entry = (await Body(await factory.Send("GET", path, owner))).GetProperty("itinerary")[0];
+        Assert.AreEqual("Reservation notes", entry.Get("title"));
+        Assert.AreEqual("booking-notes", entry.Get("kind"));
+        Assert.AreEqual(1, entry.GetProperty("revision").GetInt64());
+
+        long revision = 1;
+        foreach (var title in new[] { "Booking details", "Confirmation email", "Ticket pickup", "Booking for dinner", "Reservation at hotel", "Booking FAQ" })
+        {
+            var changed = await factory.Send("PATCH", path + "/" + id, owner, new { title, revision });
+            Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, title + ": " + await changed.Content.ReadAsStringAsync());
+            entry = await Body(changed);
+            Assert.AreEqual(title, entry.Get("title"));
+            Assert.AreEqual(++revision, entry.GetProperty("revision").GetInt64());
+        }
+    }
+
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 
     private sealed record Session(string Trip, string SessionId, string UserId, string Token, string Csrf);

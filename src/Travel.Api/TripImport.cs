@@ -123,7 +123,7 @@ public static class TripImport
         activity?.SetTag("operation", "trip.import");
         var row = (await data.Query(ImportSql.Import, [TokenService.NewId(), tripId, Fixture, Http.Principal(context).UserId,
             Http.Stamp(clock.GetUtcNow()), JsonSerializer.Serialize(payload, JsonOptions)], token)).First;
-        if (row is null) return await ItineraryCollision(tripId, payload, data, token) ? ItineraryCollisionError() : Http.Error(Http.Conflict);
+        if (row is null) return await ItineraryCollision(tripId, payload, data, token, true) ? ItineraryCollisionError() : Http.Error(Http.Conflict);
         var runs = row.Value.Number("runs");
         var conflicts = payload.Conflicts.Length;
         Imports.Add(1, new KeyValuePair<string, object?>("outcome", runs == 1 ? "imported" : "duplicate"));
@@ -231,12 +231,12 @@ public static class TripImport
         return Http.Error(new ApiError(400, code, message));
     }
 
-    private static async Task<bool> ItineraryCollision(string trip, FixtureData payload, IWorkerGateway data, CancellationToken token)
+    private static async Task<bool> ItineraryCollision(string trip, FixtureData payload, IWorkerGateway data, CancellationToken token, bool includeExact = false)
     {
         var itinerary = (await data.Query(ImportSql.Itinerary, [trip], token)).Rows;
         return itinerary.Any(row => payload.Itinerary.Any(item =>
             (item.Key == row.Text("key") || item.Id == row.Text("id") || item.Key == row.Text("id") || item.Id == row.Text("key")) &&
-            (item.Id != row.Text("id") || item.Key != row.Text("key"))));
+            (includeExact || item.Id != row.Text("id") || item.Key != row.Text("key"))));
     }
 
     private static IResult ItineraryCollisionError() =>

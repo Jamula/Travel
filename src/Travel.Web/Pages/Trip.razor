@@ -266,20 +266,44 @@ else if (trip is not null)
         loading = false;
         StateHasChanged();
     }
-    private async Task<bool> Refresh()
+    private async Task<ApiResult<ItineraryResult>> Refresh()
     {
         offline = await Api.OfflineStateAsync(Id);
         var itineraryResult = await Api.ItineraryDetailsAsync(Id);
+        if (itineraryResult.Status == 0)
+        {
+            var cached = await Api.ItineraryAsync(Id);
+            if (cached.Status is 401 or 404) itineraryResult = new(cached.Status, null, cached.Error);
+            else if (itineraryDetails is null) itinerary = cached.Value;
+        }
+        if (itineraryResult.Status is 401 or 404)
+        {
+            status = itineraryResult.Status;
+            trip = null;
+            message = null;
+            notice = null;
+            itinerary = null;
+            itineraryDetails = null;
+            offline = new(false, 0, false);
+            messages = null;
+            history = null;
+            conflicts = null;
+            title = null;
+            CancelEdit();
+            editRevision = 0;
+            ResetItinerary();
+            return itineraryResult;
+        }
         if (itineraryResult.IsSuccess && itineraryResult.Value is not null)
         {
             itineraryDetails = itineraryResult.Value.Itinerary;
             itinerary = TravelApi.SafeItinerary(Id, itineraryResult.Value);
         }
-        else if (itineraryResult.Status == 0) itinerary = (await Api.ItineraryAsync(Id)).Value;
+        else if (itineraryResult.Status != 0) ResetItinerary();
         messages = (await Api.MessagesAsync(Id)).Value;
         history = (await Api.HistoryAsync(Id)).Value;
         conflicts = (await Api.ConflictsAsync(Id)).Value;
-        return itineraryResult.IsSuccess && itineraryResult.Value is not null;
+        return itineraryResult;
     }
     private async Task OptIn()
     {
@@ -311,10 +335,19 @@ else if (trip is not null)
     }
     private void CancelItinerary() => ResetItinerary();
     private void SetItineraryTiming(ChangeEventArgs args) => itineraryDateOnly = args.Value as string != "timed";
+    private void ApplyItinerary(ItineraryEntry? entry, ItineraryEntry? previous)
+    {
+        itinerary = null;
+        if (entry is null) { itineraryDetails = []; return; }
+        if (previous is null) itineraryDetails = [.. itineraryDetails ?? [], entry];
+        else itineraryDetails = (itineraryDetails ?? []).Select(item => item.Id == previous.Id ? entry : item).ToArray();
+    }
     private async Task RefreshItinerary()
     {
-        if (await Refresh()) { ResetItinerary(); notice = "Itinerary refreshed. Select an entry to edit its latest revision."; }
-        else itineraryError = "Itinerary could not be refreshed. Your draft was kept; reconnect and try again.";
+        var result = await Refresh();
+        if (result.IsSuccess && result.Value is not null) { ResetItinerary(); notice = "Itinerary refreshed. Select an entry to edit its latest revision."; }
+        else if (result.Status == 0) itineraryError = "Itinerary could not be refreshed. Your draft was kept; reconnect and try again.";
+        else if (result.Status is not (401 or 404)) itineraryError = "Itinerary could not be refreshed. Try again.";
     }
     private async Task SaveItinerary()
     {
@@ -348,7 +381,21 @@ else if (trip is not null)
             pendingItineraryKey = null; pendingItineraryFingerprint = null;
             if (result.Status == 409) itineraryError = "The itinerary revision changed. Refresh and explicitly retry with the current revision.";
             else if (!result.IsSuccess) itineraryError = result.Error;
-            else { notice = current is null ? "Itinerary entry added." : "Itinerary entry saved."; ResetItinerary(); await Refresh(); if (offline?.Enabled == true && user is not null) await Api.OptInAsync(user, Id); }
+            else
+            {
+                notice = current is null ? "Itinerary entry added." : "Itinerary entry saved.";
+                ApplyItinerary(result.Value, current);
+                ResetItinerary();
+                var refreshed = await Refresh();
+                if (refreshed.IsSuccess && refreshed.Value is not null)
+                {
+                    if (offline?.Enabled == true && user is not null && itinerary is not null)
+                    {
+                        try { await JS.InvokeVoidAsync("Travel.saveItinerary", user, Id, itinerary.Entries); } catch (JSException) { }
+                    }
+                }
+                else if (refreshed.Status is not (401 or 404)) itineraryError = "Itinerary change saved, but the itinerary could not be refreshed. Try again.";
+            }
         }
         busy = false;
     }

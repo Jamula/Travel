@@ -9,14 +9,19 @@ const initial = { id: "entry", key: "entry", title: "Synthetic existing walk", k
 const failure = (code, message) => ({ error: { code, message } });
 
 async function setup(page, role = "editor") {
-  const state = { role, entries: [initial], requests: [], conflict: false, itineraryUnavailable: false, loseCreateResponse: false, creates: [] };
+  const state = { role, entries: [initial], requests: [], itineraryReads: 0, conflict: false, itineraryUnavailable: false, itineraryAccessStatus: 200, loseCreateResponse: false, creates: [] };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: new URL(route.request().url()).origin + "/" } } }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
     const json = (value, status = 200) => route.fulfill({ status, json: value });
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic", csrfToken: "synthetic-csrf" });
     if (path === `/api/v1/trips/${trip}`) return json({ id: trip, title: "Synthetic itinerary trip", revision: 1, role: state.role });
-    if (path === `/api/v1/trips/${trip}/itinerary` && method === "GET") return state.itineraryUnavailable ? route.abort("internetdisconnected") : json({ itinerary: state.entries });
+    if (path === `/api/v1/trips/${trip}/itinerary` && method === "GET") {
+      state.itineraryReads++;
+      if (state.itineraryUnavailable) return route.abort("internetdisconnected");
+      if (state.itineraryAccessStatus !== 200) return json(failure("access_changed", "Itinerary access changed."), state.itineraryAccessStatus);
+      return json({ itinerary: state.entries });
+    }
     if (path === `/api/v1/trips/${trip}/itinerary` && method === "POST") {
       const body = request.postDataJSON();
       state.requests.push({ path, method, body, csrf: request.headers()["x-travel-csrf"] });
@@ -70,13 +75,114 @@ test("editor can add and edit safe itinerary fields and explicitly recover from 
   await page.getByRole("button", { name: "Refresh itinerary" }).click();
   await expect(page.getByRole("alert")).toHaveText("Itinerary could not be refreshed. Your draft was kept; reconnect and try again.");
   await expect(page.getByLabel("Itinerary title")).toHaveValue("Synthetic changed walk");
+  await expect(page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save itinerary entry" })).toBeVisible();
   state.itineraryUnavailable = false;
   await page.getByRole("button", { name: "Refresh itinerary" }).click();
+  await expect(page.getByText("Itinerary refreshed. Select an entry to edit its latest revision.")).toBeVisible();
   await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
   await page.getByLabel("Itinerary title").fill("Synthetic changed walk");
   await page.getByRole("button", { name: "Save itinerary entry" }).click();
   await expect(page.getByText("Itinerary entry saved.")).toBeVisible();
   await expect(page.getByText("Synthetic changed walk", { exact: false })).toBeVisible();
+});
+
+for (const [role, status] of [["editor", 401], ["owner", 404]]) {
+  test(`an itinerary ${status} revokes the ${role}'s in-memory itinerary and editor state`, async ({ page }) => {
+    const state = await setup(page, role);
+    await expect(page.getByText(`Your trip role: ${role}`)).toBeVisible();
+    await expect(page.getByText("Source: suggested")).toBeVisible();
+    await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
+    await page.getByLabel("Itinerary title").fill("Synthetic revoked draft");
+    await page.getByLabel("Itinerary type").fill("walk");
+    await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+    await expect(page.getByRole("button", { name: "Remove offline data and queued changes" })).toBeVisible();
+    state.itineraryAccessStatus = status;
+    await page.getByRole("button", { name: "Refresh itinerary" }).click();
+    await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
+    await expect(page.getByText("Synthetic existing walk", { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Synthetic revoked draft", { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Source: suggested")).toHaveCount(0);
+    await expect(page.getByText(`Your trip role: ${role}`)).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Itinerary editor" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save itinerary entry" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save title" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Remove offline data and queued changes" })).toHaveCount(0);
+    if (status === 401) await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
+
+    state.itineraryAccessStatus = 200;
+    await Promise.all([page.waitForResponse(response => response.url().endsWith("/itinerary") && response.request().method() === "GET"),
+      page.evaluate(() => window.dispatchEvent(new Event("online")))]);
+    await expect(page.getByText(`Your trip role: ${role}`)).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Itinerary editor" })).toBeVisible();
+    await expect(page.getByLabel("Itinerary title")).toHaveValue("");
+    await expect(page.getByLabel("Itinerary type")).toHaveValue("activity");
+    await expect(page.getByRole("button", { name: "Add itinerary entry" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel itinerary edit" })).toHaveCount(0);
+  });
+}
+
+for (const [failureStatus, operation] of [[503, "edit"], [0, "add"]]) {
+  test(`a committed ${operation} survives an itinerary ${failureStatus} refresh without overwriting offline data`, async ({ page }) => {
+    const state = await setup(page);
+    await expect(page.getByText("Source: suggested")).toBeVisible();
+    await page.evaluate(() => {
+      window.itinerarySaves = 0;
+      const save = window.Travel.saveItinerary.bind(window.Travel);
+      window.Travel.saveItinerary = async (...args) => { window.itinerarySaves++; return save(...args); };
+    });
+    await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+    await expect(page.getByRole("button", { name: "Remove offline data and queued changes" })).toBeVisible();
+    await page.evaluate(() => { window.itinerarySaves = 0; });
+    const committedTitle = operation === "edit" ? "Synthetic committed edit" : "Synthetic committed add";
+    if (operation === "edit") {
+      await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
+      await page.getByLabel("Itinerary title").fill(committedTitle);
+    } else {
+      await page.getByLabel("Itinerary title").fill(committedTitle);
+      await page.getByLabel("Local date").fill("2027-04-03");
+    }
+    state.itineraryAccessStatus = failureStatus || 200;
+    state.itineraryUnavailable = failureStatus === 0;
+    state.itineraryReads = 0;
+    await page.getByRole("button", { name: operation === "edit" ? "Save itinerary entry" : "Add itinerary entry" }).click();
+    await expect(page.getByText(operation === "edit" ? "Itinerary entry saved." : "Itinerary entry added.")).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveText("Itinerary change saved, but the itinerary could not be refreshed. Try again.");
+    await expect(page.getByText(committedTitle, { exact: false })).toBeVisible();
+    if (operation === "edit") await expect(page.getByText("Synthetic existing walk", { exact: false })).toHaveCount(0);
+    else await expect(page.getByText("Synthetic existing walk", { exact: false })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => window.itinerarySaves)).toBe(0);
+    await expect.poll(() => page.evaluate(trip => window.Travel.itinerary(trip), trip)).toEqual({
+      user: "synthetic", trip, entries: [{ title: initial.title, kind: initial.kind, status: initial.status, day: initial.day, position: initial.position }],
+    });
+    expect(state.itineraryReads).toBe(failureStatus === 0 ? 2 : 1);
+  });
+}
+
+test("a committed mutation saves the offline projection from a successful fresh read only once", async ({ page }) => {
+  const state = await setup(page);
+  await expect(page.getByText("Source: suggested")).toBeVisible();
+  await page.evaluate(() => {
+    window.itinerarySaves = 0;
+    const save = window.Travel.saveItinerary.bind(window.Travel);
+    window.Travel.saveItinerary = async (...args) => { window.itinerarySaves++; return save(...args); };
+  });
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect(page.getByRole("button", { name: "Remove offline data and queued changes" })).toBeVisible();
+  await page.evaluate(() => { window.itinerarySaves = 0; });
+  state.itineraryReads = 0;
+  await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
+  await page.getByLabel("Itinerary title").fill("Synthetic freshly saved edit");
+  await page.getByRole("button", { name: "Save itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry saved.")).toBeVisible();
+  await expect(page.getByText("Synthetic freshly saved edit", { exact: false })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.itinerarySaves)).toBe(1);
+  await expect.poll(() => page.evaluate(trip => window.Travel.itinerary(trip), trip)).toEqual({
+    user: "synthetic", trip, entries: [{ title: "Synthetic freshly saved edit", kind: initial.kind, status: initial.status, day: initial.day, position: initial.position }],
+  });
+  expect(state.itineraryReads).toBe(1);
 });
 
 test("an uncertain create keeps its key and payload so retry cannot duplicate a saved entry", async ({ page }) => {
