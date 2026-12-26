@@ -51,6 +51,9 @@ internal static class CosmosImportCommands
                     ("media_type", "application/octet-stream"), ("status", "unverified"), ("object_key", item.Text("object_key")))).ToArray();
             list = list.Concat(uploaded).ToArray();
         }
+        var calendar = section is "sources" or "itinerary" ? await c.Read("import-calendar", trip) : null;
+        if (section == "sources") list = list.Concat(Items(calendar, section)).ToArray();
+        if (section == "itinerary") list = list.Concat(await CosmosCalendar.Entries(c, trip)).ToArray();
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
             list = list.Concat(section == "sources" ? CosmosTemplateItinerary.Sources(state) : CosmosTemplateItinerary.Items(state, "entries")).ToArray();
@@ -59,6 +62,11 @@ internal static class CosmosImportCommands
         {
             freshness = freshness is null ? new() : new(freshness);
             foreach (var pair in templateFreshness) freshness[pair.Key] = pair.Value;
+        }
+        if (calendar?.Values.GetValueOrDefault("freshness") is Dictionary<string, object?> calendarFreshness)
+        {
+            freshness = freshness is null ? new() : new(freshness);
+            foreach (var pair in calendarFreshness) freshness[pair.Key] = pair.Value;
         }
         if (n is "sources" or "source" or "freshness-sources" or "freshness-source")
         {
@@ -86,7 +94,7 @@ internal static class CosmosImportCommands
         if (n == "import-document") list = list.Where(item => Text(item, "key") == key).ToArray();
         if (n is "itinerary" or "reservations" or "suggestions" or "import-documents" or "import-document")
         {
-            var sources = Items(import, "sources").Concat(CosmosTemplateItinerary.Sources(state)).ToArray();
+            var sources = Items(import, "sources").Concat(Items(calendar, "sources")).Concat(CosmosTemplateItinerary.Sources(state)).ToArray();
             list = list.Where(item => n != "suggestions" || a[1] is null || sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "key") == S(a[1]))).Select(item =>
             {
                 var values = new Dictionary<string, object?>(item);
@@ -165,7 +173,8 @@ internal static class CosmosImportCommands
             if (await c.Read("import-id", S(a[0])!) is not null) throw new DataUnavailableException();
             using var json = JsonDocument.Parse(S(a[5])!);
             var fields = CosmosRow.ValuesOf(json.RootElement);
-            var data = new Dictionary<string, object?> { ["id"] = a[0], ["trip_id"] = trip, ["fixture"] = a[2], ["runs"] = 1, ["freshness"] = new Dictionary<string, object?>() };
+            var data = new Dictionary<string, object?> { ["id"] = a[0], ["trip_id"] = trip, ["fixture"] = a[2], ["runs"] = 1, ["actor_id"] = a[3],
+                ["created_at"] = a[4], ["freshness"] = new Dictionary<string, object?>() };
             foreach (var section in Fields)
             {
                 if (fields.GetValueOrDefault(section) is not object?[] items) throw new DataUnavailableException();
@@ -195,7 +204,7 @@ internal static class CosmosImportCommands
                 var doc = await c.Read("document", trip, key);
                 if (doc is not null) throw new DataUnavailableException();
                 c.New("document", [trip, key], CosmosRow.Map(("trip_id", trip), ("key", key), ("object_key", trip + "." + key),
-                    ("created_by", a[3]), ("created_at", a[4])), trip);
+                    ("created_by", a[3]), ("created_at", a[4]), ("revision", 1)), trip);
                 c.Audit(S(a[3])!, trip, "document.write", S(a[4])!);
             }
             c.New("import", [trip], data, trip);
@@ -212,6 +221,11 @@ internal static class CosmosImportCommands
         {
             state = await c.Read("template-itinerary", tripId);
             selected = CosmosTemplateItinerary.Sources(state).FirstOrDefault(item => Text(item, "key") == sourceKey);
+        }
+        if (selected is null)
+        {
+            state = await c.Read("import-calendar", tripId);
+            selected = Items(state, "sources").FirstOrDefault(item => Text(item, "key") == sourceKey);
         }
         if (selected is null) return [];
         var target = state ?? importRow!;

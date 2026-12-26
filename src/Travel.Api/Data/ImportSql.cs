@@ -2,6 +2,48 @@ namespace Travel.Api.Data;
 
 internal static class ImportSql
 {
+    internal const string Draft = """
+        SELECT id,trip_id,fixture,source,revision,state,payload,selections,import_id,created_import FROM m08_import_drafts WHERE trip_id=? AND id=?
+        """;
+
+    internal const string Preview = """
+        INSERT INTO m08_import_drafts(id,trip_id,actor_id,fixture,source,created_at,updated_at,revision,state,payload)
+        SELECT ?,?,?,?, ?,?,?,1,'draft',?
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        RETURNING id
+        """;
+
+    internal const string Existing = "SELECT id FROM trip_imports WHERE trip_id=? AND fixture='SG-TEST'";
+    internal const string Known = "SELECT record_key,draft_id FROM m08_import_records WHERE trip_id=?";
+
+    internal const string Confirm = """
+        UPDATE m08_import_drafts SET state='confirmed',selections=?,revision=revision+1,updated_at=?,payload=?
+        WHERE trip_id=? AND id=? AND revision=? AND state='draft'
+          AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        RETURNING id
+        """;
+
+    internal const string Command = """
+        INSERT INTO m08_import_commands(id,trip_id,draft_id,actor_id,revision,kind,created_at)
+        SELECT ?,?,?,?, ?,?,?
+        WHERE EXISTS(SELECT 1 FROM m08_import_drafts WHERE id=? AND trip_id=? AND revision=? AND state=?)
+          AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+          AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.source='icalendar' AND d.state='confirmed' AND
+            EXISTS(SELECT 1 FROM json_each(d.payload,'$.knownOwners') o
+              LEFT JOIN m08_import_records r ON r.trip_id=d.trip_id AND r.record_key=json_extract(o.value,'$.key')
+              WHERE r.draft_id IS NOT json_extract(o.value,'$.draftId')))
+          AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.source='synthetic' AND d.state='committed' AND
+            EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
+              WHERE v.trip_id=d.trip_id AND v.revision>1))
+          AND NOT EXISTS(SELECT 1 FROM m08_itinerary_owners o JOIN itinerary_entries e ON e.trip_id=o.trip_id AND e.id=o.entry_id
+            WHERE o.trip_id=? AND o.draft_id=? AND o.snapshot<>json_object('title',e.title,'kind',e.kind,'status',e.status,'source',e.source_id,'reference',e.source_reference,
+              'reservation',e.reservation_id,'date',e.local_date,'start',e.starts_at_utc,'end',e.ends_at_utc,'zone',e.time_zone,'dateOnly',e.date_only,'position',e.position))
+          AND NOT EXISTS(SELECT 1 FROM m08_readiness_owners o JOIN travel_readiness r ON r.trip_id=o.trip_id
+            WHERE o.trip_id=? AND o.draft_id=? AND o.snapshot<>json_object('display',r.display_time_zone,'dietary',r.dietary_requirement,
+              'options',json(r.suitable_options),'entry',r.entry_requirement,'status',r.entry_status,'source',r.source_id,'reference',r.source_reference,'url',r.source_url,'checked',r.checked_at))
+        ON CONFLICT(trip_id,draft_id,kind) DO NOTHING RETURNING id
+        """;
+
     internal const string Import = """
         INSERT INTO trip_imports(id,trip_id,fixture,actor_id,created_at,runs,payload) VALUES(?,?,?,?,?,1,?)
         ON CONFLICT(trip_id,fixture) DO UPDATE SET runs=trip_imports.runs+1

@@ -26,6 +26,7 @@ public static class TripImport
     // The parent composes this inside the authenticated /api/v1 group; no service registration is required.
     public static RouteGroupBuilder MapTripImport(this RouteGroupBuilder api)
     {
+        api.MapTripImportReview();
         api.MapPost("/trips/{tripId}/import", (string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
             TimeProvider clock, CancellationToken token) => Import(tripId, body, context, data, clock, token))
             .WithMetadata(new OperationName("trip.import"));
@@ -83,6 +84,8 @@ public static class TripImport
             .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     public static string UtcText(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+
+    internal static string SyntheticPayload(string tripId) => JsonSerializer.Serialize(Synthetic(tripId), JsonOptions);
 
     private static async Task<IResult> Import(string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
         TimeProvider clock, CancellationToken token)
@@ -245,7 +248,7 @@ public static class TripImport
         var dateOnly = row.Boolean("date_only");
         var starts = row.OptionalText("starts_at_utc");
         var zone = row.OptionalText("time_zone");
-        var day = dateOnly ? row.Text("local_date") : LocalDate(ToUtc(starts!), zone!);
+        var day = dateOnly || row.OptionalText("local_date") is not null ? row.Text("local_date") : LocalDate(ToUtc(starts!), zone!);
         return new(row.Text("id"), row.Text("key"), row.Text("title"), row.Text("kind"), row.Text("status"), row.Text("source_id"),
             row.Text("source_reference"), row.OptionalText("reservation_id"), NestedSource(row, clock), dateOnly, day, starts,
             row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
