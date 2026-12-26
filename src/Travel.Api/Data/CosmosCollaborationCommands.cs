@@ -17,16 +17,24 @@ internal static class CosmosCollaborationCommands
                 return trip is null ? [] : [CosmosFeatureCommands.Project(trip, "title", "revision")];
             case "collaboration-command":
                 var command = await c.Read("collaboration", S(a[0])!, S(a[1])!, S(a[2])!);
-                return command is null ? [] : [command];
+                return command is null ? [] : command.Type == "collaboration-marker" ? [CosmosRow.Map(("marker", a[3]))] : [command];
             case "conflicts":
                 return (await c.List("conflict", S(a[0]))).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Cast<object?>().ToArray();
             case "conflict":
-                var conflict = (await c.List("conflict")).FirstOrDefault(row => row.Text("command_id") == S(a[0]));
+                var conflict = (await c.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, [S(a[0])!], 1)).FirstOrDefault();
                 return conflict is null ? [] : [conflict];
             case "history":
                 return (await c.List("audit", S(a[0]))).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "actor_id", "action", "revision", "created_at")).ToArray();
+            case "purge-target":
+                return [CosmosRow.Map(("exists_user", await c.User(S(a[0])) is not null), ("member", await c.Member(S(a[1]), S(a[2])) is not null))];
+            case "purge-candidates":
+                return (await c.Collaboration(CosmosCollaborationQuery.Commands, S(a[0]), S(a[1]), null, 40))
+                    .Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "key")).ToArray();
+            case "purge-remaining":
+                if (!await c.Owner(S(a[2]), S(a[3])) || await c.User(S(a[4])) is null || await c.Member(S(a[5]), S(a[6])) is not null) return [];
+                return [CosmosRow.Map(("remaining", (await c.Collaboration(CosmosCollaborationQuery.Remaining, S(a[0]), S(a[1]), null, 1)).Count > 0))];
             case "identities":
                 return (await c.List("identity")).Where(row => row.Text("user_id") == S(a[0])).OrderBy(row => row.Text("provider"), StringComparer.Ordinal)
                     .Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "provider", "linked_at")).ToArray();
@@ -145,6 +153,23 @@ internal static class CosmosCollaborationCommands
                 return [CosmosRow.Map(("id", a[8]), ("result", outcome))];
             case "message-create" or "message-edit" or "m04-edit":
                 return await Collaboration(n, a, c);
+            case "purge":
+            {
+                if (!await c.Owner(S(a[9]), S(a[10])) || await c.User(S(a[11])) is null || await c.Member(S(a[12]), S(a[13])) is not null) return [];
+                using var selections = JsonDocument.Parse(S(a[5])!);
+                var hashes = selections.RootElement.EnumerateArray().ToDictionary(row => row.GetProperty("id").GetString()!,
+                    row => row.GetProperty("hash").GetString()!, StringComparer.Ordinal);
+                if (hashes.Count > 40) throw new DataUnavailableException();
+                var commands = (await c.Collaboration(CosmosCollaborationQuery.Commands, S(a[1]), S(a[3]), null, 40))
+                    .Where(row => hashes.ContainsKey(row.Text("id")!) && hashes[row.Text("id")!] == CollaborationService.ReplayHash(S(a[1])!, S(a[3])!, row.Text("key")!)).ToArray();
+                if (commands.Length == 0) return [CosmosRow.Map(("purged", 0))];
+                var commandIds = commands.Select(row => row.Text("id")!).ToArray();
+                var dependents = await c.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, commandIds, 40);
+                foreach (var dependent in dependents) c.Delete(dependent);
+                foreach (var derived in commands) c.Tombstone(derived, hashes[derived.Text("id")!]);
+                c.Audit(S(a[2])!, S(a[1]), "collaboration.purge", S(a[4])!);
+                return [CosmosRow.Map(("purged", commands.Length))];
+            }
             case "grant" or "grant-bound":
                 var session = await c.Session(S(a[3]));
                 if (session is null || session.Text("user_id") != S(a[1]) || session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), S(a[12])) ||

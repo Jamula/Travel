@@ -15,6 +15,7 @@ namespace Travel.Api.Data;
 public sealed record CosmosItem(string Id, string Type, string? TripId, JsonElement Data, string? ETag = null);
 public sealed record CosmosWrite(CosmosItem Item, bool Delete = false);
 public enum CosmosReminderQuery { Due, Interrupted }
+public enum CosmosCollaborationQuery { Commands, Remaining, Conflicts }
 
 public interface ICosmosStore
 {
@@ -37,6 +38,10 @@ public interface ICosmosStore
             item.Data.GetProperty("expires_at").GetString() is { } expiry && string.CompareOrdinal(expiry, now) > 0 &&
             (!item.Data.TryGetProperty("consumed_at", out var consumed) || consumed.ValueKind == JsonValueKind.Null));
     }
+    Task<IReadOnlyList<CosmosItem>> Collaboration(CosmosCollaborationQuery query, string? tripId, string? actorId,
+        IReadOnlyList<string>? commandIds, int limit, CancellationToken token) =>
+        throw new NotSupportedException("The Cosmos store must implement targeted collaboration queries.");
+    Task<int> BackfillCollaboration(int limit, CancellationToken token) => Task.FromResult(0);
     async Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
     {
         if (query is not (CosmosReminderQuery.Due or CosmosReminderQuery.Interrupted)) throw new ArgumentOutOfRangeException(nameof(query));
@@ -44,6 +49,20 @@ public interface ICosmosStore
         return ReminderIndex.Filter(await List("reminder", tripId, token), query, threshold, limit);
     }
     Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token);
+}
+
+public sealed class CosmosCollaborationIndexService(ICosmosStore store, ILogger<CosmosCollaborationIndexService> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        do
+        {
+            try { await store.BackfillCollaboration(40, stoppingToken); }
+            catch (Exception exception) when (exception is DataUnavailableException or CosmosException or HttpRequestException)
+            { logger.LogWarning("Collaboration index backfill is unavailable; targeted queries still include legacy data."); }
+        } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
 }
 
 public sealed class CosmosStore(Container container) : ICosmosStore
@@ -151,6 +170,81 @@ public sealed class CosmosStore(Container container) : ICosmosStore
         return result;
     }
 
+    public async Task<IReadOnlyList<CosmosItem>> Collaboration(CosmosCollaborationQuery query, string? tripId, string? actorId,
+        IReadOnlyList<string>? commandIds, int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > 40) throw new ArgumentOutOfRangeException(nameof(limit));
+        if (query is CosmosCollaborationQuery.Commands or CosmosCollaborationQuery.Remaining && (string.IsNullOrEmpty(tripId) || string.IsNullOrEmpty(actorId)))
+            throw new ArgumentException("Trip and actor are required.");
+        if (query == CosmosCollaborationQuery.Conflicts && (commandIds is null || commandIds.Count > 40 || commandIds.Any(string.IsNullOrEmpty)))
+            throw new ArgumentException("Command IDs must be bounded.");
+        if (query == CosmosCollaborationQuery.Conflicts && commandIds!.Count == 0) return [];
+        var definition = CollaborationIndex.Query(query, tripId, actorId, commandIds, limit);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(definition,
+            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = limit });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+        }
+        if (query == CosmosCollaborationQuery.Remaining && result.Count > 0) return result;
+        var ids = query == CosmosCollaborationQuery.Conflicts ? commandIds!.Except(result.Select(item => item.Data.Text("command_id")), StringComparer.Ordinal).ToArray() : [];
+        if (query == CosmosCollaborationQuery.Conflicts && ids.Length == 0) return result;
+        var legacy = new List<CosmosItem>();
+        using var fallback = container.GetItemQueryIterator<Dictionary<string, string>>(CollaborationIndex.LegacyQuery(query, tripId),
+            requestOptions: Options);
+        while (fallback.HasMoreResults)
+        {
+            var page = await fallback.ReadNextAsync(token);
+            foreach (var item in page)
+            {
+                var decoded = Decode(item, item.GetValueOrDefault("_etag"));
+                if (CollaborationIndex.LegacyMatch(query, decoded, actorId, ids))
+                {
+                    legacy.Add(decoded);
+                    if (query == CosmosCollaborationQuery.Remaining) return legacy;
+                }
+            }
+        }
+        if (query == CosmosCollaborationQuery.Conflicts) return [.. result, .. legacy];
+        return CollaborationIndex.Merge(result, legacy, limit);
+    }
+
+    public async Task<int> BackfillCollaboration(int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
+        var query = new QueryDefinition("SELECT TOP @limit c.id FROM c WHERE (c.type = @commands AND " +
+            "(NOT IS_DEFINED(c.collaborationActor) OR NOT IS_DEFINED(c.collaborationCreatedAt) OR NOT IS_DEFINED(c.collaborationId))) OR " +
+            "(c.type = @conflicts AND NOT IS_DEFINED(c.collaborationCommandId))")
+            .WithParameter("@limit", limit).WithParameter("@commands", "collaboration").WithParameter("@conflicts", "conflict");
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = limit });
+        var count = 0;
+        while (iterator.HasMoreResults)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page) { await BackfillCollaborationItem(item["id"], token); count++; }
+        }
+        return count;
+    }
+
+    private async Task BackfillCollaborationItem(string id, CancellationToken token)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                var current = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, cancellationToken: token);
+                if (!CollaborationIndex.Backfill(current.Resource)) return;
+                await container.ReplaceItemAsync(current.Resource, id, Key, new ItemRequestOptions { IfMatchEtag = current.ETag }, token);
+                return;
+            }
+            catch (CosmosException exception) when (exception.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed) { }
+            catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return; }
+        }
+        throw new DataUnavailableException();
+    }
+
     private async Task EnsureReminderIndex(CancellationToken token)
     {
         if (reminderIndexReady) return;
@@ -229,7 +323,74 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             if (item.Data.TryGetProperty("generation", out var generation) && generation.ValueKind == JsonValueKind.String) value["oidcGeneration"] = generation.GetString()!;
             if (item.Data.TryGetProperty("consumed_at", out var consumed) && consumed.ValueKind == JsonValueKind.String) value["oidcConsumedAt"] = consumed.GetString()!;
         }
+        if (item.Type is "collaboration" or "conflict")
+            foreach (var field in CollaborationIndex.Fields(item.Type))
+                if (item.Data.TryGetProperty(field.Value, out var indexed) && indexed.ValueKind == JsonValueKind.String)
+                    value[field.Key] = indexed.GetString()!;
         return value;
+    }
+
+    internal static class CollaborationIndex
+    {
+        internal static readonly IReadOnlyDictionary<string, string> Commands = new Dictionary<string, string>
+        {
+            ["collaborationActor"] = "actor_id", ["collaborationCreatedAt"] = "created_at", ["collaborationId"] = "id"
+        };
+        internal static readonly IReadOnlyDictionary<string, string> Conflicts = new Dictionary<string, string>
+        {
+            ["collaborationCommandId"] = "command_id"
+        };
+        internal static IReadOnlyDictionary<string, string> Fields(string type) => type == "collaboration" ? Commands : Conflicts;
+
+        internal static QueryDefinition Query(CosmosCollaborationQuery query, string? trip, string? actor, IReadOnlyList<string>? ids, int limit)
+        {
+            if (limit is < 1 or > 40) throw new ArgumentOutOfRangeException(nameof(limit));
+            if (query is CosmosCollaborationQuery.Commands or CosmosCollaborationQuery.Remaining && (string.IsNullOrEmpty(trip) || string.IsNullOrEmpty(actor)))
+                throw new ArgumentException("Trip and actor are required.");
+            if (query == CosmosCollaborationQuery.Conflicts && (ids is null || ids.Count > 40 || ids.Any(string.IsNullOrEmpty)))
+                throw new ArgumentException("Command IDs must be bounded.");
+            var definition = new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type" +
+                (query == CosmosCollaborationQuery.Conflicts ? " AND ARRAY_CONTAINS(@ids,c.collaborationCommandId)" :
+                    " AND c.tripId = @trip AND c.collaborationActor = @actor" +
+                    (query == CosmosCollaborationQuery.Commands ? " ORDER BY c.type ASC,c.tripId ASC,c.collaborationActor ASC,c.collaborationCreatedAt ASC,c.collaborationId ASC" : "")))
+                .WithParameter("@limit", query == CosmosCollaborationQuery.Remaining ? 1 : limit)
+                .WithParameter("@type", query == CosmosCollaborationQuery.Conflicts ? "conflict" : "collaboration");
+            return query == CosmosCollaborationQuery.Conflicts ? definition.WithParameter("@ids", ids!.ToArray()) :
+                definition.WithParameter("@trip", trip).WithParameter("@actor", actor);
+        }
+
+        internal static QueryDefinition LegacyQuery(CosmosCollaborationQuery query, string? trip)
+        {
+            if (query == CosmosCollaborationQuery.Conflicts)
+                return new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND NOT IS_DEFINED(c.collaborationCommandId)")
+                    .WithParameter("@type", "conflict");
+            return new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.tripId = @trip AND " +
+                "(NOT IS_DEFINED(c.collaborationActor) OR NOT IS_DEFINED(c.collaborationCreatedAt) OR NOT IS_DEFINED(c.collaborationId))")
+                .WithParameter("@type", "collaboration").WithParameter("@trip", trip);
+        }
+
+        internal static bool LegacyMatch(CosmosCollaborationQuery query, CosmosItem item, string? actor, IReadOnlyList<string>? ids) =>
+            query == CosmosCollaborationQuery.Conflicts ? ids?.Contains(item.Data.Text("command_id"), StringComparer.Ordinal) == true :
+                item.Data.OptionalText("actor_id") == actor;
+
+        internal static CosmosItem[] Merge(IEnumerable<CosmosItem> indexed, IEnumerable<CosmosItem> legacy, int limit) =>
+            indexed.Concat(legacy).DistinctBy(item => item.Id).OrderBy(item => item.Data.Text("created_at"), StringComparer.Ordinal)
+                .ThenBy(item => item.Data.Text("id"), StringComparer.Ordinal).Take(limit).ToArray();
+
+        internal static bool Backfill(Dictionary<string, string> item)
+        {
+            if (!item.TryGetValue("type", out var type) || type is not ("collaboration" or "conflict")) return false;
+            using var data = JsonDocument.Parse(item["data"]);
+            var changed = false;
+            foreach (var field in Fields(type))
+                if (data.RootElement.TryGetProperty(field.Value, out var value) && value.ValueKind == JsonValueKind.String)
+                {
+                    var text = value.GetString()!;
+                    if (!item.TryGetValue(field.Key, out var current) || current != text)
+                    { item[field.Key] = text; changed = true; }
+                }
+            return changed;
+        }
     }
 
     private static CosmosItem Decode(Dictionary<string, string> value, string? etag)
@@ -323,7 +484,9 @@ public static class CosmosRegistration
                 ? new CosmosClient(endpoint!, CreateCredential(configuration, options), clientOptions)
                 : new CosmosClient(connection, clientOptions);
         });
-        return services.AddCosmosGateway(options.CosmosDatabase, options.CosmosContainer);
+        services.AddCosmosGateway(options.CosmosDatabase, options.CosmosContainer);
+        services.AddHostedService<CosmosCollaborationIndexService>();
+        return services;
     }
 
     public static string? ResolveConnectionString(IConfiguration configuration, TravelOptions options) =>
@@ -598,6 +761,14 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     }
     public Task<bool> HasActiveContinuation(string user, string provider, string generation, string now) =>
         store.HasActiveOidcContinuation(user, provider, generation, now, token);
+    public async Task<IReadOnlyList<CosmosRow>> Collaboration(CosmosCollaborationQuery query, string? trip, string? actor,
+        IReadOnlyList<string>? commandIds, int limit)
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.Collaboration(query, trip, actor, commandIds, limit, token))
+            if (Cache(item) is { } row && (!writes.TryGetValue(row.Key, out var change) || !change.Delete)) result.Add(row);
+        return result;
+    }
 
     private CosmosRow? Cache(CosmosItem item)
     {
@@ -616,6 +787,12 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     }
 
     public void Put(CosmosRow row) => writes[row.Key] = new(row.Item);
+    public void Tombstone(CosmosRow row, string hash)
+    {
+        var marker = new CosmosRow(row.Key, "collaboration-marker", null, CosmosRow.Map(("marker", hash)), row.ETag);
+        items[row.Key] = marker;
+        writes[row.Key] = new(marker.Item);
+    }
     public void Delete(CosmosRow row)
     {
         if (row.ETag is null) throw new DataUnavailableException();

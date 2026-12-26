@@ -102,7 +102,7 @@ public static class Api
 
 public sealed record BootstrapRequest(string DisplayName, string? TripTitle, string? TripSlug);
 public sealed record InviteRequest(string TripId, string Role, string? TargetUserId);
-public sealed record RedeemRequest(string Token, string? DisplayName);
+public sealed record RedeemRequest(string Token, string? DisplayName, bool? Consent = null);
 public sealed record RecoveryRequest(string Token);
 public sealed record EditRequest(string Title, long Revision);
 public sealed record MemberRequest(string Role);
@@ -112,6 +112,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     private static readonly Regex Slug = new("^[a-z0-9]+(?:-[a-z0-9]+)*$", RegexOptions.CultureInvariant);
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly string[] Roles = ["owner", "editor", "viewer"];
+    private static readonly ApiError ConsentRequired = new(400, "consent_required", "Explicit consent is required to accept the invitation.");
     private string Now => Http.Stamp(clock.GetUtcNow());
 
     public async Task<IResult> Bootstrap(BootstrapRequest body, HttpContext context, CancellationToken token)
@@ -136,7 +137,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             now.AddDays(options.Value.RecoveryDays), 201);
     }
 
-    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token)
+    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token, int status = 201)
     {
         if (!Id(body.TripId) || !Role(body.Role) || body.TargetUserId is not null && !Id(body.TargetUserId)) return Http.Error(Http.Invalid);
         var access = await TripAccess(body.TripId, context, token);
@@ -150,7 +151,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             TokenService.Hash(invite), Http.Stamp(expires), Now, body.TripId, principal.UserId, body.TargetUserId, body.TargetUserId,
             body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId], token);
         if (result.First is null) return Http.Error(Http.Conflict);
-        return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, 201);
+        return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, status);
     }
 
     public async Task<IResult> Redeem(RedeemRequest body, HttpContext context, CancellationToken token)
@@ -160,14 +161,19 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var now = clock.GetUtcNow();
         var invite = (await data.Query(Sql.InviteTarget, [hash, Http.Stamp(now)], token)).First;
         if (invite is null) return Http.Error(Http.Forbidden);
-        if (invite.Value.OptionalText("target_user_id") is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
+        var target = invite.Value.OptionalText("target_user_id");
+        var principal = context.Items[typeof(Principal)] as Principal;
+        if (target is not null && principal is null) return Http.Error(Http.Unauthorized);
+        if (target is not null && principal!.UserId != target) return Denied("invite.redeem");
+        if (body.Consent is false) return Http.Error(ConsentRequired);
+        if (target is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
         var id = TokenService.NewId();
         var sessionId = TokenService.NewId();
         var sessionToken = TokenService.NewToken();
         var csrf = TokenService.NewToken();
         var expires = now.AddDays(options.Value.SessionDays);
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
-            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now)], token);
+            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now), principal?.UserId], token);
         if (result.First is not { } row) return Http.Error(Http.Forbidden);
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }

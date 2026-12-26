@@ -42,6 +42,8 @@ public static class Collaboration
             new CollaborationService(data, clock).History(tripId, context, token)).WithMetadata(new OperationName("collaboration.history"));
         api.MapGet("/trips/{tripId}/collaboration/conflicts", (string tripId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
             new CollaborationService(data, clock).Conflicts(tripId, context, token)).WithMetadata(new OperationName("collaboration.conflicts"));
+        api.MapDelete("/trips/{tripId}/collaboration/derived-data/{userId}", (string tripId, string userId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
+            new CollaborationService(data, clock).Purge(tripId, userId, context, token)).WithMetadata(new OperationName("collaboration.purge"));
         api.MapGet("/auth/external-identities", (HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
             new CollaborationService(data, clock).Identities(context, token)).WithMetadata(new OperationName("identity.list"));
         api.MapPost("/auth/external-identities/link", (ExternalIdentityLink body, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
@@ -141,6 +143,25 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
         return Http.Json(new { conflicts = rows.Rows.Select(Conflict).ToArray() });
     }
 
+    public async Task<IResult> Purge(string tripId, string userId, HttpContext context, CancellationToken token)
+    {
+        var role = await Access(tripId, context, token);
+        if (role is null) return Http.Error(Http.NotFound);
+        if (role != "owner") return Denied("collaboration.purge");
+        if (!Id(userId)) return Http.Error(Http.NotFound);
+        var target = (await data.Query(M04Sql.PurgeTarget, [userId, tripId, userId], token)).First;
+        if (target is null || !target.Value.Boolean("exists_user")) return Http.Error(Http.NotFound);
+        if (target.Value.Boolean("member")) return Http.Error(Http.Conflict);
+        var actor = Actor(context);
+        var candidates = (await data.Query(M04Sql.PurgeCandidates, [tripId, userId], token)).Rows;
+        var selections = JsonSerializer.Serialize(candidates.Select(row => new { id = row.Text("id"), hash = ReplayHash(tripId, userId, row.Text("key")) }));
+        var purge = (await data.Query(M04Sql.Purge, [TokenService.NewId(), tripId, actor, userId, Now, selections, selections, tripId, userId, tripId, actor, userId, tripId, userId], token)).First;
+        if (purge is null) return Http.Error(Http.Conflict);
+        var purged = purge.Value.Number("purged");
+        var remaining = (await data.Query(M04Sql.PurgeRemaining, [tripId, userId, tripId, actor, userId, tripId, userId], token)).First;
+        return remaining is { } row ? Http.Json(new { userId, purged, remaining = row.Boolean("remaining") }) : Http.Error(Http.NotFound);
+    }
+
     public async Task<IResult> Identities(HttpContext context, CancellationToken token)
     {
         var rows = await data.Query(M04Sql.Identities, [Actor(context)], token);
@@ -190,9 +211,11 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
         string? kind, string body, HttpContext context, CancellationToken token)
     {
         var actor = Actor(context);
-        var existing = (await data.Query(M04Sql.Command, [tripId, actor, key], token)).First;
+        var hash = ReplayHash(tripId, actor, key);
+        var existing = (await data.Query(M04Sql.Command, [tripId, actor, key, hash], token)).First;
         if (existing is { } prior)
         {
+            if (prior.OptionalText("marker") is not null) return Http.Error(Http.Conflict);
             if (prior.Text("fingerprint") != fingerprint) return Http.Error(Http.Conflict);
             Replays.Add(1, new KeyValuePair<string, object?>("operation", operation));
             return await CommandResult(prior, tripId, token, 200);
@@ -201,17 +224,17 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
         object?[] args = operation switch
         {
             "message.create" => [TokenService.NewId(), tripId, actor, operation, key, fingerprint, resource, revision, Now, kind, body,
-                revision, tripId, revision, tripId, actor],
+                revision, tripId, revision, tripId, actor, hash],
             "message.edit" => [TokenService.NewId(), tripId, actor, operation, key, fingerprint, resource, revision, Now, kind, body,
-                tripId, resource, revision, tripId, actor, tripId, resource],
+                tripId, resource, revision, tripId, actor, tripId, resource, hash],
             _ => [TokenService.NewId(), tripId, actor, operation, key, fingerprint, resource, revision, Now, kind, body,
-                tripId, revision, tripId, actor]
+                tripId, revision, tripId, actor, hash]
         };
         var row = (await data.Query(sql, args, token)).First;
         if (row is null)
         {
-            var winner = (await data.Query(M04Sql.Command, [tripId, actor, key], token)).First;
-            if (winner is { } raced && raced.Text("fingerprint") == fingerprint)
+            var winner = (await data.Query(M04Sql.Command, [tripId, actor, key, hash], token)).First;
+            if (winner is { } raced && raced.OptionalText("marker") is null && raced.Text("fingerprint") == fingerprint)
             {
                 Replays.Add(1, new KeyValuePair<string, object?>("operation", operation));
                 return await CommandResult(raced, tripId, token, 200);
@@ -261,6 +284,7 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
     }
     private static string Fingerprint(string operation, string target, string text, long? revision) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new[] { operation, target, text, revision?.ToString() ?? "" }))));
+    internal static string ReplayHash(string trip, string actor, string key) => TokenService.Hash(string.Join('\0', trip, actor, key));
     private static object Message(JsonElement row) => new { id = row.Text("id"), tripId = row.Text("trip_id"), authorId = row.Text("author_id"),
         kind = row.Text("kind"), body = row.Text("body"), revision = row.Number("revision"), createdAt = row.Text("created_at"), updatedAt = row.Text("updated_at") };
     private static object Conflict(JsonElement row) => new { id = row.Text("id"), tripId = row.Text("trip_id"), actorId = row.Text("actor_id"),
@@ -278,10 +302,35 @@ internal static class M04Sql
     public const string Messages = "SELECT * FROM collaboration_messages WHERE trip_id=? AND (? IS NULL OR kind=?) ORDER BY created_at,id";
     public const string Message = "SELECT * FROM collaboration_messages WHERE trip_id=? AND id=?";
     public const string Trip = "SELECT title,revision FROM trips WHERE id=?";
-    public const string Command = "SELECT * FROM collaboration_commands WHERE trip_id=? AND actor_id=? AND key=?";
+    public const string Command = """
+        SELECT c.*,m.id AS marker FROM (SELECT 1) dummy
+        LEFT JOIN collaboration_commands c ON c.trip_id=? AND c.actor_id=? AND c.key=?
+        LEFT JOIN collaboration_replay_markers m ON m.id=?
+        WHERE c.id IS NOT NULL OR m.id IS NOT NULL
+        """;
     public const string Conflicts = "SELECT * FROM collaboration_conflicts WHERE trip_id=? ORDER BY created_at,id";
     public const string Conflict = "SELECT * FROM collaboration_conflicts WHERE command_id=?";
     public const string History = "SELECT id,actor_id,action,revision,created_at FROM audit_events WHERE trip_id=? ORDER BY created_at,id";
+    public const string PurgeTarget = """
+        SELECT EXISTS(SELECT 1 FROM users WHERE id=?) AS exists_user,
+          EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?) AS member
+        """;
+    public const string PurgeCandidates = "SELECT id,key FROM collaboration_commands WHERE trip_id=? AND actor_id=? ORDER BY created_at,id LIMIT 40";
+    public const string Purge = """
+        INSERT INTO collaboration_purge_commands(id,trip_id,actor_id,target_user_id,created_at,commands,purged)
+        SELECT ?,?,?,?,?,?,(SELECT COUNT(*) FROM collaboration_commands c JOIN json_each(?) j ON c.id=json_extract(j.value,'$.id')
+          WHERE c.trip_id=? AND c.actor_id=?)
+        WHERE EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+          AND EXISTS (SELECT 1 FROM users WHERE id=?)
+          AND NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?)
+        RETURNING purged
+        """;
+    public const string PurgeRemaining = """
+        SELECT EXISTS(SELECT 1 FROM collaboration_commands WHERE trip_id=? AND actor_id=? LIMIT 1) AS remaining
+        WHERE EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+          AND EXISTS (SELECT 1 FROM users WHERE id=?)
+          AND NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?)
+        """;
     public const string Identities = "SELECT id,provider,linked_at FROM external_identity_links WHERE user_id=? ORDER BY provider";
     public const string Identity = "SELECT id,user_id,provider,subject_hash FROM external_identity_links WHERE (provider=? AND subject_hash=?) OR (user_id=? AND provider=?)";
     public const string IdentitySignIn = """
@@ -337,15 +386,18 @@ internal static class M04Sql
     private const string Tail = " THEN 'applied' ELSE 'conflicted' END WHERE ";
     public const string Create = Insert + ConflictStatus + "? IS NULL OR EXISTS (SELECT 1 FROM trips WHERE id=? AND revision=?)" + Tail + """
         EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+        AND NOT EXISTS (SELECT 1 FROM collaboration_replay_markers WHERE id=?)
         ON CONFLICT(trip_id,actor_id,key) DO NOTHING RETURNING *
         """;
     public const string EditMessage = Insert + ConflictStatus + "EXISTS (SELECT 1 FROM collaboration_messages WHERE trip_id=? AND id=? AND revision=?)" + Tail + """
         EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
         AND EXISTS (SELECT 1 FROM collaboration_messages WHERE trip_id=? AND id=?)
+        AND NOT EXISTS (SELECT 1 FROM collaboration_replay_markers WHERE id=?)
         ON CONFLICT(trip_id,actor_id,key) DO NOTHING RETURNING *
         """;
     public const string EditTrip = Insert + ConflictStatus + "EXISTS (SELECT 1 FROM trips WHERE id=? AND revision=?)" + Tail + """
         EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+        AND NOT EXISTS (SELECT 1 FROM collaboration_replay_markers WHERE id=?)
         ON CONFLICT(trip_id,actor_id,key) DO NOTHING RETURNING *
         """;
 }

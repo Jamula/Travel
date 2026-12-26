@@ -38,7 +38,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     public Task<ApiResult<AccessResult>> BootstrapAsync(string displayName, string secret) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/bootstrap", new { displayName }, secret);
     public Task<ApiResult<InviteResult>> InviteAsync(string tripId, string role) => SendAsync<InviteResult>(HttpMethod.Post, "api/v1/auth/invites", new { tripId, role });
-    public Task<ApiResult<AccessResult>> AcceptInviteAsync(string token, string? displayName) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/accept-invite", new { token, displayName });
+    public Task<ApiResult<AccessResult>> AcceptInviteAsync(string token, string? displayName) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/accept-invite", new { token, displayName, consent = true });
     public Task<ApiResult<AccessResult>> RecoverAsync(string token) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/recovery", new { token });
     public async Task<ApiResult<AccessResult>> LogoutAsync()
     {
