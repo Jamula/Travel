@@ -17,6 +17,21 @@ const configuration = [
   ["M03_B_SESSION", "accountB", "session"], ["M03_B_CSRF", "accountB", "csrf"],
 ];
 
+function canonicalUuid(value) {
+  if (typeof value !== "string" || !uuid.test(value)) throw new Error("A UUID is required");
+  let canonical = "";
+  for (const character of value) {
+    switch (character) {
+      case "0": canonical += "0"; break; case "1": canonical += "1"; break; case "2": canonical += "2"; break; case "3": canonical += "3"; break;
+      case "4": canonical += "4"; break; case "5": canonical += "5"; break; case "6": canonical += "6"; break; case "7": canonical += "7"; break;
+      case "8": canonical += "8"; break; case "9": canonical += "9"; break; case "a": case "A": canonical += "a"; break; case "b": case "B": canonical += "b"; break;
+      case "c": case "C": canonical += "c"; break; case "d": case "D": canonical += "d"; break; case "e": case "E": canonical += "e"; break;
+      case "f": case "F": canonical += "f"; break; case "-": canonical += "-"; break; default: throw new Error("A UUID is required");
+    }
+  }
+  return canonical;
+}
+
 export function missingM03Configuration(options) {
   return configuration.filter(([, ...keys]) => {
     const value = keys.reduce((current, key) => current?.[key], options);
@@ -51,6 +66,7 @@ export async function verifyM03({
   check(typeof buildId === "string" && build.test(buildId), "M03_BUILD_ID must be the 64-character deployed revision");
   for (const [name, id] of [["M03_A_TRIP_ID", tripA], ["M03_B_TRIP_ID", tripB]])
     check(typeof id === "string" && uuid.test(id), `${name} must be a UUID`);
+  tripA = canonicalUuid(tripA); tripB = canonicalUuid(tripB);
   check(tripA.toLowerCase() !== tripB.toLowerCase(), "The synthetic trips must be distinct");
   accountA = account(accountA, "M03_A"); accountB = account(accountB, "M03_B");
   check(accountA.session !== accountB.session && accountA.csrf !== accountB.csrf, "The synthetic accounts must have distinct credentials");

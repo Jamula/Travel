@@ -300,6 +300,8 @@ test("M03 fails closed for unsafe configuration and never calls the network for 
     [{ origin: "https://travel.jamula.net.attacker.test" }, /approved Travel production or preview origin/],
     [{ origin: "https://attacker.azurestaticapps.net" }, /approved Travel production or preview origin/],
     [{ buildId: "short" }, /64-character/],
+    [{ tripA: "../../attacker" }, /must be a UUID/],
+    [{ tripB: "https://attacker.test" }, /must be a UUID/],
     [{ tripB: tripA }, /distinct/],
     [{ accountB: accountA }, /distinct credentials/],
     [{ accountA: { session: "short", csrf: accountA.csrf } }, /protected session and CSRF/],
@@ -320,6 +322,13 @@ test("M03 only forwards protected credentials to approved Travel origins", async
       call.headers.Cookie?.includes(accountA.session) || call.headers.Cookie?.includes(accountB.session)));
     assert.ok(fixture.calls.every(call => call.url.startsWith(origin + "/")));
   }
+});
+
+test("M03 canonicalizes protected trip IDs before building request paths", async () => {
+  const fixture = mock();
+  await verifyM03({ ...base, tripA: tripA.toUpperCase(), tripB: tripB.toUpperCase(), fetchImpl: fixture.fetchImpl });
+  assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}`));
+  assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripB}`));
 });
 
 test("M03 reports all missing configuration names without printing protected values", async () => {
