@@ -71,9 +71,12 @@ npm --prefix infra/worker run test:e2e -- e2e/m04-desktop.spec.js
 ```
 
 The default config starts ports 5180-5182; coordinate with other worktrees before
-running browser tests. The spec owns its synthetic API fixture and does not change
-shared test config, API/backend, or existing docs/tests. It covers desktop keyboard
-focus and landmarks, message/suggestion submission, trip and message revision
-conflicts, reconnect idempotency, and 401/403/404 queue denial. It does not provide
-physical screen-reader evidence or verify live production routes. Browser automation
-cannot substitute for the owner performing the physical checklist above.
+running browser tests. The `playwright.m04.config.js` config uses ports 5280-5282
+instead; pass `--config playwright.m04.config.js` after `test:e2e --` for an
+isolated run. The spec owns its synthetic API fixture, including readiness and
+documents, and does not change shared test config, API/backend, or existing
+docs/tests. It covers desktop keyboard focus and landmarks, message/suggestion
+submission, trip and message revision conflicts, reconnect idempotency, and
+401/403/404 queue denial. It does not provide physical screen-reader evidence or
+verify live production routes. Browser automation cannot substitute for the owner
+performing the physical checklist above.
