@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const token = /^[A-Za-z0-9_-]{43}$/;
@@ -9,6 +10,7 @@ const prefix = "m03-synthetic-";
 const privateFields = ["bookingReference", "privateDocument", "travelerName"];
 const privateValues = ["M03-BOOKING-SENTINEL", "M03-DOCUMENT-SENTINEL", "M03-PII-SENTINEL"];
 const privateKeys = new Set(privateFields.map(field => field.toLowerCase()));
+const dashboardGroups = ["upcoming", "active", "archived", "unscheduled", "past"];
 const configuration = [
   ["M03_PUBLIC_ORIGIN", "origin"], ["M03_BUILD_ID", "buildId"], ["M03_A_TRIP_ID", "tripA"], ["M03_B_TRIP_ID", "tripB"],
   ["M03_A_SESSION", "accountA", "session"], ["M03_A_CSRF", "accountA", "csrf"],
@@ -89,7 +91,7 @@ export async function verifyM03({
   const id = (value, label) => { check(validId(value), `${label}: expected a UUID`); return value; };
   const tripPath = trip => `/api/v1/trips/${trip}`;
   const templatePath = template => `/api/v1/templates/${template}`;
-  const sameId = (value, expected, label) => check(value?.toLowerCase() === expected.toLowerCase(), `${label}: unexpected identifier`);
+  const sameId = (value, expected, label) => check(typeof value === "string" && value.toLowerCase() === expected.toLowerCase(), `${label}: unexpected identifier`);
   const list = async (actor, label) => {
     const data = await request(actor, "/api/v1/trips", 200, label);
     check(Array.isArray(data?.trips), `${label}: missing trips`);
@@ -119,6 +121,51 @@ export async function verifyM03({
       return typeof value === "string" && privateValues.some(sentinel => value.includes(sentinel));
     };
     check(!unsafe(data), `${label}: private sentinel leaked`);
+  };
+  const crossTrip = (data, foreign, target, own, label) => {
+    const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const ids = [target, target.replaceAll("-", "")].map(marker =>
+      new RegExp(`(?<![0-9a-f])${escape(marker)}(?![0-9a-f])`, "i"));
+    const slug = new RegExp(`(?<![a-z0-9-])${escape(foreign.slug)}(?![a-z0-9-])`, "i");
+    const title = typeof foreign.title === "string" && foreign.title.trim().length > 0 ? foreign.title.trim() : null;
+    const ownTitle = typeof own.title === "string" ? own.title.trim().toLowerCase() : null;
+    const titleMarker = title && title.toLowerCase() !== ownTitle ? title.toLowerCase() : null;
+    const titlePattern = titleMarker && new RegExp(`(?<![\\p{L}\\p{N}])${escape(titleMarker)}(?![\\p{L}\\p{N}])`, "iu");
+    const schemaFields = new Set(["id", "slug", "revision", "startdate", "enddate", "archivedat", "state", "status", "role", "currency", "timezone"]);
+    const matches = (value, key = false, titleAllowed = true) => {
+      if (typeof value !== "string") return false;
+      const text = value.toLowerCase();
+      return ids.some(marker => marker.test(text)) || slug.test(text) ||
+        !key && titleAllowed && titleMarker !== null && text.trim() !== ownTitle &&
+        (titleMarker.length >= 8 ? titlePattern.test(text) : text.trim() === titleMarker);
+    };
+    const unsafe = (value, titleAllowed = true) => {
+      if (Array.isArray(value)) return value.some(item => unsafe(item, titleAllowed));
+      if (value !== null && typeof value === "object") {
+        return Object.entries(value).some(([key, child]) => {
+          const field = key.toLowerCase().replaceAll("_", "");
+          return matches(key, true) || unsafe(child, !schemaFields.has(field));
+        });
+      }
+      return matches(value, false, titleAllowed);
+    };
+    check(!unsafe(data), `${label}: inaccessible trip disclosed`);
+  };
+  const dashboard = async (actor, label) => {
+    const data = await request(actor, "/api/v1/trips", 200, label);
+    check(Array.isArray(data?.trips), `${label}: missing trips`);
+    for (const group of dashboardGroups) check(Array.isArray(data[group]), `${label}: missing ${group} list`);
+    noPrivateFields(data, label);
+    return data;
+  };
+  const crossDashboard = async (actor, own, target, foreign, otherTarget, label) => {
+    const data = await dashboard(actor, label);
+    shown(data.trips, target, label);
+    for (const group of dashboardGroups) {
+      if (group === own.state) shown(data[group], target, label);
+      hidden(data[group], otherTarget, label);
+    }
+    crossTrip(data, foreign, otherTarget, own, label);
   };
   const unique = (values, label) => {
     check(values.every(validId) && new Set(values.map(value => value.toLowerCase())).size === values.length, `${label}: expected distinct UUIDs`);
@@ -150,13 +197,14 @@ export async function verifyM03({
     request(actor, `${tripPath(target)}/settings`, expected, label, "PATCH", { revision, ...values });
   const lifecycle = (actor, target, action, revision, expected, label) =>
     request(actor, `${tripPath(target)}/${action}`, expected, label, "POST", { revision });
-  const visible = (rows, target) => rows.some(row => row.id?.toLowerCase() === target.toLowerCase());
+  const visible = (rows, target) => rows.some(row => typeof row?.id === "string" && row.id.toLowerCase() === target.toLowerCase());
   const hidden = (rows, target, label) => check(!visible(rows, target), `${label}: inaccessible trip disclosed`);
   const shown = (rows, target, label) => check(visible(rows, target), `${label}: authorized trip missing`);
   const denial = (result, label) => {
     status(result, 404, label);
-    check(result.data?.error?.code === "not_found", `${label}: expected generic not-found error`);
-    return result.data.error;
+    check(isDeepStrictEqual(result.data, { error: { code: "not_found", message: "The resource was not found." } }),
+      `${label}: expected generic not-found error without extra data`);
+    return result.data;
   };
   const archive = async (target, label) => {
     const current = await trip(accountA, target, label);
@@ -186,16 +234,33 @@ export async function verifyM03({
     sameId(source?.id, target, `Synthetic trip ${label}`);
     check(typeof source.slug === "string" && source.slug.startsWith(prefix) && source.slug.length > prefix.length &&
       source.role === "owner", `Synthetic trip ${label}: dedicated m03-synthetic- slug and owner role required`);
+    noPrivateFields(source, `Synthetic trip ${label}`);
   }
   check(sourceA.slug !== sourceB.slug, "The synthetic trip slugs must be distinct");
-  const aList = await list(accountA, "A dashboard"); const bList = await list(accountB, "B dashboard");
-  shown(aList, tripA, "A dashboard"); hidden(aList, tripB, "A dashboard");
-  shown(bList, tripB, "B dashboard"); hidden(bList, tripA, "B dashboard");
-  const deniedA = denial(await call(accountB, tripPath(tripA)), "B cannot read A");
-  const deniedB = denial(await call(accountA, tripPath(tripB)), "A cannot read B");
-  const unknown = denial(await call(accountB, tripPath(randomUUID())), "Unknown trip");
-  check(JSON.stringify(deniedA) === JSON.stringify(deniedB) && JSON.stringify(deniedA) === JSON.stringify(unknown),
-    "Cross-trip and unknown trips must have identical errors");
+  crossTrip(sourceA, sourceB, tripB, sourceA, "Synthetic trip A");
+  crossTrip(sourceB, sourceA, tripA, sourceB, "Synthetic trip B");
+  for (const [actor, source, target, foreign, otherTarget, label] of [
+    [accountA, sourceA, tripA, sourceB, tripB, "A"], [accountB, sourceB, tripB, sourceA, tripA, "B"],
+  ]) {
+    const details = await request(actor, `${tripPath(target)}/details`, 200, `Synthetic trip ${label} details`);
+    sameId(details?.id, target, `Synthetic trip ${label} details`);
+    check(details.role === "owner", `Synthetic trip ${label} details: owner role required`);
+    noPrivateFields(details, `Synthetic trip ${label} details`);
+    crossTrip(details, foreign, otherTarget, source, `Synthetic trip ${label} details`);
+  }
+  await crossDashboard(accountA, sourceA, tripA, sourceB, tripB, "A dashboard");
+  await crossDashboard(accountB, sourceB, tripB, sourceA, tripA, "B dashboard");
+  let unknownId;
+  do { unknownId = randomUUID(); } while ([tripA, tripB].some(target => target.toLowerCase() === unknownId));
+  const denials = [];
+  for (const [actor, target, label] of [
+    [accountB, tripA, "B cannot read A"], [accountA, tripB, "A cannot read B"],
+    [accountA, unknownId, "A unknown trip"], [accountB, unknownId, "B unknown trip"],
+  ]) {
+    denials.push(denial(await call(actor, tripPath(target)), label));
+    denials.push(denial(await call(actor, `${tripPath(target)}/details`), `${label} details`));
+  }
+  check(denials.every(data => isDeepStrictEqual(data, denials[0])), "Cross-trip and unknown trips must have identical errors");
   record("cross-group dashboards and equivalent 404s");
   if (!mutate) return { mode: "read-only", revision: buildId.toLowerCase(), evidence };
 
@@ -221,6 +286,8 @@ export async function verifyM03({
     templates.set(templateName, templateId);
     noPrivateFields(created, "Create template");
     const source = await template(accountA, templateId, "Template read");
+    sameId(source.id, templateId, "Template read");
+    check(source.name === templateName, "Template read: unexpected template name");
     noPrivateFields(source, "Template read"); expectedEntries(source.entries, "Template read");
     denial(await call(accountB, templatePath(templateId)), "B cannot read A template");
     const clone = async suffix => {
@@ -229,41 +296,91 @@ export async function verifyM03({
       const data = await request(accountA, `${templatePath(templateId)}/trips`, 201, "Clone template", "POST",
         { title: "M03 synthetic clone", slug, startDate: "2099-06-10", endDate: "2099-06-12" });
       const cloneId = id(data?.id, "Clone template"); clones.set(slug, cloneId);
+      noPrivateFields(data, "Clone template");
       sameId(data.id, cloneId, "Clone template"); return cloneId;
     };
     const first = await clone("one"); const second = await clone("two");
-    const firstEntries = await entries(accountA, first, "First cloned entries");
-    const secondEntries = await entries(accountA, second, "Second cloned entries");
+    const cloneCollection = async (target, path, key, label) => {
+      const data = await request(accountA, `${tripPath(target)}/${path}`, 200, label);
+      noPrivateFields(data, label);
+      check(Array.isArray(data?.[key]), `${label}: missing ${key}`);
+      return data[key];
+    };
+    const firstEntries = await cloneCollection(first, "template-entries", "entries", "First cloned entries");
+    const secondEntries = await cloneCollection(second, "template-entries", "entries", "Second cloned entries");
     expectedEntries(firstEntries, "First cloned entries"); expectedEntries(secondEntries, "Second cloned entries");
-    unique([templateId, first, second, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
+    unique([tripA, tripB, templateId, first, second, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
       ...secondEntries.map(row => row.id)], "Template and trip entry IDs");
-    const firstItinerary = await itinerary(accountA, first, "First itinerary");
-    const secondItinerary = await itinerary(accountA, second, "Second itinerary");
+    const firstItinerary = await cloneCollection(first, "itinerary", "itinerary", "First itinerary");
+    const secondItinerary = await cloneCollection(second, "itinerary", "itinerary", "Second itinerary");
     expectedItinerary(firstItinerary, "First itinerary"); expectedItinerary(secondItinerary, "Second itinerary");
     unique([firstItinerary[0].id, firstItinerary[1].id, secondItinerary[0].id, secondItinerary[1].id], "Itinerary IDs");
     unique([firstItinerary[0].sourceId, secondItinerary[0].sourceId], "Itinerary source IDs");
     check(firstItinerary[0].sourceId === firstItinerary[1].sourceId && secondItinerary[0].sourceId === secondItinerary[1].sourceId,
       "Itinerary source IDs: sibling entries must share their trip source");
+    unique([tripA, tripB, templateId, first, second, ...source.entries.map(row => row.id),
+      ...firstEntries.map(row => row.id), ...secondEntries.map(row => row.id),
+      ...firstItinerary.map(row => row.id), ...secondItinerary.map(row => row.id),
+      firstItinerary[0].sourceId, secondItinerary[0].sourceId],
+      "Template, trip, entry, itinerary and source IDs");
+    const sameCloneData = async (target, initialEntries, initialItinerary, label) => {
+      const currentEntries = await cloneCollection(target, "template-entries", "entries", `${label} entries`);
+      const currentItinerary = await cloneCollection(target, "itinerary", "itinerary", `${label} itinerary`);
+      check(JSON.stringify(currentEntries) === JSON.stringify(initialEntries), `${label}: cloned entries changed`);
+      check(JSON.stringify(currentItinerary) === JSON.stringify(initialItinerary), `${label}: itinerary changed`);
+    };
     const original = await trip(accountA, first, "First clone");
+    const sibling = await trip(accountA, second, "Second clone before edit");
+    noPrivateFields(original, "First clone"); noPrivateFields(sibling, "Second clone before edit");
+    sameId(original.id, first, "First clone"); sameId(sibling.id, second, "Second clone before edit");
+    check(original.title === "M03 synthetic clone" && sibling.title === original.title && original.budget === null &&
+      sibling.budget === null, "Clones: unexpected initial settings");
     const changed = await settings(accountA, first, original.revision, { title: "M03 synthetic changed", budget: 125.50, currency: "USD",
       timeZone: "UTC", preferences: { dietary: "vegetarian" } }, 200, "Editor-safe settings");
+    noPrivateFields(changed, "Editor-safe settings");
     check(changed.title === "M03 synthetic changed" && changed.budget === 125.5 && changed.currency === "USD" &&
       changed.timeZone === "UTC" && changed.preferences?.dietary === "vegetarian" && changed.revision === original.revision + 1,
       "Editor-safe settings: update was not persisted");
+    const persisted = await trip(accountA, first, "First clone after edit");
+    noPrivateFields(persisted, "First clone after edit");
+    check(JSON.stringify(persisted) === JSON.stringify(changed), "First clone after edit: settings did not persist");
     const unchanged = await trip(accountA, second, "Second clone");
-    check(unchanged.title === "M03 synthetic clone" && unchanged.budget === null, "Second clone: sibling settings changed");
+    noPrivateFields(unchanged, "Second clone");
+    check(JSON.stringify(unchanged) === JSON.stringify(sibling), "Second clone: sibling settings changed");
+    const templateAfterCloneEdit = await template(accountA, templateId, "Template after clone edit");
+    noPrivateFields(templateAfterCloneEdit, "Template after clone edit");
+    check(JSON.stringify(templateAfterCloneEdit) === JSON.stringify(source), "Template after clone edit: original template changed");
+    await sameCloneData(first, firstEntries, firstItinerary, "First clone after edit");
+    await sameCloneData(second, secondEntries, secondItinerary, "Second clone after sibling edit");
     templates.set(snapshotName, null);
     const snapshot = await request(accountA, `${tripPath(second)}/template`, 201, "Snapshot clone", "POST", { name: snapshotName });
     const snapshotId = id(snapshot?.id, "Snapshot clone"); templates.set(snapshotName, snapshotId);
+    noPrivateFields(snapshot, "Snapshot clone");
     const snapshotData = await template(accountA, snapshotId, "Snapshot read");
+    sameId(snapshotData.id, snapshotId, "Snapshot read"); noPrivateFields(snapshotData, "Snapshot read");
     expectedEntries(snapshotData.entries, "Snapshot read");
-    unique([templateId, snapshotId, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
+    unique([templateId, first, second, snapshotId, ...source.entries.map(row => row.id), ...firstEntries.map(row => row.id),
       ...secondEntries.map(row => row.id), ...snapshotData.entries.map(row => row.id)], "Snapshot template IDs");
-    await request(accountA, templatePath(templateId), 200, "Update template", "PATCH",
+    const update = await request(accountA, templatePath(templateId), 200, "Update template", "PATCH",
       { name: "M03 synthetic updated", entries: [{ title: "Synthetic replacement", dayOffset: 0 }] });
-    const afterUpdate = await entries(accountA, second, "Sibling after template update");
-    check(JSON.stringify(afterUpdate) === JSON.stringify(secondEntries), "Sibling after template update: cloned data changed");
-    record("independent template, trip, itinerary and source IDs; private sentinels excluded");
+    noPrivateFields(update, "Update template");
+    const updatedTemplate = await template(accountA, templateId, "Template after update");
+    noPrivateFields(updatedTemplate, "Template after update");
+    sameId(updatedTemplate.id, templateId, "Template after update");
+    check(updatedTemplate.name === "M03 synthetic updated" && updatedTemplate.entries.length === 1 &&
+      updatedTemplate.entries[0]?.title === "Synthetic replacement" && updatedTemplate.entries[0]?.dayOffset === 0 &&
+      JSON.stringify(updatedTemplate) === JSON.stringify(update), "Template after update: replacement did not persist");
+    unique([templateId, ...source.entries.map(row => row.id), ...updatedTemplate.entries.map(row => row.id)],
+      "Updated template entry IDs");
+    await sameCloneData(first, firstEntries, firstItinerary, "First clone after template update");
+    await sameCloneData(second, secondEntries, secondItinerary, "Sibling after template update");
+    const firstAfterTemplateUpdate = await trip(accountA, first, "First clone after template update");
+    const siblingAfterTemplateUpdate = await trip(accountA, second, "Sibling after template update");
+    noPrivateFields(firstAfterTemplateUpdate, "First clone after template update");
+    noPrivateFields(siblingAfterTemplateUpdate, "Sibling after template update");
+    check(isDeepStrictEqual(firstAfterTemplateUpdate, persisted), "First clone after template update: trip settings changed");
+    check(isDeepStrictEqual(siblingAfterTemplateUpdate, unchanged), "Sibling after template update: trip settings changed");
+    record("independent template, trip, itinerary and source IDs; clone and template edits isolated; private sentinels excluded");
 
     const memberList = () => request(accountA, `${tripPath(tripA)}/members`, 200, "A member list");
     const role = async (value, label) => check(memberRole(await memberList(), sessionB.userId, label) === value, `${label}: unexpected role`);

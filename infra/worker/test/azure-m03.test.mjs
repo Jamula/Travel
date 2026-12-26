@@ -17,7 +17,7 @@ const conflict = () => ({ status: 409, body: { error: { code: "conflict" } } });
 const ok = (body, status = 200) => ({ status, body });
 const noDelay = () => Promise.resolve();
 
-function mock(fault) {
+function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   const calls = [];
   const userA = randomUUID(); const userB = randomUUID();
   const sessions = new Map([[accountA.session, { userId: userA, sessionId: randomUUID(), csrfToken: accountA.csrf, isOwner: false }],
@@ -26,12 +26,20 @@ function mock(fault) {
     preferences: null, startDate: "2099-06-10", endDate: "2099-06-12", members: new Map(), entries: [], itinerary: [] });
   const a = trip(tripA, "m03-synthetic-a", "M03 synthetic A");
   const b = trip(tripB, "m03-synthetic-b", "M03 synthetic B");
+  a.state = aState; b.state = bState;
+  if (fault === "cross-dashboard-title-collision") b.title = a.title;
+  if (fault === "cross-dashboard-slug-prefix" || fault === "cross-dashboard-slug-prefix-leak") b.slug = `${a.slug}-b`;
+  if (fault === "cross-dashboard-slug-prefix-reverse") a.slug = `${b.slug}-a`;
+  if (fault === "cross-dashboard-title-prefix" || fault === "cross-dashboard-title-prefix-leak") b.title = `${a.title} extra`;
+  if (fault === "cross-dashboard-title-prefix-reverse") a.title = `${b.title} extra`;
+  if (fault === "cross-dashboard-title-schema" || fault === "cross-dashboard-title-schema-leak") b.title = "Archived";
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
   const trips = new Map([[tripA, a], [tripB, b]]); const templates = new Map();
   let archiveFailed = false;
   const role = (item, user) => item?.members.get(user);
   const view = (item, user) => ({ id: item.id, slug: item.slug, title: item.title, revision: item.revision, role: role(item, user),
-    state: item.state, budget: item.budget, currency: item.currency, timeZone: item.timeZone, preferences: item.preferences });
+    state: item.state, startDate: item.startDate, endDate: item.endDate, budget: item.budget, currency: item.currency,
+    timeZone: item.timeZone, preferences: item.preferences });
   const entries = values => values.map(row => ({ id: randomUUID(), title: row.title, dayOffset: row.dayOffset ?? 0, sortOrder: row.sortOrder ?? 0 }));
   const itinerary = values => values.map(row => ({ id: randomUUID(), title: row.title,
     day: row.dayOffset === 1 ? "2099-06-11" : "2099-06-10", sourceId: undefined, position: row.sortOrder,
@@ -56,7 +64,25 @@ function mock(fault) {
     else if (path === "/api/v1/trips" && method === "GET") {
       const visible = [...trips.values()].filter(item => role(item, user));
       if (fault === "cross-dashboard" && user === userA) visible.push(b);
-      result = ok({ trips: visible.map(item => view(item, user)), archived: visible.filter(item => item.state === "archived").map(item => view(item, user)) });
+      const groups = ["upcoming", "active", "archived", "unscheduled", "past"];
+      const dashboard = { trips: visible.map(item => view(item, user)) };
+      for (const group of groups) dashboard[group] = visible.filter(item => item.state === group).map(item => view(item, user));
+      if (fault === "cross-dashboard-archived" && user === userA) dashboard.archived.push(view(b, user));
+      if (fault === "cross-dashboard-unscheduled" && user === userB) dashboard.unscheduled.push(view(a, user));
+      if (fault === "cross-dashboard-id" && user === userA) dashboard.upcoming[0].metadata = { relatedTripId: tripB.toUpperCase() };
+      if (fault === "cross-dashboard-compact-id" && user === userA) dashboard.upcoming[0].metadata = { relatedTripId: tripB.replaceAll("-", "") };
+      if (fault === "cross-dashboard-slug" && user === userA) dashboard.upcoming[0].metadata = { reference: b.slug };
+      if (fault === "cross-dashboard-title" && user === userB) dashboard.upcoming[0].metadata = { reference: a.title };
+      if (fault === "cross-dashboard-slug-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.slug };
+      if (fault === "cross-dashboard-title-prefix-leak" && user === userB) dashboard.upcoming[0].metadata = { reference: a.title };
+      if (fault === "cross-dashboard-title-schema-leak" && user === userA) dashboard.upcoming[0].metadata = { reference: b.title };
+      if (fault === "cross-dashboard-title-state-leak" && user === userA) dashboard.upcoming[0].metadata = { title: b.title };
+      if (fault === "cross-dashboard-row-title" && user === userA) dashboard.upcoming[0].title = b.title;
+      if (fault === "cross-dashboard-private" && user === userA) dashboard.upcoming[0].metadata = { private_document: privateValues[1] };
+      if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
+      if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
+      if (fault === "cross-dashboard-own-missing" && user === userA) dashboard.upcoming = [];
+      result = ok(dashboard);
     } else if (path === "/api/v1/templates" && method === "GET") {
       result = ok({ templates: [...templates.values()].filter(item => item.owner === user).map(item => ({ id: item.id, name: item.name })) });
     } else if (path === "/api/v1/templates" && method === "POST") {
@@ -84,8 +110,22 @@ function mock(fault) {
       }
     } else if (pathParts[2] === "trips" && pathParts[3]) {
       const target = trips.get(pathParts[3]); const access = role(target, user);
-      if (!access) result = fault === "cross-trip" && target === b && user === userA ? ok({ secret: privateValues[0] }) : notFound();
-      else if (!pathParts[4] && method === "GET") result = ok(view(target, user));
+      if (!access) {
+        result = fault === "cross-trip" && target === b && user === userA ? ok({ secret: privateValues[0] }) : notFound();
+        if (fault === "denied-extra" && target === a && user === userB) result.body.trip = view(a, user);
+        if (fault === "denied-unknown-extra" && !target && user === userB) result.body.details = { id: pathParts[3] };
+        if (fault === "denied-message" && target === a && user === userB) result.body.error.message = "Synthetic account B cannot access this trip.";
+        if (fault === "denied-error-extra" && target === b && user === userA) result.body.error.tripId = tripB;
+        if (fault === "denied-private" && target === b && user === userA) result.body.bookingReference = privateValues[0];
+        if (fault === "denied-alias" && target === a && user === userB && pathParts[4] === "details") result.body.trip = view(a, user);
+      } else if ((!pathParts[4] || pathParts[4] === "details") && method === "GET") {
+        const summary = view(target, user);
+        if (fault === "summary-cross" && target === a && user === userA) summary.related = { id: tripB, slug: b.slug, title: b.title };
+        if (fault === "summary-alias-cross" && target === a && user === userA && pathParts[4] === "details") summary.related = { id: tripB };
+        if (fault === "summary-title-cross" && target === a && user === userA && pathParts[4] === "details") summary.title = b.title;
+        if (fault === "summary-private" && target === b && user === userB) summary.preferences = { bookingReference: privateValues[0] };
+        result = ok(summary);
+      }
       else if (pathParts[4] === "members" && !pathParts[5] && method === "GET") {
         result = access === "owner" ? ok({ members: [...target.members].map(([userId, role]) => ({ userId, role })) }) : forbidden();
       } else if (pathParts[4] === "members" && !pathParts[5] && method === "POST") {
@@ -129,6 +169,40 @@ function mock(fault) {
     if (fault === "invalid-itinerary" && pathParts[4] === "itinerary" && method === "GET") {
       result.body.itinerary[0].reservationId = "unexpected";
     }
+    const cloneTrip = trips.get(pathParts[3]);
+    const editedClone = () => calls.some(call => call.method === "PATCH" && call.path.endsWith("/settings") &&
+      call.data.title === "M03 synthetic changed");
+    if (pathParts[4] === "settings" && method === "PATCH" && cloneTrip?.slug.endsWith("-one") &&
+      data.title === "M03 synthetic changed") {
+      if (fault === "clone-template-mutation") [...templates.values()][0].entries[0].title = "Changed through clone";
+      if (fault === "clone-sibling-mutation") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { dietary: "changed" };
+    }
+    if (fault === "clone-first-read-mutation" && !pathParts[4] && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one") && editedClone()) result.body.title = "M03 synthetic clone";
+    if (fault === "unsafe-clone" && pathParts[2] === "templates" && pathParts[4] === "trips" && method === "POST")
+      result.body.bookingReference = privateValues[0];
+    if (fault === "unsafe-clone-trip" && !pathParts[4] && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one") && editedClone()) result.body.privateDocument = privateValues[1];
+    if (fault === "unsafe-clone-entries" && pathParts[4] === "template-entries" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one")) result.body.metadata = { private_document: "not-the-sentinel" };
+    if (fault === "unsafe-clone-itinerary" && pathParts[4] === "itinerary" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-one")) result.body.metadata = { booking_reference: "not-the-sentinel" };
+    if (fault === "unsafe-snapshot" && pathParts[4] === "template" && method === "POST")
+      result.body.travelerName = privateValues[2];
+    if (fault === "unsafe-template-update" && pathParts[2] === "templates" && !pathParts[4] && method === "PATCH")
+      result.body.entries[0].metadata = { private_document: "not-the-sentinel" };
+    if (pathParts[2] === "templates" && !pathParts[4] && method === "PATCH") {
+      if (fault === "template-update-first-entries") [...trips.values()].find(item => item.slug.endsWith("-one")).entries[0].title = "Changed through template";
+      if (fault === "template-update-first-itinerary") [...trips.values()].find(item => item.slug.endsWith("-one")).itinerary[0].title = "Changed through template";
+      if (fault === "template-update-sibling-itinerary") [...trips.values()].find(item => item.slug.endsWith("-two")).itinerary[0].title = "Changed through template";
+      if (fault === "template-update-first-settings") [...trips.values()].find(item => item.slug.endsWith("-one")).preferences = { dietary: "changed" };
+      if (fault === "template-update-sibling-settings") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { dietary: "changed" };
+      if (fault === "template-update-settings-private") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { bookingReference: privateValues[0] };
+    }
+    if (fault === "duplicate-itinerary-trip" && pathParts[4] === "itinerary" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-two")) result.body.itinerary[0].id = cloneTrip.id;
+    if (fault === "duplicate-itinerary-sibling" && pathParts[4] === "itinerary" && method === "GET" &&
+      cloneTrip?.slug.endsWith("-two")) result.body.itinerary[0].id = [...trips.values()].find(item => item.slug.endsWith("-one")).itinerary[0].id;
     if (fault === "template-ambiguous" && path === "/api/v1/templates" && method === "POST" ||
       fault === "clone-ambiguous" && pathParts[2] === "templates" && pathParts[4] === "trips" && method === "POST" ||
       fault === "member-ambiguous" && path === `/api/v1/trips/${tripA}/members` && method === "POST") {
@@ -173,6 +247,77 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.deepEqual([template.data.entries[0].bookingReference, template.data.entries[0].privateDocument, template.data.travelerName], privateValues);
   assert.doesNotMatch(JSON.stringify(result), new RegExp(privateValues.join("|")));
   assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}/archive` && call.method === "POST" && call.headers["X-Travel-CSRF"] === accountB.csrf));
+});
+
+test("M03 re-reads the template and both clones around clone-specific and template edits", async () => {
+  const fixture = mock();
+  const result = await verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl });
+  assert.ok(result.evidence.includes("independent template, trip, itinerary and source IDs; clone and template edits isolated; private sentinels excluded"));
+  const clone = suffix => [...fixture.trips.values()].find(item => item.slug.endsWith(`-${suffix}`)).id;
+  const first = clone("one"); const second = clone("two");
+  const templateRead = fixture.calls.find(call => call.path.startsWith("/api/v1/templates/") &&
+    call.path.split("/").length === 5 && call.method === "GET");
+  const at = (path, method = "GET", actor = accountA) => fixture.calls.findIndex(call => call.path === path &&
+    call.method === method && call.headers.Cookie?.includes(actor.session));
+  const last = (path, method = "GET") => fixture.calls.findLastIndex(call => call.path === path && call.method === method);
+  const between = (path, start, end) => fixture.calls.some((call, index) => index > start && index < end &&
+    call.path === path && call.method === "GET" && call.headers.Cookie?.includes(accountA.session));
+  const templatePath = templateRead.path;
+  const edit = at(`/api/v1/trips/${first}/settings`, "PATCH");
+  const templateUpdate = at(templatePath, "PATCH");
+  const archive = at(`/api/v1/trips/${first}/archive`, "POST");
+  assert.ok(at(templatePath) < edit);
+  assert.ok(between(templatePath, edit, templateUpdate));
+  assert.ok(last(templatePath) > templateUpdate);
+  assert.equal(fixture.calls.filter(call => call.path === templatePath && call.method === "GET" &&
+    call.headers.Cookie?.includes(accountA.session)).length, 3);
+  assert.ok(between(`/api/v1/trips/${first}`, edit, templateUpdate));
+  assert.ok(at(`/api/v1/trips/${second}`) < edit);
+  assert.ok(between(`/api/v1/trips/${second}`, edit, templateUpdate));
+  for (const id of [first, second]) {
+    assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${id}/template-entries`).length, 3);
+    assert.ok(fixture.calls.filter(call => call.path === `/api/v1/trips/${id}/itinerary`).length >= 3);
+    assert.ok(between(`/api/v1/trips/${id}/template-entries`, edit, templateUpdate));
+    assert.ok(between(`/api/v1/trips/${id}/itinerary`, edit, templateUpdate));
+    assert.ok(between(`/api/v1/trips/${id}/template-entries`, templateUpdate, archive));
+    assert.ok(between(`/api/v1/trips/${id}/itinerary`, templateUpdate, archive));
+    assert.ok(between(`/api/v1/trips/${id}`, templateUpdate, archive));
+  }
+  assert.equal(fixture.trips.get(first).title, "M03 synthetic changed");
+  assert.equal(fixture.trips.get(second).title, "M03 synthetic clone");
+});
+
+test("M03 rejects clone and template mutations that leak into each other or expose private fields", async () => {
+  for (const [fault, message] of [
+    ["clone-template-mutation", /Template after clone edit: original template changed/],
+    ["clone-sibling-mutation", /Second clone: sibling settings changed/],
+    ["clone-first-read-mutation", /First clone after edit: settings did not persist/],
+    ["template-update-first-entries", /First clone after template update: cloned entries changed/],
+    ["template-update-first-itinerary", /First clone after template update: itinerary changed/],
+    ["template-update-sibling-itinerary", /Sibling after template update: itinerary changed/],
+    ["template-update-first-settings", /First clone after template update: trip settings changed/],
+    ["template-update-sibling-settings", /Sibling after template update: trip settings changed/],
+    ["template-update-settings-private", /Sibling after template update: private sentinel leaked/],
+    ["unsafe-clone", /Clone template: private sentinel leaked/],
+    ["unsafe-clone-trip", /First clone after edit: private sentinel leaked/],
+    ["unsafe-clone-entries", /First cloned entries: private sentinel leaked/],
+    ["unsafe-clone-itinerary", /First itinerary: private sentinel leaked/],
+    ["unsafe-snapshot", /Snapshot clone: private sentinel leaked/],
+    ["unsafe-template-update", /Update template: private sentinel leaked/],
+    ["duplicate-itinerary-trip", /Template, trip, entry, itinerary and source IDs: expected distinct UUIDs/],
+    ["duplicate-itinerary-sibling", /Itinerary IDs: expected distinct UUIDs/],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, new RegExp(privateValues.join("|")));
+      return true;
+    });
+    assert.equal(fixture.templates.size, 0);
+    const clones = [...fixture.trips.values()].filter(row => row.slug.endsWith("-one") || row.slug.endsWith("-two"));
+    assert.equal(clones.length, fault === "unsafe-clone" ? 1 : 2);
+    assert.ok(clones.every(row => row.state === "archived"));
+  }
 });
 
 test("M03 fails closed for unsafe configuration and never calls the network for invalid input", async () => {
@@ -250,6 +395,104 @@ test("M03 refuses stale builds, global-owner credentials, real slugs and cross-t
     await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl, sleep: noDelay }), error => {
       assert.match(error.message, message);
       assert.doesNotMatch(error.message, new RegExp(`${accountA.session}|${accountB.session}|${privateValues[0]}`));
+      return true;
+    });
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+});
+
+test("M03 read-only isolates archived and unscheduled dashboard summaries and compares complete denied bodies", async () => {
+  for (const states of [{ aState: "archived", bState: "unscheduled" }, { aState: "unscheduled", bState: "archived" }]) {
+    const fixture = mock(undefined, states);
+    const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+    const unknown = fixture.calls.filter(call => /^\/api\/v1\/trips\/[^/]+$/.test(call.path) &&
+      ![tripA, tripB].some(id => call.path.endsWith(id)));
+    assert.equal(unknown.length, 2);
+    assert.equal(unknown[0].path, unknown[1].path);
+    assert.deepEqual(unknown.map(call => call.headers.Cookie.split(";")[0].split("=")[1]), [accountA.session, accountB.session]);
+    for (const call of unknown) assert.ok(fixture.calls.some(item => item.path === `${call.path}/details` &&
+      item.headers.Cookie === call.headers.Cookie));
+    for (const [id, session] of [[tripA, accountB.session], [tripB, accountA.session]]) {
+      assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${id}/details` && call.headers.Cookie.includes(session)));
+    }
+    for (const [id, session] of [[tripA, accountA.session], [tripB, accountB.session]]) {
+      assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${id}/details` && call.headers.Cookie.includes(session)));
+    }
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(`${tripA}|${tripB}|${accountA.session}|${accountB.session}`));
+  }
+  const sharedTitle = mock("cross-dashboard-title-collision");
+  await verifyM03({ ...base, fetchImpl: sharedTitle.fetchImpl });
+  for (const fault of ["cross-dashboard-slug-prefix", "cross-dashboard-slug-prefix-reverse",
+    "cross-dashboard-title-prefix", "cross-dashboard-title-prefix-reverse", "cross-dashboard-title-schema"]) {
+    const fixture = mock(fault);
+    const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+  const archived = mock("cross-dashboard-title-schema", { aState: "archived" });
+  const result = await verifyM03({ ...base, fetchImpl: archived.fetchImpl });
+  assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+});
+
+test("M03 rejects inaccessible IDs, slugs and titles anywhere in dashboard summaries, including archived and unscheduled", async () => {
+  for (const [fault, states, label] of [
+    ["cross-dashboard-archived", { bState: "archived" }, "A dashboard"],
+    ["cross-dashboard-unscheduled", { aState: "unscheduled" }, "B dashboard"],
+    ["cross-dashboard-id", {}, "A dashboard"],
+    ["cross-dashboard-compact-id", {}, "A dashboard"],
+    ["cross-dashboard-slug", {}, "A dashboard"],
+    ["cross-dashboard-title", {}, "B dashboard"],
+    ["cross-dashboard-slug-prefix-leak", {}, "B dashboard"],
+    ["cross-dashboard-title-prefix-leak", {}, "B dashboard"],
+    ["cross-dashboard-title-schema-leak", {}, "A dashboard"],
+    ["cross-dashboard-title-state-leak", {}, "A dashboard"],
+    ["cross-dashboard-row-title", {}, "A dashboard"],
+  ]) {
+    const fixture = mock(fault, states);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.equal(error.message, `${label}: inaccessible trip disclosed`);
+      assert.doesNotMatch(error.message, new RegExp(`${tripA}|${tripB}|m03-synthetic|M03 synthetic`));
+      return true;
+    });
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+});
+
+test("M03 fails closed for missing dashboard groups, missing own summaries and private summary data", async () => {
+  for (const [fault, message] of [
+    ["cross-dashboard-missing-group", /A dashboard: missing unscheduled list/],
+    ["cross-dashboard-own-missing", /A dashboard: authorized trip missing/],
+    ["cross-dashboard-private", /A dashboard: private sentinel leaked/],
+    ["cross-dashboard-private-value", /B dashboard: private sentinel leaked/],
+    ["summary-cross", /Synthetic trip A: inaccessible trip disclosed/],
+    ["summary-alias-cross", /Synthetic trip A details: inaccessible trip disclosed/],
+    ["summary-title-cross", /Synthetic trip A details: inaccessible trip disclosed/],
+    ["summary-private", /Synthetic trip B: private sentinel leaked/],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, new RegExp(`${tripA}|${tripB}|${privateValues.join("|")}`));
+      return true;
+    });
+  }
+});
+
+test("M03 rejects any extra data or changed message in inaccessible and unknown trip responses, including details", async () => {
+  for (const [fault, label] of [
+    ["denied-extra", "B cannot read A"],
+    ["denied-unknown-extra", "B unknown trip"],
+    ["denied-message", "B cannot read A"],
+    ["denied-error-extra", "A cannot read B"],
+    ["denied-private", "A cannot read B"],
+    ["denied-alias", "B cannot read A details"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.equal(error.message, `${label}: expected generic not-found error without extra data`);
+      assert.doesNotMatch(error.message, new RegExp(`${tripA}|${tripB}|${privateValues.join("|")}`));
       return true;
     });
     assert.ok(fixture.calls.every(call => call.method === "GET"));

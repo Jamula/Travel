@@ -1,0 +1,140 @@
+import { test, expect } from "@playwright/test";
+
+const tripId = "00000000-0000-4000-8000-000000000075";
+const member = "00000000-0000-4000-8000-000000000076";
+const failure = (code, message) => ({ error: { code, message } });
+const notFound = failure("not_found", "The resource was not found.");
+
+const trip = (title = "Synthetic dashboard trip", slug = "synthetic-dashboard") => ({
+  id: tripId, slug, title, revision: 1, role: "owner", state: "unscheduled", startDate: null, endDate: null,
+});
+
+async function dashboard(page, initial = null) {
+  const state = { trip: initial, dashboardStatus: 200, inaccessible: false, conflict: false, afterConflict: null, calls: [] };
+  const origin = new URL(test.info().project.use.baseURL).origin;
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${origin}/` } } }));
+  await page.route("**/api/v1/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const method = request.method();
+    const data = request.postData() ? request.postDataJSON() : null;
+    const json = (value, status = 200) => route.fulfill({ status, json: value });
+    const denied = () => json(notFound, 404);
+    state.calls.push({ path, method, data });
+    if (path === "/api/v1/auth/session") return json({ userId: member, csrfToken: "synthetic-dashboard-csrf" });
+    if (path === "/api/v1/trips/dashboard" && method === "GET") {
+      if (state.dashboardStatus === 401) return json(failure("unauthorized", "A valid session is required."), 401);
+      const trips = state.trip && !state.inaccessible ? [state.trip] : [];
+      return json({ trips, upcoming: trips.filter(row => row.state === "upcoming"), active: trips.filter(row => row.state === "active"),
+        archived: trips.filter(row => row.state === "archived"), unscheduled: trips.filter(row => row.state === "unscheduled"),
+        past: trips.filter(row => row.state === "past") });
+    }
+    if (path === "/api/v1/trips" && method === "POST") {
+      state.trip = { ...trip(data.title, data.slug), startDate: data.startDate, endDate: data.endDate };
+      return json(state.trip, 201);
+    }
+    if (path === `/api/v1/trips/${tripId}` && method === "GET")
+      return state.trip && !state.inaccessible ? json(state.trip) : denied();
+    if (path === `/api/v1/trips/${tripId}/members` && method === "GET")
+      return state.trip && !state.inaccessible ? json({ members: [{ userId: member, displayName: "Synthetic dashboard member", role: "owner" }] }) : denied();
+    if (path === `/api/v1/trips/${tripId}/archive` || path === `/api/v1/trips/${tripId}/restore`) {
+      if (state.inaccessible) return denied();
+      if (state.conflict && data.revision !== state.trip.revision) {
+        state.conflict = false;
+        if (state.afterConflict === 404) state.inaccessible = true;
+        if (state.afterConflict === 401) state.dashboardStatus = 401;
+        return json(failure("conflict", "The operation conflicts with the current state."), 409);
+      }
+      if (data.revision !== state.trip.revision) return json(failure("conflict", "The operation conflicts with the current state."), 409);
+      state.trip = { ...state.trip, revision: state.trip.revision + 1, state: path.endsWith("/archive") ? "archived" : "unscheduled" };
+      return json(state.trip);
+    }
+    return denied();
+  });
+  return state;
+}
+
+async function open(page) {
+  await page.goto("/trips");
+  await expect(page.getByRole("heading", { name: "Your trips" })).toBeVisible();
+}
+
+test("dashboard distinguishes an empty list and creates an unscheduled trip without exposing other data", async ({ page }) => {
+  await dashboard(page);
+  await open(page);
+  await expect(page.getByText("No trips are shared with you yet.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Unscheduled (0)" })).toBeVisible();
+  await expect(page.getByText("No unscheduled trips.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Archived (0)" })).toBeVisible();
+  await page.getByText("Create a trip", { exact: true }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic new trip");
+  await page.getByLabel("Short link slug").fill("synthetic-new");
+  await page.getByRole("button", { name: "Create trip" }).click();
+  await expect(page.getByText("No trips are shared with you yet.")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Unscheduled (1)" })).toBeVisible();
+  const row = page.getByRole("listitem").filter({ has: page.getByRole("link", { name: "Synthetic new trip" }) });
+  await expect(row).toBeVisible();
+  await expect(row.getByText("to", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Archived (0)" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Synthetic new trip" })).toHaveAttribute("href", `/trips/${tripId}`);
+});
+
+test("dashboard archives and restores with the displayed revision and refreshes stale lifecycle conflicts", async ({ page }) => {
+  const state = await dashboard(page, trip());
+  await open(page);
+  await page.getByRole("button", { name: "Manage" }).click();
+  await expect(page.getByText("State: unscheduled · Your role: owner")).toBeVisible();
+  await page.getByRole("button", { name: "Archive trip" }).click();
+  await expect(page.getByRole("heading", { name: "Archived (1)" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Unscheduled (0)" })).toBeVisible();
+  await expect(page.getByText("State: archived · Your role: owner")).toBeVisible();
+  await page.getByRole("button", { name: "Restore trip" }).click();
+  await expect(page.getByRole("heading", { name: "Archived (0)" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Unscheduled (1)" })).toBeVisible();
+  await expect(page.getByText("State: unscheduled · Your role: owner")).toBeVisible();
+  expect(state.calls.filter(call => call.method === "POST" && call.path.includes("/trips/")).map(call => [call.path, call.data.revision])).toEqual([
+    [`/api/v1/trips/${tripId}/archive`, 1], [`/api/v1/trips/${tripId}/restore`, 2],
+  ]);
+  state.trip = { ...state.trip, revision: 4, state: "archived" };
+  state.conflict = true;
+  await page.getByRole("button", { name: "Archive trip" }).click();
+  await expect(page.getByRole("alert")).toHaveText("This trip changed. Review its current state before trying again.");
+  await expect(page.getByText("State: archived · Your role: owner")).toBeVisible();
+  await page.getByRole("button", { name: "Restore trip" }).click();
+  await expect(page.getByText("State: unscheduled · Your role: owner")).toBeVisible();
+  expect(state.calls.filter(call => call.method === "POST" && call.path.includes("/trips/")).slice(2).map(call => [call.path, call.data.revision])).toEqual([
+    [`/api/v1/trips/${tripId}/archive`, 3], [`/api/v1/trips/${tripId}/restore`, 4],
+  ]);
+});
+
+test("dashboard removes inaccessible links and selected member data after a protected 404", async ({ page }) => {
+  const state = await dashboard(page, trip());
+  await open(page);
+  await page.getByRole("button", { name: "Manage" }).click();
+  await expect(page.getByText("Synthetic dashboard member — owner")).toBeVisible();
+  state.inaccessible = true;
+  await page.getByRole("button", { name: "Archive trip" }).click();
+  await expect(page.getByRole("alert")).toHaveText("This trip is unavailable or is no longer shared with you.");
+  await expect(page.getByRole("link", { name: "Synthetic dashboard trip" })).toHaveCount(0);
+  await expect(page.getByText("Synthetic dashboard member — owner")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Archive trip" })).toHaveCount(0);
+  await expect(page.getByText("No trips are shared with you yet.")).toBeVisible();
+});
+
+for (const status of [401, 404]) {
+  test(`dashboard preserves the ${status} refresh outcome when a stale lifecycle conflicts`, async ({ page }) => {
+    const state = await dashboard(page, trip());
+    await open(page);
+    await page.getByRole("button", { name: "Manage" }).click();
+    await expect(page.getByText("State: unscheduled · Your role: owner")).toBeVisible();
+    state.trip = { ...state.trip, revision: 2 };
+    state.conflict = true;
+    state.afterConflict = status;
+    await page.getByRole("button", { name: "Archive trip" }).click();
+    if (status === 401) await expect(page.getByText("You need to sign in to view your trips.")).toBeVisible();
+    else await expect(page.getByRole("alert")).toHaveText("This trip is unavailable or is no longer shared with you.");
+    await expect(page.getByText("This trip changed. Review its current state before trying again.")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Archive trip" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Synthetic dashboard trip" })).toHaveCount(0);
+  });
+}
