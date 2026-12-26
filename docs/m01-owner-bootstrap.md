@@ -49,7 +49,11 @@ release workflow option, not an owner lookup or a substitute for this gate.
    The Cosmos adapter stores each `data` value as a JSON string; parse it
    locally and count records with numeric `is_owner == 1`. `1` confirms a
    global owner; `0` confirms absence only when the query completed against
-   the correct container and partition. Any read failure or different result
+   the correct container and partition and the operator established that prior
+   owner writes are visible. Verify that the account uses `Strong` consistency
+   for the read, or use a proven Cosmos session token that includes prior owner
+   writes. Under `Session` consistency a separate client can miss a recent
+   write; a zero result without this proof is inconclusive. Any read failure or different result
    is inconclusive and must be investigated, not treated as absence. Do not
    print raw rows or IDs, and do not share the query output or credentials.
 4. If an owner exists, do not bootstrap again. The operator can privately use

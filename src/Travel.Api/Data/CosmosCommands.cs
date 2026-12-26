@@ -118,7 +118,7 @@ internal static class CosmosCommands
                     .ThenBy(row => n == "m03-trips" ? Field(row, "start_date") ?? "9999-12-31" : Field(row, "slug"), StringComparer.Ordinal)
                     .ThenBy(row => Field(row, "slug"), StringComparer.Ordinal).ToArray();
             case "memberships":
-                return (await c.List("member")).Where(member => member.Text("user_id") == S(a[0]))
+                return (await c.Memberships(S(a[0])!))
                     .OrderBy(member => member.Text("trip_id"), StringComparer.Ordinal)
                     .Select(member => (object?)CosmosRow.Map(("id", member.Text("trip_id")), ("role", member.Text("role")))).ToArray();
             case "trip" or "m03-trip":
