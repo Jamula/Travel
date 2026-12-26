@@ -37,7 +37,7 @@ internal static class ItineraryEditor
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly Regex Kind = new("^[a-z][a-z0-9_-]{0,39}$", RegexOptions.CultureInvariant);
     private static readonly Regex CommandKey = new("^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant);
-    private static readonly Regex PrivateText = new(@"\b(?:booking|reservation|confirmation|ticket)[ _-]*(?:ref(?:erence)?|number|code|no\b\.?)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b|\b(?:booking|reservation|confirmation|ticket)(?:\s*[:#=]\s*[A-Za-z0-9-]{3,}|(?:\s*[-_.]\s*|\s+)(?=[A-Za-z0-9-]*[0-9]|(?-i:[A-Z]{4,})\b)[A-Za-z0-9-]{3,})\b|\b(?:PNR|record\s+locator)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PrivateText = new(@"\b(?:booking|reservation|confirmation|ticket)[ _-]*(?:ref(?:erence)?|number|code|no\b\.?)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b|\b(?:booking|reservation|confirmation|ticket)(?:\s*[:#=]\s*[A-Za-z0-9-]{3,}|(?:\s*[-_.]\s*|\s+)(?=[A-Za-z0-9-]*[0-9]|(?-i:[A-Z]{4,})\b)[A-Za-z0-9-]{3,})\b|\b(?:PNR|record[\s_-]+locator)(?:[\s_-]*[:#=][\s_-]*|[\s_-]+)[A-Za-z0-9-]{3,}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const string Manual = "manual";
 
@@ -140,8 +140,8 @@ internal static class ItineraryEditor
         var end = request.Has(nameof(request.EndsAtUtc)) ? request.EndsAtUtc : current?.OptionalText("ends_at_utc");
         var zone = request.Has(nameof(request.TimeZone)) ? request.TimeZone : current?.OptionalText("time_zone");
         var position = request.Has(nameof(request.Position)) ? request.Position : current is { } row ? (int)row.Number("position") : 0;
-        if (title is null || title.Trim().Length is < 1 or > 160 || title.Any(char.IsControl) || PrivateText.IsMatch(title) ||
-            kind is null || !Kind.IsMatch(kind) || PrivateText.IsMatch(kind.Replace('-', ' ').Replace('_', ' ')) ||
+        if (title is null || title.Trim().Length is < 1 or > 160 || title.Any(char.IsControl) || PrivateIdentifier(title) ||
+            kind is null || !Kind.IsMatch(kind) || PrivateIdentifier(kind) ||
             status is not ("confirmed" or "optional" or "unverified" or "conflicted") ||
             position is null or < 0 || zone is not null && (zone.Length is < 1 or > 100 || !ValidZone(zone))) return null;
         if (dateOnly == true)
@@ -185,7 +185,8 @@ internal static class ItineraryEditor
         try { _ = TripImport.ToUtc(value); return true; } catch (FormatException) { return false; }
     }
 
-    private static bool PrivateIdentifier(string? value) => value is not null && PrivateText.IsMatch(value.Replace('-', ' ').Replace('_', ' '));
+    private static bool PrivateIdentifier(string? value) => value is not null && (PrivateText.IsMatch(value) ||
+        PrivateText.IsMatch(value.Replace('-', ' ').Replace('_', ' ')));
 
     private static string Stamp(DateTimeOffset value, bool fractional = false) => value.UtcDateTime.ToString(!fractional && value.Ticks % TimeSpan.TicksPerSecond == 0 ?
         "yyyy-MM-dd'T'HH:mm:ss'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
