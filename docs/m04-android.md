@@ -1,6 +1,6 @@
 # M04: Android PWA install and offline privacy
 
-Issue: [#63](https://github.com/Jamula/Travel/issues/63). This is a physical Android receipt, separate from the browser fixture. The fixture uses only synthetic identities, a trip, itinerary and messages; do not use real trip records, booking references, passenger data or credentials.
+Issue: [#63](https://github.com/Jamula/Travel/issues/63). This is a physical Android receipt, separate from the browser fixture. The fixture uses only synthetic identities, a trip, itinerary, messages and protected-document metadata; do not use real trip records, booking references, passenger data or credentials.
 
 ## Automated fixture
 
@@ -15,7 +15,7 @@ npm --prefix infra/worker exec -- playwright install chromium
 npm --prefix infra/worker exec -- playwright test --config infra/worker/playwright.m04.config.js m04-android.spec.js
 ```
 
-The M04 Playwright config uses ports 5280–5282 and discovers `infra/worker/e2e/m04-android.spec.js` through its inherited `testDir`. The spec enables service workers and uses Playwright's Pixel 7/Chromium profile. It checks install metadata and icon dimensions, real service-worker activation, default public-only caches (every cached response body, including a non-API sentinel probe), a cold offline reopen of an explicitly saved itinerary, and private IndexedDB/Cache Storage cleanup before logout reaches the API. It does not prove an Android installation, launcher, physical network transition or physical data clearance.
+The M04 Playwright config uses ports 5280–5282 and discovers `infra/worker/e2e/m04-android.spec.js` through its inherited `testDir`. The spec enables service workers and uses Playwright's Pixel 7/Chromium profile. It checks install metadata and icon dimensions, real service-worker activation, default public-only caches (every cached response body, including a non-API sentinel probe), a cold offline reopen of an explicitly saved itinerary without shared messages or protected-document metadata, and private IndexedDB/Cache Storage cleanup before logout reaches the API. It does not prove an Android installation, launcher, physical network transition or physical data clearance.
 
 ## Owner physical-device receipt
 
