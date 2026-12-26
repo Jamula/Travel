@@ -384,6 +384,14 @@ public sealed class ReliabilityTests
         Assert.HasCount(2, reservationsBefore.EnumerateArray().ToArray());
         Assert.HasCount(7, sourcesBefore.EnumerateArray().ToArray());
         Assert.HasCount(2, documentsBefore.EnumerateArray().ToArray());
+        var documents = documentsBefore.EnumerateArray().ToArray();
+        CollectionAssert.AreEquivalent(new[] { "private", "sg-test-itinerary" }, documents.Select(row => row.GetProperty("key").GetString()).ToArray());
+        var privateMetadata = documents.Single(row => row.GetProperty("key").GetString() == "private");
+        Assert.AreEqual("unverified", privateMetadata.GetProperty("status").GetString());
+        Assert.IsTrue(privateMetadata.GetProperty("contentAvailable").GetBoolean());
+        Assert.IsFalse(privateMetadata.TryGetProperty("objectKey", out _));
+        var fixtureMetadata = documents.Single(row => row.GetProperty("key").GetString() == "sg-test-itinerary");
+        Assert.IsFalse(fixtureMetadata.GetProperty("contentAvailable").GetBoolean());
         var hotel = reservationsBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "hotel");
         var arrival = itineraryBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "arrival");
         Assert.AreEqual(hotel.GetProperty("id").GetString(), arrival.GetProperty("reservationId").GetString());
