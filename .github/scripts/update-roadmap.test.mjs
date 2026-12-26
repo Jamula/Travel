@@ -24,15 +24,15 @@ test("maps milestone and issue identifiers without exposing issue titles", () =>
   const summary = summarize(fixture);
   assert.equal(summary.rows[0].status, "Closed");
   assert.equal(summary.rows[0].lastClosure, "2026-12-20");
-  assert.equal(summary.rows[1].status, "In progress (GitHub); Synthetic implementation; real Singapore import gate");
+  assert.equal(summary.rows[1].status, "In progress (GitHub); Synthetic import and manual readiness; real Singapore import gate");
   assert.equal(summary.rows[1].closed.length, 1);
   assert.equal(summary.rows[1].linkedIssues.length, 2);
   assert.equal(summary.rows[2].status, "Closed");
   assert.equal(summary.rows[3].status, "Local implementation; OIDC and device E2E gates");
   assert.equal(summary.rows[4].status, "Local MCP; ChatGPT integration gate");
   assert.equal(summary.rows[5].status, "Manual-only; live provider access is separately out of scope");
-  assert.equal(summary.rows[6].status, "Local foundations; notification delivery gate");
-  assert.equal(summary.rows[7].status, "Planned; calendar/PDF import and optional TripIt API qualification");
+  assert.equal(summary.rows[6].status, "Scheduling/archive foundations; live delivery gate");
+  assert.equal(summary.rows[7].status, "Local import/preview/commit foundations; live source/provider gates");
   assert.equal(summary.unmapped, 1);
   const status = statusBlock(summary);
   assert.match(status, /\[#10\]\(https:\/\/github.com\/Jamula\/Travel\/milestone\/10\)/);
@@ -70,14 +70,30 @@ test("all linked issues closed does not imply an open milestone is closed", () =
 test("Gantt distinguishes completed and active work and preserves external gates", () => {
   const chart = ganttBlock(summarize(fixture));
   assert.match(chart, /:crit, done, m01/);
-  assert.match(chart, /M01 \.NET, invite auth A, OTel and Azure hosting/);
+  assert.match(chart, /M01 protected release credentials and recovery/);
   assert.match(chart, /:active, m02/);
   assert.match(chart, /:done, m03/);
-  assert.match(chart, /:active, m04, after m03/);
-  assert.match(chart, /:active, m06, after m03/);
-  assert.match(chart, /:active, m07, after m03/);
-  assert.match(chart, /:active, m08, after m01/);
-  assert.match(chart, /after m06 notify m08/);
+  assert.match(chart, /M03 live multi-trip and membership :done, m03, after m01/);
+  assert.match(chart, /:active, m04, 2026-12-26/);
+  assert.match(chart, /M06 manual-only rewards :active, m06, 2026-12-22/);
+  assert.match(chart, /:active, m07, 2026-12-26/);
+  assert.match(chart, /:active, m08, 2026-12-26/);
+  assert.match(chart, /Public routing and DNS verified :done, dns, 2026-12-22/);
+  assert.match(chart, /:milestone, sg, after m02, 0d/);
+  assert.match(chart, /:milestone, live, after m04 m05, 0d/);
+  assert.match(chart, /:milestone, notify, after m07 m08, 0d/);
+  assert.match(chart, /after m01 m03 sg live notify/);
+  assert.match(chart, /dates and bar lengths are illustrative/);
+});
+
+test("closed M06 is shown as done and no longer depends on M03", () => {
+  const summary = summarize({
+    ...fixture,
+    milestones: [{ number: 6, title: "M06: Integrations and travel rewards", state: "closed" }],
+  });
+  assert.equal(summary.rows[5].status, "Closed");
+  assert.match(ganttBlock(summary), /M06 manual-only rewards :done, m06, 2026-12-22/);
+  assert.doesNotMatch(ganttBlock(summary), /m06, after m03/);
 });
 
 test("M08 is mapped by its native milestone, title or label and exposes only numeric links", () => {

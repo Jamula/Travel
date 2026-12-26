@@ -3,13 +3,13 @@ import { pathToFileURL } from "node:url";
 
 export const roadmap = [
   ["M01", "Bootstrap, Azure release and auth", "Azure release, DNS, ASF onboarding and recovery gates", "active"],
-  ["M02", "Singapore and first-trip migration", "Synthetic implementation; real Singapore import gate", "active"],
+  ["M02", "Singapore and first-trip migration", "Synthetic import and manual readiness; real Singapore import gate", "active"],
   ["M03", "Multi-trip, templates and membership", "Local implementation; production verification gate", "active"],
   ["M04", "PWA, collaboration and OIDC identity", "Local implementation; OIDC and device E2E gates", "active"],
   ["M05", "MCP and ChatGPT integration", "Local MCP; ChatGPT integration gate", "active"],
   ["M06", "Integrations and travel rewards", "Manual-only; live provider access is separately out of scope", "active"],
-  ["M07", "Reminders, freshness and archive", "Local foundations; notification delivery gate", "active"],
-  ["M08", "Import existing trips from TripIt and documents", "Planned; calendar/PDF import and optional TripIt API qualification", "active"],
+  ["M07", "Reminders, freshness and archive", "Scheduling/archive foundations; live delivery gate", "active"],
+  ["M08", "Import existing trips from TripIt and documents", "Local import/preview/commit foundations; live source/provider gates", "active"],
 ];
 
 const markers = {
@@ -18,6 +18,7 @@ const markers = {
 };
 
 const milestoneRange = `${roadmap[0][0]}-${roadmap.at(-1)[0]}`;
+const planAnchor = "2026-12-26";
 
 function ids(text) {
   return new Set((String(text ?? "").match(/\bM\d{2}\b/gi) ?? []).map(id => id.toUpperCase()));
@@ -107,25 +108,27 @@ export function ganttBlock(summary) {
   return [
     "```mermaid",
     "gantt",
-    "    title Travel: autonomous-agent plan (illustrative kickoff)",
+    "    title Travel: dependency order (dates and bar lengths are illustrative)",
     "    dateFormat YYYY-MM-DD",
     "    axisFormat %d %b",
-    "    section Foundation",
-    `    M01 .NET, invite auth A, OTel and Azure hosting :crit, ${tag("M01")}m01, 2026-12-21, 14d`,
-    "    section Domain",
-    `    M02 Singapore synthetic import and auth :${tag("M02")}m02, after m01, 10d`,
-    `    M03 Multi-trip and membership :${tag("M03")}m03, after m01, 10d`,
-    "    section Parallel features",
-    `    M04 PWA, collaboration and OIDC :${tag("M04")}m04, after m03, 14d`,
-    `    M05 MCP and ChatGPT :${tag("M05")}m05, after m03, 10d`,
-    `    M06 Five fixture-tested adapters in parallel :${tag("M06")}m06, after m03, 21d`,
-    `    M07 Reminders and archive :${tag("M07")}m07, after m03, 14d`,
-    `    M08 TripIt calendar and PDF import :${tag("M08")}m08, after m01, 14d`,
+    "    section Verified and closed",
+    "    Public routing and DNS verified :done, dns, 2026-12-22, 1d",
+    `    M06 manual-only rewards :${tag("M06")}m06, 2026-12-22, 1d`,
+    "    section M01 - Foundation",
+    `    M01 protected release credentials and recovery :crit, ${tag("M01")}m01, ${planAnchor}, 2d`,
+    `    M01 ASF, coverage and OTel evidence :active, ops, ${planAnchor}, 3d`,
+    "    section Parallel milestone work",
+    `    M02 manual readiness and Singapore import :${tag("M02")}m02, ${planAnchor}, 2d`,
+    `    M03 live multi-trip and membership :${tag("M03")}m03, after m01, 2d`,
+    `    M04 PWA, devices and OIDC :${tag("M04")}m04, ${planAnchor}, 3d`,
+    `    M05 MCP and ChatGPT :${tag("M05")}m05, ${planAnchor}, 3d`,
+    `    M07 scheduling, freshness and archive :${tag("M07")}m07, ${planAnchor}, 3d`,
+    `    M08 calendar, PDF and owner review :${tag("M08")}m08, ${planAnchor}, 3d`,
     "    section External gates",
-    "    Singapore real-data approval and import :sg, after m02, 7d",
-    "    Travel notification delivery and live gate :notify, after m07, 7d",
-    "    section Release",
-    "    End-to-end integration, QA and release :crit, qa, after m06 notify m08, 10d",
+    "    Singapore owner approval and protected import :milestone, sg, after m02, 0d",
+    "    Live providers, devices and ChatGPT :milestone, live, after m04 m05, 0d",
+    "    Reminder delivery and live TripIt :milestone, notify, after m07 m08, 0d",
+    "    End-to-end live acceptance :crit, qa, after m01 m03 sg live notify, 1d",
     "```",
   ].join("\n");
 }
