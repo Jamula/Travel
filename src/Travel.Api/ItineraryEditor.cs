@@ -37,7 +37,7 @@ internal static class ItineraryEditor
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly Regex Kind = new("^[a-z][a-z0-9_-]{0,39}$", RegexOptions.CultureInvariant);
     private static readonly Regex CommandKey = new("^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant);
-    private static readonly Regex PrivateText = new(@"\b(?:booking|reservation|confirmation|ticket)[ _-]*(?:ref(?:erence)?|number|code|no\b\.?)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b|\b(?:booking|reservation|confirmation|ticket)\s*[:#=]\s*[A-Za-z0-9-]{3,}\b|\b(?:PNR|record\s+locator)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PrivateText = new(@"\b(?:booking|reservation|confirmation|ticket)[ _-]*(?:ref(?:erence)?|number|code|no\b\.?)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b|\b(?:booking|reservation|confirmation|ticket)(?:\s*[:#=]\s*[A-Za-z0-9-]{3,}|(?:\s*[-_.]\s*|\s+)(?=[A-Za-z0-9-]*[0-9]|(?-i:[A-Z]{4,})\b)[A-Za-z0-9-]{3,})\b|\b(?:PNR|record\s+locator)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const string Manual = "manual";
 
@@ -102,9 +102,11 @@ internal static class ItineraryEditor
         if (row.Number("revision") != request.Revision) return Conflict(request.Revision.Value, row.Number("revision"));
         var fields = Normalize(request, row);
         if (fields is null) return Invalid("Provide a safe title, a valid date or timestamp, time zone and nonnegative position; booking references are not accepted.");
-        if (request.Has(nameof(request.Status)) && request.Status == "confirmed" &&
+        var explicitConfirmation = request.Has(nameof(request.Status)) && request.Status == "confirmed";
+        if (explicitConfirmation &&
             TripImport.ItineraryView(row, Clock(context)).SourceStatus != "confirmed")
             return Invalid("A confirmed itinerary entry requires a confirmed, fresh source; manual entries remain unverified.");
+        if (fields.Status == "confirmed" && !explicitConfirmation) fields.PreserveConfirmed = true;
         var result = (await data.Query(ImportSql.ItineraryEdit, [TokenService.NewId(), trip, actor, key, fingerprint, row.Text("id"), row.Text("key"),
             request.Revision, JsonSerializer.Serialize(fields, Json), Http.Stamp(Clock(context).GetUtcNow()), trip, actor, trip, row.Text("id"),
             request.Revision, trip, actor, key], token)).First;
@@ -114,6 +116,9 @@ internal static class ItineraryEditor
             if (raced is { } winner) return await Replay(winner, fingerprint, trip, context, data, token);
             var latest = (await data.Query(ImportSql.ItineraryEntry, [trip, row.Text("id"), row.Text("key"), row.Text("id")], token)).First;
             if (latest is null) return Http.Error(await Access(trip, context, data, token) is null ? Http.NotFound : Http.Conflict);
+            if (explicitConfirmation && latest.Value.Number("revision") == request.Revision &&
+                TripImport.ItineraryView(latest.Value, Clock(context)).SourceStatus != "confirmed")
+                return Invalid("A confirmed itinerary entry requires a confirmed, fresh source; manual entries remain unverified.");
             return Conflict(request.Revision.Value, latest.Value.Number("revision"));
         }
         return await Saved(result.Value, trip, context, data, token);
@@ -224,5 +229,7 @@ internal static class ItineraryEditor
         string? TimeZone, int Position)
     {
         public int Position { get; set; } = Position;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? PreserveConfirmed { get; set; }
     }
 }
