@@ -281,10 +281,13 @@ public sealed record TripSummary(string Id, string? Slug, string? Title, long? R
     public string? Name => Title ?? Slug;
 }
 public sealed record TripReadiness(string TripId, string? EntryRequirement, string? EntryStatus, string? EntryEligibility,
-    string? SourceId, string? SourceReference, string? SourceUrl, string? SourceStatus, string? CheckedAt, string? SourceExpiresAt = null, string? SourceType = null);
+    string? SourceId, string? SourceReference, string? SourceUrl, string? SourceStatus, string? CheckedAt, string? SourceExpiresAt = null, string? SourceType = null,
+    OfficialLink? OfficialLink = null);
 public sealed record TravelDocuments(TravelDocument[] Documents);
 public sealed record TravelDocument(string Id, string Key, string Title, string? MediaType, string? Status, string? SourceId,
-    string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null, string? SourceType = null);
+    string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null, string? SourceType = null,
+    OfficialLink? OfficialLink = null);
+public sealed record OfficialLink(string? Url, string? Status, bool Confirmed, string? Provenance);
 
 public static class ReadinessEvidence
 {
@@ -309,6 +312,8 @@ public static class ReadinessEvidence
     };
     public static TravelDocument Normalize(TravelDocument document) => document with { SourceStatus = Freshness(document.SourceStatus, document.SourceExpiresAt) };
     public static bool Official(string? type) => type is "official" or "synthetic-official-link";
+    public static bool Official(OfficialLink? link, string? sourceUrl) => link?.Provenance == "official-domain" &&
+        link.Url is not null && string.Equals(link.Url, sourceUrl, StringComparison.Ordinal);
     public static string? SafeSourceUrl(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType is UriHostNameType.Dns &&
         string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;

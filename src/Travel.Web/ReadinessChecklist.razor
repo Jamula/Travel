@@ -23,7 +23,7 @@
                     @if (readiness.EntryStatus is "optional" or "conflicted") { <p>Recorded status: @ReadinessEvidence.Label(readiness.EntryStatus).</p> }
                     @if (ReadinessEvidence.SafeSourceUrl(readiness.SourceUrl) is { } source)
                     {
-                        <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(readiness.SourceType) ? "Official entry guidance" : "Entry guidance")</a></p>
+                        <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(readiness.OfficialLink, source) ? "Official entry guidance" : "Entry guidance")</a></p>
                         @if (!string.IsNullOrWhiteSpace(readiness.SourceReference)) { <p>Source: @readiness.SourceReference</p> }
                     }
                     else { <p>No source link has been recorded.</p> }
@@ -70,7 +70,7 @@
                             }
                             @if (ReadinessEvidence.SafeSourceUrl(document.SourceUrl) is { } source)
                             {
-                                <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(document.SourceType) ? "Official document source" : "Document source")</a></p>
+                                <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(document.OfficialLink, source) ? "Official document source" : "Document source")</a></p>
                             }
                         </li>
                     }

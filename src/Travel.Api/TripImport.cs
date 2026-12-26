@@ -255,8 +255,9 @@ public static class TripImport
     {
         id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
         sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus = NestedSource(row, clock),
-        sourceUrl = row.OptionalText("source_url"), sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
+        sourceUrl = ReliabilityService.SafeUrl(row.OptionalText("source_url")), sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
         sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
+        officialLink = ReliabilityService.OfficialLinkFor(ReliabilityService.SafeUrl(row.OptionalText("source_url")), NestedSource(row, clock)),
         contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
     };
 
@@ -277,13 +278,13 @@ public static class TripImport
         var checkedAt = Field("source_id") is not null ? Field("source_checked_at") : Field("checked_at");
         var options = Field("suitable_options") is { } encoded ? JsonSerializer.Deserialize<string[]>(encoded, JsonOptions) : null;
         var sourceKey = Field("source_key");
-        var url = ReliabilityService.SafeUrl(Field("linked_source_url") ?? Field("source_url"));
+        var url = ReliabilityService.SafeUrl(Field("source_id") is not null ? Field("linked_source_url") : Field("source_url"));
         var freshness = new SourceFreshness(sourceKey, source, source == "confirmed",
             readiness is { } staleRow && staleRow.TryGetProperty("source_stale", out var stale) && stale.ValueKind != JsonValueKind.Null && stale.GetInt64() == 1 ||
                 source == "stale", checkedAt, checkedAt,
             readiness is { } ageRow && ageRow.TryGetProperty("source_max_age_seconds", out var age) && age.ValueKind != JsonValueKind.Null ? age.GetInt32() : null,
             ReliabilityService.OfficialLinkFor(url, source));
-        var entryStatus = status == "confirmed" && source is "unverified" or "stale" or "conflicted" ? "unverified" : status;
+        var entryStatus = status == "confirmed" && source != "confirmed" ? "unverified" : status;
         return new
         {
             tripId, displayTimeZone = Field("display_time_zone"), dietaryRequirement = Field("dietary_requirement"),

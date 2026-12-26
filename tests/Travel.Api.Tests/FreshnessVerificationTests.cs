@@ -377,6 +377,87 @@ public sealed class FreshnessVerificationTests
         AssertLink(stored, "unverified", "official-domain", OfficialUrl);
     }
 
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task Schedule_and_retry_return_committed_states_when_postcommit_enrichment_is_unavailable(bool cosmos, bool association)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        host.FailQueryAfter(Sql("Source"), 1);
+        var scheduled = await host.Schedule(owner, "linked", "official");
+        Assert.AreEqual("pending", scheduled.GetProperty("state").GetString());
+        Assert.AreEqual("official", scheduled.GetProperty("sourceKey").GetString());
+        Assert.AreEqual("unverified", scheduled.GetProperty("sourceStatus").GetString());
+        AssertLink(scheduled, "unverified", "unverified", null);
+        host.FailQuery(null);
+        var stored = await host.Get(trip, $"reminders/{scheduled.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual("pending", stored.GetProperty("state").GetString());
+        Assert.AreEqual("suggested", stored.GetProperty("sourceStatus").GetString());
+
+        host.Delivery(TravelNotificationStatus.Unavailable);
+        var dispatch = await host.Send("POST", $"/api/v1/trips/{trip}/reminders/dispatch", owner);
+        Assert.AreEqual(HttpStatusCode.OK, dispatch.StatusCode);
+        var failed = (await Host.Body(dispatch)).GetProperty("reminders")[0];
+        Assert.AreEqual("failed", failed.GetProperty("state").GetString());
+        host.Delivery(TravelNotificationStatus.Accepted);
+        host.FailQuery(association && !cosmos ? Sql("ReminderSource") : Sql("Source"));
+        var retry = await host.Send("POST", $"/api/v1/trips/{trip}/reminders/{scheduled.GetProperty("id").GetString()}/retry", owner, new { attempt = 1 });
+        Assert.AreEqual(HttpStatusCode.OK, retry.StatusCode, await retry.Content.ReadAsStringAsync());
+        var retried = await Host.Body(retry);
+        Assert.AreEqual("accepted", retried.GetProperty("state").GetString());
+        Assert.AreEqual(2, retried.GetProperty("attempts").GetInt32());
+        Assert.AreEqual("unverified", retried.GetProperty("sourceStatus").GetString());
+        AssertLink(retried, "unverified", "unverified", null);
+        if (cosmos || !association) Assert.AreEqual("official", retried.GetProperty("sourceKey").GetString());
+        host.FailQuery(null);
+        var duplicate = await host.Send("POST", $"/api/v1/trips/{trip}/reminders/{scheduled.GetProperty("id").GetString()}/retry", owner, new { attempt = 1 });
+        Assert.AreEqual(HttpStatusCode.OK, duplicate.StatusCode);
+        var accepted = await Host.Body(duplicate);
+        Assert.AreEqual("accepted", accepted.GetProperty("state").GetString());
+        Assert.AreEqual(2, accepted.GetProperty("attempts").GetInt32());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Linked_null_urls_and_unsafe_document_urls_never_fall_back_to_copied_evidence(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        var linked = await host.Schedule(owner, "linked", "official");
+        await host.SetOfficial(trip, "confirmed", null, "2026-12-21T12:00:00Z");
+        var source = await host.Get(trip, "freshness/official", owner);
+        Assert.AreEqual("confirmed", source.GetProperty("status").GetString());
+        Assert.AreEqual(JsonValueKind.Null, source.GetProperty("url").ValueKind);
+        AssertLink(source, "unverified", "unverified", null);
+        var readiness = await host.Get(trip, "readiness", owner);
+        Assert.AreEqual("confirmed", readiness.GetProperty("sourceStatus").GetString());
+        Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("sourceUrl").ValueKind);
+        AssertLink(readiness, "unverified", "unverified", null);
+        var reminder = await host.Get(trip, $"reminders/{linked.GetProperty("id").GetString()}", owner);
+        AssertLink(reminder, "unverified", "unverified", null);
+
+        foreach (var url in new[] { "https://user:synthetic@example.test/path", "https://www.ica.gov.sg/path?token=synthetic" })
+        {
+            await host.SetSourceUrl(trip, "hotel", url);
+            var documents = (await host.Get(trip, "documents", owner)).GetProperty("documents");
+            var document = documents.EnumerateArray().Single(item => item.GetProperty("key").GetString() == "sg-test-itinerary");
+            Assert.AreEqual(JsonValueKind.Null, document.GetProperty("sourceUrl").ValueKind);
+            AssertLink(document, "unverified", "unverified", null);
+            var metadata = await host.Get(trip, "documents/sg-test-itinerary/metadata", owner);
+            Assert.AreEqual(JsonValueKind.Null, metadata.GetProperty("sourceUrl").ValueKind);
+            AssertLink(metadata, "unverified", "unverified", null);
+            Assert.IsFalse(metadata.GetRawText().Contains("synthetic", StringComparison.Ordinal) && metadata.GetRawText().Contains("https://", StringComparison.Ordinal));
+        }
+    }
+
     private static void AssertLink(JsonElement row, string status, string provenance, string? url)
     {
         var link = row.GetProperty("officialLink");
@@ -395,7 +476,7 @@ public sealed class FreshnessVerificationTests
     private sealed record Session(string Trip, string Token, string Csrf);
 
     private sealed class Host(WebApplication app, HttpClient client, TrackingGateway gateway, CosmosGatewayTests.FakeCosmosStore? store,
-        TrackingCosmosStore? tracking, TestClock clock) : IAsyncDisposable
+        TrackingCosmosStore? tracking, TestClock clock, AcceptedDelivery delivery) : IAsyncDisposable
     {
         public TestClock Clock { get; } = clock;
 
@@ -415,11 +496,12 @@ public sealed class FreshnessVerificationTests
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
-            builder.Services.AddSingleton<ITravelNotificationDelivery>(new AcceptedDelivery());
+            var delivery = new AcceptedDelivery();
+            builder.Services.AddSingleton<ITravelNotificationDelivery>(delivery);
             var app = builder.Build();
             app.UseTravelApi();
             await app.StartAsync();
-            return new Host(app, app.GetTestClient(), gateway, store, tracking, clock);
+            return new Host(app, app.GetTestClient(), gateway, store, tracking, clock, delivery);
         }
 
         public async Task<Session> Bootstrap()
@@ -479,6 +561,20 @@ public sealed class FreshnessVerificationTests
             Assert.IsTrue(await store.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
         }
 
+        public async Task SetSourceUrl(string trip, string key, string? url)
+        {
+            if (store is null)
+            {
+                await gateway.Query("UPDATE sources SET url=? WHERE trip_id=? AND key=?", [url, trip, key], default);
+                return;
+            }
+            var item = store.Snapshot().Single(value => value.Type == "import" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
+            var source = data["sources"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
+            source["url"] = url;
+            Assert.IsTrue(await store.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
         public async Task SetReminderSource(string trip, string id, string key)
         {
             if (store is null)
@@ -497,7 +593,9 @@ public sealed class FreshnessVerificationTests
         public Task<QueryResult> Query(string sql, object?[] args) => gateway.Query(sql, args, default);
         public int RawReads(string type, string trip) => tracking?.Gets.Count(id => id == PointId(type, trip)) ?? 0;
         public void Reset() { gateway.Calls.Clear(); tracking?.Gets.Clear(); }
-        public void FailQuery(string? sql) => gateway.Failure = sql;
+        public void FailQuery(string? sql) { gateway.Failure = sql; gateway.FailureAfter = 0; gateway.Calls.Clear(); }
+        public void FailQueryAfter(string sql, int count) { gateway.Failure = sql; gateway.FailureAfter = count; }
+        public void Delivery(TravelNotificationStatus status) => delivery.Next = status;
 
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
         {
@@ -528,10 +626,11 @@ public sealed class FreshnessVerificationTests
         public IWorkerGateway Inner { get; } = inner;
         public ConcurrentQueue<(string Sql, object?[] Args)> Calls { get; } = new();
         public string? Failure { get; set; }
+        public int FailureAfter { get; set; }
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
         {
             Calls.Enqueue((sql, parameters));
-            if (sql == Failure) throw new DataUnavailableException();
+            if (sql == Failure && Calls.Count(call => call.Sql == sql) > FailureAfter) throw new DataUnavailableException();
             return Inner.Query(sql, parameters, cancellationToken);
         }
         public Task<bool> Health(CancellationToken token) => Inner.Health(token);
@@ -554,7 +653,8 @@ public sealed class FreshnessVerificationTests
 
     private sealed class AcceptedDelivery : ITravelNotificationDelivery
     {
+        public TravelNotificationStatus Next { get; set; } = TravelNotificationStatus.Accepted;
         public Task<TravelNotificationResult> SubmitAsync(TravelNotificationRequest request, CancellationToken token) =>
-            Task.FromResult(new TravelNotificationResult(TravelNotificationStatus.Accepted));
+            Task.FromResult(new TravelNotificationResult(Next));
     }
 }

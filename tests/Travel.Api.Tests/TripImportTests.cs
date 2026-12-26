@@ -317,7 +317,7 @@ public sealed class TripImportTests
         Assert.AreEqual("unverified", imported.Get("entryEligibility"));
         await factory.Gateway.Query("UPDATE travel_readiness SET entry_status='confirmed' WHERE trip_id=?", [trip], default);
         var unverified = await Body(await factory.Send("GET", readinessPath, editor));
-        Assert.AreEqual("confirmed", unverified.Get("entryStatus"));
+        Assert.AreEqual("unverified", unverified.Get("entryStatus"));
         Assert.AreEqual("unverified", unverified.Get("entryEligibility"));
         Assert.AreEqual("suggested", unverified.Get("sourceStatus"));
         await factory.Gateway.Query("UPDATE sources SET status='confirmed',checked_at=NULL WHERE trip_id=? AND key='official'", [trip], default);

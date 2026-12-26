@@ -145,10 +145,10 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (row is { } created)
         {
             Record(RemindersCount, "schedule", "ok");
-            return Http.Json(await ReminderView(created, token), 201);
+            return Http.Json(await ReminderView(created, token, preserveCommitted: true), 201);
         }
         var winner = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
-        if (winner is { } raced) return await Match(raced, body, due, token) ? Http.Json(await ReminderView(raced, token)) : Http.Error(Http.Conflict);
+        if (winner is { } raced) return await Match(raced, body, due, token) ? Http.Json(await ReminderView(raced, token, preserveCommitted: true)) : Http.Error(Http.Conflict);
         return Http.Error(await Access(tripId, context, token) is null ? Http.NotFound : Http.Conflict);
     }
 
@@ -192,7 +192,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             body?.Attempt is { } previous && previous != current.Value.Number("attempts"))
         {
             Record(RemindersCount, "retry", "duplicate");
-            return Http.Json(await ReminderView(current.Value, token));
+            return Http.Json(await ReminderView(current.Value, token, preserveCommitted: true));
         }
         if (current.Value.Text("state") != "failed" || TripImport.ToUtc(current.Value.Text("due_at")) > clock.GetUtcNow()) return Http.Error(Http.Conflict);
         var now = Now;
@@ -203,12 +203,12 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             if (latest is { } raced && raced.Text("state") is "accepted" or "submitting" || latest is { } other && body?.Attempt is { } attempt && attempt != other.Number("attempts"))
             {
                 Record(RemindersCount, "retry", "duplicate");
-                return Http.Json(await ReminderView(latest.Value, token));
+                return Http.Json(await ReminderView(latest.Value, token, preserveCommitted: true));
             }
             return Http.Error(Http.Conflict);
         }
         Record(RemindersCount, "retry", "attempted");
-        return Http.Json(await ReminderView(await Deliver(claimed.Value, token), token));
+        return Http.Json(await ReminderView(await Deliver(claimed.Value, token), token, preserveCommitted: true));
     }
 
     public async Task<IResult> Sources(string tripId, HttpContext context, CancellationToken token)
@@ -506,10 +506,19 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         }).ToArray();
     }
 
-    private async Task<object> ReminderView(JsonElement row, CancellationToken token)
+    private async Task<object> ReminderView(JsonElement row, CancellationToken token, bool preserveCommitted = false)
     {
-        var sourceKey = await ReminderSourceKey(row, token);
-        var freshness = await SourceFreshnessAsync(data, row.Text("trip_id"), sourceKey, clock, token);
+        string? sourceKey = null;
+        try { sourceKey = await ReminderSourceKey(row, token); }
+        catch (DataUnavailableException) when (preserveCommitted && !token.IsCancellationRequested)
+        { Record(FreshnessCount, "enrichment", "unavailable"); }
+        var freshness = Freshness(null, sourceKey, clock);
+        if (sourceKey is not null)
+        {
+            try { freshness = await SourceFreshnessAsync(data, row.Text("trip_id"), sourceKey, clock, token); }
+            catch (DataUnavailableException) when (preserveCommitted && !token.IsCancellationRequested)
+            { Record(FreshnessCount, "enrichment", "unavailable"); }
+        }
         return ReminderView(row, sourceKey, freshness);
     }
 
