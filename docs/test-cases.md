@@ -177,7 +177,7 @@ The owner of each issue is `@cyrusjamula` for acceptance and evidence decisions;
 | M02 real-data import | Synthetic M02 P00 cases pass and `M02-M01` owner checklist is complete; expected real counts and conflicts are reconciled without committing real data. |
 | M03 multi-trip | Isolation and template P00 cases pass; lifecycle, empty and invalid state cases pass. |
 | M04 PWA/collaboration | Offline privacy P00 and conflict/idempotency P00 cases pass; device/browser and accessibility checks are recorded. |
-| M05 MCP | Authentication, scope, replay and exact consequential-approval P00 tests pass. |
+| M05 MCP | Authentication, scope, replay and exact consequential-approval P00 tests pass. The owner-operated ChatGPT synthetic discovery/read receipt is separately tracked in [#67 and its evidence guide](m05-chatgpt-connection.md); it is not established by local tests. |
 | M06 integrations | Default tests use synthetic adapters; each live provider needs owner-approved scope/credentials and separate opt-in verification. |
 | M07 reliability/archive | Reminder failure, restoration and authorization P00 tests pass; Travel's notification delivery contract is verified and no provider or access secrets appear in exports. |
 | M08 existing-trip import | M08 P00 local cases pass, E2E replay is verified, and each approved live source has its own evidence or explicit owner scope decision. |
