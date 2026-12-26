@@ -160,6 +160,7 @@ public sealed class StackedImportReviewRegressionTests
             var entry = itinerary.EnumerateArray().Single(item => Has(item, "Custom timezone activity"));
             Assert.AreEqual("2027-04-02", entry.GetProperty("day").GetString());
             Assert.AreEqual("2027-04-01T20:00:00Z", entry.GetProperty("startsAtUtc").GetString());
+            Assert.AreEqual("Synthetic/Zone", entry.GetProperty("timeZone").GetString());
         }
     }
 
@@ -388,6 +389,18 @@ public sealed class StackedImportReviewRegressionTests
         if (response.StatusCode == HttpStatusCode.BadRequest)
             Assert.IsTrue(body.Contains("bounded", StringComparison.OrdinalIgnoreCase) || body.Contains("limit", StringComparison.OrdinalIgnoreCase) ||
                 body.Contains("large", StringComparison.OrdinalIgnoreCase) || body.Contains("invalid_calendar", StringComparison.OrdinalIgnoreCase), body);
+    }
+
+    [TestMethod]
+    public async Task Review_transport_accepts_maximum_calendar_with_json_envelope()
+    {
+        await using var host = await Host.Start(false);
+        var owner = await host.Bootstrap();
+        var prefix = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:max\r\nDTSTART:20270402T093000Z\r\nDESCRIPTION:";
+        const string suffix = "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        var content = prefix + new string('x', 262_144 - prefix.Length - suffix.Length) + suffix;
+        var preview = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/preview", owner, new { source = "icalendar", content });
+        Assert.AreEqual(HttpStatusCode.Created, preview.StatusCode, await preview.Content.ReadAsStringAsync());
     }
 
     private static string Calendar(params string[] events) =>

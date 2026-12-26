@@ -119,7 +119,6 @@ internal static class CosmosImportReviewCommands
                         }
                     }
                     calendar.Values["sources"] = sources.Cast<object?>().ToArray();
-                    if (calendar.Values.ContainsKey("itinerary")) calendar.Values["itinerary"] = Array.Empty<object?>();
                     c.Put(calendar);
                     var legacy = await c.Read("import-records", trip);
                     if (legacy is not null && legacy.Values.GetValueOrDefault("records") is Dictionary<string, object?> old)
@@ -250,6 +249,12 @@ internal static class CosmosCalendar
         if (legacy?.Values.GetValueOrDefault("records") is Dictionary<string, object?> old)
             foreach (var pair in old)
                 if (pair.Value is Dictionary<string, object?> record) result[pair.Key] = new("", "", trip, record);
+        var calendar = await c.Read("import-calendar", trip);
+        foreach (var entry in Items(calendar, "itinerary"))
+        {
+            var key = (string)entry["key"]!;
+            if (!result.ContainsKey(key)) result[key] = new("", "", trip, CosmosRow.Map(("draft_id", "legacy"), ("entry", entry)));
+        }
         foreach (var page in await c.List("import-calendar-page", trip))
             foreach (var pair in PageRecords(page))
                 if (pair.Value is Dictionary<string, object?> record) result[pair.Key] = new(page.Key, page.Type, trip, record);
