@@ -59,6 +59,8 @@ async function fixture(context) {
       if (state.messageOffline) return route.abort("internetdisconnected");
       return json({ error: { code: "unexpected", message: "This fixture does not commit messages." } }, 500);
     }
+    if (path === `/api/v1/trips/${tripId}/readiness`) return json({ tripId });
+    if (path === `/api/v1/trips/${tripId}/documents`) return json({ documents: [] });
     if (path === `/api/v1/trips/${tripId}/history`) return json({ history: [] });
     if (path === `/api/v1/trips/${tripId}/conflicts`) return json({ conflicts: [] });
     return json({ error: { code: "not_found", message: "Synthetic route unavailable." } }, 404);
