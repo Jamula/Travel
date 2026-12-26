@@ -110,9 +110,13 @@ async function openTrip(page) {
   await expect(page.getByText(existingMessage, { exact: false })).toBeVisible({ timeout: 60_000 });
 }
 
+async function expectNotice(page, text) {
+  await expect(page.getByRole("status").filter({ hasText: text })).toHaveText(text);
+}
+
 async function optIn(page) {
   await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
-  await expect(page.getByRole("status")).toHaveText("Itinerary saved for offline use.");
+  await expectNotice(page, "Itinerary saved for offline use.");
   await expect(page.getByText(itineraryTitle, { exact: false })).toBeVisible();
 }
 
@@ -120,7 +124,7 @@ async function queue(page, kind, body) {
   await page.getByLabel("Kind").selectOption(kind);
   await page.getByLabel("Message", { exact: true }).fill(body);
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(page.getByRole("status")).toHaveText("Queued while offline; it will replay when connected.");
+  await expectNotice(page, "Queued while offline; it will replay when connected.");
 }
 
 async function queueState(page) {
@@ -165,7 +169,7 @@ test("desktop keyboard follows landmarks and exposes focus and live status", asy
   const opt = page.getByRole("button", { name: "Save approved itinerary for offline use" });
   await visibleFocus(opt);
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("status")).toHaveText("Itinerary saved for offline use.");
+  await expectNotice(page, "Itinerary saved for offline use.");
   await expect(page.getByRole("region", { name: "Offline access" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Trip messages and suggestions" })).toBeVisible();
   const kind = page.getByLabel("Kind");
@@ -212,7 +216,7 @@ test("desktop messages and suggestions are named and submit from the keyboard", 
     await page.keyboard.press("Enter");
     await expect(region.getByRole("listitem").filter({ hasText: body })).toContainText(`${kind}: ${body}`);
   }
-  await expect(page.getByRole("status")).toHaveText("Shared change saved.");
+  await expectNotice(page, "Shared change saved.");
   expect(state.committed.map(item => [item.message.kind, item.message.body])).toEqual([
     ["message", "Synthetic new desktop message"], ["suggestion", "Synthetic new desktop suggestion"],
   ]);
@@ -226,7 +230,7 @@ test("desktop trip revision conflict keeps the winner and accepts an explicit fr
   await page.getByText("Edit trip title with revision protection", { exact: true }).click();
   await page.getByLabel("Trip title").fill("Synthetic stale desktop title");
   await page.getByRole("button", { name: "Save title" }).click();
-  await expect(page.getByRole("status")).toHaveText("Conflict: refresh to see the latest revision. No change was overwritten.");
+  await expectNotice(page, "Conflict: refresh to see the latest revision. No change was overwritten.");
   await expect(page.getByRole("heading", { name: tripTitle })).toBeVisible();
   expect(state.title).toBe("Synthetic winner from another editor");
   expect(state.revision).toBe(2);
@@ -239,7 +243,7 @@ test("desktop trip revision conflict keeps the winner and accepts an explicit fr
   await expect(page.getByLabel("Trip title")).toHaveValue(state.title);
   await page.getByLabel("Trip title").fill("Synthetic explicit fresh title");
   await page.getByRole("button", { name: "Save title" }).click();
-  await expect(page.getByRole("status")).toHaveText("Trip title saved.");
+  await expectNotice(page, "Trip title saved.");
   await expect(page.getByRole("heading", { name: "Synthetic explicit fresh title" })).toBeVisible();
   await expect(page.getByText("trip.edit (revision 3)", { exact: false })).toBeVisible();
   expect(state.attempts.filter(item => item.path.endsWith("/collaboration")).map(item => item.body.revision)).toEqual([1, 2]);
@@ -255,7 +259,7 @@ test("desktop message revision conflict cannot overwrite and keyboard cancel res
   state.messages[0] = { ...state.messages[0], body: "Synthetic message winner", revision: 2 };
   await page.getByLabel("Message", { exact: true }).fill("Synthetic stale message edit");
   await page.getByRole("button", { name: "Save edit" }).click();
-  await expect(page.getByRole("status")).toHaveText("Conflict: refresh to see the latest revision. No change was overwritten.");
+  await expectNotice(page, "Conflict: refresh to see the latest revision. No change was overwritten.");
   expect(state.messages[0]).toMatchObject({ body: "Synthetic message winner", revision: 2 });
   const cancel = page.getByRole("button", { name: "Cancel edit" });
   await page.getByRole("button", { name: "Save edit" }).focus();
@@ -294,7 +298,7 @@ test("desktop reconnect replays queued messages and suggestions once with the sa
   await expect.poll(() => offlineState(page)).toEqual({ enabled: true, pending: 0, conflict: false });
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await page.getByRole("button", { name: "Replay queued changes (0)" }).click();
-  await expect(page.getByRole("status").filter({ hasText: "No changes were replayed; reconnect and try again." })).toBeVisible();
+  await expectNotice(page, "No changes were replayed; reconnect and try again.");
   await expect(page.getByText(first, { exact: false })).toHaveCount(1);
   await expect(page.getByText(second, { exact: false })).toHaveCount(1);
   expect(state.committed.map(item => [item.key, item.message.kind, item.message.body])).toEqual(
