@@ -290,15 +290,36 @@ public sealed class TripItCalendarParserTests
     [TestMethod]
     [DataRow(true, "+053001")]
     [DataRow(false, "-043059")]
-    [DataRow(true, "+140001")]
-    [DataRow(false, "+05 0")]
-    public void Vtimezone_rejects_nonzero_second_offsets_with_sanitized_errors(bool from, string offset)
+    public void Vtimezone_marks_nonzero_second_offsets_unresolved_without_rejecting_unused_zones(bool from, string offset)
     {
         var zone = Zone("Synthetic/Zone", from: from ? offset : "+0530", to: from ? "+0530" : offset);
-        var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(zone), Checked));
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
 
+            BEGIN:VEVENT
+            UID:utc
+            DTSTART:20270401T090000Z
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:unsupported
+            DTSTART;TZID=Synthetic/Zone:20270401T090000
+            END:VEVENT
+            """), Checked);
+
+        Assert.AreEqual("2027-04-01T09:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+        Assert.IsNull(draft.Items[1].Time!.StartsAtUtc);
+        Assert.AreEqual("Synthetic/Zone", draft.Items[1].Time!.TimeZone);
+        Assert.Contains("unresolved-timezone", draft.Warnings);
+        Assert.IsFalse(draft.Warnings.Any(warning => warning.Contains(offset, StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow("+140001")]
+    [DataRow("+05 0")]
+    public void Vtimezone_rejects_malformed_offsets_with_sanitized_errors(string offset)
+    {
+        var error = Assert.ThrowsExactly<TripItCalendarParseException>(() =>
+            TripItCalendarParser.Parse(Calendar(Zone("Synthetic/Zone", from: offset)), Checked));
         Assert.AreEqual("invalid_event_time", error.Code);
-        Assert.AreEqual("An event date or time is invalid.", error.Message);
         Assert.IsFalse(error.Message.Contains(offset, StringComparison.Ordinal));
     }
 
@@ -412,6 +433,7 @@ public sealed class TripItCalendarParserTests
     [DataRow("20270230T020000")]
     [DataRow("20270314T250000")]
     [DataRow("20270314")]
+    [DataRow("20270314T020000Z")]
     public void Vtimezone_rejects_invalid_rdate_calendar_values(string date)
     {
         var zone = Zone("Synthetic/Zone").Replace("END:DAYLIGHT", "RDATE:" + date + "\nEND:DAYLIGHT");
@@ -446,6 +468,190 @@ public sealed class TripItCalendarParserTests
 
         Assert.AreEqual("2027-03-14T17:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
         Assert.AreEqual("2027-03-16T16:00:00Z", TripImport.UtcText(draft.Items[1].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Recurrence_periods_accept_large_representable_components_and_reject_unrepresentable_totals()
+    {
+        var draft = TripItCalendarParser.Parse(Calendar("""
+            BEGIN:VEVENT
+            UID:period
+            DTSTART:20270401T090000Z
+            RDATE:20270401T090000Z/PT604800S,20270401T090000Z/PT10080M,20270401T090000Z/PT168H
+            END:VEVENT
+            """), Checked);
+        Assert.HasCount(3, draft.Items[0].RecurrenceDates!);
+        var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(
+            "BEGIN:VEVENT\nUID:period\nDTSTART:20270401T090000Z\nRDATE:20270401T090000Z/PT999999999999999999999S\nEND:VEVENT"), Checked));
+        Assert.AreEqual("invalid_recurrence_date", error.Code);
+    }
+
+    [TestMethod]
+    public void Vtimezone_utc_until_is_inclusive_in_the_observance_local_frame()
+    {
+        var zone = """
+            BEGIN:VTIMEZONE
+            TZID:Synthetic/Zone
+            BEGIN:DAYLIGHT
+            DTSTART:20260329T020000
+            TZOFFSETFROM:+0100
+            TZOFFSETTO:+0200
+            RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU;UNTIL=20270328T010000Z
+            END:DAYLIGHT
+            END:VTIMEZONE
+            """;
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:transition
+            DTSTART;TZID=Synthetic/Zone:20270328T020000
+            DURATION:PT1H
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:later
+            DTSTART;TZID=Synthetic/Zone:20280328T120000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2027-03-28T00:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-03-28T03:00:00", draft.Items[0].Time!.LocalEnd);
+        Assert.AreEqual("2028-03-28T10:00:00Z", TripImport.UtcText(draft.Items[1].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_year_day_and_week_number_select_actual_dates()
+    {
+        var zone = """
+            BEGIN:VTIMEZONE
+            TZID:Synthetic/Zone
+            BEGIN:DAYLIGHT
+            DTSTART:20260331T020000
+            TZOFFSETFROM:+0100
+            TZOFFSETTO:+0200
+            RRULE:FREQ=YEARLY;BYMONTH=3;BYYEARDAY=90
+            END:DAYLIGHT
+            BEGIN:STANDARD
+            DTSTART:20261101T020000
+            TZOFFSETFROM:+0200
+            TZOFFSETTO:+0100
+            RRULE:FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=1
+            END:STANDARD
+            END:VTIMEZONE
+            BEGIN:VTIMEZONE
+            TZID:Synthetic/Week
+            BEGIN:DAYLIGHT
+            DTSTART:20260330T020000
+            TZOFFSETFROM:+0100
+            TZOFFSETTO:+0200
+            RRULE:FREQ=YEARLY;BYWEEKNO=13;BYDAY=MO
+            END:DAYLIGHT
+            BEGIN:STANDARD
+            DTSTART:20261101T020000
+            TZOFFSETFROM:+0200
+            TZOFFSETTO:+0100
+            RRULE:FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=1
+            END:STANDARD
+            END:VTIMEZONE
+            """;
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:year-before
+            DTSTART;TZID=Synthetic/Zone:20280329T120000
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:year-after
+            DTSTART;TZID=Synthetic/Zone:20280330T030000
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:week-before
+            DTSTART;TZID=Synthetic/Week:20270328T120000
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:week-after
+            DTSTART;TZID=Synthetic/Week:20270329T030000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2028-03-29T11:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2028-03-30T01:00:00Z", TripImport.UtcText(draft.Items[1].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-03-28T11:00:00Z", TripImport.UtcText(draft.Items[2].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-03-29T01:00:00Z", TripImport.UtcText(draft.Items[3].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_count_is_bounded_and_expired_rules_keep_last_effective_offset()
+    {
+        var zone = DstZone.Replace("BYMONTH=11;BYDAY=1SU", "BYMONTH=11;BYDAY=1SU;COUNT=2")
+            .Replace("BYMONTH=3;BYDAY=2SU", "BYMONTH=3;BYDAY=2SU;COUNT=2");
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:count
+            DTSTART;TZID=Synthetic/Zone:20281231T180000
+            DURATION:PT2H
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2028-12-31T20:00:00", draft.Items[0].Time!.LocalEnd);
+        Assert.AreEqual("2029-01-01T00:00:00Z", TripImport.UtcText(draft.Items[0].Time!.EndsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_expired_rules_keep_the_last_effective_offset()
+    {
+        var zone = DstZone.Replace("BYMONTH=11;BYDAY=1SU", "BYMONTH=11;BYDAY=1SU;UNTIL=20271107T020000")
+            .Replace("BYMONTH=3;BYDAY=2SU", "BYMONTH=3;BYDAY=2SU;UNTIL=20270314T020000");
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:expired
+            DTSTART;TZID=Synthetic/Zone:20281231T180000
+            DURATION:PT2H
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2028-12-31T20:00:00", draft.Items[0].Time!.LocalEnd);
+        Assert.AreEqual("2029-01-01T01:00:00Z", TripImport.UtcText(draft.Items[0].Time!.EndsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_warns_for_gaps_and_overlaps()
+    {
+        var draft = TripItCalendarParser.Parse(Calendar(DstZone + """
+
+            BEGIN:VEVENT
+            UID:gap
+            DTSTART;TZID=Synthetic/Zone:20270314T023000
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:overlap
+            DTSTART;TZID=Synthetic/Zone:20271107T013000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2027-03-14T07:30:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-11-07T05:30:00Z", TripImport.UtcText(draft.Items[1].Time!.StartsAtUtc!.Value));
+        Assert.Contains("nonexistent-local-time", draft.Warnings);
+        Assert.Contains("ambiguous-local-time", draft.Warnings);
+    }
+
+    [TestMethod]
+    [DataRow("Asia/Singapore")]
+    [DataRow("Synthetic/Zone")]
+    public void Zoned_minimum_date_rejects_out_of_range_conversions(string zone)
+    {
+        var source = Zone("Synthetic/Zone", from: "+0100", to: "+0100") +
+            $"\nBEGIN:VEVENT\nUID:minimum\nDTSTART;TZID={zone}:00010101T000000\nEND:VEVENT";
+        var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(source), Checked));
+        Assert.AreEqual("invalid_event_time", error.Code);
+    }
+
+    [TestMethod]
+    public void Vtimezone_bounds_observance_counts_and_expansion_years()
+    {
+        var zone = Zone("Synthetic/Zone").Replace("END:DAYLIGHT", "RDATE:" +
+            string.Join(',', Enumerable.Repeat("20270315T020000", 1001)) + "\nEND:DAYLIGHT");
+        var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(zone), Checked));
+        Assert.AreEqual("calendar_too_large", error.Code);
+        var source = Zone("Synthetic/Zone", "FREQ=YEARLY;BYMONTH=3;BYDAY=SU;COUNT=1001");
+        error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(source), Checked));
+        Assert.AreEqual("invalid_recurrence_rule", error.Code);
     }
 
     [TestMethod]
