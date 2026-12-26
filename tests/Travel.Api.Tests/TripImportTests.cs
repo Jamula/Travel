@@ -178,7 +178,7 @@ public sealed class TripImportTests
         Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action IN ('document.write','import.synthetic')", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action='owner.bootstrap'", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner)).StatusCode);
+        await AssertEmptyReadiness(factory, trip, owner);
 
         await factory.Gateway.Query("DROP TRIGGER test_late_import_failure", [], default);
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
@@ -206,7 +206,7 @@ public sealed class TripImportTests
         Assert.AreEqual("unavailable", (await Body(failed)).GetProperty("error").Get("code"));
         CollectionAssert.AreEqual(baseline, store.Snapshot().Select(item => item.Id).Order(StringComparer.Ordinal).ToArray());
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner)).StatusCode);
+        await AssertEmptyReadiness(factory, trip, owner);
 
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
         Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
@@ -584,6 +584,19 @@ public sealed class TripImportTests
     private static Dictionary<string, string[]> ImportIds(CosmosItem import) =>
         import.Data.EnumerateObject().Where(field => field.Name is "sources" or "reservations" or "itinerary" or "documents" or "conflicts" or "transportation")
             .ToDictionary(field => field.Name, field => field.Value.EnumerateArray().Select(row => row.Get("id")).Order(StringComparer.Ordinal).ToArray());
+
+    private static async Task AssertEmptyReadiness(Factory factory, string trip, Session owner)
+    {
+        var response = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        var readiness = await Body(response);
+        Assert.AreEqual(trip, readiness.Get("tripId"));
+        Assert.AreEqual("unverified", readiness.Get("entryStatus"));
+        Assert.AreEqual("unverified", readiness.Get("entryEligibility"));
+        Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("entryRequirement").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("sourceId").ValueKind);
+        Assert.HasCount(0, readiness.GetProperty("transferBuffers").EnumerateArray().ToArray());
+    }
 
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 

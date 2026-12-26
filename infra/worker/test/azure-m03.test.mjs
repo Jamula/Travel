@@ -138,9 +138,17 @@ function mock(fault) {
         result = ok({ tripId: target.id, reservations: 2, documents: 1 }, 201);
       } else if (pathParts[4] === "reservations" && method === "GET") result = ok({ reservations: target.reservations });
       else if (pathParts[4] === "sources" && method === "GET") result = ok({ sources: target.sources });
-      else if (pathParts[4] === "documents" && !pathParts[5] && method === "GET") result = ok({ documents: target.documents });
+      else if (pathParts[4] === "documents" && !pathParts[5] && method === "GET") {
+        const documents = target.documents.map(row => ({ ...row, contentAvailable: row.contentAvailable ?? target.rawDocument !== null }));
+        calls.at(-1).documentAvailability = documents.map(row => row.contentAvailable);
+        result = ok({ documents });
+      }
       else if (pathParts[4] === "documents" && pathParts[5] === "sg-test-itinerary") {
-        if (method === "PUT") { target.rawDocument = data; result = ok({ key: pathParts[5] }); }
+        if (method === "PUT") {
+          target.rawDocument = data;
+          if (fault === "seed-document-availability") target.documents[0].contentAvailable = false;
+          result = ok({ key: pathParts[5] });
+        }
         else if (method === "GET") return target.rawDocument === null ? new Response(null, { status: 404 }) :
           new Response(target.rawDocument, { status: 200 });
       }
@@ -149,7 +157,8 @@ function mock(fault) {
         if (method === "POST") {
           if (access === "viewer") result = forbidden();
           else {
-            const row = { id: randomUUID(), kind: key === "memories" ? "memory" : "lesson", title: data.title, body: data.body };
+            const row = { id: randomUUID(), kind: key === "memories" ? "memory" : "lesson", title: data.title, body: data.body,
+              createdAt: "2099-06-10T00:00:00Z", updatedAt: "2099-06-10T00:00:00Z" };
             target[key].push(row); result = ok(row, 201);
           }
         } else result = ok({ [key]: target[key] });
@@ -170,8 +179,15 @@ function mock(fault) {
           if (fault === "restore-source-url") target.sources.find(row => row.key === "official").url = "https://example.test/changed";
           if (fault === "restore-documents") target.documents = [];
           if (fault === "restore-document-metadata") target.documents[0].title = "Changed";
+          if (fault === "restore-document-availability") target.documents[0].contentAvailable = false;
           if (fault === "restore-document-bytes") target.rawDocument = "changed";
           if (fault === "restore-document-missing") target.rawDocument = null;
+          for (const key of ["memories", "lessons"]) {
+            const singular = key === "memories" ? "memory" : "lesson";
+            if (fault === `restore-${singular}-title`) target[key][0].title = "Changed";
+            if (fault === `restore-${singular}-body`) target[key][0].body = "Changed";
+            if (fault === `restore-${singular}-missing`) target[key] = [];
+          }
         }
       } else if (pathParts[4] === "archive" && method === "GET") {
         if (pathParts[5] === "export" && access !== "owner") result = fault === "viewer-export" ? ok(archive(target)) : forbidden();
@@ -210,6 +226,12 @@ function mock(fault) {
     }
     if (fault === "changed-template-itinerary" && pathParts[4] === "itinerary" && method === "GET" && result?.status === 200 &&
       trips.get(pathParts[3])?.reservations.length) result.body.itinerary[0].kind = "changed";
+    if (fault?.startsWith("archive-") && pathParts[4] === "archive" && method === "GET" && result?.status === 200) {
+      const [, actor, key, field] = fault.split("-");
+      if (actor === "viewer" && !pathParts[5] || actor === "owner" && pathParts[5] === "export") {
+        if (key === "memory" || key === "lesson") result.body[key === "memory" ? "memories" : "lessons"][0][field] = "Changed";
+      }
+    }
     if (fault === "clone-revocation" && pathParts[2] === "trips" && pathParts[4] === "members" && pathParts[3] !== tripA &&
       pathParts[5] === userB && user === userA && method === "DELETE" && !cloneRevocationFault) {
       cloneRevocationFault = true;
@@ -275,6 +297,7 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.equal(synthetic[1].budget, null);
   assert.ok(fixture.calls.filter(call => call.method !== "GET").every(call =>
     call.headers.Origin === origin && (call.headers["X-Travel-CSRF"] === accountA.csrf || call.headers["X-Travel-CSRF"] === accountB.csrf)));
+  assert.ok(fixture.calls.every(call => call.options.redirect === "manual"));
   assert.ok(fixture.calls.every(call => !("Authorization" in call.headers)));
   const template = fixture.calls.find(call => call.path === "/api/v1/templates" && call.method === "POST");
   assert.deepEqual([template.data.entries[0].bookingReference, template.data.entries[0].privateDocument, template.data.travelerName], privateValues);
@@ -285,6 +308,13 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.ok(fixture.calls.some(call => call.path.endsWith("/settings") && call.data?.timeZone === "America/New_York" && call.headers["X-Travel-CSRF"] === accountB.csrf));
   const first = [...fixture.trips.values()].find(row => row.slug.endsWith("-one"));
   const restore = fixture.calls.findIndex(call => call.path === `/api/v1/trips/${first.id}/archive/restore` && call.method === "POST");
+  const upload = fixture.calls.findIndex(call => call.path === `/api/v1/trips/${first.id}/documents/sg-test-itinerary` && call.method === "PUT");
+  const documentMetadata = fixture.calls.map((call, index) => ({ call, index }))
+    .filter(({ call }) => call.path === `/api/v1/trips/${first.id}/documents` && call.method === "GET");
+  assert.deepEqual(documentMetadata.map(({ index }) => index < upload ? "before" : index < restore ? "baseline" : "restored"),
+    ["before", "baseline", "restored"]);
+  assert.deepEqual(documentMetadata.map(({ call }) => call.documentAvailability), [[false], [true], [true]]);
+  assert.equal(first.rawDocument, privateValues[1]);
   for (const path of ["reservations", "sources", "documents", "documents/sg-test-itinerary"])
     assert.equal(fixture.calls.slice(restore + 1).filter(call => call.path === `/api/v1/trips/${first.id}/${path}` && call.method === "GET").length, 1);
 });
@@ -318,8 +348,8 @@ test("M03 only forwards protected credentials to approved Travel origins", async
     "https://lively-beach-0225d8e10.6.azurestaticapps.net"]) {
     const fixture = mock();
     await verifyM03({ ...base, origin, fetchImpl: fixture.fetchImpl });
-    assert.ok(fixture.calls.every(call => call.options.redirect === "manual" && call.headers.Cookie === undefined ||
-      call.headers.Cookie?.includes(accountA.session) || call.headers.Cookie?.includes(accountB.session)));
+    assert.ok(fixture.calls.every(call => call.options.redirect === "manual" && (call.headers.Cookie === undefined ||
+      call.headers.Cookie?.includes(accountA.session) || call.headers.Cookie?.includes(accountB.session))));
     assert.ok(fixture.calls.every(call => call.url.startsWith(origin + "/")));
   }
 });
@@ -470,6 +500,13 @@ test("M03 rejects seeded template itinerary field changes before archive snapsho
   assert.equal(fixture.templates.size, 0);
 });
 
+test("M03 requires document availability after uploading and verifying the bytes before capturing the baseline", async () => {
+  const fixture = mock("seed-document-availability");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }),
+    /Seeded documents after upload: private document availability missing/);
+  assert.equal(fixture.templates.size, 0);
+});
+
 test("M03 rejects restored reservation, source, document metadata and raw document loss or changes", async () => {
   for (const [fault, label] of [
     ["restore-reservations", /Restored reservations: records changed/],
@@ -478,6 +515,7 @@ test("M03 rejects restored reservation, source, document metadata and raw docume
     ["restore-source-url", /Restored sources: records changed/],
     ["restore-documents", /Restored documents: records changed/],
     ["restore-document-metadata", /Restored documents: records changed/],
+    ["restore-document-availability", /Restored documents: records changed/],
     ["restore-document-bytes", /Restored document bytes: data changed/],
     ["restore-document-missing", /Restored document bytes: expected HTTP 200, got 404/],
   ]) {
@@ -489,6 +527,25 @@ test("M03 rejects restored reservation, source, document metadata and raw docume
     });
     assert.equal(fixture.templates.size, 0);
     assert.equal(fixture.trips.get(tripA).members.size, 1);
+  }
+});
+
+test("M03 rejects lost or changed restored memory and lesson content against the creation responses", async () => {
+  for (const key of ["memory", "lesson"]) for (const field of ["title", "body", "missing"]) {
+    const fixture = mock(`restore-${key}-${field}`);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }),
+      new RegExp(`Restored ${key === "memory" ? "memories" : "lessons"}: records changed`));
+    assert.equal(fixture.templates.size, 0);
+  }
+});
+
+test("M03 rejects changed memory and lesson content in viewer and owner archive snapshots", async () => {
+  for (const actor of ["viewer", "owner"]) for (const key of ["memory", "lesson"]) for (const field of ["title", "body"]) {
+    const fixture = mock(`archive-${actor}-${key}-${field}`);
+    const label = actor === "viewer" ? "Viewer reads archive" : "Owner exports selected archive";
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }),
+      new RegExp(`${label} ${key === "memory" ? "memories" : "lessons"}: records changed`));
+    assert.equal(fixture.templates.size, 0);
   }
 });
 

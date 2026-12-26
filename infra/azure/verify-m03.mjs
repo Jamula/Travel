@@ -416,9 +416,10 @@ export async function verifyM03({
     check(Array.isArray(reservations?.reservations) && reservations.reservations.length === 2 &&
       reservations.reservations.some(row => row.key === "hotel" && row.reference === "SG-TEST-R1") &&
       reservations.reservations.some(row => row.key === "flight" && row.reference === "SG-TEST-R2"), "Seeded reservations: private references missing");
-    const documents = await request(accountA, `${tripPath(first)}/documents`, 200, "Seeded documents");
-    check(Array.isArray(documents?.documents) && documents.documents.length === 1 && documents.documents[0].key === "sg-test-itinerary",
-      "Seeded documents: private document missing");
+    const seededDocuments = await request(accountA, `${tripPath(first)}/documents`, 200, "Seeded documents");
+    check(Array.isArray(seededDocuments?.documents) && seededDocuments.documents.length === 1 &&
+      seededDocuments.documents[0].key === "sg-test-itinerary" && seededDocuments.documents[0].contentAvailable === false,
+      "Seeded documents: private document missing or already available");
     const sources = await request(accountA, `${tripPath(first)}/sources`, 200, "Seeded sources");
     check(Array.isArray(sources?.sources) && sources.sources.some(row => row.key === "official" && typeof row.url === "string" && row.url.startsWith("https://")),
       "Seeded sources: private URL missing");
@@ -426,6 +427,10 @@ export async function verifyM03({
     check(document?.key === "sg-test-itinerary", "Seed private document bytes: document missing");
     check(await request(accountA, `${tripPath(first)}/documents/sg-test-itinerary`, 200, "Read private document bytes", "GET", undefined, true) === privateValues[1],
       "Read private document bytes: synthetic sentinel missing");
+    const documents = await request(accountA, `${tripPath(first)}/documents`, 200, "Seeded documents after upload");
+    check(Array.isArray(documents?.documents) && documents.documents.length === 1 &&
+      documents.documents[0].key === "sg-test-itinerary" && documents.documents[0].contentAvailable === true,
+      "Seeded documents after upload: private document availability missing");
     const seededItinerary = await itinerary(accountA, first, "Seeded itinerary");
     check(seededItinerary.length === firstItinerary.length + 3,
       "Seeded itinerary: template entries were not retained");
@@ -457,27 +462,28 @@ export async function verifyM03({
     noPrivateFields(viewerArchive, "Viewer reads archive");
     noTripSettings(viewerArchive, "Viewer reads archive");
     sameId(viewerArchive?.tripId, first, "Viewer reads archive");
-    check(viewerArchive.memories?.some(row => row.id === memory.id) && viewerArchive.lessons?.some(row => row.id === lesson.id),
-      "Viewer reads archive: expected records missing");
+    sameRecords(viewerArchive.memories, [memory], "Viewer reads archive memories");
+    sameRecords(viewerArchive.lessons, [lesson], "Viewer reads archive lessons");
     sameItinerary(viewerArchive.itinerary, seededItinerary, "Viewer reads archive");
     const siblingArchive = await request(accountA, archivePath(second), 200, "Owner reads sibling archive");
     noPrivateFields(siblingArchive, "Owner reads sibling archive");
     noTripSettings(siblingArchive, "Owner reads sibling archive");
-    check(siblingArchive.memories?.some(row => row.id === siblingMemory.id), "Owner reads sibling archive: expected records missing");
+    sameRecords(siblingArchive.memories, [siblingMemory], "Owner reads sibling archive memories");
     await request(accountB, archivePath(first, "export"), 403, "Viewer cannot export archived clone");
     denial(await call(accountB, archivePath(second, "export")), "Cross-trip archived export denied");
     const exported = await request(accountA, archivePath(first, "export"), 200, "Owner exports selected archive");
     sameId(exported?.tripId, first, "Owner exports selected archive");
     check(exported.format === "travel-trip-archive" && exported.version === 1 && exported.slug === `${prefix}${run}-one` &&
       exported.title === edited.title && exported.startDate === "2099-06-10" && exported.endDate === "2099-06-12" &&
-      typeof exported.archivedAt === "string" && exported.memories?.some(row => row.id === memory.id) &&
-      exported.lessons?.some(row => row.id === lesson.id) && Array.isArray(exported.reservations) && exported.reservations.length === 2 &&
+      typeof exported.archivedAt === "string" && Array.isArray(exported.reservations) && exported.reservations.length === 2 &&
       reservations.reservations.every(row => exported.reservations.some(saved => saved.id === row.id && saved.key === row.key &&
         saved.title === row.title && saved.category === row.category && saved.status === row.status && saved.sourceReference === row.sourceReference)) &&
       Array.isArray(exported.sources) && exported.sources.some(row => row.reference === "template") &&
       exported.sources.some(row => row.key === "official" && row.reference === "SG-TEST:official-entry") &&
       !JSON.stringify(exported).includes(second) && !JSON.stringify(exported).includes("M03 sibling-only"),
       "Owner exports selected archive: expected records or trip scope missing");
+    sameRecords(exported.memories, [memory], "Owner exports selected archive memories");
+    sameRecords(exported.lessons, [lesson], "Owner exports selected archive lessons");
     noPrivateFields(exported, "Owner exports selected archive");
     noTripSettings(exported, "Owner exports selected archive");
     sameItinerary(exported.itinerary, seededItinerary, "Owner exports selected archive");
@@ -502,16 +508,18 @@ export async function verifyM03({
     await lifecycle(accountA, first, "restore", restored.revision, 409, "Repeated restore");
     check(JSON.stringify(await itinerary(accountA, first, "Restored itinerary")) === JSON.stringify(seededItinerary),
       "Restored itinerary: data changed");
-    check((await request(accountA, `${tripPath(first)}/memories`, 200, "Restored memories")).memories?.some(row => row.id === memory.id) &&
-      (await request(accountA, `${tripPath(first)}/lessons`, 200, "Restored lessons")).lessons?.some(row => row.id === lesson.id),
-      "Restored archive: expected records missing");
-    for (const [key, expected] of [["reservations", reservations.reservations], ["sources", sources.sources], ["documents", documents.documents]]) {
+    for (const [key, expected] of [["memories", [memory]], ["lessons", [lesson]]]) {
       const label = `Restored ${key}`;
       const restoredRecords = await request(accountA, `${tripPath(first)}/${key}`, 200, label);
       sameRecords(restoredRecords?.[key], expected, label);
     }
     check(await request(accountA, `${tripPath(first)}/documents/sg-test-itinerary`, 200, "Restored document bytes", "GET", undefined, true) === privateValues[1],
       "Restored document bytes: data changed");
+    for (const [key, expected] of [["reservations", reservations.reservations], ["sources", sources.sources], ["documents", documents.documents]]) {
+      const label = `Restored ${key}`;
+      const restoredRecords = await request(accountA, `${tripPath(first)}/${key}`, 200, label);
+      sameRecords(restoredRecords?.[key], expected, label);
+    }
     check((await trip(accountA, second, "Sibling after lifecycle")).title === unchanged.title, "Sibling after lifecycle: data changed");
     record(`archive/restore revisions ${edited.revision}->${archived.revision}->${restored.revision}; data retained; owner-only selected export`);
     record("editor budget/timezone/preferences, invalid states and sibling/account isolation");
