@@ -440,6 +440,30 @@ test("open incidents persist reduced requirements and closed incidents do not ca
     if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
     return response(201, {});
   });
+
+  test("synthetic tracking provenance survives scheduled failures and cannot reconstruct a different run", async () => {
+    let issue = null;
+    const mutations = [];
+    const github = githubMock(async (path, init) => {
+      if (init.method === "GET") return response(200, issue ? [issue] : []);
+      const data = JSON.parse(init.body);
+      mutations.push(data);
+      if (path.endsWith("/issues") && init.method === "POST") { issue = { ...data, number: 333, state: "open", user: bot }; return response(201, issue); }
+      if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+      return response(201, {});
+    });
+    const injected = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+    await notify(github, injected);
+    assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
+    assert.match(issue.body, /travel-monitoring-tracking:123/);
+    const scheduled = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+    await notify(github, scheduled);
+    assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
+    assert.match(issue.body, /travel-monitoring-tracking:123/);
+    const different = await collectEvidence({ ...options, runId: 125, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+    assert.deepEqual(await notifyTrackingIssue(github, different, "cyrusjamula", issue), { action: "missing-failure", number: 109 });
+    assert.equal(mutations.some(data => data.body?.includes("125:failure")), false);
+  });
   const partial = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
   assert.deepEqual(await notify(github, partial), { action: "pending", number: 333, remaining: ["authenticated"] });
   assert.match(issue.body, /travel-monitoring-required:authenticated -->/);
@@ -640,7 +664,7 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
   const prior = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
   const recovered = { ...await collectEvidence({ ...options, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
-  await writeFile(state, JSON.stringify({ issue: { number: 333, state: "open", title: "Travel operational monitoring alert", body: `<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic.\n<!-- travel-monitoring-synthetic -->`, user: bot }, comments: [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }], events: [] }));
+  await writeFile(state, JSON.stringify({ issue: { number: 333, state: "open", title: "Travel operational monitoring alert", body: `<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic.\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run:123 -->\n<!-- travel-monitoring-tracking:123 -->`, user: bot }, comments: [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }], events: [] }));
   await writeFile(evidence, JSON.stringify(recovered));
   const failedTracking = cli("notify", { GITHUB_RUN_ATTEMPT: "2", MOCK_TRACKING_FAIL: "true" });
   assert.equal(failedTracking.status, 1, failedTracking.stderr);
@@ -714,7 +738,7 @@ test("native owner alert is created, retained for repeated failures and closed o
   await notify(github, evidence, { owner: "cyrusjamula" });
   assert.equal(mutations.filter(item => item.path.endsWith("/comments")).length, 0);
   const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
-  assert.deepEqual(await notify(github, recovered, { owner: "cyrusjamula" }), { action: "closed", number: 333 });
+  assert.deepEqual(await notify(github, { ...recovered, trackingDeliveredRun: recovered.runId }, { owner: "cyrusjamula" }), { action: "closed", number: 333 });
   assert.match(mutations.find(item => item.path.endsWith("/comments")).body.body, /Recovery verified/);
   assert.equal(mutations.find(item => item.body.state === "closed").body.state_reason, "completed");
   assert.deepEqual(await notify(github, recovered, { owner: "cyrusjamula" }), { action: "none" });
