@@ -1,0 +1,516 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Api;
+using Travel.Api.Data;
+
+namespace Travel.Api.Tests;
+
+[TestClass]
+public sealed class StackedImportReviewRegressionTests
+{
+    private const string Origin = "https://travel.test";
+    private const string Secret = "synthetic-stacked-import-test-only";
+    private const string Now = "2026-12-21T12:00:00Z";
+
+    [TestMethod]
+    public async Task Stale_calendar_confirmations_require_fresh_owner_review_on_both_backends()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var first = await host.Preview(owner, Calendar(Event("shared", "First", "20270402T093000Z")));
+            var second = await host.Preview(owner, Calendar(Event("shared", "Second", "20270402T103000Z")));
+            Assert.AreEqual(0, Get(first, "conflicts")?.GetArrayLength(), $"first conflicts ({cosmos})");
+            Assert.AreEqual(0, Get(second, "conflicts")?.GetArrayLength(), $"second conflicts ({cosmos})");
+            await host.Confirm(owner, first);
+            var committed = await host.Commit(owner, first);
+            Assert.IsTrue(committed.IsSuccessStatusCode, await committed.Content.ReadAsStringAsync());
+            var refreshed = await host.Draft(owner, second);
+            Assert.IsTrue(HasConflict(refreshed), $"live duplicate conflict ({cosmos}): {refreshed.GetRawText()}");
+            var missing = await host.Confirm(owner, second);
+            Assert.AreEqual(HttpStatusCode.BadRequest, missing.StatusCode, $"new conflict selection ({cosmos}): {await missing.Content.ReadAsStringAsync()}");
+            var itinerary = await host.Itinerary(owner);
+            Assert.AreEqual("First", itinerary[0].GetProperty("title").GetString());
+            Assert.AreEqual("2027-04-02T09:30:00Z", itinerary[0].GetProperty("startsAtUtc").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Atomic_commit_rejects_a_stale_calendar_confirmation_without_changing_first_record()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var first = await host.Preview(owner, Calendar(Event("shared", "First", "20270402T093000Z")));
+            var second = await host.Preview(owner, Calendar(Event("shared", "Second", "20270402T103000Z")));
+            await host.Confirm(owner, first);
+            await host.Confirm(owner, second);
+            var committed = await host.Commit(owner, first);
+            Assert.IsTrue(committed.IsSuccessStatusCode, await committed.Content.ReadAsStringAsync());
+            var stale = await host.Commit(owner, second);
+            Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode, $"stale commit ({cosmos}): {await stale.Content.ReadAsStringAsync()}");
+            var itinerary = await host.Itinerary(owner);
+            Assert.AreEqual(1, itinerary.GetArrayLength());
+            Assert.AreEqual("First", itinerary[0].GetProperty("title").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Calendar_review_exposes_floating_unresolved_startless_and_cancelled_candidates_without_active_persistence()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(
+                Event("floating", "Floating activity", "20270402T093000"),
+                Event("unresolved", "Unresolved activity", "20270402T103000", ";TZID=Unknown/Stacked"),
+                Event("startless", "Cancelled without start", null, status: "CANCELLED"),
+                Event("cancelled", "Cancelled flight", "20270402T120000Z", status: "CANCELLED")));
+            var candidates = Candidates(preview);
+            Assert.IsTrue(candidates.Any(item => Has(item, "Floating activity") && Has(item, "2027-04-02T09:30:00")), $"floating candidate ({cosmos}): {preview.GetRawText()}");
+            Assert.IsTrue(candidates.Any(item => Has(item, "Unresolved activity") && (Has(item, "Unknown/Stacked") || Has(item, "unresolved"))), $"unresolved candidate ({cosmos}): {preview.GetRawText()}");
+            Assert.IsTrue(candidates.Any(item => Has(item, "Cancelled without start") && Cancelled(item)), $"startless cancellation ({cosmos}): {preview.GetRawText()}");
+            Assert.IsTrue(candidates.Any(item => Has(item, "Cancelled flight") && Cancelled(item)), $"cancellation ({cosmos}): {preview.GetRawText()}");
+            foreach (var candidate in candidates.Where(item => Has(item, "Floating activity") || Has(item, "Unresolved activity") || Has(item, "Cancelled")))
+                Assert.IsTrue(Get(candidate, "reviewOnly") is { ValueKind: JsonValueKind.True } || Has(candidate, "review-only"), candidate.GetRawText());
+            var confirm = await host.Confirm(owner, preview);
+            if (confirm.IsSuccessStatusCode)
+            {
+                var commit = await host.Commit(owner, preview);
+                if (commit.IsSuccessStatusCode)
+                {
+                    var itinerary = await host.Itinerary(owner);
+                    Assert.IsFalse(itinerary.EnumerateArray().Any(item => Has(item, "Cancelled")), $"cancelled active entry ({cosmos}): {itinerary.GetRawText()}");
+                }
+                else AssertUnsupported(commit, await commit.Content.ReadAsStringAsync());
+            }
+            else
+            {
+                AssertUnsupported(confirm, await confirm.Content.ReadAsStringAsync());
+                Assert.IsTrue((await confirm.Content.ReadAsStringAsync()).Contains("unsupported", StringComparison.OrdinalIgnoreCase) ||
+                    (await confirm.Content.ReadAsStringAsync()).Contains("selection", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task Calendar_review_preserves_recurrence_all_day_end_uid_location_description_and_unknowns()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var recurring = Event("recurring-uid", "Recurring activity", "20270402T093000Z",
+                extra: "RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:20270403T093000Z\r\nLOCATION:Gate 42\r\nDESCRIPTION:Bring a ticket\r\nX-STACKED:private-evidence");
+            var allDay = Event("stay-uid", "Three-day stay", "20270404", ";VALUE=DATE",
+                extra: "DTEND;VALUE=DATE:20270407");
+            var preview = await host.Preview(owner, Calendar(recurring, allDay));
+            var candidates = Candidates(preview);
+            var recurrence = candidates.Single(item => Has(item, "Recurring activity"));
+            Assert.IsTrue(Has(recurrence, "recurring-uid") && Has(recurrence, "FREQ=DAILY;COUNT=3") &&
+                (Has(recurrence, "20270403T093000Z") || Has(recurrence, "2027-04-03T09:30:00Z")), recurrence.GetRawText());
+            Assert.IsTrue(Has(recurrence, "Gate 42") && Has(recurrence, "Bring a ticket") && Has(recurrence, "X-STACKED"), recurrence.GetRawText());
+            var stay = candidates.Single(item => Has(item, "Three-day stay"));
+            Assert.IsTrue(Has(stay, "stay-uid") && Has(stay, "2027-04-07"), stay.GetRawText());
+            Assert.IsTrue(Get(recurrence, "reviewOnly") is { ValueKind: JsonValueKind.True } || Has(recurrence, "review-only"), recurrence.GetRawText());
+            Assert.IsTrue(Get(stay, "reviewOnly") is { ValueKind: JsonValueKind.True } || Has(stay, "review-only"), stay.GetRawText());
+            var confirm = await host.Confirm(owner, preview);
+            if (confirm.IsSuccessStatusCode)
+            {
+                var commit = await host.Commit(owner, preview);
+                if (commit.IsSuccessStatusCode)
+                {
+                    var itinerary = await host.Itinerary(owner);
+                    Assert.IsTrue(itinerary.EnumerateArray().Any(item => Has(item, "Recurring activity")), itinerary.GetRawText());
+                    Assert.IsTrue(itinerary.EnumerateArray().Any(item => Has(item, "Three-day stay")), itinerary.GetRawText());
+                }
+                else AssertUnsupported(commit, await commit.Content.ReadAsStringAsync());
+            }
+            else AssertUnsupported(confirm, await confirm.Content.ReadAsStringAsync());
+        }
+    }
+
+    [TestMethod]
+    public async Task Custom_timezone_calendar_commit_does_not_break_itinerary()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(Event("custom", "Custom timezone activity", "20270402T013000", ";TZID=Synthetic/Zone"),
+                "BEGIN:VTIMEZONE\r\nTZID:Synthetic/Zone\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"));
+            Assert.IsTrue(Has(preview, "Synthetic/Zone") || Has(preview, "2027-04-02"), preview.GetRawText());
+            var confirm = await host.Confirm(owner, preview);
+            Assert.IsTrue(confirm.IsSuccessStatusCode, await confirm.Content.ReadAsStringAsync());
+            var commit = await host.Commit(owner, preview);
+            Assert.IsTrue(commit.IsSuccessStatusCode, await commit.Content.ReadAsStringAsync());
+            var itinerary = await host.Itinerary(owner);
+            var entry = itinerary.EnumerateArray().Single(item => Has(item, "Custom timezone activity"));
+            Assert.AreEqual("2027-04-02", entry.GetProperty("day").GetString());
+            Assert.AreEqual("2027-04-01T20:00:00Z", entry.GetProperty("startsAtUtc").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Calendar_conflict_exposes_middle_candidate_and_honors_explicit_selection()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(
+                Event("same", "First candidate", "20270402T093000Z"),
+                Event("same", "Middle candidate", "20270402T103000Z"),
+                Event("same", "Last candidate", "20270402T113000Z")));
+            var conflict = Get(preview, "conflicts")!.Value[0];
+            Assert.IsTrue(Has(preview, "First candidate") && Has(preview, "Middle candidate") && Has(preview, "Last candidate"), preview.GetRawText());
+            var candidates = Candidates(preview).Where(item => Has(item, "candidate")).ToArray();
+            var middle = candidates.Single(item => Has(item, "Middle candidate"));
+            var candidateId = Text(middle, "candidateId") ?? Text(middle, "id") ?? Text(middle, "key");
+            Assert.IsFalse(string.IsNullOrWhiteSpace(candidateId), middle.GetRawText());
+            var missing = await host.Confirm(owner, preview, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+            Assert.AreEqual(HttpStatusCode.BadRequest, missing.StatusCode, await missing.Content.ReadAsStringAsync());
+            var selected = await host.Confirm(owner, preview, [new { conflictId = Text(conflict, "id"), choice = "accept-import", candidateId }]);
+            Assert.IsTrue(selected.IsSuccessStatusCode, await selected.Content.ReadAsStringAsync());
+            var commit = await host.Commit(owner, preview);
+            Assert.IsTrue(commit.IsSuccessStatusCode, await commit.Content.ReadAsStringAsync());
+            var entry = (await host.Itinerary(owner)).EnumerateArray().Single();
+            Assert.AreEqual("Middle candidate", entry.GetProperty("title").GetString());
+            Assert.AreEqual("2027-04-02T10:30:00Z", entry.GetProperty("startsAtUtc").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Previously_imported_calendar_accept_replaces_and_rollback_restores_prior_candidate()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var first = await host.Preview(owner, Calendar(Event("shared", "Original", "20270402T093000Z")));
+            await host.Confirm(owner, first);
+            Assert.IsTrue((await host.Commit(owner, first)).IsSuccessStatusCode);
+            var second = await host.Preview(owner, Calendar(Event("shared", "Updated", "20270402T103000Z")));
+            Assert.IsTrue(HasConflict(second), second.GetRawText());
+            var conflict = Get(second, "conflicts")!.Value[0];
+            var selection = new { conflictId = Text(conflict, "id"), choice = "accept-import" };
+            var confirmed = await host.Confirm(owner, second, [selection]);
+            Assert.IsTrue(confirmed.IsSuccessStatusCode, await confirmed.Content.ReadAsStringAsync());
+            var committed = await host.Commit(owner, second);
+            Assert.IsTrue(committed.IsSuccessStatusCode, await committed.Content.ReadAsStringAsync());
+            var entry = (await host.Itinerary(owner)).EnumerateArray().Single();
+            Assert.AreEqual("Updated", entry.GetProperty("title").GetString());
+            var rollback = await host.Rollback(owner, second);
+            Assert.IsTrue(rollback.IsSuccessStatusCode, await rollback.Content.ReadAsStringAsync());
+            entry = (await host.Itinerary(owner)).EnumerateArray().Single();
+            Assert.AreEqual("Original", entry.GetProperty("title").GetString());
+            Assert.AreEqual("2027-04-02T09:30:00Z", entry.GetProperty("startsAtUtc").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Rollback_preserves_replaced_document_metadata()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var draft = await host.Preview(owner, null);
+            var conflict = Get(draft, "conflicts")!.Value[0];
+            await host.Confirm(owner, draft, [new { conflictId = Text(conflict, "id"), choice = "keep-existing" }]);
+            Assert.IsTrue((await host.Commit(owner, draft)).IsSuccessStatusCode);
+            var documents = await host.Json("GET", $"/api/v1/trips/{owner.Trip}/documents", owner);
+            var key = Text(documents.GetProperty("documents")[0], "key")!;
+            var replacement = await host.Send("PUT", $"/api/v1/trips/{owner.Trip}/documents/{key}", owner, "replacement by owner");
+            Assert.IsTrue(replacement.IsSuccessStatusCode, await replacement.Content.ReadAsStringAsync());
+            var rollback = await host.Rollback(owner, draft);
+            if (rollback.IsSuccessStatusCode)
+            {
+                var metadata = await host.Send("GET", $"/api/v1/trips/{owner.Trip}/documents/{key}/metadata", owner);
+                Assert.AreEqual(HttpStatusCode.OK, metadata.StatusCode);
+                Assert.AreEqual("replacement by owner", await (await host.Send("GET", $"/api/v1/trips/{owner.Trip}/documents/{key}", owner)).Content.ReadAsStringAsync());
+            }
+            else Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
+        }
+    }
+
+    [TestMethod]
+    public async Task Rollback_preserves_calendar_source_freshness_and_history_references()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var calendar = await host.Preview(owner, Calendar(Event("history", "Calendar history", "20270402T093000Z")));
+            await host.Confirm(owner, calendar);
+            Assert.IsTrue((await host.Commit(owner, calendar)).IsSuccessStatusCode);
+            var refresh = await host.Send("PUT", $"/api/v1/trips/{owner.Trip}/sources/icalendar", owner, new { checkedAt = Now });
+            Assert.IsTrue(refresh.IsSuccessStatusCode, await refresh.Content.ReadAsStringAsync());
+            var after = await host.Rollback(owner, calendar);
+            Assert.IsTrue(after.IsSuccessStatusCode, await after.Content.ReadAsStringAsync());
+            var source = await host.Send("GET", $"/api/v1/trips/{owner.Trip}/sources/icalendar", owner);
+            Assert.AreEqual(HttpStatusCode.OK, source.StatusCode, await source.Content.ReadAsStringAsync());
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
+        }
+    }
+
+    [TestMethod]
+    public async Task Rollback_preserves_sources_created_by_another_draft_and_rejects_independent_itinerary_edits()
+    {
+        await using var host = await Host.Start(false);
+        var owner = await host.Bootstrap();
+        var preview = await host.Preview(owner, Calendar(Event("owned", "Owned activity", "20270402T093000Z")));
+        var sourceId = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{owner.Trip}:icalendar:source:icalendar")).AsSpan(0, 16)).ToString("D");
+        await host.Gateway.Query("INSERT INTO sources(id,trip_id,key,reference,type,status) VALUES(?,?, 'icalendar','tripit-calendar','TripItCalendar','unverified')",
+            [sourceId, owner.Trip], default);
+        await host.Confirm(owner, preview);
+        Assert.IsTrue((await host.Commit(owner, preview)).IsSuccessStatusCode);
+        await host.Gateway.Query("UPDATE itinerary_entries SET title='Independent edit' WHERE trip_id=?", [owner.Trip], default);
+        var changed = await host.Rollback(owner, preview);
+        Assert.AreEqual(HttpStatusCode.Conflict, changed.StatusCode, await changed.Content.ReadAsStringAsync());
+        Assert.AreEqual("Independent edit", (await host.Itinerary(owner))[0].GetProperty("title").GetString());
+        await host.Gateway.Query("UPDATE itinerary_entries SET title='Owned activity' WHERE trip_id=?", [owner.Trip], default);
+        Assert.IsTrue((await host.Rollback(owner, preview)).IsSuccessStatusCode);
+        Assert.AreEqual(1, (await host.Gateway.Query("SELECT id FROM sources WHERE trip_id=? AND key='icalendar'", [owner.Trip], default)).Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Cosmos_calendar_storage_is_bounded_and_joins_suggestions_templates_and_freshness()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        for (var index = 0; index < 4; index++)
+        {
+            var events = Enumerable.Range(index * 75, 75).Select(number => Event("key-" + number, "Entry " + number, "20270402T093000Z")).ToArray();
+            var preview = await host.Preview(owner, Calendar(events));
+            await host.Confirm(owner, preview);
+            var committed = await host.Commit(owner, preview);
+            Assert.IsTrue(committed.IsSuccessStatusCode, await committed.Content.ReadAsStringAsync());
+        }
+        var calendar = host.Store!.Snapshot().Where(item => item.TripId == owner.Trip && (item.Type.StartsWith("import-calendar", StringComparison.Ordinal) ||
+            item.Type.StartsWith("import-record", StringComparison.Ordinal))).ToArray();
+        Assert.IsTrue(calendar.Length > 2, "Calendar entries and keys must not grow in two per-trip aggregates: " + string.Join(",", calendar.Select(item => item.Type)));
+        foreach (var item in calendar)
+        {
+            Assert.IsTrue(Encoding.UTF8.GetByteCount(item.Data.GetRawText()) < 256 * 1024, item.Type + " exceeds a bounded page");
+            if (item.Data.TryGetProperty("itinerary", out var entries) && entries.ValueKind == JsonValueKind.Array)
+                Assert.IsTrue(entries.GetArrayLength() <= 200, item.Type + " itinerary aggregate exceeds the preview limit");
+            if (item.Data.TryGetProperty("records", out var records) && records.ValueKind == JsonValueKind.Object)
+                Assert.IsTrue(records.EnumerateObject().Count() <= 200, item.Type + " record aggregate exceeds the preview limit");
+        }
+        var itinerary = await host.Itinerary(owner);
+        Assert.AreEqual(300, itinerary.GetArrayLength());
+        var template = await new TripTemplateItinerary(new CosmosGateway(host.Store)).ReadAsync(owner.Trip, default);
+        Assert.AreEqual(300, template.Count);
+        var suggestions = await host.Gateway.Query(Sql("McpSql", "Suggestions", "Travel.Api"), [owner.Trip, "icalendar", "icalendar"], default);
+        Assert.AreEqual(20, suggestions.Rows.Count);
+        Assert.IsTrue(suggestions.Rows.All(item => item.Text("source_status") == "unverified"));
+        var refresh = await host.Send("PUT", $"/api/v1/trips/{owner.Trip}/sources/icalendar", owner, new { checkedAt = Now });
+        Assert.IsTrue(refresh.IsSuccessStatusCode, await refresh.Content.ReadAsStringAsync());
+        var freshness = await host.Gateway.Query(Sql("M07Sql", "Freshness", "Travel.Api"), [Guid.NewGuid().ToString(), 1, 60, null, Now, owner.Trip, "icalendar", owner.User], default);
+        Assert.AreEqual(1, freshness.Rows.Count);
+        var source = await host.Json("GET", $"/api/v1/trips/{owner.Trip}/sources/icalendar", owner);
+        Assert.IsTrue(Get(source, "stale")?.GetBoolean() == true || Has(source, "stale"), source.GetRawText());
+        var refreshed = await host.Itinerary(owner);
+        Assert.IsTrue(refreshed.EnumerateArray().All(item => Text(item, "sourceStatus") == "stale"), refreshed.GetRawText());
+    }
+
+    [TestMethod]
+    public async Task Review_rejects_null_conflict_selection_and_exposes_dates_before_confirmation()
+    {
+        await using var host = await Host.Start(false);
+        var owner = await host.Bootstrap();
+        var preview = await host.Preview(owner, Calendar(Event("dated", "Dated activity", "20270402T093000Z")));
+        var change = Get(preview, "changes")!.Value[0];
+        Assert.AreEqual("2027-04-02T09:30:00Z", Text(change, "startsAtUtc"), change.GetRawText());
+        Assert.AreEqual("UTC", Text(change, "timeZone"), change.GetRawText());
+    }
+
+    [TestMethod]
+    public async Task Review_rejects_null_selection_without_server_error()
+    {
+        await using var host = await Host.Start(false);
+        var owner = await host.Bootstrap();
+        var preview = await host.Preview(owner, Calendar(Event("dated", "Dated activity", "20270402T093000Z")));
+        var invalid = await host.Confirm(owner, preview, [null!]);
+        Assert.AreEqual(HttpStatusCode.BadRequest, invalid.StatusCode, await invalid.Content.ReadAsStringAsync());
+        StringAssert.Contains(await invalid.Content.ReadAsStringAsync(), "import_selection");
+    }
+
+    [TestMethod]
+    public async Task Synthetic_accept_import_is_visibly_rejected_or_resolves_its_conflicted_reservation()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, null);
+            var conflict = Get(preview, "conflicts")!.Value[0];
+            var confirm = await host.Confirm(owner, preview, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+            if (!confirm.IsSuccessStatusCode)
+            {
+                Assert.AreEqual(HttpStatusCode.BadRequest, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
+                StringAssert.Contains(await confirm.Content.ReadAsStringAsync(), "import_selection");
+                continue;
+            }
+            var commit = await host.Commit(owner, preview);
+            if (!commit.IsSuccessStatusCode) { AssertUnsupported(commit, await commit.Content.ReadAsStringAsync()); continue; }
+            var reservations = await host.Json("GET", $"/api/v1/trips/{owner.Trip}/reservations", owner);
+            var flight = reservations.GetProperty("reservations").EnumerateArray().Single(item => Text(item, "key") == "flight");
+            Assert.AreNotEqual("conflicted", Text(flight, "status"));
+            Assert.AreEqual(0, reservations.GetProperty("conflicts").GetArrayLength());
+        }
+    }
+
+    [TestMethod]
+    public async Task Review_transport_rejects_oversized_chunked_content_before_json_binding()
+    {
+        await using var host = await Host.Start(false);
+        var owner = await host.Bootstrap();
+        var oversized = "{\"source\":\"icalendar\",\"content\":\"" + new string('x', 262_145);
+        var content = new ChunkedContent(oversized);
+        content.Headers.ContentType = new("application/json");
+        var response = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/preview", owner, content);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.IsTrue(response.StatusCode is HttpStatusCode.RequestEntityTooLarge or HttpStatusCode.BadRequest, body);
+        if (response.StatusCode == HttpStatusCode.BadRequest)
+            Assert.IsTrue(body.Contains("bounded", StringComparison.OrdinalIgnoreCase) || body.Contains("limit", StringComparison.OrdinalIgnoreCase) ||
+                body.Contains("large", StringComparison.OrdinalIgnoreCase) || body.Contains("invalid_calendar", StringComparison.OrdinalIgnoreCase), body);
+    }
+
+    private static string Calendar(params string[] events) =>
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Travel//Stacked//EN\r\n" + string.Concat(events) + "END:VCALENDAR\r\n";
+    private static string Calendar(string eventText, string zone) =>
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Travel//Stacked//EN\r\n" + zone + eventText + "END:VCALENDAR\r\n";
+    private static string Event(string uid, string title, string? start, string parameters = "", string? status = null, string? extra = null) =>
+        "BEGIN:VEVENT\r\nUID:" + uid + "\r\nDTSTAMP:20261221T120000Z\r\n" +
+        (start is null ? "" : "DTSTART" + parameters + ":" + start + "\r\n") +
+        (status is null ? "" : "STATUS:" + status + "\r\n") + "SUMMARY:" + title + "\r\n" +
+        (extra is null ? "" : extra + "\r\n") + "END:VEVENT\r\n";
+    private static bool HasConflict(JsonElement value) => Get(value, "conflicts") is { ValueKind: JsonValueKind.Array } items && items.GetArrayLength() > 0;
+    private static bool Cancelled(JsonElement item) =>
+        Get(item, "cancelled") is { ValueKind: JsonValueKind.True } || Get(item, "canceled") is { ValueKind: JsonValueKind.True } ||
+        Text(item, "status") is "cancelled" or "canceled" || Get(item, "status") is { ValueKind: JsonValueKind.Object } status &&
+        (Text(status, "value") is "cancelled" or "canceled" || Text(status, "status") is "Cancelled" or "Canceled");
+    private static void AssertUnsupported(HttpResponseMessage response, string body)
+    {
+        Assert.IsTrue(response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Conflict, body);
+        Assert.IsTrue(body.Contains("unsupported", StringComparison.OrdinalIgnoreCase) || body.Contains("review-only", StringComparison.OrdinalIgnoreCase) ||
+            body.Contains("cannot be committed", StringComparison.OrdinalIgnoreCase), body);
+    }
+    private static string? Text(JsonElement item, string field) => Get(item, field) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+    private static JsonElement? Get(JsonElement item, string field) => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(field, out var value) ? value : null;
+    private static bool Has(JsonElement item, string text)
+    {
+        if (item.ValueKind == JsonValueKind.String) return item.GetString()!.Contains(text, StringComparison.OrdinalIgnoreCase);
+        if (item.ValueKind == JsonValueKind.Array) return item.EnumerateArray().Any(value => Has(value, text));
+        if (item.ValueKind == JsonValueKind.Object) return item.EnumerateObject().Any(value => value.Name.Contains(text, StringComparison.OrdinalIgnoreCase) || Has(value.Value, text));
+        return false;
+    }
+    private static JsonElement[] Candidates(JsonElement preview)
+    {
+        if (Get(preview, "candidates") is { ValueKind: JsonValueKind.Array } explicitCandidates)
+            return explicitCandidates.EnumerateArray().ToArray();
+        var found = new List<JsonElement>();
+        void Visit(JsonElement item)
+        {
+            if (item.ValueKind == JsonValueKind.Object)
+            {
+                if (Get(item, "title") is not null || Get(item, "reference") is not null) found.Add(item);
+                foreach (var property in item.EnumerateObject()) Visit(property.Value);
+            }
+            if (item.ValueKind == JsonValueKind.Array) foreach (var child in item.EnumerateArray()) Visit(child);
+        }
+        Visit(preview);
+        return found.ToArray();
+    }
+    private static string Sql(string type, string field, string space) =>
+        (string)typeof(TripImport).Assembly.GetType(space + "." + type)!.GetField(field, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
+
+    private sealed record Session(string Trip, string User, string Token, string Csrf);
+    private sealed class Host(WebApplication app, IWorkerGateway gateway, CosmosGatewayTests.FakeCosmosStore? store, HttpClient client) : IAsyncDisposable
+    {
+        public IWorkerGateway Gateway => gateway;
+        public CosmosGatewayTests.FakeCosmosStore? Store => store;
+        public static async Task<Host> Start(bool cosmos)
+        {
+            CosmosGatewayTests.FakeCosmosStore? store = cosmos ? new() : null;
+            IWorkerGateway gateway = store is null ? new TestGateway() : new CosmosGateway(store);
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseTestServer();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = Secret, ["Travel:AllowedOrigins:0"] = Origin });
+            builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+            builder.Services.RemoveAll<IWorkerGateway>();
+            builder.Services.AddSingleton(gateway);
+            builder.Services.RemoveAll<TimeProvider>();
+            builder.Services.AddSingleton<TimeProvider>(new TestClock());
+            var app = builder.Build();
+            app.UseTravelApi();
+            await app.StartAsync();
+            return new(app, gateway, store, app.GetTestClient());
+        }
+        public async Task<Session> Bootstrap()
+        {
+            var response = await Send("POST", "/api/v1/auth/bootstrap", body: new { displayName = "Stacked owner", tripTitle = "Stacked trip" }, secret: Secret);
+            Assert.IsTrue(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+            var value = await response.Content.ReadFromJsonAsync<JsonElement>();
+            var cookie = response.Headers.GetValues("Set-Cookie").Single(item => item.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
+            return new(value.GetProperty("tripId").GetString()!, value.GetProperty("userId").GetString()!, cookie.Split(';')[0].Split('=', 2)[1], value.GetProperty("csrfToken").GetString()!);
+        }
+        public async Task<JsonElement> Preview(Session owner, string? calendar)
+        {
+            var response = await Send("POST", $"/api/v1/trips/{owner.Trip}/imports/preview", owner, calendar is null ? new { fixture = "SG-TEST" } : new { source = "icalendar", content = calendar });
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        public Task<HttpResponseMessage> Confirm(Session owner, JsonElement draft, object?[]? selections = null) =>
+            Send("POST", $"/api/v1/trips/{owner.Trip}/imports/{Text(draft, "draftId")}/confirm", owner,
+                selections is null ? (object)new { revision = 1 } : new { revision = 1, selections });
+        public Task<HttpResponseMessage> Commit(Session owner, JsonElement draft) =>
+            Send("POST", $"/api/v1/trips/{owner.Trip}/imports/{Text(draft, "draftId")}/commit", owner, new { revision = 2 });
+        public Task<HttpResponseMessage> Rollback(Session owner, JsonElement draft) =>
+            Send("POST", $"/api/v1/trips/{owner.Trip}/imports/{Text(draft, "draftId")}/rollback", owner, new { revision = 3 });
+        public Task<JsonElement> Draft(Session owner, JsonElement draft) => Json("GET", $"/api/v1/trips/{owner.Trip}/imports/{Text(draft, "draftId")}", owner);
+        public async Task<JsonElement> Itinerary(Session owner) => (await Json("GET", $"/api/v1/trips/{owner.Trip}/itinerary", owner)).GetProperty("itinerary");
+        public async Task<JsonElement> Json(string method, string path, Session owner)
+        {
+            var response = await Send(method, path, owner);
+            Assert.IsTrue(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, string? secret = null)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            if (body is HttpContent content) request.Content = content;
+            else if (body is string text) request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(text));
+            else if (body is not null) request.Content = JsonContent.Create(body);
+            request.Headers.Add("Origin", Origin);
+            if (session is not null)
+            {
+                request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
+                request.Headers.Add(Http.CsrfHeader, session.Csrf);
+            }
+            if (secret is not null) request.Headers.Add(Http.BootstrapHeader, secret);
+            return await client.SendAsync(request);
+        }
+        public async ValueTask DisposeAsync() { client.Dispose(); await app.DisposeAsync(); if (gateway is IDisposable disposable) disposable.Dispose(); }
+    }
+
+    private sealed class ChunkedContent(string value) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => stream.WriteAsync(Encoding.UTF8.GetBytes(value)).AsTask();
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+    }
+}

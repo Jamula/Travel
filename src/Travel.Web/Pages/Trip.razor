@@ -49,8 +49,15 @@ else if (trip is not null)
                 <button type="button" @onclick="RetryImportCapability" disabled="@importCapabilityBusy">Check import availability again</button>
             }
             else if (importCapabilityBusy) { <p role="status">Checking import availability…</p> }
-            @if (importCapability == true && (importDraft is null || importDraft.State == "committed" || importErrorStatus is 404 or 409))
+            @if (importCapability == true && (importDraft is null || importDraft.State == "committed" || !importDraft.CanCommit || importErrorStatus is 404 or 409))
             {
+                <label for="import-source">Import source</label>
+                <select id="import-source" @bind="importInputSource"><option value="synthetic">Synthetic SG-TEST fixture</option><option value="icalendar">TripIt calendar (.ics)</option></select>
+                @if (importInputSource == "icalendar")
+                {
+                    <label for="import-calendar">Calendar content</label>
+                    <textarea id="import-calendar" @bind="calendarInput" maxlength="262144"></textarea>
+                }
                 <button type="button" @onclick="PreviewImport" disabled="@importBusy">@(importDraft is null ? "Preview import" : "Start a new preview")</button>
             }
             @if (importBusy) { <p role="status">Working on the import…</p> }
@@ -107,6 +114,30 @@ else if (trip is not null)
                                     </dl>
                                 }
                                 @if (change.DuplicateKeys.Length > 0) { <div>Duplicate keys: @string.Join(", ", change.DuplicateKeys)</div> }
+                                @ChangeTimes(change)
+                                @if (ImportValue(change.Unknowns, "") is { Length: > 0 } unknowns) { <div>Unknowns: @unknowns</div> }
+                            </li>
+                        }
+                    </ul>
+                }
+                @if (importDraft.Candidates.Length > 0)
+                {
+                    <h3>Calendar candidates</h3>
+                    <ul>
+                        @foreach (var candidate in importDraft.Candidates)
+                        {
+                            <li>
+                                <strong>@candidate.Title</strong> · @candidate.CandidateId
+                                @ChangeTimes(candidate)
+                                @if (candidate.Location is not null) { <div>Location: @candidate.Location</div> }
+                                @if (candidate.Description is not null) { <div>Description: @candidate.Description</div> }
+                                @if (candidate.Reference is not null) { <div>UID: @candidate.Reference</div> }
+                                @if (candidate.RecurrenceRule is not null) { <div>Recurrence: @candidate.RecurrenceRule</div> }
+                                @if (candidate.RecurrenceDates.Length > 0) { <div>Recurrence dates: @string.Join(", ", candidate.RecurrenceDates)</div> }
+                                @if (candidate.ExcludedDates.Length > 0) { <div>Excluded dates: @string.Join(", ", candidate.ExcludedDates)</div> }
+                                @if (ImportValue(candidate.Unknowns, "") is { Length: > 0 } unknowns) { <div>Unknowns: @unknowns</div> }
+                                @if (candidate.UnknownValues is not null) { @foreach (var value in candidate.UnknownValues) { <div>@value.Key: @string.Join(", ", value.Value)</div> } }
+                                @if (candidate.ReviewOnly) { <p role="alert">Review only: @string.Join(" ", candidate.ReviewReasons)</p> }
                             </li>
                         }
                     </ul>
@@ -144,7 +175,7 @@ else if (trip is not null)
                                         <option value="" selected="@(ImportCandidateChoice(conflict.Id) == "")">Choose a candidate</option>
                                         @foreach (var candidate in conflict.Candidates)
                                         {
-                                            <option value="@candidate.Id" selected="@(ImportCandidateChoice(conflict.Id) == candidate.Id)">@CandidateLabel(candidate)</option>
+                                            <option value="@(candidate.CandidateId ?? candidate.Id)" selected="@(ImportCandidateChoice(conflict.Id) == (candidate.CandidateId ?? candidate.Id))">@CandidateLabel(candidate)</option>
                                         }
                                     </select>
                                 }
@@ -159,7 +190,8 @@ else if (trip is not null)
                 else if (importDraft.State == "confirmed")
                 {
                     <p>Import confirmed. Nothing has been committed yet.</p>
-                    <button type="button" @onclick="CommitImport" disabled="@(importBusy || importErrorStatus is 404 or 409)">Commit import</button>
+                    @if (!importDraft.CanCommit) { <p role="alert">This draft contains review-only candidates that cannot be committed safely.</p> }
+                    <button type="button" @onclick="CommitImport" disabled="@(importBusy || !importDraft.CanCommit || importErrorStatus is 404 or 409)">Commit import</button>
                 }
                 else if (importDraft.State == "committed")
                 {
@@ -310,6 +342,7 @@ else if (trip is not null)
     private readonly Dictionary<string, string> importCandidates = new();
     private string? importTripId, importUserId, importCalendar, importSource, importError, importNotice, importCapabilityError;
     private int importErrorStatus, importGeneration, pageGeneration;
+    private string importInputSource = "synthetic", calendarInput = "";
     private bool importBusy, importCapabilityBusy;
     private bool? importCapability;
     private ArchiveEntry[]? archiveMemories, archiveLessons;
@@ -373,6 +406,8 @@ else if (trip is not null)
         {
             ResetImport();
             importTripId = tripId;
+            importInputSource = "synthetic";
+            calendarInput = "";
         }
         if (activeTrip != Id)
         {
@@ -396,8 +431,6 @@ else if (trip is not null)
         var version = refreshVersion;
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
-        if (importTripId != Id) ResetImport();
-        importTripId = Id;
         var session = await Api.SessionAsync(false);
         if (await AccessDenied(tripId, session.Status, navigation, false, version, authorization)) return;
         if (generation != pageGeneration || Id != tripId || version != refreshVersion) return;
@@ -411,6 +444,8 @@ else if (trip is not null)
         {
             ResetImport();
             importUserId = user;
+            importInputSource = "synthetic";
+            calendarInput = "";
         }
         if (await AccessDenied(tripId, session.Status, navigation))
         {
@@ -1153,7 +1188,7 @@ else if (trip is not null)
         importDraft?.Counts.Duplicates ?? importDraft?.Duplicates ?? 0;
     private bool AllImportConflictsResolved => importDraft is not null && importDraft.Conflicts.All(conflict =>
         ImportChoice(conflict.Id) == "keep-existing" || ImportChoice(conflict.Id) == "accept-import" &&
-        (conflict.Candidates.Length <= 1 || conflict.Candidates.Any(candidate => candidate.Id == ImportCandidateChoice(conflict.Id))));
+        (conflict.Candidates.Length <= 1 || conflict.Candidates.Any(candidate => (candidate.CandidateId ?? candidate.Id) == ImportCandidateChoice(conflict.Id))));
     private string ImportChoice(string conflict) => importSelections.GetValueOrDefault(conflict, "");
     private string ImportCandidateChoice(string conflict) => importCandidates.GetValueOrDefault(conflict, "");
     private void ChooseConflict(string conflict, string? choice)
@@ -1167,7 +1202,7 @@ else if (trip is not null)
     {
         if (importDraft?.State != "draft" || importErrorStatus is 404 or 409 || ImportChoice(conflict) != "accept-import" ||
             importDraft.Conflicts.FirstOrDefault(item => item.Id == conflict) is not { } item) return;
-        if (candidate is not null && item.Candidates.Any(value => value.Id == candidate)) importCandidates[conflict] = candidate;
+        if (candidate is not null && item.Candidates.Any(value => (value.CandidateId ?? value.Id) == candidate)) importCandidates[conflict] = candidate;
         else importCandidates.Remove(conflict);
     }
     private void ResetImport()
@@ -1223,7 +1258,7 @@ else if (trip is not null)
         importBusy = true;
         try
         {
-            var result = await Api.PreviewImportAsync(tripId);
+            var result = importInputSource == "icalendar" ? await Api.PreviewCalendarImportAsync(tripId, calendarInput) : await Api.PreviewImportAsync(tripId);
             if (CurrentImport(tripId, owner, generation)) await ApplyImport(result, tripId, owner, generation, preview: true);
         }
         finally { if (CurrentImport(tripId, owner, generation)) importBusy = false; }
@@ -1246,7 +1281,7 @@ else if (trip is not null)
     }
     private async Task CommitImport()
     {
-        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 or 404 or 409 || importDraft?.State != "confirmed") return;
+        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 or 404 or 409 || importDraft?.State != "confirmed" || importDraft.CanCommit == false) return;
         var tripId = Id;
         var owner = user;
         var generation = ++importGeneration;
