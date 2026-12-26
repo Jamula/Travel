@@ -652,12 +652,12 @@ async function main() {
     await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
     if (paths.GITHUB_STEP_SUMMARY) await appendFile(paths.GITHUB_STEP_SUMMARY, content);
+    if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence && paths.EVIDENCE_FILE) {
       evidence.finalized = true;
-      await writeFile(paths.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
       if (paths.REPORT_JSON) await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
+      await writeFile(paths.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
     }
-    if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence.status !== "passed") process.exitCode = 1;
     return;
   }

@@ -468,6 +468,14 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const summary = join(commandDirectory, `step_summary_${"a".repeat(32)}`);
   const output = join(commandDirectory, `set_output_${"b".repeat(32)}_${"c".repeat(32)}`);
   const preload = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const append = fs.promises.appendFile;
+    fs.promises.appendFile = async (path, ...args) => {
+      if (process.env.MOCK_OUTPUT_FAILURE === "true" && String(path).includes("set_output_")) throw new Error("fixture output failure");
+      return append(path, ...args);
+    };
+    syncBuiltinESMExports();
     globalThis.fetch = async (url) => {
       const path = new URL(url).pathname;
       const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
@@ -482,10 +490,10 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
     };
   `;
   const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
-  const cli = (checks, tests, baseline, lookup = "false") => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
+  const cli = (checks, tests, baseline, lookup = "false", outputFailure = "false") => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidenceFile, REPORT_FILE: reportFile, REPORT_JSON: reportJson,
-      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline, MOCK_LOOKUP_FAILURE: lookup },
+      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline, MOCK_LOOKUP_FAILURE: lookup, MOCK_OUTPUT_FAILURE: outputFailure },
     encoding: "utf8",
   });
   const run = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
@@ -528,6 +536,10 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const lookupFailure = cli("success", "success", revision, "true");
   assert.equal(lookupFailure.status, 1, lookupFailure.stderr);
   assert.equal(JSON.parse(await readFile(evidenceFile, "utf8")).checks["evidence-lookup"].status, "failed");
+  await writeFile(evidenceFile, JSON.stringify(run));
+  const outputFailure = cli("success", "success", revision, "false", "true");
+  assert.equal(outputFailure.status, 1, outputFailure.stderr);
+  assert.equal(JSON.parse(await readFile(evidenceFile, "utf8")).finalized, false);
 });
 
 test("runner paths accept only fixed artifacts and exact GitHub files and reject traversal or symlink escape", async t => {
