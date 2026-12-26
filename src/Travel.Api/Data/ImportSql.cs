@@ -36,10 +36,10 @@ internal static class ImportSql
             EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
               WHERE v.trip_id=d.trip_id AND v.revision>1))
           AND NOT EXISTS(SELECT 1 FROM m08_itinerary_owners o JOIN itinerary_entries e ON e.trip_id=o.trip_id AND e.id=o.entry_id
-            WHERE o.trip_id=?2 AND o.draft_id=?3 AND ?6='rollback' AND o.snapshot<>json_object('title',e.title,'kind',e.kind,'status',e.status,'source',e.source_id,'reference',e.source_reference,
+            WHERE o.trip_id=? AND o.draft_id=? AND o.snapshot<>json_object('title',e.title,'kind',e.kind,'status',e.status,'source',e.source_id,'reference',e.source_reference,
               'reservation',e.reservation_id,'date',e.local_date,'start',e.starts_at_utc,'end',e.ends_at_utc,'zone',e.time_zone,'dateOnly',e.date_only,'position',e.position))
           AND NOT EXISTS(SELECT 1 FROM m08_readiness_owners o JOIN travel_readiness r ON r.trip_id=o.trip_id
-            WHERE o.trip_id=?2 AND o.draft_id=?3 AND ?6='rollback' AND o.snapshot<>json_object('display',r.display_time_zone,'dietary',r.dietary_requirement,
+            WHERE o.trip_id=? AND o.draft_id=? AND o.snapshot<>json_object('display',r.display_time_zone,'dietary',r.dietary_requirement,
               'options',json(r.suitable_options),'entry',r.entry_requirement,'status',r.entry_status,'source',r.source_id,'reference',r.source_reference,'url',r.source_url,'checked',r.checked_at))
         ON CONFLICT(trip_id,draft_id,kind) DO NOTHING RETURNING id
         """;

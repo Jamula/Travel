@@ -166,7 +166,7 @@ public static class TripImportReview
         }
         if (body.Scenario is not null) return Invalid("invalid_scenario", "The synthetic scenario is not supported.");
         var command = await data.Query(ImportSql.Command, [TokenService.NewId(), tripId, draftId, Http.Principal(context).UserId, body.Revision, "commit",
-            Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "confirmed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId], token);
+            Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "confirmed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId, tripId, draftId, tripId, draftId], token);
         if (command.First is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before committing it."));
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "committed"));
         return await Read(tripId, draftId, context, data, token);
@@ -185,7 +185,7 @@ public static class TripImportReview
         if (state != "committed" || row.Value.Number("revision") != body.Revision || row.Value.Number("created_import") != 1)
             return Http.Error(new ApiError(409, "import_rollback", "Only an import created by this draft can be rolled back."));
         var command = await data.Query(ImportSql.Command, [TokenService.NewId(), tripId, draftId, Http.Principal(context).UserId, body.Revision, "rollback",
-            Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "committed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId], token);
+            Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "committed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId, tripId, draftId, tripId, draftId], token);
         if (command.First is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before rolling it back."));
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "rollback"));
         return await Read(tripId, draftId, context, data, token);
