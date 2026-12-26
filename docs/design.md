@@ -30,7 +30,7 @@
 
 **Verification method:** For each milestone, run its mapped cases in [test-cases.md](test-cases.md); M02 must reconcile a synthetic Singapore fixture and separately obtain owner sign-off for real data, and M03 must prove cross-trip isolation and template independence. Later milestone completion is not implied by M01-M03 completion.
 
-**Outcome rubric score:** 3; the first deliverable is observable, its boundary is explicit, and each milestone has pass/fail criteria. M01-M05 have local implementations; M06 is closed/manual-only, M07 has local foundations and M08 is planned. Live provider, Travel notification and rollout gates remain separate.
+**Outcome rubric score:** 3; the first deliverable is observable, its boundary is explicit, and each milestone has pass/fail criteria. M01-M05 have local implementations; M06 is closed/manual-only; M07 and M08 have merged foundations for scheduling/archive and import/preview/commit. Live provider, Travel notification and rollout gates remain separate.
 
 ## 2. Scope
 
@@ -203,7 +203,7 @@ The following are proposed testable requirements for owner approval; sources for
 | # | Dependency | Type | Status | Owner | Blocker? |
 | --- | --- | --- | --- | --- | --- |
 | DEP01 | Architecture, design and test document approval | Approval | Approved 2026-12-21 | @cyrusjamula | No; gate satisfied |
-| DEP02 | Azure subscription, resource group, Static Web App, preview/production resources, DNS and cost limits | Infrastructure | Static Web App exists; API/data and DNS remain open | @cyrusjamula | Yes, for M01 production |
+| DEP02 | Azure subscription, resource group, Static Web App, preview/production resources, DNS and cost limits | Infrastructure | Azure production/preview are provisioned and public DNS/routing is verified; authenticated data/recovery remain open | @cyrusjamula | Yes, for M01 production |
 | DEP03 | Singapore source inventory/access and owner real-data reconciliation | Data | Unknown; no source in repository | @cyrusjamula | Yes, for M02 real import only |
 | DEP04 | Provider availability, sandbox credentials and scopes (M06) | External | Unknown | @cyrusjamula | Yes, for each live integration; synthetic tests do not require live credentials |
 | DEP05 | Owner-approved OTLP collector/destination and safe retention/cost policy | Observability | Unknown; local/test collector can support development | @cyrusjamula | Yes, for M01 production export |
@@ -213,7 +213,7 @@ The following are proposed testable requirements for owner approval; sources for
 
 | # | Constraint | Type | Source |
 | --- | --- | --- | --- |
-| C01 | At the initial audit no application, test framework, CI or migrations existed. M01 foundation, tests and CI checks now exist in the working tree; no live deployment is verified. | Technical | Initial `HEAD` and current working tree, 2026-12-21 |
+| C01 | At the initial audit no application, test framework, CI or migrations existed. M01 foundation, tests and CI now exist; public Azure routing/DNS is verified, while authenticated data/recovery remain separate gates. | Technical | Initial `HEAD`, current working tree and public routing evidence, 2026-12-26 |
 | C02 | GitHub milestones M01-M08 exist; issue #2 is open and assigned to M02. | Planning | GitHub API inventory, 2026-12-22; supersedes the 2026-12-21 no-milestone observation |
 | C03 | PWA, API-first, server-side authorization, Azure Free, MCP and low overhead are current direction; Cloudflare is the legacy/local reference. | Technical | [README proposed architecture](../README.md#proposed-architecture) |
 | C04 | No production data, booking references, PII or credentials in Git; use synthetic/redacted fixtures. | Privacy | [README privacy rules](../README.md#privacy-security-and-data-ownership) |
@@ -277,71 +277,73 @@ The following are proposed testable requirements for owner approval; sources for
 
 | # | Milestone | Checkpoint criteria | Engineer-weeks |
 | --- | --- | --- | --- |
-| M01 | Bootstrap and auth | Core auth, role matrix, deployed D1/R2 path, OTel and restore evidence pass before real trip data. | 3-5 |
-| M02 | Singapore | Synthetic import, owner-only import/document authorization and owner real-data checklist pass. | 2-4; real data depends on source access |
+| M01 | Bootstrap and auth | Core auth, role matrix, deployed Azure/Cosmos path, OTel and restore evidence pass before real trip data. | 3-5 |
+| M02 | Singapore | Synthetic import and manual readiness are implemented; owner-only import/document authorization and owner real-data checklist remain gates. | 2-4; real data depends on source access |
 | M03 | Multi-trip | Isolation, lifecycle, templates and membership/role revocation verified. | 2-3 |
 | M04 | PWA/collaboration | Offline/privacy, role-aware replay and concurrency gates pass. | 4-6 |
 | M05 | MCP | Authenticated scopes, consequential approval and reuse of M01/M03 authorization pass. | 2-4 |
-| M06 | Integrations | Provider availability, sandbox/fixture and fallback gates per adapter. | 7-18; up to five broad provider categories |
+| M06 | Integrations | Closed/manual-only; fixture-tested adapters and fallback are in scope, while live access is a separate owner decision. | Closed |
 | M07 | Reminders/archive | Travel delivery contract, reminder failures, source freshness and restoration pass. | 3-5 |
-| M08 | Existing-trip import | Calendar/PDF fixture paths, owner confirmation and rollback pass; optional TripIt API has its own live gate. | To estimate after contract and source qualification |
+| M08 | Existing-trip import | Calendar/PDF, owner confirmation and rollback foundations are merged; optional TripIt API and real owner-source verification remain separate. | Live gates depend on source and $0 eligibility |
 
-**Planning estimate:** 23-45 engineer-weeks total (one experienced full-time engineer, including tests, reviews and deployment); about **6-12 calendar months** with one engineer and prompt decisions. With **two experienced engineers plus part-time QA/security** and owner/provider responsiveness, plan **14-24 calendar weeks** (roughly **3.5-6 months**) for overlapping independent work and integration/review buffers. The ranges are estimates, not commitments; agent parallelism helps bounded work but not provider access, owner decisions or auth integration. Source access, Azure account/DNS and external providers remain unverified; allow **2-6+ additional weeks** if they are delayed, with no fixed upper bound for unavailable providers. M01-M02 is the early secure traveler/first-trip milestone; do not promise a real Singapore migration before source access.
+**Planning estimate:** The original 23-45 engineer-week estimate was a planning assumption, not a measured forecast. Current GitHub milestones have no due dates; the generated chart now shows dependency order, not elapsed-time estimates. M01 protected release credentials and recovery are the shared live gate. M02 manual readiness and M08 import foundations can proceed independently; M03 live verification depends on protected accounts, while M04/M05/M07 live provider/device/notification work remains owner-gated. Do not promise a real Singapore migration before source access or a live TripIt/ChatGPT connection before owner approval and verification.
 
 ### Autonomous-agent schedule and Gantt
 
-**AI-agent scenario:** 4-6 concurrent agents plus owner review, integration/QA gates and prompt responses. **8-14 calendar weeks** is the planning range; **6-10 weeks** is an optimistic scenario, not a delivery commitment. The repository has no application baseline or measured agent velocity. M01 is the 1-2 week critical-path pilot; reforecast after accepted M01 work and observed QA/rework. External Singapore data, live provider credentials/scopes and Travel notification delivery are unverified; they can add **2-6+ weeks**, with no fixed upper bound if unavailable. The chart shows an illustrative **8-9 week** path, not a promised kickoff or completion date.
+**Current plan:** Run independent local/fixture lanes in parallel, then collect exact revision and sanitized live evidence for each milestone gate. M06 is closed/manual-only and does not block later milestones. M08 import/preview/commit foundations are merged; live TripIt qualification and sanitized owner data remain separate. The Gantt anchor is 2026-12-26 and its short bars are illustrative only; GitHub has no milestone due dates. External source access, physical-device receipts, protected release credentials and live provider/notification approvals can add an unbounded delay.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-23 15:04 UTC**. 0 issue(s) are not mapped to M01-M08.
+Last GitHub refresh: **2026-12-26 03:29 UTC**. 0 issue(s) are not mapped to M01-M08.
 
 | Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- | --- |
 | M01 | [#1](https://github.com/Jamula/Travel/milestone/1) (open) | 0/14 | [#15](https://github.com/Jamula/Travel/issues/15), [#16](https://github.com/Jamula/Travel/issues/16), [#17](https://github.com/Jamula/Travel/issues/17), [#18](https://github.com/Jamula/Travel/issues/18), [#43](https://github.com/Jamula/Travel/issues/43), [#45](https://github.com/Jamula/Travel/issues/45), [#49](https://github.com/Jamula/Travel/issues/49), [#50](https://github.com/Jamula/Travel/issues/50), [#51](https://github.com/Jamula/Travel/issues/51), [#52](https://github.com/Jamula/Travel/issues/52), [#53](https://github.com/Jamula/Travel/issues/53), [#70](https://github.com/Jamula/Travel/issues/70), [#109](https://github.com/Jamula/Travel/issues/109), [#110](https://github.com/Jamula/Travel/issues/110) | Azure release, DNS, ASF onboarding and recovery gates | — |
-| M02 | [#2](https://github.com/Jamula/Travel/milestone/2) (open) | 0/10 | [#2](https://github.com/Jamula/Travel/issues/2), [#12](https://github.com/Jamula/Travel/issues/12), [#20](https://github.com/Jamula/Travel/issues/20), [#39](https://github.com/Jamula/Travel/issues/39), [#41](https://github.com/Jamula/Travel/issues/41), [#54](https://github.com/Jamula/Travel/issues/54), [#55](https://github.com/Jamula/Travel/issues/55), [#71](https://github.com/Jamula/Travel/issues/71), [#72](https://github.com/Jamula/Travel/issues/72), [#90](https://github.com/Jamula/Travel/issues/90) | Synthetic implementation; real Singapore import gate | — |
+| M02 | [#2](https://github.com/Jamula/Travel/milestone/2) (open) | 0/10 | [#2](https://github.com/Jamula/Travel/issues/2), [#12](https://github.com/Jamula/Travel/issues/12), [#20](https://github.com/Jamula/Travel/issues/20), [#39](https://github.com/Jamula/Travel/issues/39), [#41](https://github.com/Jamula/Travel/issues/41), [#54](https://github.com/Jamula/Travel/issues/54), [#55](https://github.com/Jamula/Travel/issues/55), [#71](https://github.com/Jamula/Travel/issues/71), [#72](https://github.com/Jamula/Travel/issues/72), [#90](https://github.com/Jamula/Travel/issues/90) | Synthetic import and manual readiness; real Singapore import gate | — |
 | M03 | [#3](https://github.com/Jamula/Travel/milestone/3) (open) | 1/7 | [#19](https://github.com/Jamula/Travel/issues/19), [#56](https://github.com/Jamula/Travel/issues/56), [#57](https://github.com/Jamula/Travel/issues/57), [#73](https://github.com/Jamula/Travel/issues/73), [#74](https://github.com/Jamula/Travel/issues/74), [#75](https://github.com/Jamula/Travel/issues/75) | In progress (GitHub); Local implementation; production verification gate | 2026-12-23 |
 | M04 | [#4](https://github.com/Jamula/Travel/milestone/4) (open) | 0/11 | [#13](https://github.com/Jamula/Travel/issues/13), [#21](https://github.com/Jamula/Travel/issues/21), [#22](https://github.com/Jamula/Travel/issues/22), [#58](https://github.com/Jamula/Travel/issues/58), [#59](https://github.com/Jamula/Travel/issues/59), [#60](https://github.com/Jamula/Travel/issues/60), [#61](https://github.com/Jamula/Travel/issues/61), [#62](https://github.com/Jamula/Travel/issues/62), [#63](https://github.com/Jamula/Travel/issues/63), [#64](https://github.com/Jamula/Travel/issues/64), [#65](https://github.com/Jamula/Travel/issues/65) | Local implementation; OIDC and device E2E gates | — |
 | M05 | [#5](https://github.com/Jamula/Travel/milestone/5) (open) | 0/7 | [#24](https://github.com/Jamula/Travel/issues/24), [#66](https://github.com/Jamula/Travel/issues/66), [#67](https://github.com/Jamula/Travel/issues/67), [#76](https://github.com/Jamula/Travel/issues/76), [#77](https://github.com/Jamula/Travel/issues/77), [#92](https://github.com/Jamula/Travel/issues/92), [#93](https://github.com/Jamula/Travel/issues/93) | Local MCP; ChatGPT integration gate | — |
 | M06 | [#6](https://github.com/Jamula/Travel/milestone/6) (closed) | 1/1 | — | Closed | 2026-12-22 |
-| M07 | [#7](https://github.com/Jamula/Travel/milestone/7) (open) | 0/7 | [#23](https://github.com/Jamula/Travel/issues/23), [#68](https://github.com/Jamula/Travel/issues/68), [#69](https://github.com/Jamula/Travel/issues/69), [#78](https://github.com/Jamula/Travel/issues/78), [#79](https://github.com/Jamula/Travel/issues/79), [#94](https://github.com/Jamula/Travel/issues/94), [#172](https://github.com/Jamula/Travel/issues/172) | Local foundations; notification delivery gate | — |
-| M08 | [#8](https://github.com/Jamula/Travel/milestone/8) (open) | 0/13 | [#80](https://github.com/Jamula/Travel/issues/80), [#81](https://github.com/Jamula/Travel/issues/81), [#82](https://github.com/Jamula/Travel/issues/82), [#83](https://github.com/Jamula/Travel/issues/83), [#84](https://github.com/Jamula/Travel/issues/84), [#85](https://github.com/Jamula/Travel/issues/85), [#86](https://github.com/Jamula/Travel/issues/86), [#87](https://github.com/Jamula/Travel/issues/87), [#88](https://github.com/Jamula/Travel/issues/88), [#89](https://github.com/Jamula/Travel/issues/89), [#95](https://github.com/Jamula/Travel/issues/95), [#99](https://github.com/Jamula/Travel/issues/99), [#111](https://github.com/Jamula/Travel/issues/111) | Planned; calendar/PDF import and optional TripIt API qualification | — |
+| M07 | [#7](https://github.com/Jamula/Travel/milestone/7) (open) | 0/7 | [#23](https://github.com/Jamula/Travel/issues/23), [#68](https://github.com/Jamula/Travel/issues/68), [#69](https://github.com/Jamula/Travel/issues/69), [#78](https://github.com/Jamula/Travel/issues/78), [#79](https://github.com/Jamula/Travel/issues/79), [#94](https://github.com/Jamula/Travel/issues/94), [#172](https://github.com/Jamula/Travel/issues/172) | Scheduling/archive foundations; live delivery gate | — |
+| M08 | [#8](https://github.com/Jamula/Travel/milestone/8) (open) | 0/13 | [#80](https://github.com/Jamula/Travel/issues/80), [#81](https://github.com/Jamula/Travel/issues/81), [#82](https://github.com/Jamula/Travel/issues/82), [#83](https://github.com/Jamula/Travel/issues/83), [#84](https://github.com/Jamula/Travel/issues/84), [#85](https://github.com/Jamula/Travel/issues/85), [#86](https://github.com/Jamula/Travel/issues/86), [#87](https://github.com/Jamula/Travel/issues/87), [#88](https://github.com/Jamula/Travel/issues/88), [#89](https://github.com/Jamula/Travel/issues/89), [#95](https://github.com/Jamula/Travel/issues/95), [#99](https://github.com/Jamula/Travel/issues/99), [#111](https://github.com/Jamula/Travel/issues/111) | Local import/preview/commit foundations; live source/provider gates | — |
 <!-- roadmap:status:end -->
 
 <!-- roadmap:gantt:start -->
 ```mermaid
 gantt
-    title Travel: autonomous-agent plan (illustrative kickoff)
+    title Travel: dependency order (dates and bar lengths are illustrative)
     dateFormat YYYY-MM-DD
     axisFormat %d %b
-    section Foundation
-    M01 .NET, invite auth A, OTel and Azure hosting :crit, active, m01, 2026-12-21, 14d
-    section Domain
-    M02 Singapore synthetic import and auth :active, m02, after m01, 10d
-    M03 Multi-trip and membership :active, m03, after m01, 10d
-    section Parallel features
-    M04 PWA, collaboration and OIDC :active, m04, after m03, 14d
-    M05 MCP and ChatGPT :active, m05, after m03, 10d
-    M06 Five fixture-tested adapters in parallel :done, m06, after m03, 21d
-    M07 Reminders and archive :active, m07, after m03, 14d
-    M08 TripIt calendar and PDF import :active, m08, after m01, 14d
+    section Verified and closed
+    Public routing and DNS verified :done, dns, 2026-12-22, 1d
+    M06 manual-only rewards :done, m06, 2026-12-22, 1d
+    section M01 - Foundation
+    M01 protected release credentials and recovery :crit, active, m01, 2026-12-26, 2d
+    M01 ASF, coverage and OTel evidence :active, ops, 2026-12-26, 3d
+    section Parallel milestone work
+    M02 manual readiness and Singapore import :active, m02, 2026-12-26, 2d
+    M03 live multi-trip and membership :active, m03, after m01, 2d
+    M04 PWA, devices and OIDC :active, m04, 2026-12-26, 3d
+    M05 MCP and ChatGPT :active, m05, 2026-12-26, 3d
+    M07 scheduling, freshness and archive :active, m07, 2026-12-26, 3d
+    M08 calendar, PDF and owner review :active, m08, 2026-12-26, 3d
     section External gates
-    Singapore real-data approval and import :sg, after m02, 7d
-    Travel notification delivery and live gate :notify, after m07, 7d
-    section Release
-    End-to-end integration, QA and release :crit, qa, after m06 notify m08, 10d
+    Singapore owner approval and protected import :milestone, sg, after m02, 0d
+    Live providers, devices and ChatGPT :milestone, live, after m04 m05, 0d
+    Reminder delivery and live TripIt :milestone, notify, after m07 m08, 0d
+    End-to-end live acceptance :crit, qa, after m01 m03 sg live notify, 1d
 ```
 <!-- roadmap:gantt:end -->
 
 | Workstream | Autonomy / overlap | Gate |
 | --- | --- | --- |
-| M01 | Foundation/auth agent plus PWA, Worker/bindings and test agents; shared auth/data contracts are prerequisites. | Invite auth (A), .NET -> Worker -> D1/R2, OTel and restore evidence; pilot/reforecast. |
-| M02/M03 | Data/import and multi-trip work can overlap after M01; real Singapore data is separate from synthetic completion. | Owner source access and reconciliation; per-trip membership/roles. |
-| M04/M05 | PWA/collaboration and MCP can overlap after M02/M03; external identity (B) follows A and its provider remains open. | B must preserve existing trip membership; MCP reuses auth and approval scopes. |
-| M06 | Five adapter lanes: email, calendar, travel, loyalty and credit cards; common contract and fakes first. | Fixture completion is distinct from live provider credentials/scopes; import-only fallback if no API exists. |
-| M07 | Scheduling, freshness and archive can overlap M06; Travel owns actual delivery. | Interface, idempotency/retry and live delivery gate. |
-| M08 | Import contract first; calendar/PDF adapters, preview/commit and optional API qualification can overlap afterward. | A real sanitized export is separate from fixture tests; API access and real PDF processing require explicit owner approval. |
+| M01 | Protected credentials/release, recovery, ASF/coverage and OTel evidence are parallel workstreams. | Public routing/DNS are verified; authenticated Cosmos/MCP and recovery remain separate live gates. |
+| M02/M03 | Manual readiness/import and multi-trip verification can overlap; real Singapore data is separate from synthetic completion. | Owner source access and reconciliation; per-trip membership/roles and protected live accounts. |
+| M04/M05 | PWA/collaboration and MCP can overlap; external identity (B) follows invite-based access (A). | B must preserve trip membership; MCP reuses auth and approval scopes. Real providers/devices and ChatGPT remain separate gates. |
+| M06 | Closed/manual-only; fixture-tested adapters and fallback are in scope. | Live provider credentials/scopes are separately out of scope unless the owner approves a new gate. |
+| M07 | Scheduling, freshness and archive foundations are merged; live delivery remains separate. | Interface, idempotency/retry and owner-approved notification delivery gate. |
+| M08 | Calendar/PDF import, preview/commit and E2E foundations are merged; adapter and live qualification continue separately. | Sanitized owner data and live TripIt access are separate from fixture tests; live processing requires $0 eligibility and owner approval. |
 
-The chart uses an illustrative kickoff date; shift it when work starts. No agent throughput has yet been measured, and 4-6 concurrent agents are a proposed capacity, not a guarantee of actual completion speed.
+The chart uses an illustrative dependency anchor, not a kickoff or completion promise. No milestone due dates are set in GitHub; reforecast from actual issue/PR evidence rather than agent throughput assumptions.
 
 ## Open Tensions
 
@@ -358,7 +360,7 @@ The chart uses an illustrative kickoff date; shift it when work starts. No agent
 
 | # | Assumption | Section | Confidence | Evidence | What would invalidate |
 | --- | --- | --- | --- | --- | --- |
-| A-S01 | The selected .NET/Cloudflare Containers stack can meet account, D1/R2 and cost constraints. | Context / architecture | M | README proposes Workers; owner selected .NET and Cloudflare Containers / Workers Paid; no account limits verified. | A deployed binding/transaction/OTel slice fails or account limits/costs are unacceptable; revise before production. |
+| A-S01 | The active Azure Free stack can meet account, Cosmos and cost constraints. | Context / architecture | M | Azure Static Web Apps Free and Cosmos Free Tier are active; public routing is verified, but authenticated data/recovery remain separate gates. | A deployed transaction/OTel slice fails or storage/other metered usage exceeds the $0 boundary; revise before production. |
 | A-S02 | The traveler group can approve an explicit per-trip role model without ChatGPT accounts. | M01 / M04 | M | README calls for traveler-friendly, permission-based access; owner selected invite-first, external later; provider open. | Owner requires a different permission model or B provider cannot preserve membership. |
 | A-S03 | Singapore sources are obtainable outside Git and can be reconciled with the owner. | M02 | M | README names Singapore; no source inventory/access is verified. | Source cannot be provided or expected counts differ; revise import scope. |
 | A-S04 | Offline sensitive data is opt-in and default private caches are empty. | M04 | M | README requests thoughtful offline behavior; this policy is proposed. | Owner approves a different cache policy; revise privacy tests. |

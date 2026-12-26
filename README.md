@@ -4,21 +4,21 @@
 
 An AI-first, cloud-native travel management platform for planning, organizing, and coordinating trips. Travel unifies itineraries, reservations, flights, hotels, transportation, travel documents, loyalty rewards, credit card benefits, and trip collaboration through a secure PWA and MCP integrations.
 
-> **Project status:** M01-M05 are implemented locally; M06 is closed/manual-only and M07 has local foundations. M08 is planned. Azure production routing and `travel.jamula.net` are live; the authenticated release baseline, real Singapore trip, ChatGPT MCP connection, production OIDC and ASF onboarding remain unverified.
+> **Project status:** M01-M05 have local implementations; M06 is closed/manual-only. M07 and M08 have merged foundations for reminders/archive and import/preview/commit. Azure public routing and `travel.jamula.net` are live; authenticated release, real Singapore import, physical-device and provider verification, and live notification delivery remain separate gates.
 
 ## Current status and remaining work
 
-Use [GitHub milestones](https://github.com/Jamula/Travel/milestones) for the roadmap and [open GitHub issues](https://github.com/Jamula/Travel/issues?q=is%3Aissue+is%3Aopen) for actionable work. The generated [GitHub status table](#project-gantt-and-github-status) links each milestone and its open issues and refreshes on GitHub events. The following manual snapshot is dated **2026-12-22**; check linked issues for newer evidence. No secrets, real bookings or private trip data belong in this README or GitHub.
+Use [GitHub milestones](https://github.com/Jamula/Travel/milestones) for the roadmap and [open GitHub issues](https://github.com/Jamula/Travel/issues?q=is%3Aissue+is%3Aopen) for actionable work. The generated [GitHub status table](#project-gantt-and-github-status) links each milestone and its open issues and refreshes on GitHub events. The manual snapshot below was updated **2026-12-26**; the public build was rechecked that day. No secrets, real bookings or private trip data belong in this README or GitHub.
 
 | Gate | Current evidence | Tracking |
 | --- | --- | --- |
-| Azure production | [PR #27](https://github.com/Jamula/Travel/pull/27) fixed managed Functions routing; [run 51164787361](https://github.com/Jamula/Travel/actions/runs/51164787361) passed preview and production for revision `275a4771be7090a15e3197a259f75a725b49d1244b415c9db1bacfb8974dc196`. Public `/`, `/build.json` and `/api/live` return `200`; anonymous `/api/v1/auth/session` and `/api/mcp` return `401`. This initial rollout does not prove authenticated Cosmos, OTel or recovery, and saved no recovery baseline. | [M01](https://github.com/Jamula/Travel/milestone/1), [routing and release](https://github.com/Jamula/Travel/issues/15), [Cosmos/OTel/recovery](https://github.com/Jamula/Travel/issues/16) |
+| Azure production | [PR #27](https://github.com/Jamula/Travel/pull/27) fixed managed Functions routing; [run 51164787361](https://github.com/Jamula/Travel/actions/runs/51164787361) passed preview and production for revision `275a4771be7090a15e3197a259f75a725b49d1244b415c9db1bacfb8974dc196`. Public `/build.json` and `/api/live` were rechecked on 2026-12-26: both returned `200` and that same revision. This is not proof of authenticated Cosmos, OTel or recovery; the initial rollout saved no recovery baseline. | [M01](https://github.com/Jamula/Travel/milestone/1), [routing and release](https://github.com/Jamula/Travel/issues/15), [Cosmos/OTel/recovery](https://github.com/Jamula/Travel/issues/16) |
 | Public DNS | `travel.jamula.net` is configured in Microsoft 365 DNS; Azure reports `Ready` and HTTPS returns `200`. The routing and DNS issues remain open in GitHub pending closure/acceptance; verified public routes are not proof of authenticated application readiness. | [M01](https://github.com/Jamula/Travel/milestone/1), [DNS](https://github.com/Jamula/Travel/issues/17) |
 | Autonomous Software Factory (ASF) | Owner clarified ASF means [Jamula/SoftwareFactory](https://github.com/Jamula/SoftwareFactory). Its onboarding issue is still open; exact-head line/branch coverage and failure evidence are separately open. Travel's active ruleset requires 98% coverage with zero drop; that does not prove a coverage producer exists. ASF does not own Travel data, access, notifications or Azure resources. | [M01](https://github.com/Jamula/Travel/milestone/1), [Travel mirror](https://github.com/Jamula/Travel/issues/18), [onboarding](https://github.com/Jamula/SoftwareFactory/issues/316), [coverage](https://github.com/Jamula/SoftwareFactory/issues/347) |
-| Singapore trip | Synthetic `SG-TEST` import exists. Real source inventory, reconciliation and owner-approved import are not verified. | [M02](https://github.com/Jamula/Travel/milestone/2), [real import](https://github.com/Jamula/Travel/issues/20), [manual planning](https://github.com/Jamula/Travel/issues/12) |
+| Singapore trip | Synthetic `SG-TEST` import exists. Manual readiness and dietary/transfer work merged in [#146](https://github.com/Jamula/Travel/pull/146) and [#140](https://github.com/Jamula/Travel/pull/140); real source inventory, reconciliation and owner-approved import remain unverified. | [M02](https://github.com/Jamula/Travel/milestone/2), [real import](https://github.com/Jamula/Travel/issues/20), [manual planning](https://github.com/Jamula/Travel/issues/12) |
 | ChatGPT over MCP | Local MCP supports trip-scoped bearer tokens; provider-neutral OAuth discovery merged in [PR #28](https://github.com/Jamula/Travel/pull/28), after the deployed revision `275a477`. No real ChatGPT connection is verified; production currently exposes anonymous MCP `401`, not an authenticated ChatGPT session. | [M05](https://github.com/Jamula/Travel/milestone/5), [ChatGPT connection](https://github.com/Jamula/Travel/issues/24) |
 | OIDC sign-in | Multi-provider OIDC linking and invite/session role preservation merged in [PR #34](https://github.com/Jamula/Travel/pull/34); Microsoft/Hotmail, Google/Gmail and Meta are not registered or live-verified. Live multi-provider evidence requires at least two owner-approved providers and is separate from MCP bearer authentication. | [M04](https://github.com/Jamula/Travel/milestone/4), [OIDC tracker](https://github.com/Jamula/Travel/issues/21), [live verification](https://github.com/Jamula/Travel/issues/61) |
-| Other live gates | M03 production persistence, M04 physical-device E2E, M06 live provider credentials/scopes, M07 unattended scheduling and notification delivery remain open. | [M03](https://github.com/Jamula/Travel/milestone/3), [M04](https://github.com/Jamula/Travel/milestone/4), [M06](https://github.com/Jamula/Travel/milestone/6), [M07](https://github.com/Jamula/Travel/milestone/7) |
+| Other live gates | M03 production persistence, M04 physical-device E2E, M07 unattended scheduling and notification delivery remain open. M06 is closed/manual-only; future live provider access is a separate owner decision. M08 import/preview/commit foundations exist, but real source import and live TripIt access are separate gates. | [M03](https://github.com/Jamula/Travel/milestone/3), [M04](https://github.com/Jamula/Travel/milestone/4), [M06](https://github.com/Jamula/Travel/milestone/6), [M07](https://github.com/Jamula/Travel/milestone/7), [M08](https://github.com/Jamula/Travel/milestone/8) |
 
 **Definitions:** *implemented locally* means source and synthetic verification exist, not that the feature is live. An open GitHub issue is not complete; production claims require a linked run/revision and observable public or sanitized evidence. Owner approval is required for real-trip data, external accounts, onboarding activation and paid services.
 
@@ -52,11 +52,29 @@ Travel replaces one-off itinerary websites and scattered booking information wit
 6. Monitor relevant updates and highlight uncertainties before and during travel.
 7. Archive the trip and carry reusable preferences and lessons forward.
 
-## Proposed architecture
+## Architecture overview
+
+```mermaid
+flowchart LR
+    Traveler["Traveler browser / installable Blazor PWA"] --> Host["Azure Static Web Apps Free<br/>production and separate preview"]
+    Assistant["ChatGPT / MCP client"] --> Host
+    Host --> API[".NET 10 ASP.NET Core API<br/>managed Azure Functions adapter"]
+    API --> Auth["Travel auth<br/>invites, sessions, trip roles"]
+    API --> Domain["Trip domain<br/>itinerary, reservations, documents, collaboration"]
+    API --> Cosmos["Travel-owned Cosmos DB<br/>separate preview/production data"]
+    API -.-> OTel["OpenTelemetry<br/>logs, metrics, traces"]
+    API -.-> Providers["Optional adapters<br/>OIDC, TripIt, email/calendar"]
+    API -.-> Feedback["GitHub Issues<br/>public feedback only"]
+    CI["GitHub Actions / release gates"] -.-> Host
+```
+
+The PWA and MCP share the same API and trip authorization; an MCP scope cannot elevate a viewer or bypass trip membership. Production and preview use separate apps, Cosmos containers and certificate-based identities. Private document data stays in Travel-owned storage, not public object storage. Local Aspire runs the same PWA/API with a Cosmos emulator; it is not a production dependency.
+
+See [detailed architecture](docs/architecture.md) for the logical, Azure and local Aspire topologies.
 
 | Layer | Approach |
 | --- | --- |
-| Client | Responsive, accessible Progressive Web Application; Blazor WebAssembly is the proposed .NET client |
+| Client | Responsive, accessible Progressive Web Application implemented in Blazor WebAssembly |
 | Backend | Azure Static Web Apps Free hosts the managed .NET 10 isolated Functions adapter and ASP.NET Core API; public auth and MCP routing are deployed, while authenticated Cosmos, OTel and recovery remain separate gates. |
 | Data | Azure Cosmos DB for NoSQL is the default for Azure and local Aspire. The legacy D1/R2 Worker gateway is opt-in only; Cloudflare is not required for hosting or data. |
 | Identity | Traveler access without requiring ChatGPT accounts, with secure, revocable sessions and individual permissions where appropriate |
@@ -102,7 +120,7 @@ Travel is standalone. It owns its application, trip data, access model, notifica
 - Low operational overhead; prefer free-tier services and explicit cost controls.
 - Track roadmap and implementation work in GitHub issues and milestones.
 
-## Initial roadmap
+## Project roadmap
 
 | Milestone | Goal |
 | --- | --- |
@@ -111,53 +129,67 @@ Travel is standalone. It owns its application, trip data, access model, notifica
 | M03 | Multi-trip dashboard, reusable templates, trip lifecycle, and per-trip membership/role management |
 | M04 | Mobile PWA and trip collaboration |
 | M05 | Authenticated Travel MCP server and assistant integration |
-| M06 | Email, calendar, travel, loyalty, and credit-card integrations |
+| M06 | Email, calendar, travel, loyalty, and credit-card integrations; closed/manual-only, with live provider access separately out of scope |
 | M07 | Proactive reminders, source freshness, reliability, and archive experience |
 | M08 | Import existing trips from TripIt calendar/API or owner-provided booking PDFs; preserve provenance and require owner review |
 
-The immediate priority is a secure, usable traveler experience for the first trip, followed by incremental generalization. Integrations and capabilities are planned until independently implemented and verified.
+### Current project plan
+
+| Order | Work | Completion gate |
+| --- | --- | --- |
+| 1 | **M01: secure release** — public routing/DNS are verified; finish protected release credentials, authenticated preview/production Cosmos and MCP, recovery and ASF/OTel evidence. | [#49](https://github.com/Jamula/Travel/issues/49) owner setup → [#50](https://github.com/Jamula/Travel/issues/50) protected synthetic release accounts → [#43](https://github.com/Jamula/Travel/issues/43) authenticated release → [#51](https://github.com/Jamula/Travel/issues/51) recovery. |
+| 2 | **M02/M03: traveler value** — manual readiness is merged; continue reservation/itinerary edits and multi-trip verification. | M02 real Singapore import needs owner source inventory, reconciliation and explicit approval. M03 needs protected live isolation, membership and lifecycle evidence. |
+| 2 | **M04/M05: access and assistants** — PWA and MCP foundations exist; continue OIDC/device evidence and ChatGPT verification in parallel. | M04 requires physical device receipts and owner-approved providers; M05 requires a real owner-approved ChatGPT connection and protected verification. |
+| 2 | **M07/M08: reliability and import** — scheduling/archive and import/preview/commit foundations are merged; continue live delivery and source/provider gates. | M07 needs owner-approved scheduling/transport policy. M08 needs sanitized owner data for live compatibility; live TripIt access is separate from fixture-tested import. |
+| 3 | **Milestone closure** — reconcile each issue's exit criteria and evidence. | A merged PR is not a closed issue or a live milestone; owner gates and protected evidence remain explicit. M06 is already closed/manual-only. |
+
+No milestone has a GitHub due date. The chart below shows dependency order, not a delivery commitment; bars and dates are illustrative. M02-M08 can overlap where their work is local or independently testable, but live gates must not bypass M01 protected access or owner approval. Only $0 resources are allowed; paid or metered options must not be silently enabled.
+
+Cross-cutting CI work: [#172](https://github.com/Jamula/Travel/issues/172) tracks the shared reminder-test gateway compile blocker; [#175](https://github.com/Jamula/Travel/pull/175) is its separate fix PR. M02's readiness/raw-document baseline expectation fix is tracked separately in [#176](https://github.com/Jamula/Travel/pull/176).
 
 ## Project Gantt and GitHub status
 
-The chart shows planned work, not a delivery commitment. GitHub milestones M01–M08 are now real; their links and open issue links are generated below. The roadmap updater recognizes milestone titles, issue titles and labels. An explicitly closed GitHub milestone is authoritative; without a linked milestone, an item is marked closed only when all mapped issues are closed. M06 is closed/manual-only; live provider access is not part of that milestone. The table uses issue numbers, not private issue titles or data.
+The chart shows dependency order, not a delivery commitment. GitHub milestones M01–M08 are real; their links and open issue links are generated below. The roadmap updater recognizes milestone titles, issue titles and labels. An explicitly closed GitHub milestone is authoritative; without a linked milestone, an item is marked closed only when all mapped issues are closed. M06 is closed/manual-only; live provider access is not part of that milestone. The table uses issue numbers, not private issue titles or data.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-23 15:04 UTC**. 0 issue(s) are not mapped to M01-M08.
+Last GitHub refresh: **2026-12-26 03:29 UTC**. 0 issue(s) are not mapped to M01-M08.
 
 | Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- | --- |
 | M01 | [#1](https://github.com/Jamula/Travel/milestone/1) (open) | 0/14 | [#15](https://github.com/Jamula/Travel/issues/15), [#16](https://github.com/Jamula/Travel/issues/16), [#17](https://github.com/Jamula/Travel/issues/17), [#18](https://github.com/Jamula/Travel/issues/18), [#43](https://github.com/Jamula/Travel/issues/43), [#45](https://github.com/Jamula/Travel/issues/45), [#49](https://github.com/Jamula/Travel/issues/49), [#50](https://github.com/Jamula/Travel/issues/50), [#51](https://github.com/Jamula/Travel/issues/51), [#52](https://github.com/Jamula/Travel/issues/52), [#53](https://github.com/Jamula/Travel/issues/53), [#70](https://github.com/Jamula/Travel/issues/70), [#109](https://github.com/Jamula/Travel/issues/109), [#110](https://github.com/Jamula/Travel/issues/110) | Azure release, DNS, ASF onboarding and recovery gates | — |
-| M02 | [#2](https://github.com/Jamula/Travel/milestone/2) (open) | 0/10 | [#2](https://github.com/Jamula/Travel/issues/2), [#12](https://github.com/Jamula/Travel/issues/12), [#20](https://github.com/Jamula/Travel/issues/20), [#39](https://github.com/Jamula/Travel/issues/39), [#41](https://github.com/Jamula/Travel/issues/41), [#54](https://github.com/Jamula/Travel/issues/54), [#55](https://github.com/Jamula/Travel/issues/55), [#71](https://github.com/Jamula/Travel/issues/71), [#72](https://github.com/Jamula/Travel/issues/72), [#90](https://github.com/Jamula/Travel/issues/90) | Synthetic implementation; real Singapore import gate | — |
+| M02 | [#2](https://github.com/Jamula/Travel/milestone/2) (open) | 0/10 | [#2](https://github.com/Jamula/Travel/issues/2), [#12](https://github.com/Jamula/Travel/issues/12), [#20](https://github.com/Jamula/Travel/issues/20), [#39](https://github.com/Jamula/Travel/issues/39), [#41](https://github.com/Jamula/Travel/issues/41), [#54](https://github.com/Jamula/Travel/issues/54), [#55](https://github.com/Jamula/Travel/issues/55), [#71](https://github.com/Jamula/Travel/issues/71), [#72](https://github.com/Jamula/Travel/issues/72), [#90](https://github.com/Jamula/Travel/issues/90) | Synthetic import and manual readiness; real Singapore import gate | — |
 | M03 | [#3](https://github.com/Jamula/Travel/milestone/3) (open) | 1/7 | [#19](https://github.com/Jamula/Travel/issues/19), [#56](https://github.com/Jamula/Travel/issues/56), [#57](https://github.com/Jamula/Travel/issues/57), [#73](https://github.com/Jamula/Travel/issues/73), [#74](https://github.com/Jamula/Travel/issues/74), [#75](https://github.com/Jamula/Travel/issues/75) | In progress (GitHub); Local implementation; production verification gate | 2026-12-23 |
 | M04 | [#4](https://github.com/Jamula/Travel/milestone/4) (open) | 0/11 | [#13](https://github.com/Jamula/Travel/issues/13), [#21](https://github.com/Jamula/Travel/issues/21), [#22](https://github.com/Jamula/Travel/issues/22), [#58](https://github.com/Jamula/Travel/issues/58), [#59](https://github.com/Jamula/Travel/issues/59), [#60](https://github.com/Jamula/Travel/issues/60), [#61](https://github.com/Jamula/Travel/issues/61), [#62](https://github.com/Jamula/Travel/issues/62), [#63](https://github.com/Jamula/Travel/issues/63), [#64](https://github.com/Jamula/Travel/issues/64), [#65](https://github.com/Jamula/Travel/issues/65) | Local implementation; OIDC and device E2E gates | — |
 | M05 | [#5](https://github.com/Jamula/Travel/milestone/5) (open) | 0/7 | [#24](https://github.com/Jamula/Travel/issues/24), [#66](https://github.com/Jamula/Travel/issues/66), [#67](https://github.com/Jamula/Travel/issues/67), [#76](https://github.com/Jamula/Travel/issues/76), [#77](https://github.com/Jamula/Travel/issues/77), [#92](https://github.com/Jamula/Travel/issues/92), [#93](https://github.com/Jamula/Travel/issues/93) | Local MCP; ChatGPT integration gate | — |
 | M06 | [#6](https://github.com/Jamula/Travel/milestone/6) (closed) | 1/1 | — | Closed | 2026-12-22 |
-| M07 | [#7](https://github.com/Jamula/Travel/milestone/7) (open) | 0/7 | [#23](https://github.com/Jamula/Travel/issues/23), [#68](https://github.com/Jamula/Travel/issues/68), [#69](https://github.com/Jamula/Travel/issues/69), [#78](https://github.com/Jamula/Travel/issues/78), [#79](https://github.com/Jamula/Travel/issues/79), [#94](https://github.com/Jamula/Travel/issues/94), [#172](https://github.com/Jamula/Travel/issues/172) | Local foundations; notification delivery gate | — |
-| M08 | [#8](https://github.com/Jamula/Travel/milestone/8) (open) | 0/13 | [#80](https://github.com/Jamula/Travel/issues/80), [#81](https://github.com/Jamula/Travel/issues/81), [#82](https://github.com/Jamula/Travel/issues/82), [#83](https://github.com/Jamula/Travel/issues/83), [#84](https://github.com/Jamula/Travel/issues/84), [#85](https://github.com/Jamula/Travel/issues/85), [#86](https://github.com/Jamula/Travel/issues/86), [#87](https://github.com/Jamula/Travel/issues/87), [#88](https://github.com/Jamula/Travel/issues/88), [#89](https://github.com/Jamula/Travel/issues/89), [#95](https://github.com/Jamula/Travel/issues/95), [#99](https://github.com/Jamula/Travel/issues/99), [#111](https://github.com/Jamula/Travel/issues/111) | Planned; calendar/PDF import and optional TripIt API qualification | — |
+| M07 | [#7](https://github.com/Jamula/Travel/milestone/7) (open) | 0/7 | [#23](https://github.com/Jamula/Travel/issues/23), [#68](https://github.com/Jamula/Travel/issues/68), [#69](https://github.com/Jamula/Travel/issues/69), [#78](https://github.com/Jamula/Travel/issues/78), [#79](https://github.com/Jamula/Travel/issues/79), [#94](https://github.com/Jamula/Travel/issues/94), [#172](https://github.com/Jamula/Travel/issues/172) | Scheduling/archive foundations; live delivery gate | — |
+| M08 | [#8](https://github.com/Jamula/Travel/milestone/8) (open) | 0/13 | [#80](https://github.com/Jamula/Travel/issues/80), [#81](https://github.com/Jamula/Travel/issues/81), [#82](https://github.com/Jamula/Travel/issues/82), [#83](https://github.com/Jamula/Travel/issues/83), [#84](https://github.com/Jamula/Travel/issues/84), [#85](https://github.com/Jamula/Travel/issues/85), [#86](https://github.com/Jamula/Travel/issues/86), [#87](https://github.com/Jamula/Travel/issues/87), [#88](https://github.com/Jamula/Travel/issues/88), [#89](https://github.com/Jamula/Travel/issues/89), [#95](https://github.com/Jamula/Travel/issues/95), [#99](https://github.com/Jamula/Travel/issues/99), [#111](https://github.com/Jamula/Travel/issues/111) | Local import/preview/commit foundations; live source/provider gates | — |
 <!-- roadmap:status:end -->
 
 <!-- roadmap:gantt:start -->
 ```mermaid
 gantt
-    title Travel: autonomous-agent plan (illustrative kickoff)
+    title Travel: dependency order (dates and bar lengths are illustrative)
     dateFormat YYYY-MM-DD
     axisFormat %d %b
-    section Foundation
-    M01 .NET, invite auth A, OTel and Azure hosting :crit, active, m01, 2026-12-21, 14d
-    section Domain
-    M02 Singapore synthetic import and auth :active, m02, after m01, 10d
-    M03 Multi-trip and membership :active, m03, after m01, 10d
-    section Parallel features
-    M04 PWA, collaboration and OIDC :active, m04, after m03, 14d
-    M05 MCP and ChatGPT :active, m05, after m03, 10d
-    M06 Five fixture-tested adapters in parallel :done, m06, after m03, 21d
-    M07 Reminders and archive :active, m07, after m03, 14d
-    M08 TripIt calendar and PDF import :active, m08, after m01, 14d
+    section Verified and closed
+    Public routing and DNS verified :done, dns, 2026-12-22, 1d
+    M06 manual-only rewards :done, m06, 2026-12-22, 1d
+    section M01 - Foundation
+    M01 protected release credentials and recovery :crit, active, m01, 2026-12-26, 2d
+    M01 ASF, coverage and OTel evidence :active, ops, 2026-12-26, 3d
+    section Parallel milestone work
+    M02 manual readiness and Singapore import :active, m02, 2026-12-26, 2d
+    M03 live multi-trip and membership :active, m03, after m01, 2d
+    M04 PWA, devices and OIDC :active, m04, 2026-12-26, 3d
+    M05 MCP and ChatGPT :active, m05, 2026-12-26, 3d
+    M07 scheduling, freshness and archive :active, m07, 2026-12-26, 3d
+    M08 calendar, PDF and owner review :active, m08, 2026-12-26, 3d
     section External gates
-    Singapore real-data approval and import :sg, after m02, 7d
-    Travel notification delivery and live gate :notify, after m07, 7d
-    section Release
-    End-to-end integration, QA and release :crit, qa, after m06 notify m08, 10d
+    Singapore owner approval and protected import :milestone, sg, after m02, 0d
+    Live providers, devices and ChatGPT :milestone, live, after m04 m05, 0d
+    Reminder delivery and live TripIt :milestone, notify, after m07 m08, 0d
+    End-to-end live acceptance :crit, qa, after m01 m03 sg live notify, 1d
 ```
 <!-- roadmap:gantt:end -->
 
@@ -180,7 +212,7 @@ These planning documents were approved by @cyrusjamula on 2026-12-21. .NET is th
 
 ## Development
 
-M01 now has a .NET 10 API/auth foundation, a Blazor PWA, a Cosmos data gateway, local tests, and a GitHub Actions check workflow. Azure public routing and DNS are live; authenticated Cosmos, OTel and recovery remain separate gates. M02 synthetic Singapore import, M03 multi-trip/templates/lifecycle/membership, M04 collaboration/offline/identity linking, and M05 authenticated MCP are implemented locally. M06 provides fixture-tested provider-neutral adapters and owner-approved import-only fallback; M07 provides fixed-clock reminders, source freshness and owner-safe archive/export/restore. Real Singapore data, real-device E2E, provider credentials, Travel notification delivery, and an OTLP destination are not verified. Use synthetic data only.
+M01 has a .NET 10 API/auth foundation, a Blazor PWA, a Cosmos data gateway, local tests, and GitHub Actions gates. Azure public routing and DNS are live; authenticated Cosmos, OTel and recovery remain separate gates. M02 includes synthetic Singapore import and merged manual readiness work; M03 includes multi-trip/templates/lifecycle/membership; M04 includes collaboration/offline/identity linking; M05 includes authenticated MCP. M06 provides fixture-tested provider-neutral adapters and owner-approved import-only fallback; M07 includes fixed-clock reminders, source freshness and owner-safe archive/export/restore. M08 has merged import/preview/commit foundations and fixture-tested PDF/TripIt paths, but live source import and TripIt access remain separate gates. Real Singapore data, physical-device E2E, provider credentials, Travel notification delivery, and an OTLP destination are not verified. Use synthetic data only.
 
 ```powershell
 dotnet restore Travel.sln
