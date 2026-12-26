@@ -41,7 +41,7 @@ else if (trip is not null)
     {
         <section aria-labelledby="import-heading">
             <h2 id="import-heading">Import trip data</h2>
-            <p>Preview the synthetic SG-TEST fixture before making any changes. Review suggestions and conflicts, then explicitly confirm and commit.</p>
+            <p>Preview the synthetic SG-TEST fixture or a TripIt calendar before making any changes. Review suggestions and conflicts, then explicitly confirm and commit.</p>
             @if (importCapability == false) { <p role="status">Import review is not available on this API yet. No trip data was changed.</p> }
             else if (importCapabilityError is not null)
             {
@@ -1286,6 +1286,8 @@ else if (trip is not null)
         var owner = user;
         var generation = ++importGeneration;
         importBusy = true;
+        var generation = importGeneration;
+        var tripId = Id;
         try
         {
             var result = await Api.CommitImportAsync(tripId, importDraft.DraftId, importDraft.Revision);

@@ -384,15 +384,15 @@ public sealed class CosmosGatewayTests
             documents = Array.Empty<object>(), conflicts = Array.Empty<object>(), transportation = Array.Empty<object>(), readiness = new { }
         });
         Assert.AreEqual(1, (await gateway.Query(preview, [draft, trip, owner, null, "icalendar", now, now, payload, trip, owner], default)).Rows.Count);
-        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 1, "commit", now, draft, trip, 1, "confirmed", trip, owner], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 1, "commit", now, draft, trip, 1, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
         Assert.AreEqual(1, (await gateway.Query(confirm, ["[]", now, payload, trip, draft, 1, trip, owner], default)).Rows.Count);
-        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
         var state = (await gateway.Query(read, [trip, draft], default)).First!.Value;
         Assert.AreEqual("committed", state.Text("state"));
         Assert.AreEqual(1L, state.Number("created_import"));
         Assert.AreEqual(1, (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).Rows.Count);
-        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner], default)).Rows.Count);
-        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 3, "rollback", now, draft, trip, 3, "committed", trip, owner], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 3, "rollback", now, draft, trip, 3, "committed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
         Assert.AreEqual("rolled_back", (await gateway.Query(read, [trip, draft], default)).First!.Value.Text("state"));
         Assert.AreEqual(0, (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).Rows.Count);
         Assert.AreEqual("owner", (await gateway.Query(Sql.Member, [trip, owner], default)).First!.Value.Text("role"));

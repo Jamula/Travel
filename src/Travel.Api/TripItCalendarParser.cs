@@ -659,9 +659,11 @@ public static class TripItCalendarParser
             if (Transitions.Any(t => !t.Supported)) return (null, "unresolved-timezone", utc ? null : input);
             if (utc)
             {
-                var candidates = Transitions.Select(t => (Offset: t.To, Local: input.Add(t.To))).Where(value => Resolve(value.Local).Offset == value.Offset).ToArray();
-                var candidate = candidates.FirstOrDefault();
-                return candidates.Length == 0 ? (null, null, null) : (candidate.Offset, null, candidate.Local);
+                var instants = Transitions.SelectMany(t => t.BoundedOccurrences(Math.Max(1, input.Year - 1)).Concat(t.BoundedOccurrences(input.Year))
+                    .Concat(t.BoundedOccurrences(Math.Min(9999, input.Year + 1))).Distinct().Select(date => (Transition: t, Instant: date.Subtract(t.From)))).ToArray();
+                var transition = instants.Where(value => value.Instant <= input).OrderByDescending(value => value.Instant).FirstOrDefault();
+                var offset = transition.Transition?.To ?? Transitions.OrderBy(t => t.Start).FirstOrDefault()?.From;
+                return offset is { } value ? (value, null, input.Add(value)) : (null, null, null);
             }
             var local = input;
             var values = Transitions.Where(t => t.Supported).SelectMany(t => t.BoundedOccurrences(Math.Max(1, local.Year - 1)).Concat(t.BoundedOccurrences(local.Year))

@@ -368,6 +368,10 @@ public sealed class TripItCalendarParserTests
         var single = "BEGIN:VTIMEZONE\nTZID:Synthetic/Count\nBEGIN:DAYLIGHT\nDTSTART:20270314T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU;COUNT=1\nEND:DAYLIGHT\nEND:VTIMEZONE";
         var future = TripItCalendarParser.Parse(Calendar(single + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20300701T090000\nEND:VEVENT"), Checked);
         Assert.AreEqual("2030-07-01T13:00:00Z", TripImport.UtcText(future.Items[0].Time!.StartsAtUtc!.Value));
+        var overlapZone = "BEGIN:VTIMEZONE\nTZID:Synthetic/Overlap\nBEGIN:DAYLIGHT\nDTSTART:20270314T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nEND:DAYLIGHT\nBEGIN:STANDARD\nDTSTART:20271107T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nEND:STANDARD\nEND:VTIMEZONE";
+        var overlapDuration = TripItCalendarParser.Parse(Calendar(overlapZone + "\nBEGIN:VEVENT\nUID:overlap\nDTSTART;TZID=Synthetic/Overlap:20271107T003000\nDURATION:PT2H\nEND:VEVENT"), Checked);
+        Assert.AreEqual("2027-11-07T06:30:00Z", TripImport.UtcText(overlapDuration.Items[0].Time!.EndsAtUtc!.Value));
+        Assert.AreEqual("2027-11-07T01:30:00", overlapDuration.Items[0].Time!.LocalEnd);
         var gap = zone.Replace("COUNT=1", "COUNT=3") + "\nBEGIN:VEVENT\nUID:custom\nDTSTART;TZID=Synthetic/Count:20270314T023000\nEND:VEVENT";
         var gapDraft = TripItCalendarParser.Parse(Calendar(gap), Checked);
         CollectionAssert.Contains(gapDraft.Warnings.ToArray(), "nonexistent-local-time");
