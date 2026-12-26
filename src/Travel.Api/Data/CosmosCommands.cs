@@ -35,7 +35,7 @@ internal static class CosmosCommands
         (ImportSql.Readiness, new("readiness", true, 1)),
         (ImportSql.Draft, new("import-draft", true, 2)), (ImportSql.Preview, new("import-preview", false, 10)),
         (ImportSql.Existing, new("import-existing", true, 1)), (ImportSql.Known, new("import-known", true, 1)),
-        (ImportSql.Confirm, new("import-confirm", false, 8)), (ImportSql.Command, new("import-command", false, 13)),
+        (ImportSql.Confirm, new("import-confirm", false, 8)), (ImportSql.Command, new("import-command", false, 17)),
         (M04Sql.Messages, new("messages", true, 3)), (M04Sql.Message, new("message", true, 2)),
         (M04Sql.Trip, new("m04-trip", true, 1)), (M04Sql.Command, new("collaboration-command", true, 3)),
         (M04Sql.Conflicts, new("conflicts", true, 1)), (M04Sql.Conflict, new("conflict", true, 1)),
@@ -233,7 +233,8 @@ internal static class CosmosCommands
                 var doc = await c.Read("document", S(a[0])!, S(a[1])!);
                 if ((await c.List("document")).Any(row => row.Text("object_key") == S(a[2]) &&
                     (row.Text("trip_id") != S(a[0]) || row.Text("key") != S(a[1])))) return [];
-                if (doc is null) doc = c.New("document", [S(a[0])!, S(a[1])!], CosmosRow.Map(("trip_id", a[0]), ("key", a[1]), ("object_key", a[2])), S(a[0]));
+                if (doc is null) doc = c.New("document", [S(a[0])!, S(a[1])!], CosmosRow.Map(("trip_id", a[0]), ("key", a[1]), ("object_key", a[2]), ("revision", 0)), S(a[0]));
+                doc.Values["revision"] = doc.Number("revision") + 1;
                 doc.Values["created_by"] = a[3]; doc.Values["created_at"] = a[4]; c.Put(doc);
                 c.Audit(S(a[3])!, S(a[0]), "document.write", S(a[4])!);
                 return [CosmosRow.Map(("key", a[1]))];

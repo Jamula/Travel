@@ -382,16 +382,46 @@ public sealed record ImportDraft(string DraftId, string TripId, long Revision, s
     public ImportChange[] Changes { get; init; } = [];
     public ImportConflict[] Conflicts { get; init; } = [];
     public ImportCounts Counts { get; init; } = new();
+    public string[] Warnings { get; init; } = [];
+    public string[] DuplicateKeys { get; init; } = [];
+    public ImportChange[] Candidates { get; init; } = [];
+    public JsonElement? Normalized { get; init; }
+    public bool CanCommit { get; init; } = true;
     public string? ProposedTarget => TargetTripId ?? ProposedTargetTripId ?? ProposedTripId ?? TripId;
 }
 public sealed record ImportSource(string Id, string? Key, string? Reference, string? Type, string? Status, string? CheckedAt, JsonElement? Confidence, JsonElement? Unknowns);
 public sealed record ImportChange(string? Kind, string? Key, string? Title, string? Status, string? SourceId, string? SourceReference, string? Action)
 {
     public string[] DuplicateKeys { get; init; } = [];
+    public JsonElement? Unknowns { get; init; }
+    public string? CandidateId { get; init; }
+    public string? LocalDate { get; init; }
+    public string? LocalStart { get; init; }
+    public string? LocalEnd { get; init; }
+    public string? StartsAtUtc { get; init; }
+    public string? EndsAtUtc { get; init; }
+    public string? TimeZone { get; init; }
+    public string? EndTimeZone { get; init; }
+    public string? SourceTimeZone { get; init; }
+    public bool AllDay { get; init; }
+    public bool Floating { get; init; }
+    public bool Cancelled { get; init; }
+    public bool ReviewOnly { get; init; }
+    public string[] ReviewReasons { get; init; } = [];
+    public string? RecurrenceRule { get; init; }
+    public string[] RecurrenceDates { get; init; } = [];
+    public string[] ExcludedDates { get; init; } = [];
+    public string? Location { get; init; }
+    public string? Description { get; init; }
+    public string? Reference { get; init; }
+    public Dictionary<string,string[]>? UnknownValues { get; init; }
 }
-public sealed record ImportConflict(string Id, string? TargetType, string? TargetId, string? SourceId, string? OtherSourceId, string? Detail);
+public sealed record ImportConflict(string Id, string? TargetType, string? TargetId, string? SourceId, string? OtherSourceId, string? Detail)
+{
+    public ImportChange[] Candidates { get; init; } = [];
+}
 public sealed record ImportCounts(int Sources = 0, int Reservations = 0, int Itinerary = 0, int Documents = 0, int Conflicts = 0, int Duplicates = 0);
-public sealed record ImportSelection(string ConflictId, string Choice);
+public sealed record ImportSelection(string ConflictId, string Choice, string? CandidateId = null);
 public sealed record ExternalIdentities(ExternalIdentityView[] Identities);
 public sealed record ExternalIdentityView(string Id, string Provider, string LinkedAt);
 public sealed record ExternalIdentityLinkResult(string Id, string UserId, string Provider, bool Linked);

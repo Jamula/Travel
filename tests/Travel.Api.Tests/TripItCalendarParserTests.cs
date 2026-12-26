@@ -294,7 +294,7 @@ public sealed class TripItCalendarParserTests
         Assert.AreEqual("20270401T090000Z", item.UnknownValues!["DTSTAMP"][0]);
         Assert.AreEqual("mailto:guest@example.invalid", item.UnknownValues!["ATTENDEE"][0]);
         var invalid = new[] { "EXDATE:20270230T090000Z", "RDATE;VALUE=PERIOD:20270405T090000Z/20270404T090000Z",
-            "RRULE:FREQ=DAILY;BYHOUR=99", "RRULE:FREQ=DAILY;UNTIL=20270230T090000Z", "RRULE:FREQ=DAILY;COUNT=2;UNTIL=20270405T090000Z",
+            "RRULE:FREQ=DAILY;BYHOUR=99", "RRULE:FREQ=MONTHLY;BYDAY=99MO", "RRULE:FREQ=DAILY;UNTIL=20270230T090000Z", "RRULE:FREQ=DAILY;COUNT=2;UNTIL=20270405T090000Z",
             "RECURRENCE-ID:" };
         foreach (var property in invalid)
         {

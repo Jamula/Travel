@@ -51,6 +51,8 @@ public sealed class TripImportReviewTests
         StringAssert.Contains(await missing.Content.ReadAsStringAsync(), "import_selection");
         var conflict = draft.GetProperty("conflicts")[0].Get("id");
         var confirm = await host.Send("POST", path + "/" + id + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "accept-import" } } });
+        Assert.AreEqual(HttpStatusCode.BadRequest, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
+        confirm = await host.Send("POST", path + "/" + id + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "keep-existing" } } });
         Assert.AreEqual(HttpStatusCode.OK, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
         Assert.AreEqual(2L, (await Body(confirm)).GetProperty("revision").GetInt64());
         Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", commit, owner, new { revision = 1 })).StatusCode);
@@ -119,7 +121,7 @@ public sealed class TripImportReviewTests
         var bad = await host.Send("POST", path + "/preview", owner, new { source = "icalendar", content = "private-data-sentinel" });
         Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode);
         Assert.IsFalse((await bad.Content.ReadAsStringAsync()).Contains("private-data-sentinel", StringComparison.Ordinal));
-        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("POST", path + "/preview", owner, new { source = "icalendar", content = new string('x', 262_145) })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, (await host.Send("POST", path + "/preview", owner, new { source = "icalendar", content = new string('x', 262_145) })).StatusCode);
         var preview = await host.Send("POST", path + "/preview", owner, new { source = "icalendar", content = Calendar });
         Assert.AreEqual(HttpStatusCode.Created, preview.StatusCode, await preview.Content.ReadAsStringAsync());
         var draft = await Body(preview);
@@ -165,7 +167,7 @@ public sealed class TripImportReviewTests
         var command = (string)typeof(TripImport).Assembly.GetType("Travel.Api.Data.ImportSql")!.GetField("Command",
             System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
         await Assert.ThrowsExactlyAsync<SqliteException>(() => host.Query(command, [Guid.NewGuid().ToString(), owner.Trip, id, owner.UserId, 2, "commit",
-            now, id, owner.Trip, 2, "confirmed", owner.Trip, owner.UserId]));
+            now, id, owner.Trip, 2, "confirmed", owner.Trip, owner.UserId, id, owner.Trip, id, owner.Trip]));
         Assert.AreEqual(0, await host.Count("m08_import_commands"));
         Assert.AreEqual(0, await host.Count("m08_import_records"));
         Assert.AreEqual(0, await host.Count("sources"));
@@ -187,7 +189,8 @@ public sealed class TripImportReviewTests
         var id = draft.Get("draftId");
         var conflict = draft.GetProperty("conflicts")[0].Get("id");
         Assert.AreEqual("First candidate", draft.GetProperty("changes")[0].Get("title"));
-        var confirm = await host.Send("POST", path + "/" + id + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "accept-import" } } });
+        var candidateId = draft.GetProperty("candidates")[1].Get("candidateId");
+        var confirm = await host.Send("POST", path + "/" + id + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "accept-import", candidateId } } });
         Assert.AreEqual(HttpStatusCode.OK, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
         Assert.AreEqual("Selected candidate", (await Body(confirm)).GetProperty("changes")[0].Get("title"));
         var commit = await host.Send("POST", path + "/" + id + "/commit", owner, new { revision = 2 });
