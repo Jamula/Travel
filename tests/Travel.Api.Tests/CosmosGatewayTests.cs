@@ -710,7 +710,9 @@ public sealed class CosmosGatewayTests
         public bool HideActiveContinuationOnce { get; set; }
         public CosmosItem? StaleCoordinatorOnce { get; set; }
         public int Commits { get; private set; }
+        public int RejectedCommits { get; private set; }
         public List<int> BatchSizes { get; } = [];
+        public Func<IReadOnlyList<CosmosWrite>, Task>? BeforeCommit { get; set; }
 
         public Task<bool> Health(CancellationToken token) => Task.FromResult(Available);
         public Task<CosmosItem?> Get(string id, CancellationToken token)
@@ -757,6 +759,7 @@ public sealed class CosmosGatewayTests
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
+            if (BeforeCommit is { } before) await before(writes);
             await gate.WaitAsync(token);
             try
             {
@@ -765,7 +768,7 @@ public sealed class CosmosGatewayTests
                 if (FailTemplateCopy && writes.Any(write => write.Item.Type == "template-itinerary" &&
                     write.Item.Data.GetProperty("entries").GetArrayLength() > 0))
                 { FailTemplateCopy = false; throw new DataUnavailableException(); }
-                if (writes.Any(write => items.GetValueOrDefault(write.Item.Id)?.ETag != write.Item.ETag)) return false;
+                if (writes.Any(write => items.GetValueOrDefault(write.Item.Id)?.ETag != write.Item.ETag)) { RejectedCommits++; return false; }
                 foreach (var write in writes)
                     if (write.Delete) items.TryRemove(write.Item.Id, out _);
                     else items[write.Item.Id] = write.Item with { ETag = (++revision).ToString() };
