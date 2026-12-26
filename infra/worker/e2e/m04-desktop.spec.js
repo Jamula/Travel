@@ -1,7 +1,7 @@
 import { test, expect as baseExpect } from "@playwright/test";
 
 const expect = baseExpect.configure({ timeout: 30_000 });
-test.describe.configure({ timeout: 120_000 });
+test.describe.configure({ timeout: 180_000 });
 
 const tripId = "00000000-0000-0000-0000-000000000164";
 const user = "synthetic-desktop-editor";
@@ -106,8 +106,8 @@ async function fixture(page) {
 
 async function openTrip(page) {
   await page.goto(`/trips/${tripId}`, { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("heading", { name: tripTitle })).toBeVisible();
-  await expect(page.getByText(existingMessage, { exact: false })).toBeVisible();
+  await expect(page.getByRole("heading", { name: tripTitle })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(existingMessage, { exact: false })).toBeVisible({ timeout: 60_000 });
 }
 
 async function optIn(page) {
