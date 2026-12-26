@@ -1,4 +1,4 @@
-using System.Diagnostics.Metrics;
+﻿using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -25,7 +25,7 @@ public sealed class TripImportTests
         .GetField("UpdateSource", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
     private static readonly (string Table, string Key, int Count)[] ImportTables =
     [
-        ("trip_imports", "id", 1), ("sources", "id", 6), ("reservations", "id", 2), ("itinerary_entries", "id", 3),
+        ("trip_imports", "id", 1), ("sources", "id", 7), ("reservations", "id", 2), ("itinerary_entries", "id", 3),
         ("travel_documents", "id", 1), ("documents", "key", 1), ("conflicts", "id", 1),
         ("transportation_legs", "id", 1), ("travel_readiness", "trip_id", 1)
     ];
@@ -54,7 +54,7 @@ public sealed class TripImportTests
         var docs = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents", owner));
         Assert.AreEqual(3, itinerary.GetProperty("itinerary").GetArrayLength());
         Assert.AreEqual(2, reservations.GetProperty("reservations").GetArrayLength());
-        Assert.AreEqual(6, sources.GetProperty("sources").GetArrayLength());
+        Assert.AreEqual(7, sources.GetProperty("sources").GetArrayLength());
         Assert.AreEqual(1, docs.GetProperty("documents").GetArrayLength());
         var arrival = itinerary.GetProperty("itinerary")[0];
         var hotel = reservations.GetProperty("reservations")[1];
@@ -92,6 +92,11 @@ public sealed class TripImportTests
         Assert.AreEqual(arrival.Get("id"), again.GetProperty("itinerary")[0].Get("id"));
         var docsAgain = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/documents", owner));
         Assert.AreEqual(docs.GetProperty("documents")[0].Get("id"), docsAgain.GetProperty("documents")[0].Get("id"));
+        foreach (var table in new[] { "sources", "reservations", "itinerary_entries", "travel_documents", "documents", "conflicts", "trip_imports" })
+        {
+            var count = await factory.Count(table);
+            Assert.AreEqual(table switch { "sources" => 7, "reservations" => 2, "itinerary_entries" => 3, _ => 1 }, count, table);
+        }
         var commands = (await factory.Gateway.Query("SELECT payload,runs FROM trip_imports WHERE trip_id=?", [trip], default)).First!.Value;
         Assert.AreEqual("{}", commands.Get("payload"));
         Assert.AreEqual(3L, commands.Number("runs"));
@@ -153,7 +158,7 @@ public sealed class TripImportTests
         await factory.Gateway.Query("""
             CREATE TRIGGER test_late_import_failure BEFORE INSERT ON audit_events
             WHEN NEW.action='import.synthetic'
-              AND (SELECT COUNT(*) FROM sources WHERE trip_id=NEW.trip_id)=6
+              AND (SELECT COUNT(*) FROM sources WHERE trip_id=NEW.trip_id)=7
               AND (SELECT COUNT(*) FROM reservations WHERE trip_id=NEW.trip_id)=2
               AND (SELECT COUNT(*) FROM itinerary_entries WHERE trip_id=NEW.trip_id)=3
               AND (SELECT COUNT(*) FROM travel_documents WHERE trip_id=NEW.trip_id)=1
@@ -178,7 +183,9 @@ public sealed class TripImportTests
         Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action IN ('document.write','import.synthetic')", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM audit_events WHERE trip_id=? AND action='owner.bootstrap'", [trip], default)).First!.Value.Number("count"));
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner)).StatusCode);
+        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
+        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
 
         await factory.Gateway.Query("DROP TRIGGER test_late_import_failure", [], default);
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
@@ -206,7 +213,9 @@ public sealed class TripImportTests
         Assert.AreEqual("unavailable", (await Body(failed)).GetProperty("error").Get("code"));
         CollectionAssert.AreEqual(baseline, store.Snapshot().Select(item => item.Id).Order(StringComparer.Ordinal).ToArray());
         Assert.AreEqual(0, (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary").GetArrayLength());
-        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner)).StatusCode);
+        var missingReadiness = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner);
+        Assert.AreEqual(HttpStatusCode.OK, missingReadiness.StatusCode);
+        Assert.AreEqual(0, (await Body(missingReadiness)).GetProperty("transferBuffers").GetArrayLength());
 
         var retry = await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
         Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
@@ -216,7 +225,7 @@ public sealed class TripImportTests
         var documents = store.Snapshot().Where(item => item.Type == "document" && item.TripId == trip).Select(item => item.Id).ToArray();
         Assert.AreEqual(1, documents.Length);
         var ids = ImportIds(import);
-        foreach (var section in new[] { ("sources", 6), ("reservations", 2), ("itinerary", 3), ("documents", 1), ("conflicts", 1), ("transportation", 1) })
+        foreach (var section in new[] { ("sources", 7), ("reservations", 2), ("itinerary", 3), ("documents", 1), ("conflicts", 1), ("transportation", 1) })
             Assert.AreEqual(section.Item2, ids[section.Item1].Length, section.Item1);
         var readiness = import.Data.GetProperty("readiness");
         CollectionAssert.Contains(ids["sources"], readiness.Get("source_id"));
@@ -274,15 +283,237 @@ public sealed class TripImportTests
         var readiness = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner));
         Assert.AreEqual("vegetarian", readiness.Get("dietaryRequirement"));
         Assert.AreEqual(2, readiness.GetProperty("suitableOptions").GetArrayLength());
+        Assert.AreEqual("suggested", readiness.Get("dietaryStatus"));
+        Assert.AreEqual("suggested", readiness.Get("dietaryEvidenceStatus"));
+        Assert.AreEqual("unverified", readiness.Get("dietaryEligibility"));
+        Assert.AreEqual("SG-TEST:dietary", readiness.Get("dietarySourceReference"));
+        Assert.AreEqual("2026-12-21T00:00:00Z", readiness.Get("dietaryCheckedAt"));
         Assert.AreEqual("unverified", readiness.Get("entryEligibility"));
         Assert.AreEqual("https://www.ica.gov.sg/enter-transit-depart/entering-singapore", readiness.Get("sourceUrl"));
         Assert.IsFalse(string.IsNullOrWhiteSpace(readiness.Get("checkedAt")));
         Assert.AreEqual("suggested", readiness.Get("sourceStatus"));
         Assert.AreEqual("synthetic-official-link", readiness.Get("sourceType"));
         var transfer = readiness.GetProperty("transferBuffers")[0];
-        Assert.AreEqual("insufficient", transfer.Get("bufferStatus"));
+        Assert.AreEqual("unverified", readiness.Get("transferStatus"));
+        Assert.AreEqual("unverified", transfer.Get("bufferStatus"));
+        Assert.AreEqual("unverified", transfer.Get("verificationStatus"));
+        Assert.AreEqual("conflicted", transfer.Get("evidenceStatus"));
+        Assert.IsFalse(transfer.GetProperty("bookingConfirmed").GetBoolean());
+        Assert.AreEqual("SG-TEST:hotel", transfer.Get("sourceReference"));
+        Assert.AreEqual("2026-12-21T00:00:00Z", transfer.Get("checkedAt"));
         Assert.AreEqual(30, transfer.GetProperty("bufferMinutes").GetInt32());
         Assert.AreEqual(90, transfer.GetProperty("requiredBufferMinutes").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task Dietary_and_transfer_evidence_is_unverified_when_missing_or_conflicting_for_every_role()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var editor = await factory.Member(owner, "editor");
+        var viewer = await factory.Member(owner, "viewer");
+        foreach (var member in new[] { owner, editor, viewer })
+        {
+            var empty = await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", member);
+            Assert.AreEqual(HttpStatusCode.OK, empty.StatusCode);
+            var readiness = await Body(empty);
+            Assert.AreEqual("unverified", readiness.Get("dietaryStatus"));
+            Assert.AreEqual("unverified", readiness.Get("dietaryEligibility"));
+            Assert.AreEqual("unverified", readiness.Get("transferStatus"));
+            Assert.AreEqual(0, readiness.GetProperty("suitableOptions").GetArrayLength());
+            Assert.AreEqual(0, readiness.GetProperty("transferBuffers").GetArrayLength());
+        }
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{Guid.NewGuid()}/readiness", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        foreach (var member in new[] { owner, editor, viewer })
+        {
+            var data = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", member));
+            Assert.AreEqual("suggested", data.Get("dietaryStatus"));
+            Assert.AreEqual("unverified", data.Get("dietaryEligibility"));
+            Assert.AreEqual("unverified", data.Get("transferStatus"));
+        }
+        await factory.Gateway.Query("UPDATE sources SET status='conflicted' WHERE trip_id=? AND key='dietary'", [trip], default);
+        var conflict = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", viewer));
+        Assert.AreEqual("conflicted", conflict.Get("dietaryEvidenceStatus"));
+        Assert.IsFalse(conflict.GetProperty("dietaryStale").GetBoolean());
+        Assert.AreEqual("unverified", conflict.Get("dietaryStatus"));
+        Assert.AreEqual(0, conflict.GetProperty("suitableOptions").GetArrayLength());
+        Assert.AreEqual("unverified", conflict.Get("dietaryEligibility"));
+        await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/dietary", owner, new { stale = true });
+        conflict = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", viewer));
+        Assert.AreEqual("conflicted", conflict.Get("dietaryEvidenceStatus"));
+        Assert.IsTrue(conflict.GetProperty("dietaryStale").GetBoolean());
+        await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/dietary", owner, new { checkedAt = "2026-12-21T00:00:00Z" });
+        await factory.Gateway.Query("UPDATE sources SET status='suggested',checked_at=NULL WHERE trip_id=? AND key='dietary'", [trip], default);
+        var missing = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", editor));
+        Assert.AreEqual("unverified", missing.Get("dietaryStatus"));
+        Assert.AreEqual(0, missing.GetProperty("suitableOptions").GetArrayLength());
+        await factory.Gateway.Query("UPDATE sources SET checked_at='2026-12-21T00:00:00Z',url='javascript:invalid' WHERE trip_id=? AND key='dietary'", [trip], default);
+        var unsafeUrl = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", viewer));
+        Assert.IsNull(unsafeUrl.Get("dietarySourceUrl"));
+        Assert.AreEqual(2, unsafeUrl.GetProperty("suitableOptions").GetArrayLength());
+        await factory.Gateway.Query("UPDATE travel_readiness SET suitable_options='[]' WHERE trip_id=?", [trip], default);
+        var absent = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", viewer));
+        Assert.AreEqual("unverified", absent.Get("dietaryStatus"));
+        Assert.AreEqual(0, absent.GetProperty("suitableOptions").GetArrayLength());
+        await factory.Gateway.Query("DELETE FROM transportation_legs WHERE trip_id=?", [trip], default);
+        var noTransfers = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", viewer));
+        Assert.AreEqual("unverified", noTransfers.Get("transferStatus"));
+        Assert.AreEqual(0, noTransfers.GetProperty("transferBuffers").GetArrayLength());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/dietary", viewer,
+            new { stale = true })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/members/{viewer.UserId}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", viewer)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Dietary_and_transfer_freshness_and_booking_never_follow_a_suggestion()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/dietary", owner, new { stale = true, checkedAt = "2026-12-21T11:59:00Z", maxAgeSeconds = 60 });
+        var stale = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner));
+        Assert.AreEqual("stale", stale.Get("dietaryEvidenceStatus"));
+        Assert.AreEqual("unverified", stale.Get("dietaryStatus"));
+        Assert.AreEqual("unverified", stale.Get("dietaryEligibility"));
+        Assert.AreEqual(0, stale.GetProperty("suitableOptions").GetArrayLength());
+        Assert.AreEqual(TripImport.ToUtc("2026-12-21T11:59:00Z"), TripImport.ToUtc(stale.Get("dietaryCheckedAt")));
+        await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/dietary", owner, new { checkedAt = "2026-12-21T11:59:01Z" });
+        var verified = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner));
+        Assert.AreEqual("suggested", verified.Get("dietaryStatus"));
+        Assert.AreEqual(2, verified.GetProperty("suitableOptions").GetArrayLength());
+        factory.Clock.Advance(TimeSpan.FromSeconds(1));
+        var expired = await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner));
+        Assert.AreEqual("stale", expired.Get("dietaryEvidenceStatus"));
+        Assert.AreEqual("unverified", expired.Get("dietaryStatus"));
+        await factory.Gateway.Query("UPDATE transportation_legs SET reservation_id=NULL,status='confirmed' WHERE trip_id=?", [trip], default);
+        var transfer = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("confirmed", transfer.Get("verificationStatus"));
+        Assert.AreEqual("insufficient", transfer.Get("bufferStatus"));
+        Assert.IsTrue(transfer.GetProperty("bookingConfirmed").GetBoolean());
+        var flight = (await factory.Gateway.Query("SELECT id FROM reservations WHERE trip_id=? AND key='flight'", [trip], default)).First!.Value.Text("id");
+        await factory.Gateway.Query("DELETE FROM conflicts WHERE trip_id=?", [trip], default);
+        await factory.Gateway.Query("UPDATE reservations SET status='unverified' WHERE trip_id=? AND key='flight'", [trip], default);
+        await factory.Gateway.Query("UPDATE transportation_legs SET reservation_id=? WHERE trip_id=?", [flight, trip], default);
+        transfer = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("unverified", transfer.Get("verificationStatus"));
+        Assert.AreEqual("unverified", transfer.Get("bufferStatus"));
+        Assert.IsFalse(transfer.GetProperty("bookingConfirmed").GetBoolean());
+        await factory.Gateway.Query("UPDATE transportation_legs SET reservation_id=NULL WHERE trip_id=?", [trip], default);
+        await factory.Gateway.Query("UPDATE sources SET status='suggested' WHERE trip_id=? AND key='hotel'", [trip], default);
+        transfer = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("suggested", transfer.Get("verificationStatus"));
+        Assert.AreEqual("unverified", transfer.Get("status"));
+        Assert.IsFalse(transfer.GetProperty("bookingConfirmed").GetBoolean());
+        await factory.Gateway.Query("UPDATE sources SET status='conflicted' WHERE trip_id=? AND key='hotel'", [trip], default);
+        transfer = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("conflicted", transfer.Get("evidenceStatus"));
+        Assert.AreEqual("unverified", transfer.Get("verificationStatus"));
+        Assert.AreEqual("unverified", transfer.Get("bufferStatus"));
+        Assert.IsFalse(transfer.GetProperty("bookingConfirmed").GetBoolean());
+        await factory.Gateway.Query("UPDATE sources SET status='confirmed',checked_at=NULL WHERE trip_id=? AND key='hotel'", [trip], default);
+        transfer = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("unverified", transfer.Get("verificationStatus"));
+        Assert.AreEqual("unverified", transfer.Get("bufferStatus"));
+        Assert.IsFalse(transfer.GetProperty("bookingConfirmed").GetBoolean());
+    }
+
+    [TestMethod]
+    public async Task Transfer_source_staleness_survives_a_linked_conflict_and_reverification()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        var initial = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("conflicted", initial.Get("evidenceStatus"));
+        Assert.IsFalse(initial.GetProperty("stale").GetBoolean());
+        await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/hotel", owner, new { stale = true, checkedAt = "2026-12-21T11:59:00Z", maxAgeSeconds = 60 });
+        var stale = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("conflicted", stale.Get("evidenceStatus"));
+        Assert.IsTrue(stale.GetProperty("stale").GetBoolean());
+        Assert.AreEqual("unverified", stale.Get("verificationStatus"));
+        Assert.AreEqual("unverified", stale.Get("bufferStatus"));
+        Assert.IsFalse(stale.GetProperty("bookingConfirmed").GetBoolean());
+        Assert.AreEqual(30, stale.GetProperty("bufferMinutes").GetInt32());
+        Assert.AreEqual(90, stale.GetProperty("requiredBufferMinutes").GetInt32());
+        Assert.AreEqual(TripImport.ToUtc("2026-12-21T12:00:00Z"), TripImport.ToUtc(stale.Get("expiresAt")));
+        var verified = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", owner, new { checkedAt = "2026-12-21T11:59:01Z" });
+        Assert.AreEqual(HttpStatusCode.OK, verified.StatusCode);
+        stale = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("conflicted", stale.Get("evidenceStatus"));
+        Assert.IsFalse(stale.GetProperty("stale").GetBoolean());
+        Assert.IsFalse(stale.GetProperty("bookingConfirmed").GetBoolean());
+        factory.Clock.Advance(TimeSpan.FromTicks(TimeSpan.TicksPerSecond - 1));
+        stale = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.IsFalse(stale.GetProperty("stale").GetBoolean());
+        factory.Clock.Advance(TimeSpan.FromTicks(1));
+        stale = (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("conflicted", stale.Get("evidenceStatus"));
+        Assert.IsTrue(stale.GetProperty("stale").GetBoolean());
+    }
+
+    [TestMethod]
+    public async Task Transfer_expiry_optional_status_reference_and_invalid_fields_do_not_confirm_booking()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" });
+        await factory.Gateway.Query("UPDATE transportation_legs SET reservation_id=NULL,status='confirmed' WHERE trip_id=?", [trip], default);
+        await factory.Send("PATCH", $"/api/v1/trips/{trip}/freshness/hotel", owner, new { stale = false, checkedAt = "2026-12-21T11:59:01Z", maxAgeSeconds = 60 });
+        async Task<JsonElement> Transfer() => (await Body(await factory.Send("GET", $"/api/v1/trips/{trip}/readiness", owner))).GetProperty("transferBuffers")[0];
+        void AssertTransfer(JsonElement item, string evidence, string verification, string buffer, bool booked)
+        {
+            Assert.AreEqual(evidence, item.Get("evidenceStatus"));
+            Assert.AreEqual(verification, item.Get("verificationStatus"));
+            Assert.AreEqual(buffer, item.Get("bufferStatus"));
+            Assert.AreEqual(booked, item.GetProperty("bookingConfirmed").GetBoolean());
+            Assert.AreEqual(30, item.GetProperty("bufferMinutes").GetInt32());
+            Assert.AreEqual(90, item.GetProperty("requiredBufferMinutes").GetInt32());
+        }
+        AssertTransfer(await Transfer(), "confirmed", "confirmed", "insufficient", true);
+        await factory.Gateway.Query("UPDATE transportation_legs SET status='optional' WHERE trip_id=?", [trip], default);
+        var optional = await Transfer();
+        AssertTransfer(optional, "confirmed", "suggested", "insufficient", false);
+        Assert.AreEqual("optional", optional.Get("status"));
+        await factory.Gateway.Query("UPDATE transportation_legs SET status='confirmed',source_reference='wrong-reference' WHERE trip_id=?", [trip], default);
+        AssertTransfer(await Transfer(), "confirmed", "unverified", "unverified", false);
+        await factory.Gateway.Query("PRAGMA ignore_check_constraints=ON", [], default);
+        await factory.Gateway.Query("UPDATE transportation_legs SET source_reference='SG-TEST:hotel',ends_at_utc='2027-04-02T01:00:00Z' WHERE trip_id=?", [trip], default);
+        AssertTransfer(await Transfer(), "confirmed", "unverified", "unverified", false);
+        await factory.Gateway.Query("UPDATE transportation_legs SET ends_at_utc='2027-04-02T02:45:00Z',time_zone='invalid-zone' WHERE trip_id=?", [trip], default);
+        AssertTransfer(await Transfer(), "confirmed", "unverified", "unverified", false);
+        await factory.Gateway.Query("UPDATE transportation_legs SET time_zone='Asia/Singapore' WHERE trip_id=?", [trip], default);
+        await factory.Gateway.Query("UPDATE transportation_legs SET buffer_minutes=-1 WHERE trip_id=?", [trip], default);
+        var invalid = await Transfer();
+        Assert.AreEqual("unverified", invalid.Get("verificationStatus"));
+        Assert.AreEqual("unverified", invalid.Get("bufferStatus"));
+        Assert.AreEqual(-1, invalid.GetProperty("bufferMinutes").GetInt32());
+        Assert.IsFalse(invalid.GetProperty("bookingConfirmed").GetBoolean());
+        await factory.Gateway.Query("UPDATE transportation_legs SET buffer_minutes=30,required_buffer_minutes=-1 WHERE trip_id=?", [trip], default);
+        invalid = await Transfer();
+        Assert.AreEqual("unverified", invalid.Get("verificationStatus"));
+        Assert.AreEqual(-1, invalid.GetProperty("requiredBufferMinutes").GetInt32());
+        Assert.IsFalse(invalid.GetProperty("bookingConfirmed").GetBoolean());
+        await factory.Gateway.Query("UPDATE transportation_legs SET required_buffer_minutes=90 WHERE trip_id=?", [trip], default);
+        await factory.Gateway.Query("PRAGMA ignore_check_constraints=OFF", [], default);
+        factory.Clock.Advance(TimeSpan.FromTicks(TimeSpan.TicksPerSecond - 1));
+        AssertTransfer(await Transfer(), "confirmed", "confirmed", "insufficient", true);
+        factory.Clock.Advance(TimeSpan.FromTicks(1));
+        var expired = await Transfer();
+        AssertTransfer(expired, "stale", "unverified", "unverified", false);
+        Assert.IsTrue(expired.GetProperty("stale").GetBoolean());
+        Assert.AreEqual(TripImport.ToUtc("2026-12-21T12:00:01Z"), TripImport.ToUtc(expired.Get("expiresAt")));
+        var verified = await factory.Send("PUT", $"/api/v1/trips/{trip}/sources/hotel", owner, new { checkedAt = "2026-12-21T12:00:01Z" });
+        Assert.AreEqual(HttpStatusCode.OK, verified.StatusCode);
+        var restored = await Transfer();
+        AssertTransfer(restored, "confirmed", "confirmed", "insufficient", true);
+        Assert.IsFalse(restored.GetProperty("stale").GetBoolean());
     }
 
     [TestMethod]

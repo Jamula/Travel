@@ -102,6 +102,28 @@ internal static class CosmosImportCommands
                 return values;
             }).ToArray();
         }
+        if (n == "transportation")
+        {
+            var sources = Items(import, "sources");
+            var reservations = Items(import, "reservations");
+            var conflicts = Items(import, "conflicts");
+            list = list.Select(item =>
+            {
+                var values = new Dictionary<string, object?>(item);
+                var matched = sources.FirstOrDefault(value => Text(value, "id") == Text(item, "source_id"));
+                var current = matched is null ? null : freshness?.GetValueOrDefault(Text(matched, "id")!) as Dictionary<string, object?>;
+                var reservation = reservations.FirstOrDefault(value => Text(value, "id") == Text(item, "reservation_id"));
+                values["source_status"] = matched is null ? null : Text(matched, "status");
+                values["source_matched_reference"] = matched is null ? null : Text(matched, "reference");
+                values["source_checked_at"] = matched is null ? null : Text(matched, "checked_at");
+                values["source_url"] = matched is null ? null : Text(matched, "url");
+                values["source_stale"] = current?.GetValueOrDefault("stale");
+                values["source_max_age_seconds"] = current?.GetValueOrDefault("max_age_seconds");
+                values["reservation_status"] = reservation is null ? null : Text(reservation, "status");
+                values["reservation_conflict"] = conflicts.Any(value => Text(value, "target_id") == Text(item, "reservation_id")) ? 1 : 0;
+                return values;
+            }).ToArray();
+        }
         if (n is "itinerary" or "suggestions" or "archive-itinerary")
             list = list.OrderBy(item => Number(item, "position")).ThenBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
         if (n == "suggestions") list = list.Take(20).ToArray();
@@ -118,7 +140,8 @@ internal static class CosmosImportCommands
                 "source_status", "source_type", "source_checked_at", "source_url", "source_stale", "source_max_age_seconds"],
             "import-conflicts" => ["id", "target_type", "target_id", "source_id", "other_source_id", "detail"],
             "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
-                "time_zone", "buffer_minutes", "required_buffer_minutes", "status"],
+                "time_zone", "buffer_minutes", "required_buffer_minutes", "status", "source_status", "source_matched_reference", "source_checked_at",
+                "source_url", "source_stale", "source_max_age_seconds", "reservation_status", "reservation_conflict"],
             "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "archive-itinerary" => ["id", "key", "title", "kind", "status", "source_reference", "local_date", "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position"],
             "archive-reservations" => ["id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone"],
