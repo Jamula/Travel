@@ -71,6 +71,12 @@ test("Gantt distinguishes completed and active work and preserves external gates
   const chart = ganttBlock(summarize(fixture));
   assert.match(chart, /:crit, done, m01/);
   assert.match(chart, /M01 protected release credentials and recovery/);
+  assert.match(chart, /M01 ASF, coverage and OTel evidence :done, ops/);
+  const openM01 = summarize({
+    ...fixture,
+    milestones: [{ number: 1, title: "M01: Foundation", state: "open" }],
+  });
+  assert.match(ganttBlock(openM01), /M01 ASF, coverage and OTel evidence :active, ops/);
   assert.match(chart, /:active, m02/);
   assert.match(chart, /:done, m03/);
   assert.match(chart, /M03 live multi-trip and membership :done, m03, after m01/);

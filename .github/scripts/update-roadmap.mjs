@@ -116,7 +116,7 @@ export function ganttBlock(summary) {
     `    M06 manual-only rewards :${tag("M06")}m06, 2026-12-22, 1d`,
     "    section M01 - Foundation",
     `    M01 protected release credentials and recovery :crit, ${tag("M01")}m01, ${planAnchor}, 2d`,
-    `    M01 ASF, coverage and OTel evidence :active, ops, ${planAnchor}, 3d`,
+    `    M01 ASF, coverage and OTel evidence :${tag("M01")}ops, ${planAnchor}, 3d`,
     "    section Parallel milestone work",
     `    M02 manual readiness and Singapore import :${tag("M02")}m02, ${planAnchor}, 2d`,
     `    M03 live multi-trip and membership :${tag("M03")}m03, after m01, 2d`,
