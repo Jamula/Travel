@@ -1,4 +1,5 @@
 @page "/trips/{Id}"
+@using System.Collections.Concurrent
 @inject TravelApi Api
 @inject IJSRuntime JS
 @implements IAsyncDisposable
@@ -44,6 +45,20 @@ else if (trip is not null)
         @Itinerary
     </section>
     <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" />
+    <section aria-labelledby="archive-entries-heading" style="overflow-wrap: anywhere; min-width: 0;">
+        <h2 id="archive-entries-heading">Memories and lessons</h2>
+        @if (trip.ArchivedAt is not null) { <p>This trip is archived. Its memories and lessons remain available to trip members.</p> }
+        @if (archiveError is not null) { <p role="alert">@archiveError</p> }
+        else if (archiveMemories is not null && archiveLessons is not null)
+        {
+            <h3>Memories</h3>
+            @if (archiveMemories.Length == 0) { <p>No memories yet.</p> }
+            else { <ul>@foreach (var item in archiveMemories) { <li><strong>@item.Title</strong><p>@item.Body</p></li> }</ul> }
+            <h3>Lessons</h3>
+            @if (archiveLessons.Length == 0) { <p>No lessons yet.</p> }
+            else { <ul>@foreach (var item in archiveLessons) { <li><strong>@item.Title</strong><p>@item.Body</p></li> }</ul> }
+        }
+    </section>
     <section aria-labelledby="messages-heading">
         <h2 id="messages-heading">Trip messages and suggestions</h2>
         @if (messages is not null)
@@ -96,6 +111,12 @@ else if (trip is not null)
     private CollaborationMessages? messages;
     private CollaborationHistory? history;
     private CollaborationConflicts? conflicts;
+    private ArchiveEntry[]? archiveMemories, archiveLessons;
+    private string? archiveError;
+    private int refreshVersion, navigationVersion;
+    private string? activeTrip, editingTrip;
+    private bool disposed;
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> offlineGates = new(StringComparer.Ordinal);
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
         @if (itinerary is not null)
@@ -105,33 +126,73 @@ else if (trip is not null)
         }
     </div>;
 
+    protected override void OnInitialized()
+    {
+        Api.SessionRevoked += OnSessionRevoked;
+        Api.SessionUserChanged += OnSessionUserChanged;
+    }
+    private void OnSessionUserChanged(string currentUser)
+    {
+        if (disposed || user is null || user == currentUser) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (disposed || user is null || user == currentUser) return;
+            user = currentUser;
+            await OnParametersSetAsync();
+            if (!disposed) StateHasChanged();
+        });
+    }
+    private void OnSessionRevoked()
+    {
+        if (disposed) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (disposed) return;
+            var tripId = Id;
+            var navigation = navigationVersion;
+            await AccessDenied(tripId, 401, navigation, true);
+            if (Current(tripId, navigation)) StateHasChanged();
+        });
+    }
+
     protected override async Task OnParametersSetAsync()
     {
-        loading = true;
-        trip = null;
-        message = null;
-        notice = null;
-        itinerary = null;
-        messages = null;
-        history = null;
-        conflicts = null;
-        var session = await Api.SessionAsync();
-        user = session.Value?.UserId;
-        if (session.Status == 401)
+        if (activeTrip != Id)
         {
-            status = 401;
-            offline = new(false, 0, false);
-            loading = false;
-            return;
+            activeTrip = Id;
+            navigationVersion++;
+            busy = false;
+            CancelEdit();
         }
-        offline = await Api.OfflineStateAsync(Id);
-        var result = await Api.TripAsync(Id);
+        loading = true;
+        notice = null;
+        ClearTrip(0);
+        var tripId = Id;
+        var version = refreshVersion;
+        var navigation = navigationVersion;
+        var session = await Api.SessionAsync(false);
+        if (await AccessDenied(tripId, session.Status, navigation, false, version)) return;
+        if (Id != tripId || version != refreshVersion) return;
+        user = session.Value?.UserId;
+        var currentOffline = await Api.OfflineStateAsync(tripId);
+        if (!Current(tripId, navigation)) return;
+        offline = currentOffline;
+        var result = await Api.TripAsync(tripId, false);
+        if (await AccessDenied(tripId, result.Status, navigation, false, version)) return;
+        if (Id != tripId || version != refreshVersion) return;
         status = result.Status;
         trip = result.Value;
         message = result.Error;
         title = trip?.Title;
         if (trip is not null) await Refresh();
-        if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(Id)).Value;
+        if (status == 0 && offline.Enabled)
+        {
+            var cached = await Api.ItineraryAsync(tripId, false);
+            if (await AccessDenied(tripId, cached.Status, navigation, false, version)) return;
+            if (Id != tripId || version != refreshVersion) return;
+            itinerary = cached.Value;
+        }
+        if (!Current(tripId, navigation)) return;
         loading = false;
     }
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -145,84 +206,452 @@ else if (trip is not null)
     [JSInvokable] public async Task Reconnect()
     {
         if (user is null || Id.Length == 0) return;
+        var tripId = Id;
+        var navigation = navigationVersion;
         await Replay();
+        if (!Current(tripId, navigation)) return;
         await OnParametersSetAsync();
-        StateHasChanged();
+        if (Current(tripId, navigation)) StateHasChanged();
     }
     private async Task Refresh()
     {
-        offline = await Api.OfflineStateAsync(Id);
-        var itineraryResult = await Api.ItineraryAsync(Id);
+        var tripId = Id;
+        var version = ++refreshVersion;
+        var navigation = navigationVersion;
+        var currentOffline = await Api.OfflineStateAsync(tripId);
+        if (Id != tripId || version != refreshVersion) return;
+        offline = currentOffline;
+        var itineraryResult = await Api.ItineraryAsync(tripId, false);
+        if (await AccessDenied(tripId, itineraryResult.Status, navigation, false, version)) return;
+        if (Id != tripId || version != refreshVersion) return;
         if (itineraryResult.IsSuccess) itinerary = itineraryResult.Value;
-        messages = (await Api.MessagesAsync(Id)).Value;
-        history = (await Api.HistoryAsync(Id)).Value;
-        conflicts = (await Api.ConflictsAsync(Id)).Value;
+        if (!await RefreshArchiveEntries(tripId, version) || Id != tripId || version != refreshVersion) return;
+        var messageResult = await Api.MessagesAsync(tripId, false);
+        if (await AccessDenied(tripId, messageResult.Status, navigation, false, version)) return;
+        if (Id != tripId || version != refreshVersion) return;
+        messages = messageResult.Value;
+        var historyResult = await Api.HistoryAsync(tripId, false);
+        if (await AccessDenied(tripId, historyResult.Status, navigation, false, version)) return;
+        if (Id != tripId || version != refreshVersion) return;
+        history = historyResult.Value;
+        var conflictResult = await Api.ConflictsAsync(tripId, false);
+        if (await AccessDenied(tripId, conflictResult.Status, navigation, false, version)) return;
+        if (Id != tripId || version != refreshVersion) return;
+        conflicts = conflictResult.Value;
+    }
+    private async Task<bool> RefreshArchiveEntries(string tripId, int version)
+    {
+        archiveMemories = null;
+        archiveLessons = null;
+        archiveError = null;
+        var archived = trip?.ArchivedAt is not null;
+        var navigation = navigationVersion;
+        var memories = await Api.ArchiveMemoriesAsync(tripId, archived);
+        if (memories.Status == 401)
+        {
+            await AccessDenied(tripId, 401, navigation, false, version);
+            return false;
+        }
+        if (Id != tripId || version != refreshVersion) return false;
+        var lessons = await Api.ArchiveLessonsAsync(tripId, archived);
+        if (lessons.Status == 401)
+        {
+            await AccessDenied(tripId, 401, navigation, false, version);
+            return false;
+        }
+        if (Id != tripId || version != refreshVersion) return false;
+        if (archived && (memories.Status == 409 || lessons.Status == 409))
+        {
+            var current = await Api.TripAsync(tripId, false);
+            if (await AccessDenied(tripId, current.Status, navigation, false, version)) return false;
+            if (Id != tripId || version != refreshVersion) return false;
+            if (current.IsSuccess && current.Value is { ArchivedAt: null } restored)
+            {
+                trip = restored;
+                title = restored.Title;
+                memories = await Api.ArchiveMemoriesAsync(tripId, false);
+                if (memories.Status == 401)
+                {
+                    await AccessDenied(tripId, 401, navigation, false, version);
+                    return false;
+                }
+                if (Id != tripId || version != refreshVersion) return false;
+                lessons = await Api.ArchiveLessonsAsync(tripId, false);
+                if (lessons.Status == 401)
+                {
+                    await AccessDenied(tripId, 401, navigation, false, version);
+                    return false;
+                }
+                if (Id != tripId || version != refreshVersion) return false;
+            }
+        }
+        if (memories.Status == 404 || lessons.Status == 404)
+        {
+            var current = await Api.TripAsync(tripId, false);
+            if (await AccessDenied(tripId, current.Status, navigation, false, version)) return false;
+            if (Id != tripId || version != refreshVersion) return false;
+        }
+        if (memories.Status is 403 or 404 || lessons.Status is 403 or 404)
+        {
+            archiveError = "Memories and lessons are unavailable for this trip.";
+            return true;
+        }
+        if (!memories.IsSuccess || memories.Value?.Memories is null || !lessons.IsSuccess || lessons.Value?.Lessons is null)
+        {
+            archiveError = "Memories and lessons could not be loaded. Please try again.";
+            return true;
+        }
+        archiveMemories = memories.Value.Memories;
+        archiveLessons = lessons.Value.Lessons;
+        return true;
+    }
+    private void ClearTrip(int deniedStatus)
+    {
+        status = deniedStatus;
+        trip = null;
+        itinerary = null;
+        messages = null;
+        history = null;
+        conflicts = null;
+        archiveMemories = null;
+        archiveLessons = null;
+        archiveError = null;
+        message = null;
+        refreshVersion++;
+    }
+    private bool Current(string tripId, int navigation) => !disposed && Id == tripId && navigation == navigationVersion;
+    private SemaphoreSlim OfflineGate(string tripId) => offlineGates.GetOrAdd(tripId, _ => new SemaphoreSlim(1, 1));
+    private bool CurrentRequest(string tripId, int navigation, int? refresh, int? authorization = null) =>
+        Current(tripId, navigation) && (refresh is null || refresh == refreshVersion) && (authorization is null || authorization == Api.AuthorizationGeneration);
+    private async Task<bool> AccessDenied(string tripId, int result, int navigation, bool cleaned = false, int? refresh = null, int? authorization = null)
+    {
+        if (result is not (401 or 404)) return false;
+        var gate = OfflineGate(tripId);
+        if (result == 404 && refresh is not null && !CurrentRequest(tripId, navigation, refresh, authorization))
+        {
+            if (Id != tripId || navigation != navigationVersion || disposed)
+            {
+                if (!cleaned) await Api.ForgetTripAsync(tripId);
+                return true;
+            }
+            var probeVersion = refreshVersion;
+            var probeAuthorization = Api.AuthorizationGeneration;
+            var parent = await Api.TripAsync(tripId, false);
+            if (parent.Status is 401 or 404) return await AccessDenied(tripId, parent.Status, navigation, false, probeVersion, probeAuthorization);
+            return true;
+        }
+        if (result == 401)
+        {
+            if (authorization is not null && !cleaned && Current(tripId, navigation))
+            {
+                var currentSession = await Api.SessionAsync(false);
+                if (currentSession.Status == 401 && Current(tripId, navigation))
+                {
+                    await Api.ClearPrivateAsync();
+                    return await AccessDenied(tripId, 401, navigation, true);
+                }
+                if (currentSession.Status == 401 && !Current(tripId, navigation)) return true;
+                if (currentSession.Value?.UserId is { } currentUser && user != currentUser)
+                {
+                    user = currentUser;
+                    await OnParametersSetAsync();
+                }
+                return true;
+            }
+            if (disposed)
+            {
+                var session = await Api.SessionAsync(false);
+                if (session.Status == 401)
+                {
+                    await Api.ClearPrivateAsync();
+                    Api.NotifySessionRevoked();
+                }
+                return true;
+            }
+            if (!CurrentRequest(tripId, navigation, refresh, authorization))
+            {
+                if (Current(tripId, navigation) && refresh is not null && authorization is not null &&
+                    refresh == refreshVersion && authorization != Api.AuthorizationGeneration)
+                {
+                    var session = await Api.SessionAsync(false);
+                    if (session.Status == 401)
+                    {
+                        await Api.ClearPrivateAsync();
+                        if (Current(tripId, navigation)) await AccessDenied(tripId, 401, navigation, true);
+                    }
+                    return true;
+                }
+                while (true)
+                {
+                    if (disposed) return await AccessDenied(tripId, 401, navigation);
+                    var currentTrip = Id;
+                    var currentNavigation = navigationVersion;
+                    var currentRefresh = refreshVersion;
+                    var currentAuthorization = Api.AuthorizationGeneration;
+                    var currentGate = OfflineGate(currentTrip);
+                    var sameRoute = Current(tripId, navigation);
+                    string? changedUser = null;
+                    await currentGate.WaitAsync();
+                    try
+                    {
+                        if (disposed) return await AccessDenied(tripId, 401, navigation);
+                        if (!Current(currentTrip, currentNavigation)) continue;
+                        var session = await Api.SessionAsync(false);
+                        if (disposed) return await AccessDenied(tripId, 401, navigation);
+                        if (!Current(currentTrip, currentNavigation)) continue;
+                        if (currentRefresh != refreshVersion || currentAuthorization != Api.AuthorizationGeneration)
+                        {
+                            if (session.Status == 401 && !sameRoute)
+                            {
+                                await Api.ClearPrivateAsync();
+                                changedUser = null;
+                            }
+                            else if (session.Status != 401 || !sameRoute) continue;
+                        }
+                        if (session.Status != 401)
+                        {
+                            if (session.Value?.UserId is { } currentUser && user != currentUser) changedUser = currentUser;
+                            if (changedUser is null) return true;
+                        }
+                        if (session.Status == 401) await Api.ClearPrivateAsync();
+                    }
+                    finally { currentGate.Release(); }
+                    if (changedUser is not null)
+                    {
+                        if (Current(currentTrip, currentNavigation))
+                        {
+                            user = changedUser;
+                            await OnParametersSetAsync();
+                        }
+                        return true;
+                    }
+                    if (Current(currentTrip, currentNavigation)) await AccessDenied(currentTrip, 401, currentNavigation, true);
+                    return true;
+                }
+            }
+            if (!cleaned)
+            {
+                await gate.WaitAsync();
+                bool current;
+                try
+                {
+                    current = CurrentRequest(tripId, navigation, refresh, authorization);
+                    if (current) await Api.ClearPrivateAsync();
+                }
+                finally { gate.Release(); }
+                if (!current) return await AccessDenied(tripId, 401, navigation, false, refresh, authorization);
+            }
+        }
+        else if (!cleaned)
+        {
+            await gate.WaitAsync();
+            try
+            {
+                if (CurrentRequest(tripId, navigation, refresh, authorization) || !Current(tripId, navigation)) await Api.ForgetTripAsync(tripId);
+            }
+            finally { gate.Release(); }
+        }
+        if (!CurrentRequest(tripId, navigation, refresh, authorization)) return true;
+        ClearTrip(result);
+        loading = false;
+        title = null;
+        body = null;
+        editing = null;
+        editingTrip = null;
+        editRevision = 0;
+        if (result == 401) user = null;
+        offline = new(false, 0, false);
+        return true;
     }
     private async Task OptIn()
     {
+        var tripId = Id;
+        var navigation = navigationVersion;
+        var version = refreshVersion;
+        var currentUser = user;
         busy = true;
-        if (user is not null && await Api.OptInAsync(user, Id)) { offline = await Api.OfflineStateAsync(Id); itinerary = (await Api.ItineraryAsync(Id)).Value; notice = "Itinerary saved for offline use."; }
+        ApiResult<bool> saved;
+        var gate = OfflineGate(tripId);
+        await gate.WaitAsync();
+        try { saved = currentUser is not null ? await Api.OptInAsync(currentUser, tripId, false) : new(0, false, null); }
+        finally { gate.Release(); }
+        if (await AccessDenied(tripId, saved.Status, navigation, false, version)) { if (Current(tripId, navigation)) busy = false; return; }
+        if (!Current(tripId, navigation)) return;
+        if (saved.Value)
+        {
+            var currentOffline = await Api.OfflineStateAsync(tripId);
+            if (!Current(tripId, navigation)) return;
+            offline = currentOffline;
+            var current = await Api.ItineraryAsync(tripId, false);
+            if (await AccessDenied(tripId, current.Status, navigation, false, version)) { if (Current(tripId, navigation)) busy = false; return; }
+            if (!Current(tripId, navigation)) return;
+            itinerary = current.Value;
+            notice = current.IsSuccess ? "Itinerary saved for offline use." : "Offline storage is unavailable or the itinerary could not be loaded.";
+        }
         else notice = "Offline storage is unavailable or the itinerary could not be loaded.";
         busy = false;
     }
     private async Task OptOut()
     {
-        await Api.ForgetTripAsync(Id);
-        offline = await Api.OfflineStateAsync(Id);
+        var tripId = Id;
+        var navigation = navigationVersion;
+        OfflineState current;
+        var gate = OfflineGate(tripId);
+        await gate.WaitAsync();
+        try
+        {
+            await Api.ForgetTripAsync(tripId);
+            current = await Api.OfflineStateAsync(tripId);
+        }
+        finally { gate.Release(); }
+        if (!Current(tripId, navigation)) return;
+        offline = current;
         itinerary = null;
         notice = "Offline data and queued changes were removed.";
+    }
+    private async Task<(bool Queued, bool Consented)> QueueForTrip(string tripId, Func<Task<bool>> queue)
+    {
+        var gate = OfflineGate(tripId);
+        await gate.WaitAsync();
+        try
+        {
+            var consent = await Api.OfflineStateAsync(tripId);
+            return consent.Enabled ? (await queue(), true) : (false, false);
+        }
+        finally { gate.Release(); }
     }
     private async Task Send()
     {
         if (string.IsNullOrWhiteSpace(body)) return;
+        var tripId = Id;
+        var navigation = navigationVersion;
+        var version = refreshVersion;
+        var authorization = Api.AuthorizationGeneration;
+        var currentUser = user;
+        var optedIn = offline?.Enabled == true;
+        var messageId = editingTrip == tripId ? editing : null;
+        var messageKind = kind;
+        var messageBody = body;
+        var revision = editRevision;
         busy = true;
         var key = Guid.NewGuid().ToString("D");
-        var result = editing is null ? await Api.MessageAsync(Id, kind, body, key) : await Api.EditMessageAsync(Id, editing, body, editRevision, key);
-        if (result.Status == 0 && offline?.Enabled == true && user is not null)
+        var result = messageId is null ? await Api.MessageAsync(tripId, messageKind, messageBody, key) : await Api.EditMessageAsync(tripId, messageId, messageBody, revision, key);
+        if (messageId is not null && result.Status == 404)
         {
-            var queued = editing is null ? await Api.QueueMessageAsync(user, Id, kind, body, key) : await Api.QueueMessageEditAsync(user, Id, editing, body, editRevision, key);
-            notice = queued ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
+            var parent = await Api.TripAsync(tripId, false);
+            if (await AccessDenied(tripId, parent.Status, navigation, false, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
+            if (!Current(tripId, navigation)) return;
+            if (parent.IsSuccess)
+            {
+                if (editing == messageId && editingTrip == tripId) CancelEdit();
+                notice = "This message is no longer available. Refresh before editing.";
+            }
+            else notice = result.Error;
+            var currentOffline = await Api.OfflineStateAsync(tripId);
+            if (!Current(tripId, navigation)) return;
+            offline = currentOffline;
+            busy = false;
+            return;
         }
-        else if (result.IsSuccess) { body = null; editing = null; notice = "Shared change saved."; await Refresh(); }
+        if (await AccessDenied(tripId, result.Status, navigation, false, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
+        if (result.Status == 0 && optedIn && currentUser is not null)
+        {
+            var queued = await QueueForTrip(tripId, () => messageId is null ? Api.QueueMessageAsync(currentUser, tripId, messageKind, messageBody, key) : Api.QueueMessageEditAsync(currentUser, tripId, messageId, messageBody, revision, key));
+            if (!Current(tripId, navigation)) return;
+            notice = queued.Queued ? "Queued while offline; it will replay when connected." : queued.Consented
+                ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
+        }
+        else if (!Current(tripId, navigation)) return;
+        else if (result.IsSuccess)
+        {
+            if (messageId is not null && editing == messageId && editingTrip == tripId) CancelEdit();
+            else if (messageId is null && editing is null) body = null;
+            notice = "Shared change saved.";
+            await Refresh();
+        }
         else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision. No change was overwritten.";
         else notice = result.Error;
-        offline = await Api.OfflineStateAsync(Id);
+        var current = await Api.OfflineStateAsync(tripId);
+        if (!Current(tripId, navigation)) return;
+        offline = current;
         busy = false;
     }
     private async Task EditTrip()
     {
         if (trip is null || string.IsNullOrWhiteSpace(title)) return;
+        var tripId = Id;
+        var navigation = navigationVersion;
+        var version = refreshVersion;
+        var authorization = Api.AuthorizationGeneration;
+        var currentUser = user;
+        var optedIn = offline?.Enabled == true;
+        var input = title;
+        var revision = trip.Revision ?? 1;
         busy = true;
         var key = Guid.NewGuid().ToString("D");
-        var result = await Api.EditTripAsync(Id, title, trip.Revision ?? 1, key);
-        if (result.Status == 0 && offline?.Enabled == true && user is not null)
-            notice = await Api.QueueTripEditAsync(user, Id, title, trip.Revision ?? 1, key) ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
-        else if (result.IsSuccess) { trip = result.Value; notice = "Trip title saved."; await Refresh(); }
+        var result = await Api.EditTripAsync(tripId, input, revision, key);
+        if (await AccessDenied(tripId, result.Status, navigation, false, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
+        if (result.Status == 0 && optedIn && currentUser is not null)
+        {
+            var queued = await QueueForTrip(tripId, () => Api.QueueTripEditAsync(currentUser, tripId, input, revision, key));
+            if (!Current(tripId, navigation)) return;
+            notice = queued.Queued ? "Queued while offline; it will replay when connected." : queued.Consented
+                ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
+        }
+        else if (!Current(tripId, navigation)) return;
+        else if (result.IsSuccess && result.Value is { } updated && trip is { } current)
+        {
+            trip = current with { Title = updated.Title ?? current.Title, Revision = updated.Revision ?? current.Revision };
+            notice = "Trip title saved.";
+            await Refresh();
+        }
+        else if (result.IsSuccess) notice = "Trip title saved.";
         else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision. No change was overwritten.";
         else notice = result.Error;
-        offline = await Api.OfflineStateAsync(Id);
+        var offlineState = await Api.OfflineStateAsync(tripId);
+        if (!Current(tripId, navigation)) return;
+        offline = offlineState;
         busy = false;
     }
     private async Task Replay()
     {
         if (user is null) return;
-        var result = await Api.ReplayAsync(user, Id);
+        var tripId = Id;
+        var navigation = navigationVersion;
+        var version = refreshVersion;
+        var authorization = Api.AuthorizationGeneration;
+        var result = await Api.ReplayAsync(user, tripId, false);
+        if (await AccessDenied(tripId, result, navigation, false, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
+        if (!Current(tripId, navigation)) return;
         notice = result switch { 200 => "Queued changes replayed.", 409 => "A queued change conflicts; refresh and discard it before retrying.", 401 or 403 or 404 => "Access changed; queued changes were not replayed.", _ => "No changes were replayed; reconnect and try again." };
-        offline = await Api.OfflineStateAsync(Id);
+        var current = await Api.OfflineStateAsync(tripId);
+        if (!Current(tripId, navigation)) return;
+        offline = current;
         if (result == 200) await Refresh();
     }
     private async Task DiscardConflicts()
     {
         if (user is null) return;
-        var queue = await JS.InvokeAsync<QueuedMutation[]>("Travel.queue", user, Id);
-        foreach (var mutation in queue.Where(item => item.Conflict)) await Api.DiscardAsync(user, Id, mutation.Key);
-        offline = await Api.OfflineStateAsync(Id);
+        var tripId = Id;
+        var navigation = navigationVersion;
+        var currentUser = user;
+        var queue = await JS.InvokeAsync<QueuedMutation[]>("Travel.queue", currentUser, tripId);
+        foreach (var mutation in queue.Where(item => item.Conflict)) await Api.DiscardAsync(currentUser, tripId, mutation.Key);
+        if (!Current(tripId, navigation)) return;
+        var current = await Api.OfflineStateAsync(tripId);
+        if (!Current(tripId, navigation)) return;
+        offline = current;
         notice = "Conflicting changes discarded. Refresh before submitting a new edit.";
     }
-    private void SelectMessage(CollaborationMessageView item) { editing = item.Id; editRevision = item.Revision; kind = item.Kind; body = item.Body; }
-    private void CancelEdit() { editing = null; body = null; kind = "message"; }
+    private void SelectMessage(CollaborationMessageView item) { editing = item.Id; editingTrip = Id; editRevision = item.Revision; kind = item.Kind; body = item.Body; }
+    private void CancelEdit() { editing = null; editingTrip = null; editRevision = 0; body = null; kind = "message"; }
     public async ValueTask DisposeAsync()
     {
+        disposed = true;
+        navigationVersion++;
+        refreshVersion++;
+        Api.SessionRevoked -= OnSessionRevoked;
+        Api.SessionUserChanged -= OnSessionUserChanged;
         if (reference is not null) { try { await JS.InvokeVoidAsync("Travel.stopReconnect"); } catch (JSException) { } reference.Dispose(); }
     }
 }
