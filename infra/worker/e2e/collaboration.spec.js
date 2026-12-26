@@ -821,9 +821,12 @@ test("navigation during an asynchronous denied cleanup cannot clear the next tri
   state.mutationAccess = 404;
   await sendMessage(page, "Synthetic first trip denial");
   await expect.poll(() => page.evaluate(() => window.syntheticCleanupStarted)).toBe(true);
-  await navigateTrip(page);
-  await seedSecondTrip(page);
+  await page.evaluate(id => Blazor.navigateTo(`/trips/${id}`), secondTripId);
+  await expect(page.getByText("Loading trip…", { exact: true })).toBeVisible();
   await page.evaluate(() => window.syntheticReleaseCleanup());
+  await expect(page.getByRole("heading", { name: "Synthetic second trip" })).toBeVisible();
+  await expect(page.getByText("Second trip memory body", { exact: true })).toBeVisible();
+  await seedSecondTrip(page);
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
   await assertSecondTrip(page);
 });

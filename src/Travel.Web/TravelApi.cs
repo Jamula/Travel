@@ -19,6 +19,9 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     private string? observedUser;
     private int authorizationGeneration;
     private readonly SemaphoreSlim authorizationGate = new(1, 1);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> tripWrites = new(StringComparer.Ordinal);
+    private long sessionRequestSequence;
+    private long latestSessionRequest;
     public int AuthorizationGeneration => Volatile.Read(ref authorizationGeneration);
     public event Action? SessionRevoked;
     public event Action<string>? SessionUserChanged;
@@ -39,17 +42,24 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
 
     public async Task<ApiResult<SessionInfo>> SessionAsync(bool clearDenied = true)
     {
-        var result = await GetAsync<SessionInfo>("api/v1/auth/session");
+        var sequence = Interlocked.Increment(ref sessionRequestSequence);
+        var result = await SendAsync<SessionInfo>(HttpMethod.Get, "api/v1/auth/session", sessionSequence: sequence);
+        if (sequence < Interlocked.Read(ref latestSessionRequest)) return new(0, null, null);
         if (result.Value?.UserId is { } user && activeUser != user) { activeUser = user; InvalidateReadiness(); }
         if (clearDenied && result.Status == 401) await ClearPrivateAsync();
         return result;
     }
-    private async Task<bool> SetUser(string user, string? csrf)
+    private async Task<bool> SetUser(string user, string? csrf, long? sequence = null)
     {
         bool changed;
         await authorizationGate.WaitAsync();
         try
         {
+            if (sequence is not null)
+            {
+                if (sequence < Interlocked.Read(ref latestSessionRequest)) return false;
+                Interlocked.Exchange(ref latestSessionRequest, sequence.Value);
+            }
             changed = observedUser is not null && observedUser != user;
             if (changed) Interlocked.Increment(ref authorizationGeneration);
             observedUser = user;
@@ -218,6 +228,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             generation = AuthorizationGeneration;
         }
         finally { authorizationGate.Release(); }
+        var tripGeneration = tripWrites.GetValueOrDefault(trip);
         var result = await ItineraryAsync(trip, false);
         if (!result.IsSuccess || result.Value is null)
         {
@@ -228,7 +239,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         await authorizationGate.WaitAsync();
         try
         {
-            if (generation != AuthorizationGeneration || observedUser is not null && observedUser != user) return new(401, false, "A valid session is required.");
+            if (generation != AuthorizationGeneration || observedUser is not null && observedUser != user || tripGeneration != tripWrites.GetValueOrDefault(trip)) return new(401, false, "A valid session is required.");
             await PrivateAsync<object?>("saveItinerary", user, trip, result.Value.Entries);
             var saved = await PrivateAsync<OfflineItinerary?>("itinerary", trip) is not null;
             return new(200, saved, saved ? null : "Offline storage is unavailable.");
@@ -237,6 +248,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     public async Task ForgetTripAsync(string trip, int? generation = null)
     {
+        if (generation is null || generation == AuthorizationGeneration)
+            tripWrites.AddOrUpdate(trip, 1, (_, value) => value + 1);
         await authorizationGate.WaitAsync();
         try
         {
@@ -303,6 +316,17 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (result.Status is 401 or 403 or 404)
             {
                 if (result.Status == 403) await PrivateAsync<object?>("clearQueue", user, trip);
+                else if (result.Status == 404 && operation == "message.edit")
+                {
+                    var parent = await TripAsync(trip, false);
+                    if (parent.IsSuccess)
+                    {
+                        await DiscardAsync(user, trip, mutation.Key);
+                        return ReplayResult(410, start);
+                    }
+                    if (clearDenied) await ClearDeniedAsync(trip, parent.Status);
+                    if (parent.Status is 401 or 404) return ReplayResult(parent.Status, start);
+                }
                 else if (clearDenied) await ClearDeniedAsync(trip, result.Status);
                 return ReplayResult(result.Status, start);
             }
@@ -327,7 +351,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
 
     private Task<ApiResult<T>> GetAsync<T>(string path) => SendAsync<T>(HttpMethod.Get, path);
 
-    private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null, CancellationToken token = default)
+    private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null, CancellationToken token = default, long? sessionSequence = null)
     {
         if (method != HttpMethod.Get && csrfToken is null && path != "api/v1/auth/session")
         {
@@ -357,7 +381,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
                     var value = await response.Content.ReadFromJsonAsync<T>(token);
                     if (value is SessionInfo session)
                     {
-                        if (session.UserId is { } user) await SetUser(user, session.CsrfToken);
+                        if (session.UserId is { } user && !await SetUser(user, session.CsrfToken, sessionSequence)) return new(0, default, null);
                         else csrfToken = session.CsrfToken;
                     }
                     if (value is AccessResult access)

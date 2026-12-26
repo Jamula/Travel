@@ -574,6 +574,7 @@ else if (trip is not null)
     }
     private async Task<bool> RefreshArchiveEntries(string tripId, int version)
     {
+        if (Id != tripId || version != refreshVersion || disposed) return false;
         archiveMemories = null;
         archiveLessons = null;
         archiveError = null;
@@ -1064,7 +1065,7 @@ else if (trip is not null)
         var result = await Api.ReplayAsync(user, tripId, false);
         if (await AccessDenied(tripId, result, navigation, false, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
         if (!Current(tripId, navigation)) return;
-        notice = result switch { 200 => "Queued changes replayed.", 409 => "A queued change conflicts; refresh and discard it before retrying.", 401 or 403 or 404 => "Access changed; queued changes were not replayed.", _ => "No changes were replayed; reconnect and try again." };
+        notice = result switch { 200 => "Queued changes replayed.", 409 => "A queued change conflicts; refresh and discard it before retrying.", 410 => "A queued message edit is no longer available and was discarded.", 401 or 403 or 404 => "Access changed; queued changes were not replayed.", _ => "No changes were replayed; reconnect and try again." };
         var current = await Api.OfflineStateAsync(tripId);
         if (!Current(tripId, navigation)) return;
         offline = current;
