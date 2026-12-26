@@ -35,6 +35,7 @@ async function collaboration(page) {
     holdArchiveOnce: false, holdRead: null, readStarted: false, readReleased: false, releaseRead: null,
     holdSecondItinerary: false, secondItineraryStarted: false, releaseSecondItinerary: null,
     holdReadStatus: 401, holdSession: false, sessionStarted: false, releaseSession: null,
+    holdReplay: false, replayStarted: false, releaseReplay: null, replayStatus: 401,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
     json: { Travel: { ApiUrl: new URL("/", route.request().url()).href } },
@@ -154,6 +155,11 @@ async function collaboration(page) {
     if (path === `/api/v1/trips/${tripId}/messages` && method === "POST") {
       const body = request.postDataJSON();
       state.attempts.push({ path, body });
+      if (state.holdReplay && body.idempotencyKey === "synthetic-replay-key") {
+        state.replayStarted = true;
+        await new Promise(resolve => { state.releaseReplay = resolve; });
+        return denied(state.replayStatus);
+      }
       if (state.holdMutation) {
         state.mutationStarted = true;
         await new Promise(resolve => { state.releaseMutation = resolve; });
@@ -741,6 +747,61 @@ test("an account transition rejects A's pending opt-in before storage switches t
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
   expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
   expect(await page.evaluate(() => window.Travel.offlineState("synthetic"))).toEqual({ enabled: false, pending: 0, conflict: false });
+});
+
+test("a stale A parent 404 cleans A offline data without clearing B", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  state.holdRead = "parent";
+  state.holdReadStatus = 404;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(() => state.readStarted).toBe(true);
+  await navigateTrip(page);
+  await seedSecondTrip(page);
+  state.releaseRead();
+  await expect.poll(() => state.readReleased).toBe(true);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  await assertSecondTrip(page);
+});
+
+test("an older parent probe 404 cannot clear a newer same-route refresh", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  state.archiveAccess = 404;
+  state.holdRead = "parent";
+  state.holdReadStatus = 404;
+  await sendMessage(page, "Synthetic older parent probe");
+  await expect.poll(() => state.readStarted).toBe(true);
+  state.archiveAccess = 200;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+  state.releaseRead();
+  await expect.poll(() => state.readReleased).toBe(true);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+  await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+});
+
+test("a pending replay 401 after navigation preserves B's renewed session and CSRF", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  await page.evaluate(({ user, trip }) => window.Travel.enqueue(user, trip, "synthetic-replay-key", "message", { kind: "message", body: "Synthetic replay" }), { user, trip: tripId });
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Replay queued changes (1)" })).toBeVisible();
+  state.holdReplay = true;
+  await page.getByRole("button", { name: "Replay queued changes (1)" }).click();
+  await expect.poll(() => state.replayStarted).toBe(true);
+  state.sessionUser = renewedUser;
+  await navigateTrip(page);
+  await seedSecondTrip(page, renewedUser);
+  const previousSessions = state.sessionRequests;
+  state.releaseReplay();
+  await expect.poll(() => state.sessionRequests).toBeGreaterThan(previousSessions);
+  await assertSecondTrip(page, renewedUser);
+  await sendMessage(page, "Synthetic B after replay denial");
+  await expect(page.getByText("Shared change saved.")).toBeVisible();
 });
 
 test("navigation during an asynchronous denied cleanup cannot clear the next trip", async ({ page }) => {
