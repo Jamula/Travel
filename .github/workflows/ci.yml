@@ -62,3 +62,58 @@ jobs:
         run: npm --prefix infra/worker run check
       - name: Build ARM64 API image
         run: docker build --platform linux/arm64 -f infra/worker/Dockerfile .
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Initialize exact-head SHA-256 checkout
+        id: checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          tooling="$RUNNER_TEMP/travel-coverage-tooling"
+          mkdir -p "$tooling" "$RUNNER_TEMP/travel-coverage"
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Initialize checkout'
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character executing workflow SHA is required" >&2; exit 1; fi
+          WORKFLOW_SHA="${WORKFLOW_SHA,,}"
+          git fetch --no-tags origin "$WORKFLOW_SHA"
+          git show "$WORKFLOW_SHA:infra/coverage/exact-head.sh" > "$tooling/exact-head.sh"
+          test -s "$tooling/exact-head.sh"
+          bash "$tooling/exact-head.sh"
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        id: sdk
+        with:
+          dotnet-version: 10.0.x
+      - name: Run checkout fixtures from executing revision
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          TOOLING: ${{ steps.checkout.outputs.tooling }}
+        run: bash "$TOOLING/exact-head.test.sh" "$TOOLING/exact-head.sh"
+      - name: Run independent coverage gate fixtures
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          TOOLING: ${{ steps.checkout.outputs.tooling }}
+        run: |
+          pwsh -NoProfile -File "$TOOLING/verify.test.ps1" -Report "$RUNNER_TEMP/travel-coverage/coverage-gate-tests.json"
+      - name: Measure exact-head line and branch coverage
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.sdk.outcome == 'success' }}
+        env:
+          EXPECTED_COMMIT: ${{ steps.checkout.outputs.sha }}
+          TOOLING: ${{ steps.checkout.outputs.tooling }}
+        run: pwsh -NoProfile -File "$TOOLING/measure.ps1" -OutputDirectory "$RUNNER_TEMP/travel-coverage/measurement" -ExpectedCommit "$EXPECTED_COMMIT" -RepositoryDirectory "$GITHUB_WORKSPACE"
+      - name: Publish exact-head coverage evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: travel-coverage
+          path: ${{ runner.temp }}/travel-coverage
+          if-no-files-found: error
+          retention-days: 5
