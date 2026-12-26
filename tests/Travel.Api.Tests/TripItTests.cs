@@ -55,7 +55,7 @@ public sealed class TripItTests
         var start = await factory.Send("POST", path + "/authorization", owner);
         Assert.AreEqual(HttpStatusCode.Created, start.StatusCode, await start.Content.ReadAsStringAsync());
         var bindingCookie = start.Headers.GetValues("Set-Cookie").Single(header => header.StartsWith(TripItRegistration.CookiePrefix, StringComparison.Ordinal));
-        StringAssert.Contains(bindingCookie, "path=" + TripItRegistration.CallbackPath);
+        StringAssert.Contains(bindingCookie, "path=/");
         StringAssert.Contains(bindingCookie, "max-age=600");
         StringAssert.Contains(bindingCookie, "samesite=lax");
         StringAssert.Contains(bindingCookie, "secure");
@@ -74,6 +74,9 @@ public sealed class TripItTests
         var complete = await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "");
         Assert.AreEqual(HttpStatusCode.OK, complete.StatusCode, await complete.Content.ReadAsStringAsync());
         Assert.IsTrue((await Body(complete)).GetProperty("authorized").GetBoolean());
+        var command = (await factory.Gateway.Query("SELECT token,secret FROM tripit_callback_commands", [], default)).First!.Value;
+        Assert.AreEqual("", command.Text("token"));
+        Assert.AreEqual("", command.Text("secret"));
         var clearedCookie = complete.Headers.GetValues("Set-Cookie").Single(header => header.StartsWith(TripItRegistration.CookiePrefix, StringComparison.Ordinal));
         StringAssert.Contains(clearedCookie, "expires=Thu, 01 Jan 1970");
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("GET", callbackPath + "&oauth_token=request-token", origin: "")).StatusCode);
@@ -266,6 +269,7 @@ public sealed class TripItTests
         var completed = await pending;
         Assert.AreEqual(HttpStatusCode.Conflict, completed.StatusCode, await completed.Content.ReadAsStringAsync());
         Assert.AreEqual(0, await factory.Count("tripit_state"));
+        Assert.AreEqual(1, handler.Calls.Count(call => call.Path == "/oauth/revoke"));
         Assert.IsFalse((await Body(await factory.Send("GET", path + "/status", owner))).GetProperty("authorized").GetBoolean());
         for (var index = 0; index < 60; index++)
             await factory.Gateway.Query("INSERT INTO tripit_state(id,trip_id,owner_id,kind,token,secret,expires_at,created_at,generation) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -273,6 +277,45 @@ public sealed class TripItTests
                     "request", "synthetic", "synthetic", "2027-01-01T00:00:00Z", "2026-12-21T00:00:00Z", 0], default);
         Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", path + "/authorization", owner)).StatusCode);
         Assert.AreEqual(0, await factory.Count("tripit_state"));
+    }
+
+    [TestMethod]
+    public async Task Revoked_initiating_session_cannot_complete_callback_even_with_correlation_cookie()
+    {
+        var handler = new Handler();
+        await using var factory = await Factory.Start(handler);
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        var start = await Body(await factory.Send("POST", path + "/authorization", owner));
+        var callback = new Uri(Query(new Uri(start.Get("authorizationUrl")).Query, "oauth_callback"));
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("POST", "/api/v1/auth/logout", owner)).StatusCode);
+        var completed = await factory.Send("GET", callback.PathAndQuery + "&oauth_token=request-token", origin: "");
+        Assert.AreEqual(HttpStatusCode.Conflict, completed.StatusCode);
+        Assert.AreEqual(1, await factory.Count("tripit_state"));
+        Assert.IsFalse(handler.Calls.Any(call => call.Path == "/oauth/access_token"));
+    }
+
+    [TestMethod]
+    public async Task Revocation_discards_selected_drafts_and_trip_delete_cascades_generation()
+    {
+        await using var factory = await Factory.Start(new Handler());
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        var start = await Body(await factory.Send("POST", path + "/authorization", owner));
+        var callback = new Uri(Query(new Uri(start.Get("authorizationUrl")).Query, "oauth_callback"));
+        await factory.Send("GET", callback.PathAndQuery + "&oauth_token=request-token", origin: "");
+        Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", path + "/drafts", owner, new { providerTripId = "100" })).StatusCode);
+        Assert.AreEqual(1, await factory.Count("tripit_drafts"));
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", path + "/authorization", owner)).StatusCode);
+        Assert.AreEqual(0, await factory.Count("tripit_drafts"));
+        var user = (await Body(await factory.Send("GET", "/api/v1/auth/session", owner))).Get("userId");
+        var trip = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        await factory.Gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES(?,?,?,?,?)",
+            [trip, "tripit-cascade", "Synthetic cascade", now, now], default);
+        await factory.Gateway.Query("INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES(?,?,1)", [trip, user], default);
+        await factory.Gateway.Query("DELETE FROM trips WHERE id=?", [trip], default);
+        Assert.AreEqual(0, (await factory.Gateway.Query("SELECT generation FROM tripit_generation WHERE trip_id=?", [trip], default)).Rows.Count);
     }
 
     [TestMethod]

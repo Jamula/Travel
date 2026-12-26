@@ -25,6 +25,7 @@ public static class TripItDrafts
         ["CruiseObject"] = "Itinerary", ["RestaurantObject"] = "Itinerary", ["ActivityObject"] = "Itinerary",
         ["DirectionsObject"] = "Unknown", ["MapObject"] = "Unknown", ["NoteObject"] = "Unknown", ["WeatherObject"] = "Unknown"
     };
+    private static readonly string[] SegmentFields = ["Segment", "AirSegment", "RailSegment", "CarSegment", "CruiseSegment", "TransportSegment"];
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
     public static string Serialize(TripItDraft draft) => JsonSerializer.Serialize(draft, Json);
@@ -53,8 +54,13 @@ public static class TripItDrafts
         return warnings.Distinct().ToArray();
     }
 
-    public static int? MaxPage(JsonElement root) => int.TryParse(Text(root, "max_page"), NumberStyles.None, CultureInfo.InvariantCulture, out var page) &&
-        page is > 0 and <= 10000 ? page : null;
+    public static int? MaxPage(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("max_page", out _)) return null;
+        if (int.TryParse(Text(root, "max_page"), NumberStyles.None, CultureInfo.InvariantCulture, out var page) && page is > 0 and <= 10000)
+            return page;
+        throw InvalidResponse();
+    }
 
     public static TripItDraft Map(string tripId, JsonElement root, DateTimeOffset now)
     {
@@ -111,17 +117,22 @@ public static class TripItDrafts
                     foreach (var segment in segments)
                     {
                         var segmentId = Text(segment, "id");
+                        var ownCancellation = SegmentCancelled(segment);
                         if (segmentId is null)
                         {
                             warnings.Add("missing_segment_id:" + providerType);
                             segmentId = SegmentIdentity(segment);
-                            if (segmentId == "unknown") warnings.Add("ambiguous_segment_identity:" + providerType);
+                            if (segmentId == "unknown")
+                            {
+                                warnings.Add("ambiguous_segment_identity:" + providerType);
+                                // Cancellation distinguishes otherwise empty segments without changing keys for identifiable segments.
+                                if (ownCancellation) segmentId = "unknown:cancelled";
+                            }
                         }
                         var time = Time(segment, providerType);
                         if (time.LocalDate is null && time.StartsAtUtc is null) warnings.Add("missing_segment_time:" + providerType);
                         var segmentLocation = Location(segment) ?? location;
-                        var segmentCancelled = cancelled || Text(segment, "is_cancelled") == "true" || Text(segment, "is_canceled") == "true" ||
-                            (segment.TryGetProperty("Status", out var flightStatus) && Text(flightStatus, "flight_status") == "400");
+                        var segmentCancelled = cancelled || ownCancellation;
                         var segmentStatus = segmentCancelled ? "Cancelled" : status;
                         var reference = id + ":segment:" + segmentId;
                         items.Add(new(Key(reference), kind, Field(title, title is null ? "Unverified" : fieldStatus),
@@ -134,6 +145,8 @@ public static class TripItDrafts
             }
         }
         var duplicate = items.GroupBy(item => item.Key, StringComparer.Ordinal).Where(group => group.Count() > 1).ToArray();
+        if (duplicate.Any(group => group.Any(item => Conflicting(group.First(), item))))
+            throw InvalidResponse();
         if (duplicate.Length > 0)
             warnings.Add("duplicate_object_reference");
         return new(new("TripItApi", tripId, Http.Stamp(now)), items.DistinctBy(item => item.Key, StringComparer.Ordinal).ToArray(), warnings.Distinct().ToArray());
@@ -180,6 +193,14 @@ public static class TripItDrafts
             if (!fields.TryGetValue(pair.Name, out var existing) || existing.ValueKind == JsonValueKind.Null ||
                 existing.ValueKind == JsonValueKind.Array && existing.GetArrayLength() == 0)
                 fields[pair.Name] = pair.Value.Clone();
+            else if (IsSegmentField(pair.Name) && existing.ValueKind is JsonValueKind.Object or JsonValueKind.Array &&
+                pair.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            {
+                var segments = Values(left, pair.Name);
+                foreach (var segment in Values(right, pair.Name))
+                    if (!segments.Any(item => JsonElement.DeepEquals(item, segment))) segments.Add(segment.Clone());
+                fields[pair.Name] = JsonSerializer.SerializeToElement(segments);
+            }
             else if (existing.ValueKind == JsonValueKind.Object && pair.Value.ValueKind == JsonValueKind.Object)
                 fields[pair.Name] = MergeObject(existing, pair.Value);
         return JsonSerializer.SerializeToElement(fields);
@@ -187,9 +208,25 @@ public static class TripItDrafts
 
     private static TripItField<T> Field<T>(T value, string status) => new(value, status);
 
+    private static TripItException InvalidResponse() =>
+        new(System.Net.HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned an invalid response.");
+
+    private static bool Conflicting(TripItItem left, TripItItem right) =>
+        left.Kind != right.Kind || left.Title != right.Title || left.Time != right.Time || left.Status != right.Status ||
+        left.Location != right.Location || left.Description != right.Description || left.Reference != right.Reference ||
+        left.RecurrenceId != right.RecurrenceId || left.Cancelled != right.Cancelled || left.ProviderType != right.ProviderType ||
+        left.ProviderObjectId != right.ProviderObjectId || left.ProviderSegmentId != right.ProviderSegmentId ||
+        !left.UnknownFields.SequenceEqual(right.UnknownFields, StringComparer.Ordinal);
+
+    private static bool SegmentCancelled(JsonElement segment) =>
+        Text(segment, "is_cancelled") == "true" || Text(segment, "is_canceled") == "true" ||
+        (segment.TryGetProperty("Status", out var flightStatus) && Text(flightStatus, "flight_status") == "400");
+
+    private static bool IsSegmentField(string name) => SegmentFields.Contains(name, StringComparer.Ordinal);
+
     private static List<JsonElement> Segments(JsonElement value)
     {
-        foreach (var key in new[] { "Segment", "AirSegment", "RailSegment", "CarSegment", "CruiseSegment", "TransportSegment" })
+        foreach (var key in SegmentFields)
             if (Values(value, key) is { Count: > 0 } segments) return segments;
         return [];
     }
