@@ -891,6 +891,8 @@ public sealed class TripImportTests
             new { title = "Private reference sentinel", reservationId = Guid.NewGuid().ToString(), localDate = "2027-04-02" },
             new { title = "Synthetic", kind = "pnr-abc123", localDate = "2027-04-02" },
             new { title = "Synthetic", kind = "ticket-no-abc123", localDate = "2027-04-02" },
+            new { title = "Synthetic", key = "PNR-ABC123", localDate = "2027-04-02" },
+            new { title = "Synthetic", idempotencyKey = "PNR-ABC123", localDate = "2027-04-02" },
             new { title = "Synthetic", localDate = "2027-04-02", status = "confirmed" },
             new { title = "Synthetic", localDate = "2027-02-30" },
             new { title = "Synthetic", startsAtUtc = "2027-04-02T09:30:00", timeZone = "Asia/Singapore" },
@@ -914,6 +916,8 @@ public sealed class TripImportTests
         var id = entry.Get("id");
         foreach (var kind in new[] { "pnr-abc123", "ticket-no-abc123" })
             Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + id, owner, new { kind, revision = 1 })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + id, owner,
+            new { title = "Synthetic", revision = 1, idempotencyKey = "PNR-ABC123" })).StatusCode);
         var changed = await factory.Send("PATCH", path + "/" + id, owner, new { revision = 1, startsAtUtc = "2027-04-03T09:30:00+08:00", endsAtUtc = (string?)null });
         Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, await changed.Content.ReadAsStringAsync());
         entry = await Body(changed);

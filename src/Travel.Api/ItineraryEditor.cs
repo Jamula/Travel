@@ -56,7 +56,8 @@ internal static class ItineraryEditor
         if (request.Extra is { Count: > 0 }) return Invalid("Only safe itinerary fields are supported; booking and private references are not accepted.");
         if (request.Key is not null && !Key.IsMatch(request.Key) || request.Has(nameof(request.Key)) && request.Key is null ||
             request.Has(nameof(request.Revision)) && request.Revision is not null && request.Revision != 1 ||
-            request.IdempotencyKey is not null && !CommandKey.IsMatch(request.IdempotencyKey)) return Invalid("An itinerary key, revision or idempotency key is invalid.");
+            request.IdempotencyKey is not null && !CommandKey.IsMatch(request.IdempotencyKey) ||
+            PrivateIdentifier(request.Key) || PrivateIdentifier(request.IdempotencyKey)) return Invalid("An itinerary key, revision or idempotency key is invalid.");
         var actor = Http.Principal(context).UserId;
         var key = request.IdempotencyKey ?? TokenService.NewId();
         var prior = await Prior(trip, actor, key, data, token);
@@ -93,7 +94,8 @@ internal static class ItineraryEditor
         var row = current.Value;
         if (request.Extra is { Count: > 0 }) return Invalid("Only safe itinerary fields are supported; booking and private references are not accepted.");
         if (request.Revision is null or < 1 || request.IdempotencyKey is not null && !CommandKey.IsMatch(request.IdempotencyKey) ||
-            request.Has(nameof(request.Key)) && request.Key != row.Text("key")) return Invalid("A current revision and valid itinerary key or idempotency key are required.");
+            request.Has(nameof(request.Key)) && request.Key != row.Text("key") || PrivateIdentifier(request.IdempotencyKey) ||
+            PrivateIdentifier(request.Key)) return Invalid("A current revision and valid itinerary key or idempotency key are required.");
         var actor = Http.Principal(context).UserId;
         var key = request.IdempotencyKey ?? TokenService.NewId();
         var fingerprint = Fingerprint("edit", row.Text("id"), request);
@@ -182,6 +184,8 @@ internal static class ItineraryEditor
     {
         try { _ = TripImport.ToUtc(value); return true; } catch (FormatException) { return false; }
     }
+
+    private static bool PrivateIdentifier(string? value) => value is not null && PrivateText.IsMatch(value.Replace('-', ' ').Replace('_', ' '));
 
     private static string Stamp(DateTimeOffset value, bool fractional = false) => value.UtcDateTime.ToString(!fractional && value.Ticks % TimeSpan.TicksPerSecond == 0 ?
         "yyyy-MM-dd'T'HH:mm:ss'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
