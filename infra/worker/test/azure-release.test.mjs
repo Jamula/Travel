@@ -564,6 +564,7 @@ test("Azure infrastructure provisions only Travel-owned Cosmos Free Tier with a 
   const bicep = await readFile(new URL("../../azure/main.bicep", import.meta.url), "utf8");
   assert.match(bicep, /enableCosmosFreeTier bool = true/);
   assert.match(bicep, /cosmosThroughput int = 1000/);
+  assert.match(bicep, /defaultConsistencyLevel: 'Strong'/);
   assert.match(bicep, /totalThroughputLimit: cosmosThroughput/);
   assert.match(bicep, /disableLocalAuth: true/);
   assert.match(bicep, /partitionKey:[\s\S]*paths: \['\/partitionKey'\]/);

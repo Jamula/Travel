@@ -52,12 +52,14 @@ release workflow option, not an owner lookup or a substitute for this gate.
    page. Follow continuation tokens until exhausted, including empty pages that
    still have a continuation token. `1` confirms a global owner; a zero count
    is not proof of absence under the deployed **Session** consistency level
-   unless the read is known to include prior bootstrap writes. An independent
-   operator client can return a stale zero after another client has created the
-   owner. A completed query against the correct container and partition alone
-   does not establish that guarantee; if it is not known, record `inconclusive`,
-   not `owner absent`. Any read/continuation failure, parsing failure or count
-   other than zero or one is also inconclusive and must be investigated. Do not
+   unless the read is known to include prior bootstrap writes. Verify that the
+   account uses `Strong` consistency for the read, or use a proven Cosmos
+   session token that includes prior owner writes. Under `Session` consistency
+   a separate client can miss a recent write. A completed query against the
+   correct container and partition alone does not establish that guarantee; if
+   it is not known, record `inconclusive`, not `owner absent`. Any
+   read/continuation failure, parsing failure or count other than zero or one
+   is also inconclusive and must be investigated. Do not
    print raw rows or IDs, and do not share the query output or credentials.
 4. If an owner exists, do not bootstrap again. The operator can privately use
    a valid saved recovery token to recover that owner if needed; recovery

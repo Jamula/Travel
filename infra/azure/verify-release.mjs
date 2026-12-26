@@ -7,6 +7,15 @@ const buildPattern = /^[0-9a-f]{64}$/i;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const tripPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function releaseMode(value, tokenFile) {
+  switch (value) {
+    case "preflight": return typeof tokenFile === "string" ? { preflight: true, mintToken: true, rollback: false } :
+      { preflight: true, mintToken: false, rollback: false };
+    case "rollback": return { preflight: false, mintToken: false, rollback: true };
+    default: return { preflight: false, mintToken: false, rollback: false };
+  }
+}
+
 export async function verify({
   origin, previewOrigin, productionOrigin, session, csrf, tripId, mcpToken, buildId, environment, preflight = false,
   initialBootstrap = false, baselineAvailable = false, mintToken = false, rollback = false, tokenFile, requireApi = true, fetchImpl = fetch,
@@ -94,8 +103,8 @@ export async function verify({
   const releaseTrips = async () => {
     const memberships = await call("/api/v1/auth/session/trips", { headers: auth });
     if (memberships.status === 404 && (preflight || rollback)) {
-      log.log("Azure legacy release API lacks minimal memberships; preflight or rollback proceeds without dashboard fallback; normal post-deployment verification enforces it");
-      return;
+      log.log("Azure legacy release API lacks minimal memberships; preflight or rollback skips trip-data reads without dashboard fallback; normal post-deployment verification enforces it");
+      return false;
     }
     status(memberships, 200, "Release account trips");
     const trips = memberships.body?.trips;
@@ -108,10 +117,11 @@ export async function verify({
     expected(trips.length === 1 && typeof trips[0]?.id === "string" && trips[0].id.toLowerCase() === tripId,
       "Release account trips: account must have access only to the configured dedicated synthetic trip");
     expected(trips[0].role === "viewer", "Release account trips: dedicated synthetic trip requires viewer access");
+    return true;
   };
-  const authenticated = async (token, tripsVerified = false) => {
+  const authenticated = async (token, tripsVerified) => {
     await releaseSession();
-    if (!tripsVerified) await releaseTrips();
+    const scopeVerified = tripsVerified ?? await releaseTrips();
     const readiness = await call("/api/v1/health", { headers: auth });
     status(readiness, 200, "Persistence readiness");
     expected(readiness.body?.status === "ok", "Persistence readiness: expected status ok");
@@ -123,6 +133,7 @@ export async function verify({
     const tools = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token), body: JSON.stringify(mcp(3, "tools/list")) }), 3, "Authenticated MCP tools");
     expected(Array.isArray(tools.tools) && tools.tools.some(tool => tool.name === "travel.get_trip"), "Authenticated MCP tools: travel.get_trip missing");
     expected(tools.tools.some(tool => tool.name === "travel.send_feedback"), "Authenticated MCP tools: travel.send_feedback missing");
+    if (!scopeVerified) return;
     const trip = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token),
       body: JSON.stringify(mcp(4, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 4, "Authenticated MCP trip");
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");
@@ -154,7 +165,7 @@ export async function verify({
     await anonymous();
     if (mintToken && preflight) {
       await releaseSession();
-      await releaseTrips();
+      const scopeVerified = await releaseTrips();
       const grant = await call("/api/v1/mcp/authorizations", { method: "POST",
         headers: { ...auth, "Content-Type": "application/json", Origin: root, "X-Travel-CSRF": csrf },
         body: JSON.stringify({ tripId, scope: "read" }) });
@@ -162,7 +173,7 @@ export async function verify({
       const token = grant.body?.token;
       expected(typeof token === "string" && token.length === 43 && tokenPattern.test(token) &&
         grant.body.tripId === tripId && grant.body.scope === "read", "Fresh release MCP token: expected a trip-scoped read token");
-      await authenticated(token, true);
+      await authenticated(token, scopeVerified);
       return token;
     }
     await authenticated(mcpToken);
@@ -187,8 +198,9 @@ export async function verify({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const mode = releaseMode(process.env.RELEASE_MODE, process.env.RELEASE_MCP_TOKEN_FILE);
   let mcpToken = process.env.RELEASE_MCP_TOKEN;
-  if (process.env.RELEASE_MCP_TOKEN_FILE && process.env.RELEASE_MODE !== "preflight") {
+  if (process.env.RELEASE_MCP_TOKEN_FILE && !mode.preflight) {
     try { mcpToken = readFileSync(process.env.RELEASE_MCP_TOKEN_FILE, "utf8").trim(); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
   }
@@ -202,11 +214,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     mcpToken,
     buildId: process.env.EXPECTED_BUILD_ID,
     environment: process.env.RELEASE_ENVIRONMENT,
-    preflight: process.env.RELEASE_MODE === "preflight",
+    preflight: mode.preflight,
     initialBootstrap: process.env.INITIAL_BOOTSTRAP,
     baselineAvailable: process.env.BASELINE_AVAILABLE,
-    mintToken: process.env.RELEASE_MODE === "preflight" && process.env.RELEASE_MCP_TOKEN_FILE !== undefined,
-    rollback: process.env.RELEASE_MODE === "rollback",
+    mintToken: mode.mintToken,
+    rollback: mode.rollback,
     tokenFile: process.env.RELEASE_MCP_TOKEN_FILE,
     requireApi: process.env.REQUIRE_TRAVEL_API,
   }).catch(error => { console.error(error.message); process.exitCode = 1; });

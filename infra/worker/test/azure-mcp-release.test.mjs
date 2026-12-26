@@ -144,10 +144,14 @@ test("Azure legacy preflight and production rollback tolerate only missing minim
   assert.ok(logs.some(message => message.includes("normal post-deployment verification enforces it")));
   assert.equal(legacy.requests.some(({ path }) => path === "/api/v1/trips"), false);
   assert.ok(legacy.requests.some(({ path }) => path === "/api/v1/mcp/authorizations"));
+  assert.equal(legacy.requests.some(({ body }) => body?.method === "tools/call"), false);
+  assert.equal(legacy.requests.filter(({ body }) => body?.method === "tools/list" && body.id > 1).length, 2);
   const rollback = mock("membership-endpoint-missing");
   await verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
     rollback: true, fetchImpl: rollback.fetchImpl, sleep: noDelay, log: quiet });
   assert.equal(rollback.requests.some(({ path }) => path === "/api/v1/trips"), false);
+  assert.equal(rollback.requests.some(({ body }) => body?.method === "tools/call"), false);
+  assert.equal(rollback.requests.filter(({ body }) => body?.method === "tools/list" && body.id > 1).length, 2);
   for (const failure of ["trips-unavailable", "extra-trip"]) {
     const failed = mock(failure);
     await assert.rejects(verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
