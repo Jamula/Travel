@@ -266,7 +266,7 @@ export async function collectEvidence({
   else if (expected) evidence.checks["expected-revision"] = result("failed", "expected production revision cannot be compared");
   else if (expectedRevision) evidence.checks["expected-revision"] = result("failed", "configured expected revision is invalid");
   else evidence.checks["expected-revision"] = result("skipped", "no verified production baseline or explicit expected revision");
-  if (requested && attempt === 1 && (!ownerPattern.test(owner) || owner.toLowerCase() !== defaultOwner ||
+  if (requested && (!ownerPattern.test(owner) || owner.toLowerCase() !== defaultOwner ||
     typeof actor !== "string" || actor.toLowerCase() !== defaultOwner))
     evidence.checks.synthetic = result("failed", "synthetic failure requires owner dispatch approval");
   else if (requested && attempt === 1) {
@@ -275,6 +275,8 @@ export async function collectEvidence({
   } else if (requested)
     evidence.checks.synthetic = result("passed", "synthetic failure cleared by rerun");
   else evidence.checks.synthetic = result("skipped", "not requested");
+  evidence.checks["synthetic-denied"] = requested && evidence.checks.synthetic.status === "failed" && evidence.syntheticFailureTriggered !== true ?
+    result("failed", "synthetic dispatch was not owner-approved") : result("passed", "no rejected synthetic dispatch");
   evidence.status = Object.values(evidence.checks).some(check => check.status === "failed") ? "failed" : "passed";
   evidence.gates = {
     public: publicGate(evidence.checks),
@@ -510,7 +512,8 @@ function alertBody(evidence, repository, owner) {
 }
 
 const checkKey = /^[a-z][a-z0-9-]*$/;
-const currentFailures = evidence => Object.entries(evidence?.checks ?? {}).filter(([, check]) => check.status === "failed").map(([key]) => key);
+const currentFailures = evidence => Object.entries(evidence?.checks ?? {}).filter(([, check]) => check.status === "failed")
+  .map(([key]) => key === "synthetic" && evidence.syntheticFailureRequested && evidence.syntheticFailureTriggered !== true ? "synthetic-denied" : key);
 const previousRequirements = issue => {
   const marker = issue?.body?.match(/<!-- travel-monitoring-required:([a-z0-9,-]+) -->/)?.[1];
   const legacy = issue?.body?.match(/Failed checks: ([a-z0-9,-]+)\./)?.[1];
@@ -549,9 +552,11 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
     }
     return { action: "none" };
   }
-  const body = alertBody(evidence, github.repository, owner);
+  const historicalSynthetic = issue?.state === "open" && evidence.syntheticFailureRequested === true && marked(issue, syntheticMarker);
+  let body = alertBody(evidence, github.repository, owner);
+  if (historicalSynthetic && !body.includes(syntheticMarker)) body += `\n\n${syntheticMarker}`;
   if (issue?.state === "open") {
-    const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.syntheticFailureTriggered === true);
+    const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.syntheticFailureTriggered === true || historicalSynthetic);
     if (changedSynthetic || !issue.body.includes(actionUrl(github.repository, evidence.runId, evidence.attempt))) {
       await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
         body: `Monitoring failure remains active: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). ${evidence.syntheticFailureTriggered === true ? "This is an intentional synthetic failure." : "See the workflow dashboard for safe failure categories."}`,
@@ -572,7 +577,7 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   return { action: "created", number: created.number };
 }
 
-export async function notifyTrackingIssue(github, evidence, owner = defaultOwner) {
+export async function notifyTrackingIssue(github, evidence, owner = defaultOwner, incident = null) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.syntheticFailureRequested) return { action: "none" };
   const failureMarker = `<!-- travel-monitoring-synthetic-run:${evidence.runId}:failure -->`;
@@ -583,7 +588,12 @@ export async function notifyTrackingIssue(github, evidence, owner = defaultOwner
   const comments = await github.pages(`/issues/${trackingIssue}/comments`, "comments", Infinity);
   if (failure && comments.some(comment => marked(comment, failureMarker))) return { action: "none" };
   if (recovery && comments.some(comment => marked(comment, recoveryMarker))) return { action: "none" };
-  if (recovery && !comments.some(comment => marked(comment, failureMarker))) return { action: "missing-failure", number: trackingIssue };
+  if (recovery && !comments.some(comment => marked(comment, failureMarker))) {
+    if (!marked(incident, syntheticMarker)) return { action: "missing-failure", number: trackingIssue };
+    await github.request(`/issues/${trackingIssue}/comments`, { method: "POST", body: { body:
+      `${failureMarker}\n@${owner}: the trusted native incident confirms the owner-approved synthetic failure on attempt 1 of [run ${evidence.runId}](${actionUrl(github.repository, evidence.runId, 1)}). This retries the earlier tracking notification; no credentials or trip data are included.`,
+    } });
+  }
   const url = actionUrl(github.repository, evidence.runId, evidence.attempt);
   const body = failure ?
     `${failureMarker}\n@${owner}: owner-approved synthetic monitoring failure on [run ${evidence.runId}, attempt ${evidence.attempt}](${url}). The real checks are reported separately. Rerun this same workflow run to verify recovery. No credentials or trip data are included.` :
@@ -684,7 +694,8 @@ async function main() {
       const incident = await openAlert(github);
       const remaining = outstanding(incident, evidence).filter(key => key !== "notification-tracking");
       [trackingResult] = remaining.length ? [{ status: "fulfilled", value: { action: "pending", remaining } }] :
-        await Promise.allSettled([notifyTrackingIssue(github, evidence, owner)]);
+        !marked(incident, syntheticMarker) ? [{ status: "fulfilled", value: { action: "none" } }] :
+        await Promise.allSettled([notifyTrackingIssue(github, evidence, owner, incident)]);
       const missing = trackingResult.status === "fulfilled" && trackingResult.value.action === "missing-failure";
       if (trackingResult.status === "fulfilled" && !missing && trackingResult.value.action !== "pending")
         evidence.checks["notification-tracking"] = result("passed", "tracking notification delivered");
@@ -710,10 +721,12 @@ async function main() {
     console.log(`Monitoring owner alert: ${change.action}${change.number ? ` #${change.number}` : ""}`);
     const tracking = trackingResult.status === "fulfilled" ? trackingResult.value : { action: "failed" };
     const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""} Notification: ${evidence.checks.notification.status}.\n`;
-    if (paths.REPORT_FILE) await appendFile(paths.REPORT_FILE, line);
-    if (paths.GITHUB_STEP_SUMMARY) await appendFile(paths.GITHUB_STEP_SUMMARY, line);
+    const report = paths.REPORT_JSON ? await load(paths.REPORT_JSON) : null;
+    const content = dashboard(evidence, { repository: github.repository, baseline: report?.baseline, lastSuccess: report?.history?.lastSuccess,
+      failures: report?.history?.failures, alert: report?.alert, warnings: report?.warnings }) + line;
+    if (paths.REPORT_FILE) await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
+    if (paths.GITHUB_STEP_SUMMARY) await writeFile(paths.GITHUB_STEP_SUMMARY, content);
     if (paths.REPORT_JSON) {
-      const report = await load(paths.REPORT_JSON);
       if (report) {
         report.alert = change.number ? { number: change.number, state: change.action === "closed" ? "closed" : "open" } : null;
         report.evidence = evidence;
