@@ -44,6 +44,9 @@ public sealed class MultiTripTests
         var outsiderDashboard = await host.Body(await host.Send("GET", "/api/v1/trips/dashboard", outsider));
         Assert.AreEqual(1, outsiderDashboard.GetProperty("trips").GetArrayLength());
         Assert.AreEqual(active, outsiderDashboard.GetProperty("trips")[0].GetProperty("id").GetString());
+        Assert.AreEqual("viewer", outsiderDashboard.GetProperty("trips")[0].GetProperty("role").GetString());
+        Assert.IsTrue((await host.Body(await host.Send("GET", "/api/v1/auth/session", owner))).GetProperty("isOwner").GetBoolean());
+        Assert.IsFalse((await host.Body(await host.Send("GET", "/api/v1/auth/session", outsider))).GetProperty("isOwner").GetBoolean());
         var unknown = Guid.NewGuid().ToString();
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{unknown}", outsider)).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{upcoming}", outsider)).StatusCode);
