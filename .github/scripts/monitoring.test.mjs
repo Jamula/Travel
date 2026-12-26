@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicGate, publicOrigin, releaseBaseline, runnerPath } from "./monitoring.mjs";
+import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicGate, publicOrigin, releaseBaseline, releaseRollout, runnerPath } from "./monitoring.mjs";
 
 const repository = "Jamula/Travel";
 const origin = "https://travel.jamula.net";
@@ -305,6 +305,7 @@ test("release baseline requires a real production verification and saved recover
       artifacts.push(path);
       return response(200, { artifacts: [{ name: "azure-production-known-good-3-2", expired: false, workflow_run: { id: 3 } }] });
     }
+    if (path.endsWith("/git/ref/tags/v1")) return response(200, { object: { type: "commit", sha: revision } });
     throw new Error("Unexpected GitHub path");
   });
   const baseline = await releaseBaseline(github);
@@ -362,6 +363,75 @@ test("a discovered production baseline mismatch fails the workflow, and an inval
   assert.equal(invalid.expectedRevision, null);
 });
 
+test("release baseline ignores branch-only v refs and peels trusted annotated tags", async () => {
+  const github = githubMock(async path => {
+    if (path.endsWith("/runs")) return response(200, { workflow_runs: [
+      { id: 1, run_attempt: 1, head_branch: "vbranch", head_sha: revision },
+      { id: 2, run_attempt: 1, head_branch: "vtag", head_sha: revision },
+    ] });
+    if (path.endsWith("/git/ref/tags/vbranch")) return response(404);
+    if (path.endsWith("/git/ref/tags/vtag")) return response(200, { object: { type: "tag", sha: otherRevision } });
+    if (path.endsWith(`/git/tags/${otherRevision}`)) return response(200, { object: { type: "commit", sha: revision } });
+    if (path.endsWith("/2/jobs")) return response(200, { jobs: [{ name: "production", conclusion: "success", completed_at: now, steps: [
+      { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "success" },
+    ] }] });
+    if (path.endsWith("/2/artifacts")) return response(200, { artifacts: [{ name: "azure-production-known-good-2-1", expired: false }] });
+    if (path.endsWith("/1/jobs")) return response(200, { jobs: [] });
+    throw new Error("Unexpected GitHub path");
+  });
+  assert.equal((await releaseBaseline(github)).id, 2);
+});
+
+test("discovered baseline mismatch is pending during active rollout but explicit override remains strict", async () => {
+  const evidence = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+  applyBaseline(evidence, { revision: otherRevision }, true);
+  assert.equal(evidence.status, "passed");
+  assert.equal(evidence.checks["expected-revision"].status, "skipped");
+  assert.match(evidence.checks["expected-revision"].reason, /rollout active/);
+  const explicit = await collectEvidence({ ...options, expectedRevision: otherRevision, fetchImpl: fixture().fetchImpl });
+  applyBaseline(explicit, { revision: otherRevision }, true);
+  assert.equal(explicit.status, "failed");
+  const github = githubMock(async (path, init, params) => {
+    if (path.endsWith("/runs") && params.get("status") === "in_progress") return response(200, { workflow_runs: [{ id: 7, head_branch: "main", run_attempt: 1 }] });
+    return response(200, { workflow_runs: [] });
+  });
+  assert.equal(await releaseRollout(github), true);
+});
+
+test("skipping a previously failed check cannot close an alert; a positive check can", async () => {
+  let issue = null;
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const data = JSON.parse(init.body);
+    if (path.endsWith("/issues") && init.method === "POST") {
+      issue = { number: 333, state: "open", title: data.title, body: data.body, user: bot };
+      return response(201, issue);
+    }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const failed = await collectEvidence({ ...options, authenticatedEnabled: true, session, fetchImpl: fixture().fetchImpl });
+  await notify(github, failed);
+  assert.match(issue.body, /travel-monitoring-required:authenticated/);
+  const skipped = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, skipped), { action: "pending", number: 333, remaining: ["authenticated"] });
+  assert.equal(issue.state, "open");
+  const passed = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, passed), { action: "closed", number: 333 });
+});
+
+test("lookup failures add a named check and revocation failures preserve primary probe errors", async () => {
+  const { fetchImpl } = fixture({ revoke: 503 });
+  const calls = [];
+  const evidence = await collectEvidence({ ...options, authenticatedEnabled: true, session, csrf, tripId, fetchImpl: async (url, init) => {
+    calls.push(new URL(url).pathname);
+    if (new URL(url).pathname === "/api/mcp" && init.headers.Authorization) return response(503);
+    return fetchImpl(url, init);
+  } });
+  assert.match(evidence.checks.authenticated.reason, /Synthetic MCP tools: HTTP 503; Synthetic MCP revocation: HTTP 503/);
+  assert.equal(calls.includes(`/api/v1/mcp/authorizations/${grant}`), true);
+});
+
 test("report CLI writes dashboard, summary and evidence before failing for a discovered baseline mismatch or skipped checks", async t => {
   const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -375,9 +445,9 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const preload = `
     globalThis.fetch = async (url) => {
       const path = new URL(url).pathname;
-      const json = value => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (path.endsWith("/monitoring.yml/runs")) return json({ workflow_runs: [] });
-      if (path.endsWith("/azure-deploy.yml/runs")) return json({ workflow_runs: [{ id: 321, run_attempt: 1, head_branch: "main", head_sha: process.env.MOCK_BASELINE, conclusion: "success" }] });
+      const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+      if (path.endsWith("/monitoring.yml/runs")) return process.env.MOCK_LOOKUP_FAILURE === "true" ? json({ message: "unavailable" }, 503) : json({ workflow_runs: [] });
+      if (path.endsWith("/azure-deploy.yml/runs")) return json({ workflow_runs: new URL(url).searchParams.get("status") === "success" ? [{ id: 321, run_attempt: 1, head_branch: "main", head_sha: process.env.MOCK_BASELINE, conclusion: "success" }] : [] });
       if (path.endsWith("/321/jobs")) return json({ jobs: [{ name: "production", conclusion: "success", completed_at: "2026-12-22T20:00:00Z", steps: [
         { name: "Verify production Azure surface", conclusion: "success" }, { name: "Save verified production artifact for recovery", conclusion: "success" }
       ] }] });
@@ -387,10 +457,10 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
     };
   `;
   const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
-  const cli = (checks, tests, baseline) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
+  const cli = (checks, tests, baseline, lookup = "false") => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidenceFile, REPORT_FILE: reportFile, REPORT_JSON: reportJson,
-      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline },
+      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline, MOCK_LOOKUP_FAILURE: lookup },
     encoding: "utf8",
   });
   const run = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
@@ -428,6 +498,11 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   assert.match(fallback.checks.workflow.reason, /monitoring tests failed; public checks did not run/);
   assert.match(await readFile(summary, "utf8"), /monitoring tests failed; public checks did not run/);
   assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
+
+  await writeFile(evidenceFile, JSON.stringify(run));
+  const lookupFailure = cli("success", "success", revision, "true");
+  assert.equal(lookupFailure.status, 1, lookupFailure.stderr);
+  assert.equal(JSON.parse(await readFile(evidenceFile, "utf8")).checks["evidence-lookup"].status, "failed");
 });
 
 test("runner paths accept only fixed artifacts and exact GitHub files and reject traversal or symlink escape", async t => {
@@ -460,6 +535,108 @@ test("runner paths accept only fixed artifacts and exact GitHub files and reject
     await symlink(outside, commandDirectory, "dir");
     await assert.rejects(runnerPath({ RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: summary }, "GITHUB_STEP_SUMMARY"), /symlinks/);
   }
+});
+
+test("check and notify CLI preserve failure and coordinate tracking before native recovery", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-cli-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const command = join(directory, "_runner_file_commands");
+  await mkdir(command);
+  const evidence = join(directory, "monitoring-evidence.json");
+  const report = join(directory, "monitoring-report.md");
+  const json = join(directory, "monitoring-report.json");
+  const summary = join(command, `step_summary_${"a".repeat(32)}`);
+  const state = join(directory, "github-state.json");
+  const preload = `
+    import { readFileSync, writeFileSync } from "node:fs";
+    globalThis.fetch = async (url, options = {}) => {
+      const u = new URL(url), path = u.pathname, method = options.method ?? "GET";
+      const respond = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+      if (u.hostname === "travel.jamula.net") {
+        if (path === "/") return new Response("public", { status: 200 });
+        if (path === "/build.json" || path === "/api/live") return respond({ status: "alive", buildId: process.env.MOCK_REVISION });
+        return respond({}, 401);
+      }
+      const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+      const save = () => writeFileSync(process.env.MOCK_STATE, JSON.stringify(state));
+      if (path.endsWith("/issues") && method === "GET") return respond(state.issue ? [state.issue] : []);
+      if (path.endsWith("/issues") && method === "POST") {
+        state.issue = { ...JSON.parse(options.body), number: 333, state: "open", user: { login: "github-actions[bot]", type: "Bot" } }; save(); return respond(state.issue, 201);
+      }
+      if (path.endsWith("/issues/333") && method === "PATCH") {
+        state.issue = { ...state.issue, ...JSON.parse(options.body) }; save(); return respond(state.issue);
+      }
+      if (path.endsWith("/comments") && method === "GET") return respond(state.comments);
+      if (path.endsWith("/comments") && method === "POST") {
+        const body = JSON.parse(options.body);
+        if (path.endsWith("/109/comments")) {
+          if (process.env.MOCK_TRACKING_FAIL === "true") return respond({}, 503);
+          state.comments.push({ ...body, user: { login: "github-actions[bot]", type: "Bot" } });
+        }
+        state.events.push(path); save(); return respond({}, 201);
+      }
+      throw new Error("Unexpected path " + path);
+    };
+  `;
+  const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
+  const cli = (mode, extra = {}) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, mode], {
+    env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidence, REPORT_FILE: report, REPORT_JSON: json,
+      GITHUB_STEP_SUMMARY: summary, MOCK_STATE: state, MOCK_REVISION: revision, ...extra }, encoding: "utf8",
+  });
+  await writeFile(state, JSON.stringify({ issue: null, comments: [], events: [] }));
+  const checked = cli("check");
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(await readFile(evidence, "utf8")).finalized, false);
+  assert.equal(cli("check", { SYNTHETIC_FAILURE: "true", SYNTHETIC_ACTOR: "cyrusjamula" }).status, 1);
+  assert.equal(JSON.parse(await readFile(evidence, "utf8")).syntheticFailureTriggered, true);
+  await writeFile(json, JSON.stringify({}));
+  await writeFile(report, "");
+  await writeFile(summary, "");
+  await rm(evidence);
+  assert.equal(cli("notify").status, 1);
+  assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+  const prior = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  const recovered = { ...await collectEvidence({ ...options, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
+  await writeFile(state, JSON.stringify({ issue: { number: 333, state: "open", title: "Travel operational monitoring alert", body: `<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic.`, user: bot }, comments: [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }], events: [] }));
+  await writeFile(evidence, JSON.stringify(recovered));
+  const failedTracking = cli("notify", { GITHUB_RUN_ATTEMPT: "2", MOCK_TRACKING_FAIL: "true" });
+  assert.equal(failedTracking.status, 1, failedTracking.stderr);
+  assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+  const successful = cli("notify", { GITHUB_RUN_ATTEMPT: "2" });
+  assert.equal(successful.status, 0, successful.stderr);
+  assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "closed");
+  assert.match(await readFile(summary, "utf8"), /Tracking issue #109/);
+  assert.equal(JSON.parse(await readFile(json, "utf8")).alert.state, "closed");
+  const stateData = JSON.parse(await readFile(state, "utf8"));
+  stateData.comments = [];
+  await writeFile(state, JSON.stringify(stateData));
+  await writeFile(evidence, JSON.stringify({ ...prior, finalized: true }));
+  assert.equal(cli("notify", { MOCK_TRACKING_FAIL: "true" }).status, 1);
+});
+
+test("alert and tracking lookups paginate beyond 1,000 and legacy alert title is migrated", async () => {
+  const issue = { number: 333, title: "M01 operational monitoring alert", body: "<!-- travel-monitoring-alert:v1 -->", state: "open", user: bot };
+  const github = githubMock(async (path, init, params) => {
+    if (path.endsWith("/issues")) {
+      const page = Number(params.get("page"));
+      if (page <= 10) return response(200, Array.from({ length: 100 }, (_, i) => ({ number: (page - 1) * 100 + i + 1 })));
+      if (page === 11) return response(200, [issue]);
+    }
+    if (path.endsWith("/109/comments")) {
+      if (Number(params.get("page")) <= 10) return response(200, Array.from({ length: 100 }, () => ({ body: "unrelated", user: untrusted })));
+      return response(200, [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }]);
+    }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") {
+      assert.equal(JSON.parse(init.body).title, "Travel operational monitoring alert");
+      return response(200, {});
+    }
+    return response(201, {});
+  });
+  const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, evidence), { action: "updated", number: 333 });
+  const recovered = { ...await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl }), finalized: true };
+  assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "recovery-commented", number: 109 });
 });
 
 test("native owner alert is created, retained for repeated failures and closed on recovery", async () => {
@@ -502,8 +679,8 @@ test("native alert ignores spoofed issue markers and never mutates an untrusted 
   const mutations = [];
   const github = githubMock(async (path, init) => {
     if (init.method === "GET") return response(200, [
-      { number: 1, title: "M01 operational monitoring alert", state: "open", body: "<!-- travel-monitoring-alert:v1 -->", user: untrusted },
-      { number: 2, title: "M01 operational monitoring alert", state: "open", body: "<!-- travel-monitoring-alert:v1 -->", user: { login: "github-actions[bot]", type: "User" } },
+      { number: 1, title: "Travel operational monitoring alert", state: "open", body: "<!-- travel-monitoring-alert:v1 -->", user: untrusted },
+      { number: 2, title: "Travel operational monitoring alert", state: "open", body: "<!-- travel-monitoring-alert:v1 -->", user: { login: "github-actions[bot]", type: "User" } },
     ]);
     mutations.push({ path, data: JSON.parse(init.body) });
     return response(201, { number: 333 });
