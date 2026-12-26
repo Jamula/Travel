@@ -5,8 +5,8 @@ import { missingM03Configuration, verifyM03 } from "../../azure/verify-m03.mjs";
 
 const origin = "https://travel.jamula.net";
 const sha = "e".repeat(64);
-const tripA = "00000000-0000-4000-8000-000000000001";
-const tripB = "00000000-0000-4000-8000-000000000002";
+const tripA = "a0000000-0000-4000-8000-00000000000a";
+const tripB = "b0000000-0000-4000-8000-00000000000b";
 const accountA = { session: "a".repeat(43), csrf: "b".repeat(43) };
 const accountB = { session: "c".repeat(43), csrf: "d".repeat(43) };
 const base = { origin, buildId: sha, tripA, tripB, accountA, accountB };
@@ -356,6 +356,8 @@ test("M03 only forwards protected credentials to approved Travel origins", async
 
 test("M03 canonicalizes protected trip IDs before building request paths", async () => {
   const fixture = mock();
+  assert.notEqual(tripA.toUpperCase(), tripA);
+  assert.notEqual(tripB.toUpperCase(), tripB);
   await verifyM03({ ...base, tripA: tripA.toUpperCase(), tripB: tripB.toUpperCase(), fetchImpl: fixture.fetchImpl });
   assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}`));
   assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripB}`));

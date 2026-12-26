@@ -387,7 +387,7 @@ public sealed class ReliabilityTests
         var documentsBefore = (await host.Body(await host.Send("GET", path + "/documents", owner))).GetProperty("documents");
         Assert.HasCount(3, itineraryBefore.EnumerateArray().ToArray());
         Assert.HasCount(2, reservationsBefore.EnumerateArray().ToArray());
-        Assert.HasCount(6, sourcesBefore.EnumerateArray().ToArray());
+        Assert.HasCount(7, sourcesBefore.EnumerateArray().ToArray());
         Assert.HasCount(2, documentsBefore.EnumerateArray().ToArray());
         CollectionAssert.AreEquivalent(new[] { "private", "sg-test-itinerary" },
             documentsBefore.EnumerateArray().Select(row => row.GetProperty("key").GetString()).ToArray());

@@ -78,6 +78,11 @@ else if (trip is not null)
         @if (history is not null) { <ul>@foreach (var item in history.History) { <li>@item.CreatedAt — @item.Action @(item.Revision is { } revision ? $"(revision {revision})" : "")</li> }</ul> }
         @if (conflicts is not null) { <ul>@foreach (var item in conflicts.Conflicts) { <li>Conflict: @item.Operation, expected @item.ExpectedRevision, current @item.CurrentRevision</li> }</ul> }
     </details>
+    <DietaryTransferReadiness @key="Id" TripId="@Id" RefreshGeneration="@readinessGeneration" Unavailable="@readinessUnavailable" RetryTrip="ReloadTrip" AccessDenied="ReadinessAccessDenied" />
+}
+@if (!loading && trip is null && status == 0)
+{
+    <DietaryTransferReadiness @key="Id" TripId="@Id" Unavailable="true" RetryTrip="ReloadTrip" />
 }
 @if (notice is not null) { <p role="status">@notice</p> }
 <p><a href="/trips">Back to trips</a></p>
@@ -91,6 +96,10 @@ else if (trip is not null)
     private string kind = "message";
     private long editRevision;
     private bool busy;
+    private bool readinessUnavailable;
+    private int readinessGeneration;
+    private string? titleTrip, titleBase;
+    private long? titleRevision;
     private OfflineState? offline;
     private OfflineItinerary? itinerary;
     private CollaborationMessages? messages;
@@ -129,7 +138,14 @@ else if (trip is not null)
         status = result.Status;
         trip = result.Value;
         message = result.Error;
-        title = trip?.Title;
+        if (titleTrip != Id || titleBase == title || title is null)
+        {
+            title = trip?.Title;
+            titleBase = title;
+            titleTrip = Id;
+            titleRevision = trip?.Revision;
+        }
+        if (trip is not null && titleRevision is null) titleRevision = trip.Revision;
         if (trip is not null) await Refresh();
         if (status == 0 && offline.Enabled) itinerary = (await Api.ItineraryAsync(Id)).Value;
         loading = false;
@@ -144,9 +160,51 @@ else if (trip is not null)
     }
     [JSInvokable] public async Task Reconnect()
     {
-        if (user is null || Id.Length == 0) return;
-        await Replay();
+        if (Id.Length == 0) return;
+        readinessUnavailable = false;
+        readinessGeneration++;
+        var session = await Api.SessionAsync();
+        user = session.Value?.UserId;
+        if (user is not null) await Replay();
+        var outcome = notice;
         await OnParametersSetAsync();
+        if (outcome is not null) notice = outcome;
+        StateHasChanged();
+    }
+    [JSInvokable] public void Disconnected()
+    {
+        readinessUnavailable = true;
+        readinessGeneration++;
+        Api.InvalidateReadiness();
+        StateHasChanged();
+    }
+    private async Task ReloadTrip()
+    {
+        readinessUnavailable = false;
+        readinessGeneration++;
+        var outcome = notice;
+        await OnParametersSetAsync();
+        if (outcome is not null) notice = outcome;
+        StateHasChanged();
+    }
+    private async Task ReadinessAccessDenied(string id, int access)
+    {
+        if (id != Id) return;
+        status = access;
+        trip = null;
+        itinerary = null;
+        messages = null;
+        history = null;
+        conflicts = null;
+        title = null;
+        body = null;
+        editing = null;
+        notice = null;
+        message = access == 403 ? "You do not have permission to view this trip." : null;
+        user = null;
+        if (access == 403) await Api.ForgetTripAsync(Id);
+        offline = new(false, 0, false);
+        loading = false;
         StateHasChanged();
     }
     private async Task Refresh()
@@ -194,10 +252,10 @@ else if (trip is not null)
         if (trip is null || string.IsNullOrWhiteSpace(title)) return;
         busy = true;
         var key = Guid.NewGuid().ToString("D");
-        var result = await Api.EditTripAsync(Id, title, trip.Revision ?? 1, key);
+        var result = await Api.EditTripAsync(Id, title, titleRevision ?? trip.Revision ?? 1, key);
         if (result.Status == 0 && offline?.Enabled == true && user is not null)
-            notice = await Api.QueueTripEditAsync(user, Id, title, trip.Revision ?? 1, key) ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
-        else if (result.IsSuccess) { trip = result.Value; notice = "Trip title saved."; await Refresh(); }
+            notice = await Api.QueueTripEditAsync(user, Id, title, titleRevision ?? trip.Revision ?? 1, key) ? "Queued while offline; it will replay when connected." : "The change could not be queued.";
+        else if (result.IsSuccess) { trip = result.Value; title = trip?.Title; titleBase = title; titleRevision = trip?.Revision; notice = "Trip title saved."; await Refresh(); }
         else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision. No change was overwritten.";
         else notice = result.Error;
         offline = await Api.OfflineStateAsync(Id);
