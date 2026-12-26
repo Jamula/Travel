@@ -21,7 +21,7 @@ The spec is discovered by both `infra/worker/playwright.config.js` and `infra/wo
 | Automated case | What it proves locally |
 | --- | --- |
 | `iPhone install metadata and the real service worker expose only a public shell` | Manifest, Apple touch icon, viewport, real worker activation and public-only cache boundaries; native API/document fetches are observed by the worker and bypass it. A synthetic positive cache probe proves the assertions detect private data. It cannot test the iOS Add to Home Screen UI. |
-| `iPhone offline reopen shows only the explicitly saved itinerary and no shared message` | The fixture is private by default; opt-in stores only approved itinerary fields; an offline reload shows the approved itinerary without shared messages. |
+| `iPhone offline reopen shows only the explicitly saved itinerary and no shared message` | The fixture is private by default; opt-in stores only approved itinerary fields; an offline reload shows the approved itinerary without shared messages. The trip's readiness and protected-document endpoints return empty synthetic data so the trip remains accessible without adding private data. |
 | `iPhone logout purges the opted-in itinerary and queued private data but keeps the public shell` | The itinerary, queued message and prefixed private cache are present immediately before signout, and absent when the logout request reaches the fixture; anonymous trip access shows no private data and the public shell remains. The message POST alone is failed so reconnect replay cannot clear data first. |
 
 ## Physical iPhone owner checklist
