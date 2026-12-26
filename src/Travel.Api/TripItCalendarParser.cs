@@ -806,6 +806,8 @@ public static class TripItCalendarParser
 
     private sealed record CustomZone(string Id, IReadOnlyList<Transition> Transitions, bool Unsupported = false)
     {
+        private readonly Dictionary<int, (Transition Transition, System.DateTime Local)[]> cache = [];
+
         public static CustomZone Parse(Component component, ZoneBudget budget)
         {
             var id = Single(component, "TZID")?.Value ?? "";
@@ -822,7 +824,7 @@ public static class TripItCalendarParser
                     Offset(from.Value) is not { } old || Offset(to.Value) is not { } next)
                     throw Invalid("invalid_event_time");
                 var rule = Single(child, "RRULE")?.Value;
-                if (rule is not null && !ValidRule(rule)) throw Invalid("invalid_recurrence_rule");
+                if (rule is not null && (rule.Length > 4096 || !ValidRule(rule))) throw Invalid("invalid_recurrence_rule");
                 var dates = child.Properties.Where(p => p.Name == "RDATE").ToArray();
                 if (dates.Any(date => date.Parameters.GetValueOrDefault("VALUE") is not null && date.Parameters["VALUE"] != "DATE-TIME")) throw Invalid("invalid_recurrence_date");
                 var values = dates.SelectMany(p => p.Value.Split(',')).ToArray();
@@ -835,9 +837,15 @@ public static class TripItCalendarParser
             return new(id, transitions, transitions.Any(transition => transition.From.Ticks % TimeSpan.TicksPerMinute != 0 || transition.To.Ticks % TimeSpan.TicksPerMinute != 0));
         }
 
-        private IEnumerable<(Transition Transition, System.DateTime Local)> Observances(int year) =>
-            Transitions.SelectMany(t => t.Historical(year).Concat(t.Occurrences(Math.Max(1, year - 1))).Concat(t.Occurrences(year)).Concat(t.Occurrences(Math.Min(9999, year + 1)))
-                .Distinct().Select(date => (Transition: t, Local: date)));
+        private (Transition Transition, System.DateTime Local)[] Observances(int year)
+        {
+            if (cache.TryGetValue(year, out var cached)) return cached;
+            if (cache.Count >= 3) cache.Clear();
+            var values = Transitions.SelectMany(t => t.Historical(year).Concat(t.Occurrences(Math.Max(1, year - 1))).Concat(t.Occurrences(year)).Concat(t.Occurrences(Math.Min(9999, year + 1)))
+                .Distinct().Select(date => (Transition: t, Local: date))).ToArray();
+            cache[year] = values;
+            return values;
+        }
 
         public TimeSpan? Offset(System.DateTime local, List<string>? warnings = null)
         {
