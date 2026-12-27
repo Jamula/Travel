@@ -359,6 +359,8 @@ public static class TripImportReview
         if (item.Time is null) reasons.Add("No start time was supplied.");
         else if (item.Time.Floating) reasons.Add("A floating time has no timezone and cannot be persisted as an instant.");
         else if (item.Time.StartsAtUtc is null && !item.Time.AllDay) reasons.Add("The timezone could not be resolved to an instant.");
+        if (item.Time?.AllDay == false && item.Time.LocalEnd is not null && item.Time.EndsAtUtc is null)
+            reasons.Add("The supplied end time could not be resolved to an instant.");
         if (item.RecurrenceRule is not null || item.RecurrenceDates is { Count: > 0 } || item.ExcludedDates is { Count: > 0 })
             reasons.Add("Recurrence rules and dates cannot be expanded into the committed itinerary.");
         if (item.Time?.AllDay == true && item.Time.LocalEnd is { } localEnd && DateOnly.TryParse(date, out var first) &&

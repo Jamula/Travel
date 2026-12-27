@@ -161,6 +161,10 @@ public sealed class StackedImportReviewRegressionTests
             Assert.AreEqual("2027-04-02", entry.GetProperty("day").GetString());
             Assert.AreEqual("2027-04-01T20:00:00Z", entry.GetProperty("startsAtUtc").GetString());
             Assert.AreEqual("Synthetic/Zone", entry.GetProperty("timeZone").GetString());
+            var edit = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { title = "Edited custom timezone", revision = entry.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
+            Assert.AreEqual("Synthetic/Zone", (await host.Itinerary(owner))[0].GetProperty("timeZone").GetString());
         }
     }
 
@@ -220,6 +224,29 @@ public sealed class StackedImportReviewRegressionTests
             Assert.AreEqual("Original", entry.GetProperty("title").GetString());
             Assert.AreEqual("2027-04-02T09:30:00Z", entry.GetProperty("startsAtUtc").GetString());
             Assert.IsTrue(entry.GetProperty("revision").GetInt64() > 2);
+            var originalRollback = await host.Rollback(owner, first);
+            Assert.IsTrue(originalRollback.IsSuccessStatusCode, await originalRollback.Content.ReadAsStringAsync());
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
+        }
+    }
+
+    [TestMethod]
+    public async Task Itinerary_timezone_edit_reports_current_zone_and_retains_source_zone()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(Event("zone", "Zone edit", "20270402T093000", ";TZID=Asia/Singapore")));
+            await host.Confirm(owner, preview);
+            Assert.IsTrue((await host.Commit(owner, preview)).IsSuccessStatusCode);
+            var entry = (await host.Itinerary(owner))[0];
+            var edit = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { timeZone = "Asia/Tokyo", revision = entry.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
+            var changed = (await host.Itinerary(owner))[0];
+            Assert.AreEqual("Asia/Tokyo", changed.GetProperty("timeZone").GetString());
+            Assert.AreEqual("Asia/Singapore", changed.GetProperty("sourceTimeZone").GetString());
         }
     }
 
@@ -391,6 +418,17 @@ public sealed class StackedImportReviewRegressionTests
             Assert.AreEqual(HttpStatusCode.Conflict, commit.StatusCode, $"cosmos={cosmos}: {await commit.Content.ReadAsStringAsync()}");
             Assert.AreEqual("Independent edit", (await host.Itinerary(owner))[0].GetProperty("title").GetString());
         }
+    }
+
+    [TestMethod]
+    public async Task Calendar_end_without_resolved_instant_is_review_only()
+    {
+        await using var host = await Host.Start(false);
+        var owner = await host.Bootstrap();
+        var preview = await host.Preview(owner, Calendar(Event("end", "Unresolved end", "20270402T093000Z",
+            extra: "DTEND;TZID=Unknown/End:20270402T103000")));
+        var candidate = Candidates(preview).Single(item => Has(item, "Unresolved end"));
+        Assert.IsTrue(Get(candidate, "reviewOnly") is { ValueKind: JsonValueKind.True });
     }
 
     [TestMethod]

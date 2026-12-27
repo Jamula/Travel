@@ -570,8 +570,6 @@ public static class TripItCalendarParser
             if (!Supported || !pairs.TryGetValue("FREQ", out var frequency) || !frequency.Equals("YEARLY", StringComparison.OrdinalIgnoreCase)) yield break;
             var months = pairs.GetValueOrDefault("BYMONTH") ?? Start.Month.ToString(CultureInfo.InvariantCulture);
             if (pairs.TryGetValue("INTERVAL", out var interval) && int.TryParse(interval, out var step) && step > 0 && (year - Start.Year) % step != 0) yield break;
-            if (pairs.TryGetValue("UNTIL", out var until) && System.DateTime.TryParseExact(until.TrimEnd('Z', 'z'), ["yyyyMMdd'T'HHmmss", "yyyyMMdd"],
-                CultureInfo.InvariantCulture, DateTimeStyles.None, out var limit) && new System.DateTime(year, 1, 1) > limit) yield break;
             foreach (var month in months.Split(',').Select(value => int.TryParse(value, out var number) ? number : 0).Where(value => value is >= 1 and <= 12))
             {
                 var days = Enumerable.Range(1, System.DateTime.DaysInMonth(year, month)).Select(day => new System.DateTime(year, month, day, Start.Hour, Start.Minute, Start.Second)).ToArray();
@@ -604,11 +602,18 @@ public static class TripItCalendarParser
                 foreach (var day in days)
                 {
                     if (day < Start) continue;
-                    if (pairs.TryGetValue("UNTIL", out var ending) == false || !System.DateTime.TryParseExact(ending.TrimEnd('Z', 'z'),
-                        ["yyyyMMdd'T'HHmmss", "yyyyMMdd"], CultureInfo.InvariantCulture, DateTimeStyles.None, out var boundary) || day <= boundary)
+                    if (pairs.TryGetValue("UNTIL", out var ending) == false || WithinUntil(day, ending))
                         yield return day;
                 }
             }
+        }
+
+        private bool WithinUntil(System.DateTime day, string until)
+        {
+            if (!System.DateTime.TryParseExact(until.TrimEnd('Z', 'z'), ["yyyyMMdd'T'HHmmss", "yyyyMMdd"], CultureInfo.InvariantCulture, DateTimeStyles.None, out var boundary))
+                return true;
+            if (until.EndsWith('Z') || until.EndsWith('z')) return day.Add(-From) <= boundary;
+            return until.Length == 8 ? day.Date <= boundary.Date : day <= boundary;
         }
 
         public IEnumerable<System.DateTime> BoundedOccurrences(int year)
