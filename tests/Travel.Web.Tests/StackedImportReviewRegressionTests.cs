@@ -50,13 +50,13 @@ public sealed class StackedImportReviewRegressionTests
     {
         await using var host = new PageHost();
         await host.Render();
-        host.Set("importSource", "icalendar");
-        host.Set("importCalendar", "PRIVATE FIRST TRIP CALENDAR");
+        host.Set("importInputSource", "icalendar");
+        host.Set("calendarInput", "PRIVATE FIRST TRIP CALENDAR");
         await host.Invoke("PreviewImport");
-        Assert.IsFalse(string.IsNullOrEmpty(host.Field<string>("importCalendar")));
+        Assert.IsFalse(string.IsNullOrEmpty(host.Field<string>("calendarInput")));
         await host.Trip("second");
-        Assert.AreEqual("", host.Field<string>("importCalendar"));
-        Assert.AreEqual("synthetic", host.Field<string>("importSource"));
+        Assert.AreEqual("", host.Field<string>("calendarInput"));
+        Assert.AreEqual("synthetic", host.Field<string>("importInputSource"));
         Assert.IsNull(host.Field<object>("importDraft"));
         var html = await host.Render();
         Assert.IsFalse(html.Contains("PRIVATE FIRST TRIP CALENDAR", StringComparison.Ordinal));
@@ -85,8 +85,8 @@ public sealed class StackedImportReviewRegressionTests
         await using var host = new PageHost();
         await host.Render();
         host.CanCommit = false;
-        host.Set("importSource", "icalendar");
-        host.Set("importCalendar", "synthetic");
+        host.Set("importInputSource", "icalendar");
+        host.Set("calendarInput", "synthetic");
         await host.Invoke("PreviewImport");
         var html = await host.Render();
         StringAssert.Contains(html, "Start a new preview");
@@ -144,6 +144,7 @@ public sealed class StackedImportReviewRegressionTests
                 var path = request.RequestUri!.AbsolutePath;
                 Requests.Add(path);
                 if (path == "/api/v1/auth/session") return Response("""{"userId":"owner","csrfToken":"synthetic"}""");
+                if (path.EndsWith("/imports/capability")) return Response("""{"available":true}""");
                 if (path.EndsWith("/preview")) return Response(Draft("draft", CanCommit), HttpStatusCode.Created);
                 if (path.EndsWith("/confirm")) return Response(Draft("confirmed"));
                 if (path.EndsWith("/commit")) { committed = true; return Response(Draft("committed")); }
@@ -183,7 +184,7 @@ public sealed class StackedImportReviewRegressionTests
         public T? Field<T>(string name) => (T?)typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(activator.Instance);
         public void Set(string name, string value) => typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(activator.Instance, value);
         public Task ApplyOld(string trip, int generation, ImportDraft draft) => renderer.Dispatcher.InvokeAsync(() =>
-            (Task)typeof(Trip).GetMethod("ApplyImport", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instance, [new ApiResult<ImportDraft>(200, draft, null), trip, generation])!);
+            (Task)typeof(Trip).GetMethod("ApplyImport", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instance, [new ApiResult<ImportDraft>(200, draft, null), trip, "owner", generation, false])!);
         public async ValueTask DisposeAsync() { await renderer.DisposeAsync(); await services.DisposeAsync(); }
     }
     private sealed class Activator : IComponentActivator

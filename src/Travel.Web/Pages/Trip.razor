@@ -115,7 +115,6 @@ else if (trip is not null)
                                 }
                                 @if (change.DuplicateKeys.Length > 0) { <div>Duplicate keys: @string.Join(", ", change.DuplicateKeys)</div> }
                                 @ChangeTimes(change)
-                                @if (ImportValue(change.Unknowns, "") is { Length: > 0 } unknowns) { <div>Unknowns: @unknowns</div> }
                             </li>
                         }
                     </ul>
@@ -136,7 +135,7 @@ else if (trip is not null)
                                 @if (candidate.RecurrenceDates.Length > 0) { <div>Recurrence dates: @string.Join(", ", candidate.RecurrenceDates)</div> }
                                 @if (candidate.ExcludedDates.Length > 0) { <div>Excluded dates: @string.Join(", ", candidate.ExcludedDates)</div> }
                                 @if (ImportValue(candidate.Unknowns, "") is { Length: > 0 } unknowns) { <div>Unknowns: @unknowns</div> }
-                                @if (candidate.UnknownValues is not null) { @foreach (var value in candidate.UnknownValues) { <div>@value.Key: @string.Join(", ", value.Value)</div> } }
+                                @if (candidate.UnknownValues is { ValueKind: System.Text.Json.JsonValueKind.Object } unknownValues) { @foreach (var value in unknownValues.EnumerateObject()) { <div>@value.Name: @ImportValue(value.Value, "")</div> } }
                                 @if (candidate.ReviewOnly) { <p role="alert">Review only: @string.Join(" ", candidate.ReviewReasons)</p> }
                             </li>
                         }
@@ -1288,8 +1287,6 @@ else if (trip is not null)
         var owner = user;
         var generation = ++importGeneration;
         importBusy = true;
-        var generation = importGeneration;
-        var tripId = Id;
         try
         {
             var result = await Api.CommitImportAsync(tripId, importDraft.DraftId, importDraft.Revision);
@@ -1299,6 +1296,7 @@ else if (trip is not null)
     }
     private async Task ApplyImport(ApiResult<ImportDraft> result, string tripId, string? owner, int generation, bool preview = false)
     {
+        if (!CurrentImport(tripId, owner, generation)) return;
         if (result.Status is 401 or 403)
         {
             await HandleImportAuthorization(result.Status, tripId);
@@ -1418,6 +1416,11 @@ else if (trip is not null)
     }
     private static string CandidateLabel(ImportCandidate candidate) => string.Join(" · ", new[] { candidate.Title ?? candidate.Id,
         candidate.LocalDate, candidate.StartsAtUtc, candidate.EndsAtUtc, candidate.TimeZone }.Where(value => !string.IsNullOrWhiteSpace(value)));
+    private static string ChangeTimes(ImportChange change) => string.Join(" · ", new[] {
+        change.LocalStart is null ? null : $"Local start: {change.LocalStart}", change.LocalEnd is null ? null : $"Local end: {change.LocalEnd}",
+        change.StartsAtUtc is null ? null : $"Start UTC: {change.StartsAtUtc}", change.EndsAtUtc is null ? null : $"End UTC: {change.EndsAtUtc}",
+        change.TimeZone is null ? null : $"Timezone: {change.TimeZone}", change.EndTimeZone is null ? null : $"End timezone: {change.EndTimeZone}",
+        change.AllDay ? "All day" : null, change.Floating ? "Floating time" : null, change.Cancelled ? "Cancelled" : null }.Where(value => value is not null));
     private static List<(string Label, string Value)> TemporalFields(ImportChange change)
     {
         var fields = new List<(string, string)>();
