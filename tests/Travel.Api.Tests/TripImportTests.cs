@@ -1171,6 +1171,8 @@ public sealed class TripImportTests
             Assert.AreEqual(title, entry.Get("title"));
             Assert.AreEqual(++revision, entry.GetProperty("revision").GetInt64());
         }
+    }
+
     private static async Task AssertEmptyReadiness(Factory factory, Session owner)
     {
         var response = await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/readiness", owner);

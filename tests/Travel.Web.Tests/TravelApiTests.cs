@@ -428,6 +428,8 @@ public sealed class TravelApiTests
         Assert.AreEqual("synthetic-csrf", requests[3].Csrf);
         Assert.AreEqual("synthetic-csrf", requests[4].Csrf);
         StringAssert.Contains(requests[4].Body!, "\"revision\":3");
+    }
+
     [TestMethod]
     public async Task Import_client_sends_explicit_preview_confirmation_and_commit_payloads()
     {
