@@ -509,7 +509,7 @@ function alertBody(evidence, repository, owner) {
     "", "The synthetic failure, when requested, occurs only on attempt 1. Rerun the same workflow run to clear it if public and owner-approved checks pass.",
     "", "No credentials or trip data are published. [Monitoring dashboard](https://github.com/" + repository + "/actions/workflows/monitoring.yml)."];
   if (evidence.syntheticFailureTriggered === true) lines.push("", syntheticMarker, `<!-- ${syntheticRunMarker}${evidence.runId} -->`);
-  if (evidence.trackingRun) lines.push("", `<!-- ${trackingRequiredMarker}${evidence.trackingRun} -->`);
+  for (const run of evidence.trackingRuns ?? []) lines.push("", `<!-- ${trackingRequiredMarker}${run} -->`);
   if (evidence.requiredChecks?.length) lines.push("", `<!-- ${requiredMarker}${evidence.requiredChecks.join(",")} -->`);
   return lines.join("\n");
 }
@@ -526,16 +526,14 @@ const satisfied = (key, evidence) => key === "public" ? publicGate(evidence.chec
   evidence.checks?.[key]?.status === "passed";
 const outstanding = (issue, evidence) => issue?.state === "open" ?
   previousRequirements(issue).filter(key => !satisfied(key, evidence)) : [];
-const originRun = issue => {
-  if (!marked(issue, syntheticMarker)) return null;
-  return positive(issue.body.match(/<!-- travel-monitoring-synthetic-run:(\d+) -->/)?.[1]);
+const trackingRuns = issue => {
+  if (issue?.state !== "open" || !marked(issue, alertMarker)) return [];
+  return [...new Set([...issue.body.matchAll(/<!-- travel-monitoring-tracking:(\d+) -->/g)].map(match => positive(match[1])).filter(Boolean))];
 };
-const trackingRun = issue => {
-  if (!marked(issue, alertMarker)) return null;
-  return positive(issue.body.match(/<!-- travel-monitoring-tracking:(\d+) -->/)?.[1]);
+const originRuns = issue => {
+  if (issue?.state !== "open" || !marked(issue, syntheticMarker)) return [];
+  return [...new Set([...issue.body.matchAll(/<!-- travel-monitoring-synthetic-run:(\d+) -->/g)].map(match => positive(match[1])).filter(Boolean))];
 };
-const trackingMarker = (body, run) => body.replace(/<!-- travel-monitoring-tracking:\d+ -->\n?/g, "") +
-  (run ? `\n\n<!-- ${trackingRequiredMarker}${run} -->` : "");
 
 function setRequirements(body, requirements) {
   const marker = `<!-- ${requiredMarker}${requirements.join(",")} -->`;
@@ -549,14 +547,14 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   const issue = await findAlert(github);
   const required = [...new Set([...outstanding(issue, evidence), ...currentFailures(evidence)])];
   evidence.requiredChecks = required;
-  const priorTracking = trackingRun(issue);
-  const originatingRun = originRun(issue);
-  const tracking = priorTracking ?? (evidence.syntheticFailureTriggered === true ? evidence.runId : null);
-  if (tracking) evidence.trackingRun = tracking;
+  const priorTracking = trackingRuns(issue);
+  const priorOrigins = originRuns(issue);
+  const tracking = [...new Set([...priorTracking, ...(evidence.syntheticFailureTriggered === true ? [evidence.runId] : [])])];
+  evidence.trackingRuns = tracking;
   if (evidence.status === "passed") {
     if (issue?.state === "open") {
       const remaining = required.filter(key => !satisfied(key, evidence));
-      if (tracking && tracking !== evidence.trackingDeliveredRun) remaining.push("notification-tracking");
+      if (tracking.some(run => !evidence.trackingDeliveredRuns?.includes(run))) remaining.push("notification-tracking");
       if (remaining.length) {
         const body = setRequirements(issue.body, remaining.filter(key => key !== "notification-tracking"));
         if (issue.title !== alertTitle || body !== issue.body) await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body } });
@@ -574,9 +572,9 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   let body = alertBody(evidence, github.repository, owner);
   if (historicalSynthetic && !body.includes(syntheticMarker)) {
     body += `\n\n${syntheticMarker}`;
-    if (originatingRun) body += `\n<!-- ${syntheticRunMarker}${originatingRun} -->`;
   }
-  if (priorTracking && !evidence.trackingRun) body = trackingMarker(body, priorTracking);
+  for (const run of priorOrigins) if (!body.includes(`<!-- ${syntheticRunMarker}${run} -->`)) body += `\n<!-- ${syntheticRunMarker}${run} -->`;
+  for (const run of tracking) if (!body.includes(`<!-- ${trackingRequiredMarker}${run} -->`)) body += `\n<!-- ${trackingRequiredMarker}${run} -->`;
   if (issue?.state === "open") {
     const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.syntheticFailureTriggered === true || historicalSynthetic);
     if (changedSynthetic || !issue.body.includes(actionUrl(github.repository, evidence.runId, evidence.attempt))) {
@@ -611,15 +609,15 @@ export async function notifyTrackingIssue(github, evidence, owner = defaultOwner
   if (failure && comments.some(comment => marked(comment, failureMarker))) return { action: "none" };
   if (recovery && comments.some(comment => marked(comment, recoveryMarker))) return { action: "none" };
   if (recovery && !comments.some(comment => marked(comment, failureMarker))) {
-    if (originRun(incident) !== evidence.runId) return { action: "missing-failure", number: trackingIssue };
+    if (!originRuns(incident).includes(evidence.runId)) return { action: "missing-failure", number: trackingIssue };
     await github.request(`/issues/${trackingIssue}/comments`, { method: "POST", body: { body:
       `${failureMarker}\n@${owner}: the trusted native incident confirms the owner-approved synthetic failure on attempt 1 of [run ${evidence.runId}](${actionUrl(github.repository, evidence.runId, 1)}). This retries the earlier tracking notification; no credentials or trip data are included.`,
     } });
   }
-  const url = actionUrl(github.repository, evidence.runId, evidence.attempt);
+  const url = actionUrl(github.repository, evidence.verifyingRunId ?? evidence.runId, evidence.verifyingAttempt ?? evidence.attempt);
   const body = failure ?
     `${failureMarker}\n@${owner}: owner-approved synthetic monitoring failure on [run ${evidence.runId}, attempt ${evidence.attempt}](${url}). The real checks are reported separately. Rerun this same workflow run to verify recovery. No credentials or trip data are included.` :
-    `${recoveryMarker}\n@${owner}: synthetic monitoring recovery verified on [run ${evidence.runId}, attempt ${evidence.attempt}](${url}). The real checks passed and the native monitoring alert is cleared if notification succeeds. No credentials or trip data are included.`;
+    `${recoveryMarker}\n@${owner}: synthetic monitoring recovery for originating run ${evidence.runId} verified on [run ${evidence.verifyingRunId ?? evidence.runId}, attempt ${evidence.verifyingAttempt ?? evidence.attempt}](${url}). The real checks passed and the native monitoring alert is cleared if notification succeeds. No credentials or trip data are included.`;
   await github.request(`/issues/${trackingIssue}/comments`, { method: "POST", body: { body } });
   return { action: failure ? "failure-commented" : "recovery-commented", number: trackingIssue };
 }
@@ -712,27 +710,35 @@ async function main() {
     let alertResult;
     let trackingResult;
     if (recovery) {
-      const incident = await openAlert(github);
+      const [lookup] = await Promise.allSettled([openAlert(github)]);
+      if (lookup.status === "rejected") {
+        [trackingResult] = [{ status: "rejected", reason: lookup.reason }];
+        [alertResult] = [{ status: "rejected", reason: lookup.reason }];
+      } else {
+      const incident = lookup.value;
       const remaining = outstanding(incident, evidence).filter(key => key !== "notification-tracking");
-      const tracking = trackingRun(incident);
-      const trackingEvidence = tracking && tracking !== evidence.runId ?
-        { ...evidence, runId: tracking, attempt: 2, syntheticFailureRequested: true, checks: { ...evidence.checks, synthetic: result("passed", "originating synthetic run recovered") } } : evidence;
-      if (tracking && tracking !== evidence.runId) evidence.trackingRun = tracking;
-      [trackingResult] = remaining.length ? [{ status: "fulfilled", value: { action: "pending", remaining } }] :
-        !tracking && !evidence.syntheticFailureRequested ? [{ status: "fulfilled", value: { action: "none" } }] :
-        await Promise.allSettled([notifyTrackingIssue(github, trackingEvidence, owner, incident)]);
-      const missing = trackingResult.status === "fulfilled" && trackingResult.value.action === "missing-failure";
-      if (trackingResult.status === "fulfilled" && !missing && trackingResult.value.action !== "pending" && tracking)
-        evidence.trackingDeliveredRun = tracking;
-      if (trackingResult.status === "fulfilled" && !missing && trackingResult.value.action !== "pending" && !tracking &&
-        evidence.syntheticFailureRequested && evidence.attempt > 1 && trackingResult.value.action !== "missing-failure")
-        evidence.trackingDeliveredRun = evidence.runId;
+      const tracking = trackingRuns(incident);
+      const candidates = tracking.length ? tracking : evidence.syntheticFailureRequested && evidence.attempt > 1 ? [evidence.runId] : [];
+      evidence.trackingRuns = candidates;
+      const results = remaining.length ? [{ status: "fulfilled", value: { action: "pending", remaining } }] :
+        await Promise.allSettled(candidates.map(run => {
+          const data = run === evidence.runId ? evidence : { ...evidence, runId: run, verifyingRunId: evidence.runId,
+            verifyingAttempt: evidence.attempt, attempt: 2, syntheticFailureRequested: true,
+            checks: { ...evidence.checks, synthetic: result("passed", "originating synthetic run recovered") } };
+          return notifyTrackingIssue(github, data, owner, incident);
+        }));
+      const missing = results.some(item => item.status === "fulfilled" && item.value.action === "missing-failure");
+      const failedTracking = results.find(item => item.status === "rejected" || item.value.action === "missing-failure");
+      [trackingResult] = [failedTracking ?? results[0] ?? { status: "fulfilled", value: { action: "none" } }];
+      evidence.trackingDeliveredRuns = candidates.filter((run, index) => results[index]?.status === "fulfilled" &&
+        !["pending", "missing-failure"].includes(results[index].value.action));
       if (trackingResult.status === "fulfilled" && !missing && trackingResult.value.action !== "pending")
         evidence.checks["notification-tracking"] = result("passed", "tracking notification delivered");
       const alertEvidence = trackingResult.status === "rejected" || missing ? { ...evidence, status: "failed", checks: {
         ...evidence.checks, "notification-tracking": result("failed", "tracking notification failed; alert remains open"),
       } } : evidence;
       [alertResult] = await Promise.allSettled([notify(github, alertEvidence, { owner })]);
+      }
     } else {
       [alertResult, trackingResult] = await Promise.allSettled([
         notify(github, evidence, { owner }), notifyTrackingIssue(github, evidence, owner),
