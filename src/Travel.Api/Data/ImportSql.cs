@@ -69,8 +69,9 @@ internal static class ImportSql
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
           i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
           s.type AS source_type,s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
-          COALESCE(r.revision,1) AS revision
+          COALESCE(r.revision,1) AS revision,json_extract(calendar.payload,'$.sourceTimeZone') AS source_time_zone
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
+        LEFT JOIN m08_import_records calendar ON calendar.trip_id=i.trip_id AND calendar.record_key=i.key
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         LEFT JOIN m02_itinerary_revisions r ON r.trip_id=i.trip_id AND r.entry_id=i.id
         WHERE i.trip_id=? ORDER BY i.position,i.key
@@ -80,8 +81,9 @@ internal static class ImportSql
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
           i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
           s.type AS source_type,s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
-          COALESCE(r.revision,1) AS revision
+          COALESCE(r.revision,1) AS revision,json_extract(calendar.payload,'$.sourceTimeZone') AS source_time_zone
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
+        LEFT JOIN m08_import_records calendar ON calendar.trip_id=i.trip_id AND calendar.record_key=i.key
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         LEFT JOIN m02_itinerary_revisions r ON r.trip_id=i.trip_id AND r.entry_id=i.id
         WHERE i.trip_id=? AND (i.id=? OR i.key=?) ORDER BY CASE WHEN i.id=? THEN 0 ELSE 1 END LIMIT 1

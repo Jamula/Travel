@@ -315,7 +315,14 @@ internal static class CosmosCalendar
         var legacy = await c.Read("import-calendar", trip);
         var result = Items(legacy, "itinerary").ToDictionary(item => (string)item["key"]!, item => item, StringComparer.Ordinal);
         foreach (var pair in records ?? await Records(c, trip, pages))
-            if (pair.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> entry) result[pair.Key] = entry;
+            if (pair.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> entry)
+            {
+                var values = new Dictionary<string, object?>(entry);
+                if (pair.Value.Values.GetValueOrDefault("candidate") is Dictionary<string, object?> candidate &&
+                    candidate.GetValueOrDefault("sourceTimeZone") is string sourceZone)
+                    values["source_time_zone"] = sourceZone;
+                result[pair.Key] = values;
+            }
         foreach (var page in pages ?? await c.List("import-calendar-page", trip))
             foreach (var key in PageRecords(page).Keys)
                 if (PageRecords(page)[key] is null) result.Remove(key);
