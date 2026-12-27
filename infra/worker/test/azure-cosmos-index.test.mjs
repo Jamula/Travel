@@ -15,7 +15,8 @@ async function verifyCosmosIndex(options) {
   finally { globalThis.fetch = original; }
 }
 const response = (progress, ok = true, status = 200) => ({
-  ok, status, headers: new Headers(progress === null ? {} : { "x-ms-documentdb-collection-index-transformation-progress": progress })
+  ok, status, headers: new Headers(progress === null ? {} : { "x-ms-documentdb-collection-index-transformation-progress": progress }),
+  json: async () => ({ Documents: [1] })
 });
 
 function fixture({ indexing = policy, progress = ["100"], queryStatus = 200 } = {}) {
@@ -103,7 +104,7 @@ test("Azure Cosmos gate accepts absent progress only when Cosmos executes the OR
   assert.equal(denied.requests.length, 1);
   for (const progress of [null, "100"]) {
     const failed = fixture({ progress: [progress], queryStatus: 400 });
-    await assert.rejects(verifyCosmosIndex(failed.options), /ORDER BY probe failed: HTTP 400/);
+    await assert.rejects(verifyCosmosIndex(failed.options), /ORDER BY probe failed/);
   }
   await assert.rejects(verifyCosmosIndex({ ...config, account: "https://untrusted.test" }), /public-cloud Cosmos account name/);
   await assert.rejects(verifyCosmosIndex({ ...config, resourceGroup: "" }), /AZURE_COSMOS_RESOURCE_GROUP is required/);

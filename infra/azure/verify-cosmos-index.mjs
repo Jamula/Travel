@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -69,7 +70,9 @@ export async function verifyCosmosIndex({
         { name: "@type", value: "collaboration" }, { name: "@trip", value: synthetic }, { name: "@actor", value: synthetic }
       ] })
     });
-    if (!probe.ok) throw new Error(`Cosmos collaboration ORDER BY probe failed: HTTP ${probe.status}`);
+    assert.equal(probe.status, 200, "Cosmos collaboration ORDER BY probe failed");
+    const result = await probe.json();
+    assert.deepEqual(result.Documents, [1], "Cosmos collaboration ORDER BY probe returned an invalid result");
     log.log("Cosmos collaboration composite index and ORDER BY are ready");
     return;
   }
