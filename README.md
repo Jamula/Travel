@@ -171,7 +171,7 @@ The [roadmap workflow](.github/workflows/roadmap.yml) refreshes this README and 
 - [Checkpoint skill](.github/skills/checkpoint/SKILL.md) for progress review, GitHub tracking, CI triage, and retrospectives.
 - [Impeccable design skill](.github/skills/impeccable/README.md) for UI refinement, accessibility, and responsive design.
 - [Traveler setup and trip guide](docs/traveler-setup.md) and [MCP connection guide](docs/mcp-setup.md).
-- [Azure hosting and release](docs/azure-hosting.md) and [legacy Cloudflare deployment](docs/deployment.md).
+- [Azure hosting and release](docs/azure-hosting.md), [M01 global-owner verification before bootstrap](docs/m01-owner-bootstrap.md), and [legacy Cloudflare deployment](docs/deployment.md).
 - [Security triage and remaining release blockers](docs/security-triage.md).
 - [M06 integration boundaries](docs/m06-integrations.md) and [M07 reliability and archive](docs/m07-reliability.md).
 - [M08 TripIt API live verification runbook and evidence template](docs/m08-tripit-live-verification.md).
