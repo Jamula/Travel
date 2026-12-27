@@ -335,6 +335,31 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task Cosmos_combined_replacements_reject_before_staging_any_page_write()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var first = ImportContract.DuplicateKey("tripit-calendar", "first");
+        var second = Enumerable.Range(0, 1000).Select(index => "second-" + index)
+            .First(value => ImportContract.DuplicateKey("tripit-calendar", value)[0] == first[0] &&
+                (Convert.ToInt32(ImportContract.DuplicateKey("tripit-calendar", value)[1].ToString(), 16) < 8) == (Convert.ToInt32(first[1].ToString(), 16) < 8));
+        var initial = await host.Preview(owner, Calendar(
+            Event("first", "First", "20270402T093000Z", extra: "DESCRIPTION:" + new string('a', 80_000)),
+            Event(second, "Second", "20270402T103000Z", extra: "DESCRIPTION:" + new string('b', 80_000))));
+        await host.Confirm(owner, initial);
+        Assert.IsTrue((await host.Commit(owner, initial)).IsSuccessStatusCode);
+        var replacement = await host.Preview(owner, Calendar(
+            Event("first", "First replacement", "20270402T093000Z", extra: "DESCRIPTION:" + new string('c', 127 * 1024)),
+            Event(second, "Second replacement", "20270402T103000Z", extra: "DESCRIPTION:" + new string('d', 127 * 1024))));
+        var conflicts = Get(replacement, "conflicts")!.Value.EnumerateArray().ToArray();
+        var selections = conflicts.Select(conflict => (object)new { conflictId = Text(conflict, "id"), choice = "accept-import" }).ToArray();
+        var confirm = await host.Confirm(owner, replacement, selections);
+        Assert.AreEqual(HttpStatusCode.Conflict, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
+        StringAssert.Contains(await confirm.Content.ReadAsStringAsync(), "import_page_limit");
+        Assert.AreEqual(2, (await host.Itinerary(owner)).GetArrayLength());
+    }
+
+    [TestMethod]
     public async Task Rollback_preserves_sources_created_by_another_draft_and_rejects_independent_itinerary_edits()
     {
         await using var host = await Host.Start(false);

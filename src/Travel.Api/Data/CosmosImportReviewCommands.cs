@@ -44,8 +44,7 @@ internal static class CosmosImportReviewCommands
                 var candidates = fields.GetValueOrDefault("candidates") is object?[] supplied ? supplied.Cast<Dictionary<string, object?>>().ToArray() : [];
                 var pages = (await c.List("import-calendar-page", S(a[3])!)).ToList();
                 var records = await CosmosCalendar.Records(c, S(a[3])!, pages);
-                if (CosmosCalendar.PageWrites(items.Select(item => (string)item["key"]!), records, pages) > 80 ||
-                    items.Any(item => !CosmosCalendar.PageFits((string)item["key"]!, Record(item, candidates, S(a[4])!, S(a[4])!), records, pages)))
+                if (!CosmosCalendar.Plan(items.Select(item => ((string)item["key"]!, Record(item, candidates, S(a[4])!, S(a[4])!))).ToArray(), records, pages))
                     return [CosmosRow.Map(("error", "import_page_limit"))];
             }
             draft.Values["selections"] = a[0]; draft.Values["updated_at"] = a[1]; draft.Values["payload"] = a[2]; draft.Values["state"] = "confirmed"; draft.Values["revision"] = draft.Number("revision") + 1;
@@ -99,6 +98,8 @@ internal static class CosmosImportReviewCommands
                     (CosmosRow.OptionalNumber(entry.GetValueOrDefault("revision")) ?? 1) != CosmosRow.OptionalNumber(item.GetValueOrDefault("revision")))) return [];
                 var selected = current.Text("selections") is { } text ? JsonSerializer.Deserialize<ImportSelection[]>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [] : [];
                 var candidates = fields.GetValueOrDefault("candidates") is object?[] supplied ? supplied.Cast<Dictionary<string, object?>>().ToArray() : [];
+                var planned = items.Select(item => ((string)item["key"]!, Record(item, candidates, id, a[0]))).ToArray();
+                if (!CosmosCalendar.Plan(planned, records, pages)) return [];
                 var manual = await c.Read("manual-itinerary", trip);
                 var template = await c.Read("template-itinerary", trip);
                 var manualKeys = CosmosTemplateItinerary.Items(manual, "entries").Concat(CosmosTemplateItinerary.Items(template, "entries"))
@@ -116,7 +117,7 @@ internal static class CosmosImportReviewCommands
                     if (existing is not null && selection?.Choice != "accept-import") continue;
                     var record = Record(item, candidates, id, a[0]);
                     var page = await CosmosCalendar.Page(c, trip, key, records, pages, true, record);
-                    if (page is null) return [];
+                    if (page is null) throw new DataUnavailableException();
                     var pageRecords = CosmosCalendar.PageRecords(page);
                     var previous = existing?.Values;
                     if (previous is null)
@@ -395,9 +396,56 @@ internal static class CosmosCalendar
     {
         var page = records.TryGetValue(key, out var record) && !string.IsNullOrEmpty(record.Key) ? pages.FirstOrDefault(value => value.Key == record.Key) :
             pages.Where(value => value.Text("shard") == Shard(key)).OrderByDescending(value => value.Number("page")).FirstOrDefault();
-        if (page is null || PageRecords(page).Count >= PageRecordsLimit && !PageRecords(page).ContainsKey(key)) return JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?> { [key] = incoming }).Length <= PageBytesLimit;
+        if (page is null || !records.ContainsKey(key) && (PageRecords(page).Count >= PageRecordsLimit ||
+            JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?>(PageRecords(page)) { [key] = incoming }).Length > PageBytesLimit))
+            return JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?> { [key] = incoming }).Length <= PageBytesLimit;
         var prospective = new Dictionary<string, object?>(PageRecords(page)) { [key] = incoming };
         return JsonSerializer.SerializeToUtf8Bytes(prospective).Length <= PageBytesLimit;
+    }
+
+    internal static bool Plan(IReadOnlyList<(string Key, Dictionary<string, object?> Record)> items, Dictionary<string, CosmosRow> records, IReadOnlyList<CosmosRow> pages)
+    {
+        var projected = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+        var virtualPages = new Dictionary<string, List<(string Key, Dictionary<string, object?> Records)>>(StringComparer.Ordinal);
+        var writes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in items)
+        {
+            var existing = records.GetValueOrDefault(item.Key);
+            if (existing is not null && !string.IsNullOrEmpty(existing.Key))
+            {
+                var page = pages.FirstOrDefault(value => value.Key == existing.Key);
+                if (page is null) return false;
+                if (!projected.ContainsKey(page.Key)) projected[page.Key] = new(PageRecords(page));
+                var existingTarget = projected[page.Key];
+                existingTarget[item.Key] = item.Record;
+                if (JsonSerializer.SerializeToUtf8Bytes(existingTarget).Length > PageBytesLimit) return false;
+                writes.Add(page.Key);
+                continue;
+            }
+            var shard = Shard(item.Key);
+            if (!virtualPages.TryGetValue(shard, out var shardPages))
+            {
+                shardPages = [];
+                virtualPages[shard] = shardPages;
+                var latest = pages.Where(value => value.Text("shard") == shard).OrderByDescending(value => value.Number("page")).FirstOrDefault();
+                if (latest is not null) shardPages.Add((latest.Key, new(PageRecords(latest))));
+            }
+            var last = shardPages.LastOrDefault();
+            var nextPage = pages.Where(value => value.Text("shard") == shard).Select(value => value.Number("page")).DefaultIfEmpty(-1).Max() + 1;
+            if (last.Records is null || last.Records.Count >= PageRecordsLimit ||
+                JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?>(last.Records) { [item.Key] = item.Record }).Length > PageBytesLimit)
+            {
+                var key = shard + ":" + nextPage;
+                while (shardPages.Any(value => value.Key == key)) key = shard + ":" + ++nextPage;
+                last = (key, new());
+                shardPages.Add(last);
+            }
+            var target = last.Records;
+            target[item.Key] = item.Record;
+            if (JsonSerializer.SerializeToUtf8Bytes(target).Length > PageBytesLimit) return false;
+            writes.Add(last.Key);
+        }
+        return writes.Count <= 80;
     }
 
     internal static async Task<CosmosRow?> Page(CosmosContext c, string trip, string key, Dictionary<string, CosmosRow> records, List<CosmosRow>? all = null, bool reuseExisting = false, Dictionary<string, object?>? incoming = null)
