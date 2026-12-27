@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { runMcpOAuthCli, validateMcpOAuthConfiguration, verifyMcpOAuth } from "../../azure/verify-mcp-oauth.mjs";
+import { requireMcpOAuthRuntime, runMcpOAuthCli, validateMcpOAuthConfiguration, verifyMcpOAuth } from "../../azure/verify-mcp-oauth.mjs";
 import { readFile } from "node:fs/promises";
 
 const script = fileURLToPath(new URL("../../azure/configure-mcp-oauth.ps1", import.meta.url));
@@ -547,6 +547,23 @@ test("importing the verifier never runs the CLI even when argv names the verifie
     assert.equal(child.stdout, "imported");
     assert.equal(child.stderr, "");
   }
+});
+
+test("verifier rejects runtimes without import.meta.main instead of silently skipping CLI execution", () => {
+  for (const [version, main] of [["22.0.0", null], ["22.17.1", null], ["23.11.0", null],
+    ["24.1.0", null], ["22.18.0", null], ["26.0.0", null]]) {
+    assert.throws(() => requireMcpOAuthRuntime(version, main), /requires Node 22\.18\+.*24\.2\+/);
+  }
+  for (const [version, main] of [["22.18.0", false], ["22.18.1", true], ["24.2.0", false], ["24.3.0", true], ["26.0.0", true]])
+    assert.doesNotThrow(() => requireMcpOAuthRuntime(version, main));
+  const module = new URL("../../azure/verify-mcp-oauth.mjs", import.meta.url).href;
+  const code = `Object.defineProperty(process.versions, "node", { value: "22.17.0" });
+    await import(${JSON.stringify(module)});`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8" });
+  assert.ifError(child.error);
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /requires Node 22\.18\+.*24\.2\+/);
+  assert.equal(child.stdout, "");
 });
 
 const p256 = { kty: "EC", kid: "ec", crv: "P-256", alg: "ES256",
