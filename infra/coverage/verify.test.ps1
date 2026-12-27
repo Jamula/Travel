@@ -151,11 +151,13 @@ function New-Coverlet($xml) {
                         $covered = [int] $Matches[2]
                         $total = [int] $Matches[3]
                         for ($i = 0; $i -lt $total; $i++) {
-                            $branches.Add(@{ Line = [int] $line.GetAttribute('number'); Hits = if ($i -lt $covered) { 1 } else { 0 } })
+                            $branches.Add(@{ Line = [int] $line.GetAttribute('number'); Offset = 1; EndOffset = 2; Path = $i; Ordinal = $i; Hits = if ($i -lt $covered) { 1 } else { 0 } })
                         }
                     }
                 }
-                $methods[$method.GetAttribute('name')] = @{ Lines = $lines; Branches = $branches.ToArray() }
+                $signature = $method.GetAttribute('signature')
+                if (-not $signature) { $signature = '()' }
+                $methods["System.Void $($class.GetAttribute('name'))::$($method.GetAttribute('name'))$signature"] = @{ Lines = $lines; Branches = $branches.ToArray() }
             }
             $document[$class.GetAttribute('name')] = $methods
         }
@@ -198,17 +200,41 @@ function Get-FixtureAssemblyBranches($json) {
     return $counts
 }
 
-function Add-FixtureBranches($data, $assembly, $covered, $total) {
+function Add-FixtureBranches($data, $assembly, $covered, $total, $className = $null) {
+    $json = Get-Coverlet
+    $document = $json["$assembly.dll"].Values | Select-Object -First 1
+    if ($className) {
+        $method = @{ Lines = @{}; Branches = @() }
+        $document[$className] = @{ "System.Void ${className}::Compiler()" = $method }
+    } else {
+        $class = $document.Values | Select-Object -First 1
+        $method = $class.Values | Select-Object -First 1
+    }
+    $branches = [Collections.Generic.List[object]]::new()
+    foreach ($branch in $method.Branches) { $branches.Add($branch) }
+    for ($i = 0; $i -lt $total; $i++) {
+        $offset = 1000 + $i
+        $branches.Add(@{ Line = 0; Offset = $offset; EndOffset = $offset + 1; Path = 0; Ordinal = $offset; Hits = if ($i -lt $covered) { 1 } else { 0 } })
+    }
+    $method.Branches = $branches.ToArray()
+    Set-Coverlet $data $json
+    $data.assemblyBranches = Get-FixtureAssemblyBranches $json
+}
+
+function Move-FixtureBranchesToCompiler($data, $assembly, $className) {
     $json = Get-Coverlet
     $document = $json["$assembly.dll"].Values | Select-Object -First 1
     $class = $document.Values | Select-Object -First 1
     $method = $class.Values | Select-Object -First 1
     $branches = [Collections.Generic.List[object]]::new()
-    foreach ($branch in $method.Branches) { $branches.Add($branch) }
-    for ($i = 0; $i -lt $total; $i++) { $branches.Add(@{ Line = 1; Hits = if ($i -lt $covered) { 1 } else { 0 } }) }
-    $method.Branches = $branches.ToArray()
+    $i = 0
+    foreach ($branch in $method.Branches) {
+        $offset = 1000 + $i++
+        $branches.Add(@{ Line = 0; Offset = $offset; EndOffset = $offset + 1; Path = 0; Ordinal = $offset; Hits = $branch.Hits })
+    }
+    $method.Branches = @()
+    $document[$className] = @{ "System.Void ${className}::Compiler()" = @{ Lines = @{}; Branches = $branches.ToArray() } }
     Set-Coverlet $data $json
-    $data.assemblyBranches = Get-FixtureAssemblyBranches $json
 }
 
 function Write-Fixture($data) {
@@ -464,7 +490,7 @@ try {
     $json = Get-Coverlet
     $document = $json['Travel.Api.dll'].Values | Select-Object -First 1
     $class = $document.Values | Select-Object -First 1
-    $class['CompilerMethod'] = @{ Lines = @{}; Branches = @() }
+    $class['System.Void Travel.Api.Fixture::CompilerMethod()'] = @{ Lines = @{}; Branches = @() }
     Set-Coverlet $data $json
     Test-Receipt 'coverlet-empty-compiler-method-lines-pass' $data $null
     $data = New-Fixture
@@ -516,6 +542,58 @@ try {
     Set-Coverlet $data $json
     $data.assemblyBranches.'Travel.Azure'.covered--
     Test-Receipt 'coverlet-and-receipt-disagree-with-cobertura-fails' $data 'Stale Cobertura assembly branch counts for Travel.Azure: does not match Coverlet.'
+    foreach ($field in @('Line', 'Offset', 'EndOffset', 'Path', 'Ordinal')) {
+        $data = New-Fixture
+        $json = Get-Coverlet
+        $method = Get-FixtureMethod $json 'Travel.Api'
+        $method.Branches[0].Remove($field)
+        Set-Coverlet $data $json
+        Test-Receipt "coverlet-branch-missing-$field-fails" $data 'Missing or invalid Coverlet JSON branch identity for Travel.Api.'
+    }
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Api'
+    $method.Branches[0].Offset = '1'
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-branch-identity-type-fails' $data 'Missing or invalid Coverlet JSON branch identity for Travel.Api.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Api'
+    $method.Branches = @($method.Branches) + @($method.Branches[0])
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-duplicate-method-branch-identity-fails' $data 'Duplicate Coverlet JSON branch identity for Travel.Api.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Web'
+    $method.Lines['1'] = 0
+    $method.Lines['284'] = 1
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-same-assembly-line-hit-swap-fails' $data 'Stale Cobertura method line hits: Travel.Web|Travel.Web/Fixture.cs|Travel.Web.Fixture|Fixture|() line 1.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Web'
+    foreach ($branch in $method.Branches) {
+        if ($branch.Line -eq 1) { $branch.Hits = 0 }
+        if ($branch.Line -eq 143) { $branch.Hits = 1 }
+    }
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-same-assembly-branch-hit-swap-fails' $data 'Stale Cobertura method branch hits: Travel.Web|Travel.Web/Fixture.cs|Travel.Web.Fixture|Fixture|() branch 1|1.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $document = $json['Travel.Api.dll']['Travel.Api/Fixture.cs']
+    $class = $document['Travel.Api.Fixture']
+    $method = $class['System.Void Travel.Api.Fixture::Fixture()']
+    $class.Remove('System.Void Travel.Api.Fixture::Fixture()')
+    $class['System.Void Travel.Api.Fixture::Other()'] = $method
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-method-identity-mismatch-fails' $data 'Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $document = $json['Travel.Api.dll']['Travel.Api/Fixture.cs']
+    $json['Travel.Api.dll'].Remove('Travel.Api/Fixture.cs')
+    $json['Travel.Api.dll']['Travel.Api/Other.cs'] = $document
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-document-identity-mismatch-fails' $data 'Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
     $data = New-Fixture
     Add-Content -LiteralPath $raw ' '
     Test-Receipt 'stale-cobertura-fails' $data 'Stale Cobertura coverage report: SHA-256 does not match the receipt.'
@@ -604,7 +682,7 @@ try {
     $xml = Get-Cobertura
     foreach ($class in $xml.SelectNodes('//class')) { $null = $class.RemoveChild($class.SelectSingleNode('methods')) }
     Set-Cobertura $data $xml
-    Test-Receipt 'cobertura-class-line-detail-without-methods-passes' $data $null
+    Test-Receipt 'cobertura-class-line-detail-without-methods-fails' $data 'Missing Cobertura coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
     $data = New-Fixture
     $xml = Get-Cobertura
     $classes = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes')
@@ -620,7 +698,7 @@ try {
     $data.branches.covered = 952
     $data.branches.total = 1002
     Set-Cobertura $data $xml
-    Add-FixtureBranches $data 'Travel.Api' 2 2
+    Add-FixtureBranches $data 'Travel.Api' 2 2 'Travel.Api.Generated'
     Test-Receipt 'cobertura-branch-only-generated-class-reconciles' $data $null
     $data = New-Fixture
     $xml = Get-Cobertura
@@ -675,6 +753,7 @@ try {
     $null = $generated.AppendChild($xml.CreateElement('lines'))
     $null = $package.SelectSingleNode('classes').AppendChild($generated)
     Set-Cobertura $data $xml
+    Move-FixtureBranchesToCompiler $data 'Travel.Azure' 'Travel.Azure.Generated'
     Test-Receipt 'cobertura-assembly-only-compiler-generated-branches-passes' $data $null
     $data = New-Fixture
     $xml = Get-Cobertura
