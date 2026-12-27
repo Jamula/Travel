@@ -40,6 +40,25 @@ public sealed class CosmosGatewayTests
         .GetField(name, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
     [TestMethod]
+    public async Task TripIt_cleanup_uses_bounded_index_queries_instead_of_trip_wide_lists()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string future = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("tripit-recovery"), now, future);
+        for (var index = 0; index < 60; index++)
+            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0], default);
+        var initialLists = store.TripItListReads;
+        var rows = await gateway.Query(TripItStatement("DeleteOwnerDrafts"), [trip, owner, 1], default);
+        Assert.AreEqual(25, rows.Rows.Count);
+        Assert.AreEqual(initialLists, store.TripItListReads);
+        Assert.AreEqual(1, store.TripItIndexReads);
+    }
+
+    [TestMethod]
     public async Task TripIt_callback_and_revocation_are_atomic_and_pending_cleanup_is_bounded()
     {
         var store = new FakeCosmosStore();
@@ -989,6 +1008,8 @@ public sealed class CosmosGatewayTests
         public int GrantListReads { get; private set; }
         public int MembershipReads { get; private set; }
         public int MembershipListReads { get; private set; }
+        public int TripItListReads { get; private set; }
+        public int TripItIndexReads { get; private set; }
         public int ContinuationQueries { get; private set; }
         public int ContinuationListReads { get; private set; }
         public int ActiveContinuationQueries { get; private set; }
@@ -1020,9 +1041,17 @@ public sealed class CosmosGatewayTests
             if (!Available) throw new DataUnavailableException();
             if (type == "grant") GrantListReads++;
             if (type == "member") MembershipListReads++;
+            if (type is "tripit-state" or "tripit-draft") TripItListReads++;
             if (type == "oidc-continuation") ContinuationListReads++;
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+        }
+        public Task<IReadOnlyList<CosmosItem>> TripItOlder(string type, string trip, string owner, long generation, int limit, CancellationToken token)
+        {
+            TripItIndexReads++;
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && item.TripId == trip &&
+                item.Data.Text("owner_id") == owner && item.Data.Number("generation") < generation)
+                .OrderBy(item => item.Id, StringComparer.Ordinal).Take(limit).ToArray());
         }
         public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token)
         {

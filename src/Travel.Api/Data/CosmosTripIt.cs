@@ -33,9 +33,7 @@ internal static class CosmosTripIt
     {
         if (n is "tripit-delete-owner-state" or "tripit-delete-owner-drafts")
         {
-            var rows = (await c.List(n == "tripit-delete-owner-state" ? "tripit-state" : "tripit-draft", S(a[0])))
-                .Where(row => row.Text("owner_id") == S(a[1]) && row.Number("generation") < N(a[2]))
-                .OrderBy(row => row.Key, StringComparer.Ordinal).Take(25).ToArray();
+            var rows = await c.TripItOlder(n == "tripit-delete-owner-state" ? "tripit-state" : "tripit-draft", S(a[0])!, S(a[1])!, N(a[2]), 25);
             foreach (var row in rows) c.Delete(row);
             return rows.Select(row => (object?)CosmosRow.Map(("id", row.Text("id")))).ToArray();
         }
@@ -43,12 +41,10 @@ internal static class CosmosTripIt
         {
             var marker = await c.Read("tripit-cleanup", S(a[0])!, S(a[1])!);
             if (marker is null || marker.Number("generation") != N(a[2])) return [];
-            var states = (await c.List("tripit-state", S(a[0]))).Where(row => row.Text("owner_id") == S(a[1]) &&
-                row.Number("generation") < N(a[2])).OrderBy(row => row.Key, StringComparer.Ordinal).Take(25).ToArray();
-            var drafts = (await c.List("tripit-draft", S(a[0]))).Where(row => row.Text("owner_id") == S(a[1]) &&
-                row.Number("generation") < N(a[2])).OrderBy(row => row.Key, StringComparer.Ordinal).Take(25).ToArray();
+            var states = await c.TripItOlder("tripit-state", S(a[0])!, S(a[1])!, N(a[2]), 25);
+            var drafts = await c.TripItOlder("tripit-draft", S(a[0])!, S(a[1])!, N(a[2]), 25);
             foreach (var row in states.Concat(drafts)) c.Delete(row);
-            if (states.Length == 0 && drafts.Length == 0) c.Delete(marker);
+            if (states.Count == 0 && drafts.Count == 0) c.Delete(marker);
             return states.Concat(drafts).Select(row => (object?)CosmosRow.Map(("id", row.Text("id")))).ToArray();
         }
         if (n == "tripit-complete")
@@ -169,8 +165,8 @@ internal static class CosmosTripIt
 
     private static async Task MarkCleanup(CosmosContext c, string trip, string user, long generation)
     {
-        var states = (await c.List("tripit-state", trip)).Any(row => row.Text("owner_id") == user && row.Number("generation") < generation);
-        var drafts = (await c.List("tripit-draft", trip)).Any(row => row.Text("owner_id") == user && row.Number("generation") < generation);
+        var states = (await c.TripItOlder("tripit-state", trip, user, generation, 1)).Count > 0;
+        var drafts = (await c.TripItOlder("tripit-draft", trip, user, generation, 1)).Count > 0;
         var marker = await c.Read("tripit-cleanup", trip, user);
         if (states || drafts)
         {

@@ -18,6 +18,38 @@ public sealed class TripItOAuthBatchTests
     private const string Protection = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
     [TestMethod]
+    public async Task Provider_stream_io_failure_is_sanitized()
+    {
+        var options = Microsoft.Extensions.Options.Options.Create(new TravelOptions { TripIt = new() { Enabled = true, ConsumerKey = "consumer", ConsumerSecret = "secret" } });
+        using var http = new HttpClient(new FailingStreamHandler());
+        var client = new TripItClient(http, options, TimeProvider.System);
+        var error = await Assert.ThrowsExactlyAsync<TripItException>(() => client.GetTrip("100", new("synthetic", "synthetic"), default));
+        Assert.AreEqual(HttpStatusCode.BadGateway, error.Status);
+        Assert.AreEqual("tripit_unavailable", error.Code);
+    }
+
+    private sealed class FailingStreamHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new FailingStream()) });
+    }
+
+    private sealed class FailingStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("private-provider-sentinel");
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => throw new IOException("private-provider-sentinel");
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Ownership_loss_in_flight_retires_access_even_when_member_is_removed(bool remove)

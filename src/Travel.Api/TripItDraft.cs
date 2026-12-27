@@ -13,7 +13,7 @@ public sealed record TripItItem(string Key, string Kind, TripItField<string?> Ti
     IReadOnlyList<string> UnknownFields, string? ProviderType = null, string? ProviderObjectId = null, string? ProviderSegmentId = null);
 public sealed record TripItField<T>(T Value, string Status);
 public sealed record TripItTime(string? LocalDate, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, bool AllDay,
-    bool Floating, string? LocalStart = null, string? LocalEnd = null);
+    bool Floating, string? LocalStart = null, string? LocalEnd = null, string? StartTimeZone = null, string? EndTimeZone = null);
 public sealed record TripItTrip(string Id, string? Title, string? StartDate, string? EndDate);
 
 public static class TripItDrafts
@@ -137,7 +137,8 @@ public static class TripItDrafts
                         var segmentCancelled = cancelled || ownCancellation;
                         var segmentStatus = segmentCancelled ? "Cancelled" : status;
                         var reference = id + ":segment:" + segmentId;
-                        items.Add(new(Key(reference), kind, Field(title, title is null ? "Unverified" : fieldStatus),
+                        var segmentTitle = providerType == "air" ? FlightTitle(segment, title) : title;
+                        items.Add(new(Key(reference), kind, Field(segmentTitle, segmentTitle is null ? "Unverified" : fieldStatus),
                             time.LocalDate is null && time.StartsAtUtc is null ? null : time, Field<string?>(segmentCancelled ? "cancelled" : null, segmentStatus),
                             Field(segmentLocation, segmentLocation is null ? "Unverified" : fieldStatus), Field(description, description is null ? "Unverified" : fieldStatus),
                             Field<string?>(id, fieldStatus), null, segmentCancelled,
@@ -331,6 +332,14 @@ public static class TripItDrafts
 
     private static TripItField<T> Field<T>(T value, string status) => new(value, status);
 
+    private static string? FlightTitle(JsonElement segment, string? title)
+    {
+        var airline = Text(segment, "marketing_airline_code") ?? Text(segment, "marketing_airline");
+        var flight = Text(segment, "marketing_flight_number");
+        var identifier = airline is null ? flight : flight is null ? airline : airline + " " + flight;
+        return identifier is null ? title : title is null ? identifier : title + " (" + identifier + ")";
+    }
+
     private static TripItException InvalidResponse() =>
         new(System.Net.HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned an invalid response.");
 
@@ -396,7 +405,7 @@ public static class TripItDrafts
         var floating = start.Clock is not null ? start.Date is not null && starts is null && start.Zone is null && start.Offset is null :
             end.Clock is not null && end.Date is not null && ends is null && end.Zone is null && end.Offset is null;
         return new(day, starts, ends, zone, start.Clock is null && end.Clock is null, floating,
-            localStart, localEnd);
+            localStart, localEnd, start.Zone, end.Zone);
     }
 
     private static bool Unresolved((string? Date, string? Clock, string? Zone, string? Offset) value, string? utc) =>

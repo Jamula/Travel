@@ -9,6 +9,17 @@ namespace Travel.Api.Tests;
 public sealed class TripItDraftReviewTests
 {
     [TestMethod]
+    public void Flight_segment_identity_and_start_and_end_zones_are_visible()
+    {
+        var root = Json("""{"Trip":{"id":"100"},"AirObject":{"id":"101","display_name":"Your flight","Segment":{"id":"111","marketing_airline_code":"UA","marketing_flight_number":"24","StartDateTime":{"date":"2027-04-02","time":"09:30","timezone":"America/Los_Angeles"},"EndDateTime":{"date":"2027-04-02","time":"12:30","timezone":"America/Chicago"}}}}""");
+        var item = TripItDrafts.Map("100", root, DateTimeOffset.UnixEpoch).Items.Single(value => value.Kind == "Flight");
+        Assert.AreEqual("Your flight (UA 24)", item.Title.Value);
+        Assert.AreEqual("America/Los_Angeles", item.Time!.StartTimeZone);
+        Assert.AreEqual("America/Chicago", item.Time.EndTimeZone);
+        Assert.AreEqual("America/Los_Angeles", item.Time.TimeZone);
+    }
+
+    [TestMethod]
     public void Max_page_is_null_only_when_absent()
     {
         Assert.IsNull(TripItDrafts.MaxPage(Json("{}")));

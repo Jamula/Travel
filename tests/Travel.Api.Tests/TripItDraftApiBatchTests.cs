@@ -73,6 +73,21 @@ public sealed class TripItDraftApiBatchTests
     }
 
     [TestMethod]
+    public async Task Repeated_parent_cancellation_conflicts_are_rejected_in_either_page_order()
+    {
+        foreach (var reverse in new[] { false, true })
+        {
+            using var fixture = new Fixture(page => """{"AirObject":{"id":"101","is_cancelled":""" +
+                ((page == 1) != reverse ? "false" : "true") + """},"max_page":2}""");
+            var result = await fixture.Invoke(service => service.Select(Trip, User, "100", default));
+            Assert.AreEqual(502, result.Status);
+            Assert.AreEqual("tripit_invalid_response", result.Body.GetProperty("error").Get("code"));
+            CollectionAssert.AreEqual(new[] { 1, 2 }, fixture.Handler.Pages);
+            Assert.AreEqual(0, fixture.Gateway.SaveAttempts);
+        }
+    }
+
+    [TestMethod]
     public async Task Aggregate_page_bytes_stop_preview_and_selection_before_a_third_call()
     {
         foreach (var select in new[] { false, true })

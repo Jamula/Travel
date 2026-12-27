@@ -149,7 +149,8 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
             outcome = exception.Status == HttpStatusCode.TooManyRequests ? "throttled" : exception.Status == HttpStatusCode.Forbidden ? "denied" : "failure";
             throw;
         }
-        catch (HttpRequestException) { throw new TripItException(HttpStatusCode.BadGateway, "tripit_unavailable", "TripIt could not be reached."); }
+        catch (Exception exception) when (exception is HttpRequestException or IOException)
+        { throw new TripItException(HttpStatusCode.BadGateway, "tripit_unavailable", "TripIt could not be reached."); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         { throw new TripItException(HttpStatusCode.GatewayTimeout, "tripit_timeout", "TripIt did not respond in time."); }
         finally
