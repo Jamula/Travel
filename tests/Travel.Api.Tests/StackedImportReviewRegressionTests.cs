@@ -360,6 +360,30 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task Cosmos_rollback_rejects_an_oversized_restored_page_before_staging()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var first = ImportContract.DuplicateKey("tripit-calendar", "first");
+        var second = Enumerable.Range(0, 1000).Select(index => "second-" + index)
+            .First(value => ImportContract.DuplicateKey("tripit-calendar", value)[0] == first[0] &&
+                (Convert.ToInt32(ImportContract.DuplicateKey("tripit-calendar", value)[1].ToString(), 16) < 8) == (Convert.ToInt32(first[1].ToString(), 16) < 8));
+        var initial = await host.Preview(owner, Calendar(Event("first", "First", "20270402T093000Z", extra: "DESCRIPTION:" + new string('a', 200_000))));
+        await host.Confirm(owner, initial);
+        Assert.IsTrue((await host.Commit(owner, initial)).IsSuccessStatusCode);
+        var replacement = await host.Preview(owner, Calendar(Event("first", "Small replacement", "20270402T093000Z")));
+        var conflict = Get(replacement, "conflicts")!.Value[0];
+        await host.Confirm(owner, replacement, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+        Assert.IsTrue((await host.Commit(owner, replacement)).IsSuccessStatusCode);
+        var added = await host.Preview(owner, Calendar(Event(second, "Added", "20270402T103000Z", extra: "DESCRIPTION:" + new string('b', 100_000))));
+        await host.Confirm(owner, added);
+        Assert.IsTrue((await host.Commit(owner, added)).IsSuccessStatusCode);
+        var rollback = await host.Rollback(owner, replacement);
+        Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
+        Assert.IsTrue((await host.Itinerary(owner)).EnumerateArray().Any(item => Has(item, "Small replacement")));
+    }
+
+    [TestMethod]
     public async Task Rollback_preserves_sources_created_by_another_draft_and_rejects_independent_itinerary_edits()
     {
         await using var host = await Host.Start(false);
