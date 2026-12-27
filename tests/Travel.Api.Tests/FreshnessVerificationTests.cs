@@ -765,6 +765,7 @@ public sealed class FreshnessVerificationTests
         public Task<CosmosItem?> Get(string id, CancellationToken token) { Gets.Enqueue(id); return inner.Get(id, token); }
         public Task<bool> Exists(string id, CancellationToken token) => inner.Exists(id, token);
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) => inner.List(type, tripId, token);
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) => inner.Memberships(user, token);
         public Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token) =>
             inner.Reminders(query, threshold, tripId, limit, token);
         public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token) => inner.Commit(writes, token);
