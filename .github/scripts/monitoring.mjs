@@ -549,7 +549,8 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   evidence.requiredChecks = required;
   const priorTracking = trackingRuns(issue);
   const priorOrigins = originRuns(issue);
-  const tracking = [...new Set([...priorTracking, ...(evidence.syntheticFailureTriggered === true ? [evidence.runId] : [])])];
+  const tracking = [...new Set([...priorTracking, ...(evidence.syntheticFailureTriggered === true ? [evidence.runId] : []),
+    ...(Array.isArray(evidence.trackingRuns) ? evidence.trackingRuns.filter(positive) : [])])];
   evidence.trackingRuns = tracking;
   if (evidence.status === "passed") {
     if (issue?.state === "open") {
@@ -712,6 +713,7 @@ async function main() {
     if (env.ARTIFACT_OUTCOME === "failure" && evidence.syntheticFailureTriggered === true) evidence.trackingRun = evidence.runId;
     const owner = env.MONITORING_OWNER || defaultOwner;
     const recovery = evidence.status === "passed";
+    const finalizeRecovery = env.FINALIZE_RECOVERY !== "false";
     let alertResult;
     let trackingResult;
     if (recovery) {
@@ -725,7 +727,7 @@ async function main() {
       const tracking = trackingRuns(incident);
       const candidates = [...new Set([...tracking, ...(evidence.syntheticFailureRequested && evidence.attempt > 1 ? [evidence.runId] : [])])];
       evidence.trackingRuns = candidates;
-      const results = remaining.length ? [{ status: "fulfilled", value: { action: "pending", remaining } }] :
+      const results = remaining.length || (!finalizeRecovery && candidates.length) ? [{ status: "fulfilled", value: { action: "pending", remaining } }] :
         await Promise.allSettled(candidates.map(run => {
           const data = run === evidence.runId ? evidence : { ...evidence, runId: run, verifyingRunId: evidence.runId,
             verifyingAttempt: evidence.attempt, attempt: 2, syntheticFailureRequested: true,

@@ -145,6 +145,7 @@ jobs:
           REPORT_FILE: ${{ runner.temp }}/monitoring-report.md
           REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
           ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
+          FINALIZE_RECOVERY: 'false'
         run: node .github/scripts/monitoring.mjs notify
       - name: Retain final sanitized dashboard artifact
         id: final-artifact
@@ -158,15 +159,16 @@ jobs:
             ${{ runner.temp }}/monitoring-report.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Record final artifact failure and reopen alert
-        if: always() && steps.final-artifact.outcome == 'failure'
+      - name: Finalize recovery after all required artifacts
+        if: always() && steps.checkout.outcome == 'success' && steps.notify.outcome != 'skipped'
         env:
           GH_TOKEN: ${{ github.token }}
           MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
           EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
           REPORT_FILE: ${{ runner.temp }}/monitoring-report.md
           REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
-          ARTIFACT_OUTCOME: failure
+          ARTIFACT_OUTCOME: ${{ steps.final-artifact.outcome }}
+          FINALIZE_RECOVERY: 'true'
         run: node .github/scripts/monitoring.mjs notify
       - name: Publish final dashboard fallback
         if: always() && steps.notify.outcome == 'skipped' && steps.checkout.outcome == 'success'

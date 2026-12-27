@@ -451,6 +451,20 @@ test("open incidents persist reduced requirements and closed incidents do not ca
   assert.doesNotMatch(issue.body, /required:.*authenticated/);
 });
 
+test("missing failure tracking supplied by a rerun is persisted by incident updates", async () => {
+  let issue = { number: 333, state: "open", title: "Travel operational monitoring alert", body: "<!-- travel-monitoring-alert:v1 -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [issue]);
+    const data = JSON.parse(init.body);
+    if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const failed = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  failed.trackingRuns = [123];
+  await notify(github, failed);
+  assert.match(issue.body, /travel-monitoring-tracking:123/);
+});
+
 test("synthetic tracking provenance survives scheduled failures and cannot reconstruct a different run", async () => {
   let issue = null;
   const mutations = [];
@@ -726,6 +740,10 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
   assert.match(await readFile(report, "utf8"), /Current checks: \*\*failed\*\*/);
   assert.equal(JSON.parse(await readFile(json, "utf8")).evidence.checks.notification.status, "failed");
+  const prefinal = cli("notify", { GITHUB_RUN_ATTEMPT: "2", FINALIZE_RECOVERY: "false" });
+  assert.equal(prefinal.status, 0, prefinal.stderr);
+  assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+  assert.equal(JSON.parse(await readFile(state, "utf8")).comments.some(comment => comment.body.includes(":recovery")), false);
   const artifactFailure = cli("notify", { GITHUB_RUN_ATTEMPT: "2", ARTIFACT_OUTCOME: "failure" });
   assert.equal(artifactFailure.status, 1, artifactFailure.stderr);
   assert.equal(JSON.parse(await readFile(json, "utf8")).evidence.checks.artifact.status, "failed");
