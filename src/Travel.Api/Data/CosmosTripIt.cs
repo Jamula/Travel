@@ -18,6 +18,13 @@ internal static class CosmosTripIt
         }
         if (n == "tripit-cleanup-pending")
             return (await c.List("tripit-cleanup")).Select(row => (object?)CosmosFeatureCommands.Project(row, "trip_id", "owner_id", "generation")).ToArray();
+        if (n is "tripit-revocations-pending" or "tripit-owner-revocations-pending")
+        {
+            var rows = (await c.List("tripit-revocation")).Where(row => n == "tripit-revocations-pending" || row.Text("credential_id") == S(a[0]))
+                .OrderBy(row => row.Text("created_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal);
+            return (n == "tripit-revocations-pending" ? rows.Take(25) : rows)
+                .Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "credential_id", "token", "secret")).ToArray();
+        }
         var draft = await c.Read("tripit-draft", S(a[0])!, S(a[1])!, S(a[2])!);
         return draft is null ? [] : [CosmosFeatureCommands.Project(draft, "payload", "generation")];
     }
@@ -65,14 +72,35 @@ internal static class CosmosTripIt
             if (!await c.Owner(S(a[2]), S(a[3]))) return [];
             var revision = await Bump(c, S(a[2])!, S(a[3])!);
             var access = await c.Read("tripit-state", S(a[1])!);
-            if (access is not null) c.Delete(access);
+            if (access?.Text("kind") != "access" || access.Text("trip_id") != S(a[2]) || access.Text("owner_id") != S(a[3])) access = null;
+            var revocationId = S(a[0]) + ":" + revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (access is not null)
+            {
+                if (access.Text("token") is { } credential && access.Text("secret") is { } secret)
+                    QueueRevocation(c, revocationId, S(a[1])!, credential, secret, S(a[4])!);
+                c.Delete(access);
+            }
             var requests = (await c.List("tripit-state", S(a[2]))).Where(row => row.Text("owner_id") == S(a[3]) &&
                 row.Text("kind") == "request" && row.Number("generation") < revision).OrderBy(row => row.Key, StringComparer.Ordinal).Take(25).ToArray();
             var drafts = (await c.List("tripit-draft", S(a[2]))).Where(row => row.Text("owner_id") == S(a[3]) &&
                 row.Number("generation") < revision).OrderBy(row => row.Key, StringComparer.Ordinal).Take(25).ToArray();
             foreach (var row in requests.Concat(drafts)) c.Delete(row);
             await MarkCleanup(c, S(a[2])!, S(a[3])!, revision);
-            return [CosmosRow.Map(("generation", revision))];
+            return [CosmosRow.Map(("id", a[0]), ("token", access?.Text("token")), ("secret", access?.Text("secret")),
+                ("generation", revision), ("revocation_id", revocationId))];
+        }
+        if (n == "tripit-save-revocation")
+        {
+            if (await c.Read("tripit-revocation", S(a[0])!) is not null) return [];
+            QueueRevocation(c, S(a[0])!, S(a[1])!, S(a[2])!, S(a[3])!, S(a[4])!);
+            return [CosmosRow.Map(("id", a[0]))];
+        }
+        if (n == "tripit-finish-revocation")
+        {
+            var row = await c.Read("tripit-revocation", S(a[0])!);
+            if (row is null) return [];
+            c.Delete(row);
+            return [CosmosRow.Map(("id", a[0]))];
         }
         if (n == "tripit-delete-requests")
         {
@@ -151,6 +179,9 @@ internal static class CosmosTripIt
         }
         else if (marker is not null) c.Delete(marker);
     }
+
+    private static void QueueRevocation(CosmosContext c, string id, string credentialId, string token, string secret, string created) =>
+        c.New("tripit-revocation", [id], CosmosRow.Map(("id", id), ("credential_id", credentialId), ("token", token), ("secret", secret), ("created_at", created)));
 
     private static string? S(object? value) => CosmosCommands.S(value);
     private static long N(object? value) => CosmosCommands.N(value);

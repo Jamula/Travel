@@ -51,7 +51,7 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
     public async Task Revoke(TripItToken credential, CancellationToken token)
     {
         if (options.Value.TripIt.RevocationUrl is not { } url) return;
-        await Send(HttpMethod.Post, new Uri(url), null, credential, value => value, token);
+        await Send(HttpMethod.Post, new Uri(url), null, credential, RevocationResponse, token);
     }
 
     public Task<JsonElement> ListTrips(TripItToken credential, int page, bool past, CancellationToken token) =>
@@ -202,6 +202,16 @@ public sealed class TripItClient(HttpClient client, IOptions<TravelOptions> opti
             return root.Clone();
         }
         catch (JsonException) { throw InvalidResponse(); }
+    }
+
+    private static string RevocationResponse(string content)
+    {
+        var value = content.TrimStart();
+        if (value.Length == 0) return content;
+        if (value[0] is '{' or '[' or '"') return Json(content).GetRawText();
+        if (value == "null" || value == "true" || value == "false") return Json(content).GetRawText();
+        if (value.Split('&').Any(pair => pair.Split('=', 2) is not [var key, _] || key.Length == 0)) throw InvalidResponse();
+        return content;
     }
 
     private static void ValidateId(string id)

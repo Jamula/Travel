@@ -4,16 +4,37 @@ using Travel.Api.Data;
 namespace Travel.Api;
 
 public sealed class TripItCleanupService(IWorkerGateway data, IOptions<TravelOptions> options, ILogger<TripItCleanupService> logger,
-    TimeProvider? clock = null) : BackgroundService
+    TimeProvider? clock = null, IServiceScopeFactory? scopes = null) : BackgroundService
 {
+    private const int MaxBatches = 10;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (options.Value.DataProvider != "cosmos") return;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30), clock ?? TimeProvider.System);
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
                 await Drain(data, logger, stoppingToken);
+                if (scopes is not null && options.Value.TripIt.RevocationUrl is not null)
+                {
+                    try
+                    {
+                        await using var scope = scopes.CreateAsyncScope();
+                        var client = scope.ServiceProvider.GetRequiredService<TripItClient>();
+                        await TripItService.RetryRevocations(data, client, options, stoppingToken);
+                    }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                    catch (DataUnavailableException)
+                    {
+                        logger.LogWarning("TripIt revocation retry {Operation} {Outcome}", "tripit.revocation.retry", "unavailable");
+                    }
+                    catch (Exception)
+                    {
+                        logger.LogError("TripIt revocation retry {Operation} {Outcome}", "tripit.revocation.retry", "failed");
+                    }
+                }
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
@@ -25,15 +46,35 @@ public sealed class TripItCleanupService(IWorkerGateway data, IOptions<TravelOpt
             var pending = await data.Query(TripItSql.PendingCleanup, [], token);
             foreach (var row in pending.Rows)
             {
-                var trip = row.Text("trip_id");
-                var owner = row.Text("owner_id");
-                var generation = row.Number("generation");
-                while ((await data.Query(TripItSql.CleanupOwner, [trip, owner, generation], token)).Rows.Count > 0) { }
+                for (var batch = 0; batch < MaxBatches; batch++)
+                {
+                    try
+                    {
+                        var result = await data.Query(TripItSql.CleanupOwner, [row.Text("trip_id"), row.Text("owner_id"), row.Number("generation")], token);
+                        if (result.Rows.Count == 0) break;
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                    catch (DataUnavailableException)
+                    {
+                        logger.LogWarning("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "unavailable");
+                        break;
+                    }
+                    catch (Exception)
+                    {
+                        logger.LogError("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "failed");
+                        break;
+                    }
+                }
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (DataUnavailableException)
         {
             logger.LogWarning("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "unavailable");
+        }
+        catch (Exception)
+        {
+            logger.LogError("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "failed");
         }
     }
 }

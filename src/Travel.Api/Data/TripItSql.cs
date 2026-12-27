@@ -22,11 +22,22 @@ internal static class TripItSql
         RETURNING id
         """;
     internal const string Revoke = """
-        INSERT INTO tripit_revoke_commands(id,access_id,trip_id,owner_id,created_at)
-        SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
-        ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at
-        RETURNING id
+        WITH command AS (SELECT ? AS id,? AS access_id,? AS trip_id,? AS owner_id,? AS created_at)
+        INSERT INTO tripit_revoke_commands(id,access_id,trip_id,owner_id,created_at,token,secret,generation)
+        SELECT c.id,c.access_id,c.trip_id,c.owner_id,c.created_at,s.token,s.secret,
+          COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=c.trip_id AND owner_id=c.owner_id),0)+1
+        FROM command c LEFT JOIN tripit_state s ON s.id=c.access_id AND s.kind='access' AND s.trip_id=c.trip_id AND s.owner_id=c.owner_id
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,token=excluded.token,secret=excluded.secret,generation=excluded.generation
+        RETURNING id,token,secret,generation,id || ':' || generation AS revocation_id
         """;
+    internal const string PendingRevocations = "SELECT id,credential_id,token,secret FROM tripit_revocations ORDER BY created_at,id LIMIT 25";
+    internal const string PendingOwnerRevocations = "SELECT id,credential_id,token,secret FROM tripit_revocations WHERE credential_id=? ORDER BY created_at,id";
+    internal const string SaveRevocation = """
+        INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(id) DO NOTHING RETURNING id
+        """;
+    internal const string FinishRevocation = "DELETE FROM tripit_revocations WHERE id=? RETURNING id";
     internal const string DeleteState = "DELETE FROM tripit_state WHERE id=? RETURNING id";
     internal const string DeleteRequests = """
         DELETE FROM tripit_state WHERE id IN (SELECT id FROM tripit_state WHERE trip_id=? AND owner_id=? AND kind='request'
@@ -34,8 +45,25 @@ internal static class TripItSql
         """;
     internal const string DeleteOwnerState = "DELETE FROM tripit_state WHERE id IN (SELECT id FROM tripit_state WHERE trip_id=? AND owner_id=? AND generation<? ORDER BY id LIMIT 25) RETURNING id";
     internal const string DeleteOwnerDrafts = "DELETE FROM tripit_drafts WHERE id IN (SELECT id FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND generation<? ORDER BY id LIMIT 25) RETURNING id";
-    internal const string PendingCleanup = "SELECT NULL AS trip_id,NULL AS owner_id,0 AS generation WHERE 0";
-    internal const string CleanupOwner = "DELETE FROM tripit_state WHERE 0 AND trip_id=? AND owner_id=? AND generation<? RETURNING id";
+    internal const string PendingCleanup = "SELECT trip_id,owner_id,generation FROM tripit_cleanup ORDER BY trip_id,owner_id";
+    internal const string CleanupOwner = """
+        WITH target AS (SELECT ? AS trip_id,? AS owner_id,? AS generation),
+        work AS (
+          SELECT 'state' AS kind,id FROM tripit_state s JOIN target t ON s.trip_id=t.trip_id AND s.owner_id=t.owner_id AND s.generation<t.generation
+            ORDER BY id LIMIT 25
+        ), drafts AS (
+          SELECT 'draft' AS kind,id FROM tripit_drafts d JOIN target t ON d.trip_id=t.trip_id AND d.owner_id=t.owner_id AND d.generation<t.generation
+            ORDER BY id LIMIT 25
+        ), selected AS (
+          SELECT kind,id FROM work UNION ALL SELECT kind,id FROM drafts
+          UNION ALL SELECT 'marker','' WHERE NOT EXISTS(SELECT 1 FROM work) AND NOT EXISTS(SELECT 1 FROM drafts)
+        )
+        INSERT INTO tripit_cleanup_commands(command_id,id,kind,trip_id,owner_id,generation)
+        SELECT t.trip_id || ':' || t.owner_id || ':' || s.kind || ':' || s.id,s.id,s.kind,t.trip_id,t.owner_id,t.generation
+        FROM selected s CROSS JOIN target t JOIN tripit_cleanup m ON m.trip_id=t.trip_id AND m.owner_id=t.owner_id AND m.generation=t.generation
+        ON CONFLICT(command_id) DO NOTHING
+        RETURNING id
+        """;
     internal const string Draft = "SELECT payload,generation FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND provider_trip_id=?";
     internal const string DeleteDraft = "DELETE FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND provider_trip_id=? RETURNING id";
     internal const string SaveDraft = """

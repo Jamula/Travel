@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Travel.Api.Data;
@@ -51,11 +52,49 @@ public static class TripItRegistration
 
 public sealed class TripItService(IWorkerGateway data, TripItClient client, IOptions<TravelOptions> options, TimeProvider clock)
 {
-    internal static async Task CleanupOwnership(IWorkerGateway data, string trip, string user, CancellationToken token)
+    private const int MaxDraftBytes = 2_000_000;
+    private const int MaxDraftItems = 2_500;
+    private const int MaxObjectPages = 100;
+    private static readonly string[] SegmentFields = ["Segment", "AirSegment", "RailSegment", "CarSegment", "CruiseSegment", "TransportSegment"];
+
+    internal static async Task CleanupOwnership(IWorkerGateway data, string trip, string user, CancellationToken token, ILogger? logger = null, long? generation = null)
     {
-        var generation = (await data.Query(TripItSql.Generation, [trip, user], token)).First?.Number("generation") ?? 0;
-        while ((await data.Query(TripItSql.DeleteOwnerState, [trip, user, generation], token)).Rows.Count == 25) { }
-        while ((await data.Query(TripItSql.DeleteOwnerDrafts, [trip, user, generation], token)).Rows.Count == 25) { }
+        try
+        {
+            generation ??= (await data.Query(TripItSql.Generation, [trip, user], token)).First?.Number("generation") ?? 0;
+            var stateDrained = await Drain(TripItSql.DeleteOwnerState);
+            var draftsDrained = await Drain(TripItSql.DeleteOwnerDrafts);
+            if (stateDrained && draftsDrained)
+                await data.Query(TripItSql.CleanupOwner, [trip, user, generation], token);
+
+            async Task<bool> Drain(string sql)
+            {
+                try
+                {
+                    for (var batch = 0; batch < 3; batch++)
+                        if ((await data.Query(sql, [trip, user, generation], token)).Rows.Count < 25) return true;
+                    return false;
+                }
+                catch (Exception exception) when (exception is DataUnavailableException || exception is OperationCanceledException && token.IsCancellationRequested)
+                {
+                    logger?.LogWarning("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "unavailable");
+                    return false;
+                }
+                catch (Exception)
+                {
+                    logger?.LogError("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "failed");
+                    return false;
+                }
+            }
+        }
+        catch (Exception exception) when (exception is DataUnavailableException || exception is OperationCanceledException && token.IsCancellationRequested)
+        {
+            logger?.LogWarning("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "unavailable");
+        }
+        catch (Exception)
+        {
+            logger?.LogError("TripIt cleanup {Operation} {Outcome}", "tripit.cleanup", "failed");
+        }
     }
 
     public async Task<IResult> Start(string trip, string user, HttpContext context, CancellationToken token) => await Run(async () =>
@@ -99,21 +138,27 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var access = await client.AccessToken(request, token);
         var trip = current.Text("trip_id");
         var user = current.Text("owner_id");
-        if (!await Owner(trip, user, token)) return Http.Error(Http.Forbidden);
         var now = clock.GetUtcNow();
         var key = options.Value.TripIt.TokenProtectionKey!;
         var accessId = AccessId(trip, user);
+        var encryptedToken = TripItProtection.Encrypt(key, access.Token, accessId + ":token");
+        var encryptedSecret = TripItProtection.Encrypt(key, access.Secret, accessId + ":secret");
         var completed = (await data.Query(TripItSql.Complete, [id, accessId, trip, user, generation,
-            TripItProtection.Encrypt(key, access.Token, accessId + ":token"), TripItProtection.Encrypt(key, access.Secret, accessId + ":secret"),
+            encryptedToken, encryptedSecret,
             Http.Stamp(now.AddYears(10)), Http.Stamp(now), id, trip, user, generation, Http.Stamp(now), trip, user, trip, user, generation,
             id, user, Http.Stamp(now)], token)).First;
         if (completed is null)
         {
             if (options.Value.TripIt.RevocationUrl is not null &&
-                (await Generation(trip, user, token) != generation || (await data.Query(TripItSql.SessionActive, [session, user, Http.Stamp(clock.GetUtcNow())], token)).First is null))
+                (!Active(current.OptionalText("expires_at")) || await Generation(trip, user, token) != generation ||
+                (await data.Query(TripItSql.SessionActive, [session, user, Http.Stamp(clock.GetUtcNow())], token)).First is null))
             {
+                var revocationId = TokenService.Hash("tripit:discarded:" + access.Token + "\0" + access.Secret);
+                try { await data.Query(TripItSql.SaveRevocation, [revocationId, accessId, encryptedToken, encryptedSecret, Http.Stamp(now)], token); }
+                catch (DataUnavailableException) { }
                 try { await client.Revoke(access, CancellationToken.None); }
                 catch (TripItException) { return Http.Error(new ApiError(502, "tripit_provider_revocation_failed", "TripIt could not revoke the discarded authorization.")); }
+                await FinishRevocation(data, revocationId, token);
             }
             return Http.Error(Http.Conflict);
         }
@@ -131,21 +176,69 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     public async Task<IResult> Revoke(string trip, string user, CancellationToken token) => await Run(async () =>
     {
         if (!await Owner(trip, user, token)) return Http.Error(Http.Forbidden);
-        var access = await Credential(trip, user, token);
         var now = clock.GetUtcNow();
-        var revoked = (await data.Query(TripItSql.Revoke, [GenerationId(trip, user), AccessId(trip, user), trip, user, Http.Stamp(now), trip, user], token)).First;
+        var accessId = AccessId(trip, user);
+        var revoked = (await data.Query(TripItSql.Revoke, [GenerationId(trip, user), accessId, trip, user, Http.Stamp(now), trip, user], token)).First;
         if (revoked is null) return Http.Error(Http.Conflict);
-        var generation = await Generation(trip, user, token);
-        while ((await data.Query(TripItSql.DeleteRequests, [trip, user, generation, Http.Stamp(now)], token)).Rows.Count == 25) { }
+        var access = Unprotect(revoked.Value, accessId);
+        var hadCredential = access is not null;
         string? warning = null;
-        if (access is not null && options.Value.TripIt.RevocationUrl is not null)
+        if (options.Value.TripIt.RevocationUrl is not null && access is not null)
         {
             try { await client.Revoke(access, token); }
             catch (TripItException) { warning = "provider_revocation_failed"; }
+            if (warning is null) await FinishRevocation(data, revoked.Value.Text("revocation_id"), token);
         }
-        return Http.Json(new { revoked = true, providerRevocation = access is null ? "not_authorized" :
+        else if (options.Value.TripIt.RevocationUrl is not null)
+        {
+            try
+            {
+                var pending = await data.Query(TripItSql.PendingOwnerRevocations, [accessId], token);
+                hadCredential = pending.Rows.Count > 0;
+                if (pending.Rows.Count > 0)
+                {
+                    var key = options.Value.TripIt.TokenProtectionKey;
+                    foreach (var row in pending.Rows)
+                    {
+                        if (Unprotect(row, row.Text("credential_id"), key) is not { } credential) { warning = "provider_revocation_failed"; continue; }
+                        try { await client.Revoke(credential, token); }
+                        catch (TripItException) { warning = "provider_revocation_failed"; continue; }
+                        await FinishRevocation(data, row.Text("id"), token);
+                    }
+                }
+            }
+            catch (DataUnavailableException) { warning = "provider_revocation_failed"; }
+        }
+        else if (access is not null) await FinishRevocation(data, revoked.Value.Text("revocation_id"), token);
+        try
+        {
+            while ((await data.Query(TripItSql.DeleteRequests, [trip, user, revoked.Value.Number("generation"), Http.Stamp(now)], token)).Rows.Count == 25) { }
+        }
+        catch (DataUnavailableException) { }
+        await CleanupOwnership(data, trip, user, token, logger: null, generation: revoked.Value.Number("generation"));
+        return Http.Json(new { revoked = true, providerRevocation = !hadCredential ? "not_authorized" :
             options.Value.TripIt.RevocationUrl is null ? "local_only" : warning is null ? "revoked" : "failed", warning });
     });
+
+    internal static async Task RetryRevocations(IWorkerGateway data, TripItClient client, IOptions<TravelOptions> options, CancellationToken token)
+    {
+        if (options.Value.TripIt.RevocationUrl is null) return;
+        var pending = await data.Query(TripItSql.PendingRevocations, [], token);
+        foreach (var row in pending.Rows)
+        {
+            if (Unprotect(row, row.Text("credential_id"), options.Value.TripIt.TokenProtectionKey) is not { } credential) continue;
+            try { await client.Revoke(credential, token); }
+            catch (TripItException) { continue; }
+            await FinishRevocation(data, row.Text("id"), token);
+        }
+    }
+
+    private static async Task FinishRevocation(IWorkerGateway data, string? id, CancellationToken token)
+    {
+        if (id is null) return;
+        try { await data.Query(TripItSql.FinishRevocation, [id], token); }
+        catch (DataUnavailableException) { }
+    }
 
     public async Task<IResult> Trips(string trip, string user, int page, bool past, CancellationToken token) => await Run(async () =>
     {
@@ -161,7 +254,13 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     {
         if (!await Owner(trip, user, token)) return Http.Error(Http.Forbidden);
         var access = await RequireCredential(trip, user, token);
-        return Http.Json(await client.GetObject(type, objectId, access, token));
+        var root = await client.GetObject(type, objectId, access, token);
+        if (!root.TryGetProperty("Warning", out _)) return Http.Json(root);
+        var fields = root.EnumerateObject().Where(pair => pair.Name is not ("Warning" or "warnings"))
+            .ToDictionary(pair => pair.Name, pair => (object?)pair.Value, StringComparer.Ordinal);
+        var warnings = ProviderWarnings(root).ToArray();
+        if (warnings.Length > 0) fields["warnings"] = warnings;
+        return Http.Json(fields);
     });
 
     public async Task<IResult> Preview(string trip, string user, string providerTripId, CancellationToken token) => await Run(async () =>
@@ -180,7 +279,9 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var draft = await ReadDraft(providerTripId, access, token);
         var now = Http.Stamp(clock.GetUtcNow());
         var id = TokenService.Hash(trip + "\0" + user + "\0" + providerTripId);
-        var saved = (await data.Query(TripItSql.SaveDraft, [id, trip, user, providerTripId, TripItDrafts.Serialize(draft), now, now, generation,
+        var payload = TripItDrafts.Serialize(draft);
+        ValidateDraftSize(payload, trip, user, providerTripId, id, now, generation);
+        var saved = (await data.Query(TripItSql.SaveDraft, [id, trip, user, providerTripId, payload, now, now, generation,
             trip, user, trip, user, generation], token)).First;
         return saved is null ? Http.Error(Http.Conflict) : Http.Json(new { draft, committed = false }, 201);
     });
@@ -203,26 +304,122 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     private async Task<TripItDraft> ReadDraft(string providerTripId, TripItToken access, CancellationToken token)
     {
         var root = await client.GetTrip(providerTripId, access, token);
-        var pages = new List<JsonElement>();
+        var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var indexes = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+        var warnings = new HashSet<string>(StringComparer.Ordinal);
+        var bytes = 0;
+        var items = 0;
+        if (!root.TryGetProperty("Trip", out var trip) || trip.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array))
+            throw new TripItException(HttpStatusCode.NotFound, "tripit_not_found", "The selected TripIt trip was not returned.");
+        fields["Trip"] = trip.Clone();
+        ReadPage(root);
         var page = 1;
         while (true)
         {
             var objects = await client.ListObjects(providerTripId, page, access, token);
-            pages.Add(objects);
             var maximum = TripItDrafts.MaxPage(objects);
+            if (maximum > MaxObjectPages) throw new TripItException(HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned too many object pages.");
+            ReadPage(objects);
             if (maximum is null || page >= maximum) break;
-            if (page >= 100) throw new TripItException(HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned too many object pages.");
             page++;
         }
-        var result = TripItDrafts.Map(providerTripId, TripItDrafts.Merge(root, pages), clock.GetUtcNow());
-        var warnings = new[] { root }.Concat(pages).SelectMany(ProviderWarnings).Distinct().ToArray();
-        return warnings.Length == 0 ? result : result with { Warnings = result.Warnings.Concat(warnings).Distinct().ToArray() };
+        var result = TripItDrafts.Map(providerTripId, JsonSerializer.SerializeToElement(fields), clock.GetUtcNow());
+        return warnings.Count == 0 ? result : result with { Warnings = result.Warnings.Concat(warnings).Distinct().ToArray() };
+
+        void ReadPage(JsonElement value)
+        {
+            var size = Encoding.UTF8.GetByteCount(value.GetRawText());
+            if (size > MaxDraftBytes - bytes) throw DraftTooLarge("The TripIt draft is too large to process safely.");
+            bytes += size;
+            warnings.UnionWith(ProviderWarnings(value));
+            foreach (var pair in value.EnumerateObject())
+            {
+                if (!pair.Name.EndsWith("Object", StringComparison.Ordinal)) continue;
+                if (pair.Value.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)) continue;
+                if (!fields.TryGetValue(pair.Name, out var field))
+                {
+                    field = new List<JsonElement>();
+                    fields[pair.Name] = field;
+                }
+                var entries = (List<JsonElement>)field!;
+                if (!indexes.TryGetValue(pair.Name, out var ids)) indexes[pair.Name] = ids = new(StringComparer.Ordinal);
+                foreach (var item in Objects(pair.Value))
+                {
+                    var count = ItemCount(item, MaxDraftItems - items);
+                    if (count > MaxDraftItems - items) throw DraftTooLarge("The TripIt draft has too many items to process safely.");
+                    items += count;
+                    var id = ProviderId(item);
+                    if (id is not null && ids.TryGetValue(id, out var index))
+                    {
+                        var previous = new Dictionary<string, object?> { ["Trip"] = new { id = providerTripId }, [pair.Name] = entries[index] };
+                        var next = new Dictionary<string, object?> { [pair.Name] = item };
+                        var merged = TripItDrafts.Merge(JsonSerializer.SerializeToElement(previous), [JsonSerializer.SerializeToElement(next)]);
+                        entries[index] = merged.GetProperty(pair.Name)[0].Clone();
+                    }
+                    else
+                    {
+                        if (id is not null) ids[id] = entries.Count;
+                        entries.Add(item.Clone());
+                    }
+                }
+            }
+        }
     }
+
+    private static IEnumerable<JsonElement> Objects(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Object) yield return value;
+        if (value.ValueKind != JsonValueKind.Array) yield break;
+        foreach (var item in value.EnumerateArray())
+            if (item.ValueKind == JsonValueKind.Object) yield return item;
+    }
+
+    private static int ItemCount(JsonElement value, int remaining)
+    {
+        foreach (var field in SegmentFields)
+            if (value.TryGetProperty(field, out var segments))
+            {
+                var count = segments.ValueKind == JsonValueKind.Object ? 1 : 0;
+                if (segments.ValueKind == JsonValueKind.Array)
+                    foreach (var item in segments.EnumerateArray())
+                        if (item.ValueKind == JsonValueKind.Object && ++count > remaining) return count;
+                if (count > 0) return count;
+            }
+        return 1;
+    }
+
+    private static string? ProviderId(JsonElement value)
+    {
+        if (!value.TryGetProperty("id", out var field)) return null;
+        var id = field.ValueKind == JsonValueKind.String ? field.GetString() : field.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False ?
+            field.GetRawText() : null;
+        return string.IsNullOrWhiteSpace(id) || id.Length > 4096 ? null : id;
+    }
+
+    private static void ValidateDraftSize(string payload, string trip, string user, string providerTripId, string id, string now, long generation)
+    {
+        if (Encoding.UTF8.GetByteCount(payload) > MaxDraftBytes) throw DraftTooLarge("The TripIt draft is too large to save.");
+        var row = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["id"] = id, ["trip_id"] = trip, ["owner_id"] = user, ["provider_trip_id"] = providerTripId, ["created_at"] = now,
+            ["payload"] = payload, ["updated_at"] = now, ["generation"] = generation
+        });
+        var envelope = new Dictionary<string, string>
+        {
+            ["id"] = CosmosRow.Id("tripit-draft", trip, user, providerTripId),
+            ["partitionKey"] = CosmosStore.Partition, ["type"] = "tripit-draft", ["data"] = row.GetRawText(), ["tripId"] = trip
+        };
+        if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope)) > MaxDraftBytes)
+            throw DraftTooLarge("The TripIt draft is too large to save.");
+    }
+
+    private static TripItException DraftTooLarge(string message) => new(HttpStatusCode.BadGateway, "tripit_draft_too_large", message);
 
     private static IEnumerable<string> ProviderWarnings(JsonElement root)
     {
         if (root.TryGetProperty("Warning", out var warnings) && (warnings.ValueKind == JsonValueKind.Object ||
-            warnings.ValueKind == JsonValueKind.Array && warnings.GetArrayLength() > 0))
+            warnings.ValueKind == JsonValueKind.Array && warnings.GetArrayLength() > 0 ||
+            warnings.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(warnings.GetString())))
             yield return "provider_warning";
     }
 
@@ -247,10 +444,11 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
             trip, user, trip, user, generation], token)).First is not null;
     }
 
-    private TripItToken? Unprotect(JsonElement row, string id)
+    private TripItToken? Unprotect(JsonElement row, string? id) => Unprotect(row, id, options.Value.TripIt.TokenProtectionKey);
+
+    private static TripItToken? Unprotect(JsonElement row, string? id, string? key)
     {
-        var key = options.Value.TripIt.TokenProtectionKey;
-        if (!TripItProtection.ValidKey(key)) return null;
+        if (id is null || !TripItProtection.ValidKey(key)) return null;
         var access = TripItProtection.Decrypt(key!, row.OptionalText("token"), id + ":token");
         var secret = TripItProtection.Decrypt(key!, row.OptionalText("secret"), id + ":secret");
         return access is null || secret is null ? null : new(access, secret);
