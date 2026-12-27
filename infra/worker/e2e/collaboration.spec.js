@@ -34,7 +34,7 @@ async function collaboration(page) {
     holdArchiveKind: null, archiveStarted: false, archiveReleased: false, releaseArchive: null,
     holdArchiveOnce: false, holdRead: null, readStarted: false, readReleased: false, releaseRead: null,
     holdSecondItinerary: false, secondItineraryStarted: false, releaseSecondItinerary: null,
-    holdReadStatus: 401, holdSession: false, sessionStarted: false, releaseSession: null,
+    holdReadStatus: 401, holdSession: false, holdSessionStatus: 401, sessionStarted: false, releaseSession: null,
     holdReplay: false, replayStarted: false, releaseReplay: null, replayStatus: 401,
   };
   await page.route("**/appsettings.Development.json", route => route.fulfill({
@@ -55,7 +55,7 @@ async function collaboration(page) {
         state.holdSession = false;
         state.sessionStarted = true;
         await new Promise(resolve => { state.releaseSession = resolve; });
-        return denied(401);
+        return state.holdSessionStatus === 200 ? json({ userId: user, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" }) : denied(state.holdSessionStatus);
       }
       return state.session === 200
         ? json({ userId: state.sessionUser, sessionId: "synthetic-session", isOwner: false, csrfToken: "synthetic-csrf" })
@@ -747,6 +747,22 @@ test("an account transition rejects A's pending opt-in before storage switches t
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
   expect(await page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
   expect(await page.evaluate(() => window.Travel.offlineState("synthetic"))).toEqual({ enabled: false, pending: 0, conflict: false });
+});
+
+test("a newer unauthorized session fences an older successful session response", async ({ page }) => {
+  const state = await collaboration(page);
+  await openArchive(page, state);
+  await optIn(page);
+  state.holdSession = true;
+  state.holdSessionStatus = 200;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(() => state.sessionStarted).toBe(true);
+  state.session = 401;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(() => state.sessionRequests).toBeGreaterThan(2);
+  state.releaseSession();
+  await expect(page.getByText("You need to sign in to view this trip.")).toBeVisible();
+  expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
 });
 
 test("a stale A parent 404 cleans A offline data without clearing B", async ({ page }) => {

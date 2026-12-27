@@ -2,9 +2,11 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Web;
@@ -290,6 +292,259 @@ public sealed class ArchivedMemberUiTests
         Assert.IsTrue(Array.IndexOf(identifiers, "Travel.enqueue") < Array.IndexOf(identifiers, "Travel.clearPrivate"));
     }
 
+    [TestMethod]
+    [DataRow("message")]
+    [DataRow("trip.edit")]
+    [DataRow("message.edit")]
+    public async Task Queue_writes_finish_before_revocation_and_stale_calls_cannot_repopulate_storage(string operation)
+    {
+        var fixture = new Fixture();
+        fixture.Runtime.HoldEnqueue = true;
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var generation = api.AuthorizationGeneration;
+        var queued = Queue(api, operation, generation);
+        await fixture.Runtime.EnqueueStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var revoked = api.ClearPrivateAsync();
+        Assert.IsFalse(revoked.IsCompleted);
+        fixture.Runtime.ReleaseEnqueue.SetResult();
+        Assert.IsTrue(await queued.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(await revoked.WaitAsync(TimeSpan.FromSeconds(5)));
+        fixture.Runtime.HoldEnqueue = false;
+        Assert.IsFalse(await Queue(api, operation));
+        Assert.IsFalse(await Queue(api, operation, generation));
+        fixture.SessionUser = "renewed-user";
+        await api.SessionAsync(false);
+        Assert.IsFalse(await Queue(api, operation, generation));
+        Assert.AreEqual(1, fixture.Runtime.Enqueued.Count);
+        CollectionAssert.AreEqual(new[] { "Travel.enqueue", "Travel.clearPrivate" },
+            fixture.Runtime.Calls.Where(call => call.Identifier is "Travel.enqueue" or "Travel.clearPrivate").Select(call => call.Identifier).ToArray());
+    }
+
+    [TestMethod]
+    public async Task Opt_in_rejects_explicit_stale_authorization_before_fetch_and_after_pending_itinerary()
+    {
+        var fixture = new Fixture { HoldItinerary = true };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var generation = api.AuthorizationGeneration;
+        var pending = api.OptInAsync("synthetic-user", "trip", false, generation);
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.SessionUser = "renewed-user";
+        await api.SessionAsync(false);
+        fixture.ReleaseItinerary.SetResult();
+        var stale = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, stale.Status);
+        Assert.IsFalse(stale.Value);
+        var rejected = await api.OptInAsync("renewed-user", "trip", false, generation);
+        Assert.AreEqual(401, rejected.Status);
+        Assert.IsFalse(rejected.Value);
+        Assert.AreEqual(1, fixture.ItineraryRequests);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Disposed_page_opt_in_cannot_recreate_itinerary_removed_by_reopened_page()
+    {
+        var fixture = new Fixture { HoldItinerary = true, HoldItineraryOnRequest = 2 };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new PageRenderer(services);
+        var oldPage = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var page = renderer.Mount();
+            await renderer.Render(page);
+            return page;
+        });
+        Task oldOptIn = Task.CompletedTask;
+        await renderer.Dispatcher.InvokeAsync(() => { oldOptIn = renderer.Event(oldPage, "Save approved itinerary for offline use"); });
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await renderer.Dispatcher.InvokeAsync(() => renderer.Remove(oldPage));
+        await fixture.Runtime.StopReconnect.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reopened = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var page = renderer.Mount();
+            await renderer.Render(page);
+            return page;
+        });
+        await renderer.Dispatcher.InvokeAsync(() => renderer.Event(reopened, "Save approved itinerary for offline use"));
+        await renderer.Dispatcher.InvokeAsync(() => renderer.Event(reopened, "Remove offline data and queued changes"));
+        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary"));
+        Assert.IsTrue(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        fixture.ReleaseItinerary.SetResult();
+        await oldOptIn.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse((await api.OfflineStateAsync("trip")).Enabled);
+        Assert.AreEqual(1, fixture.Runtime.Calls.Count(call => call.Identifier == "Travel.saveItinerary"));
+        Assert.AreEqual(1, fixture.Runtime.Calls.Count(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    [DataRow(401)]
+    [DataRow(404)]
+    public async Task Stale_page_opt_in_denial_does_not_clear_new_account_storage(int status)
+    {
+        var fixture = new Fixture { HoldItinerary = true, HoldItineraryOnRequest = 2, HeldItineraryStatus = status };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new PageRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root);
+            return root;
+        });
+        Task pending = Task.CompletedTask;
+        await renderer.Dispatcher.InvokeAsync(() => { pending = renderer.Event(page, "Save approved itinerary for offline use"); });
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.SessionUser = "renewed-user";
+        await api.SessionAsync(false);
+        await renderer.Dispatcher.InvokeAsync(() => { });
+        fixture.Runtime.SeedItinerary("renewed-user", "trip");
+        fixture.ReleaseItinerary.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+        Assert.IsTrue((await api.OfflineStateAsync("trip")).Enabled);
+        Assert.AreEqual("trip", (await api.ItineraryAsync("trip", false)).Value?.Trip);
+    }
+
+    [TestMethod]
+    public async Task Opt_out_from_old_account_cannot_forget_new_account_storage_after_switch()
+    {
+        var fixture = new Fixture();
+        fixture.Runtime.SeedItinerary("synthetic-user", "trip");
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new PageRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root);
+            return root;
+        });
+        fixture.Runtime.HoldSetUser = "renewed-user";
+        fixture.SessionUser = "renewed-user";
+        var switching = api.SessionAsync(false);
+        await fixture.Runtime.SetUserStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.Runtime.SeedItinerary("renewed-user", "trip");
+        Task optOut = Task.CompletedTask;
+        await renderer.Dispatcher.InvokeAsync(() => { optOut = renderer.Event(page, "Remove offline data and queued changes"); });
+        Assert.IsFalse(optOut.IsCompleted);
+        fixture.Runtime.ReleaseSetUser.SetResult();
+        await switching.WaitAsync(TimeSpan.FromSeconds(5));
+        await optOut.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual("trip", (await api.ItineraryAsync("trip", false)).Value?.Trip);
+        Assert.IsTrue((await api.OfflineStateAsync("trip")).Enabled);
+    }
+
+    [TestMethod]
+    [DataRow(200, 410)]
+    [DataRow(401, 401)]
+    [DataRow(403, 403)]
+    [DataRow(404, 404)]
+    [DataRow(503, 503)]
+    [DataRow(0, 0)]
+    public async Task Replayed_message_edit_missing_is_distinct_from_parent_access(int parentStatus, int expected)
+    {
+        var fixture = new Fixture { MutationStatus = 404, TripStatus = parentStatus };
+        fixture.Runtime.Queue = [new("edit-key", "message.edit", JsonSerializer.SerializeToElement(new { message = "missing", body = "synthetic", revision = 2 }), false)];
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        Assert.AreEqual(expected, await api.ReplayAsync("synthetic-user", "trip"));
+        var identifiers = fixture.Runtime.Calls.Select(call => call.Identifier).ToArray();
+        Assert.AreEqual(1, fixture.TripRequests);
+        Assert.AreEqual(parentStatus == 200, identifiers.Contains("Travel.dequeue"));
+        Assert.AreEqual(parentStatus == 401, identifiers.Contains("Travel.clearPrivate"));
+        Assert.AreEqual(parentStatus == 404, identifiers.Contains("Travel.forgetTrip"));
+        if (parentStatus == 200) Assert.AreEqual("edit-key", fixture.Runtime.Calls.Single(call => call.Identifier == "Travel.dequeue").Arguments[2]);
+        Assert.IsFalse(identifiers.Contains("Travel.markConflict"));
+    }
+
+    [TestMethod]
+    [DataRow(200, "A queued message edit is no longer available and was discarded.")]
+    [DataRow(404, "This trip is unavailable or could not be found.")]
+    [DataRow(503, "No changes were replayed; reconnect and try again.")]
+    public async Task Page_replayed_message_edit_missing_preserves_or_hides_trip_based_on_parent(int parentStatus, string notice)
+    {
+        var fixture = new Fixture { Archived = true, MutationStatus = 404 };
+        fixture.Runtime.Queue = [new("edit-key", "message.edit", JsonSerializer.SerializeToElement(new { message = "missing", body = "synthetic", revision = 2 }), false)];
+        fixture.Runtime.OfflineEnabled = true;
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new PageRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root);
+            return root;
+        });
+        fixture.TripStatus = parentStatus;
+        await renderer.Dispatcher.InvokeAsync(() => renderer.Event(page, "Replay queued changes (1)"));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsTrue(renderer.HasText(page, notice));
+            if (parentStatus == 200)
+            {
+                Assert.IsTrue(renderer.HasText(page, "Memories and lessons"));
+                Assert.IsTrue(renderer.HasText(page, "This trip is archived. Its memories and lessons remain available to trip members."));
+            }
+            else if (parentStatus == 404) Assert.IsFalse(renderer.HasText(page, "Memories and lessons"));
+        });
+        Assert.AreEqual(parentStatus == 200, fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        Assert.AreEqual(parentStatus == 404, fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Newer_session_401_fences_older_200_without_restoring_private_user_or_csrf()
+    {
+        var fixture = new Fixture();
+        var older = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.SessionResponse = (index, token) =>
+        {
+            if (index == 2)
+            {
+                started.SetResult();
+                return older.Task.WaitAsync(token);
+            }
+            if (index >= 3) return Task.FromResult(Fixture.Response(401, "{}"));
+            return Task.FromResult(Fixture.Response(200, """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""));
+        };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var stale = api.SessionAsync(false);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var current = await api.SessionAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, current.Status);
+        older.SetResult(Fixture.Response(200, """{"userId":"old-user","csrfToken":"old-csrf"}"""));
+        var staleResult = await stale.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, staleResult.Status);
+        Assert.IsNull(staleResult.Value);
+        CollectionAssert.AreEqual(new[] { "synthetic-user" }, fixture.Runtime.Calls.Where(call => call.Identifier == "Travel.setUser").Select(call => (string)call.Arguments[0]!).ToArray());
+        Assert.AreEqual(1, fixture.Runtime.Calls.Count(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsNull(fixture.Runtime.ActiveUser);
+        await api.MessageAsync("trip", "message", "synthetic", "key");
+        Assert.AreEqual(1, fixture.Mutations.Count);
+        Assert.IsNull(fixture.Mutations[0].Csrf);
+    }
+
+    private static Task<bool> Queue(TravelApi api, string operation, int? generation = null) => operation switch
+    {
+        "message" => api.QueueMessageAsync("synthetic-user", "trip", "message", "synthetic", "key", generation),
+        "trip.edit" => api.QueueTripEditAsync("synthetic-user", "trip", "synthetic", 2, "key", generation),
+        _ => api.QueueMessageEditAsync("synthetic-user", "trip", "missing", "synthetic", 2, "key", generation)
+    };
+
     private static async Task<string> Render(Fixture fixture)
     {
         using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
@@ -320,9 +575,15 @@ public sealed class ArchivedMemberUiTests
         public int TripRequests { get; private set; }
         public bool RestoreAfterArchiveRead { get; set; }
         public bool HoldItinerary { get; set; }
+        public int HoldItineraryOnRequest { get; set; } = 1;
+        public int? HeldItineraryStatus { get; set; }
+        public int ItineraryRequests { get; private set; }
         public TaskCompletionSource ItineraryStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseItinerary { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int SessionRequests { get; private set; }
+        public Func<int, CancellationToken, Task<HttpResponseMessage>>? SessionResponse { get; set; }
         public List<string> ArchiveRequests { get; } = [];
+        public List<(string Path, string? Csrf)> Mutations { get; } = [];
         public Runtime Runtime { get; } = new();
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -343,13 +604,28 @@ public sealed class ArchivedMemberUiTests
             if (path == "/api/v1/trips/trip" && TripStatus != 200) return Response(TripStatus, "{}");
             if (path.EndsWith("/itinerary", StringComparison.Ordinal))
             {
-                if (HoldItinerary) { ItineraryStarted.TrySetResult(); await ReleaseItinerary.Task.WaitAsync(cancellationToken); }
+                ItineraryRequests++;
+                if (HoldItinerary && ItineraryRequests == HoldItineraryOnRequest)
+                {
+                    ItineraryStarted.TrySetResult();
+                    await ReleaseItinerary.Task.WaitAsync(cancellationToken);
+                    if (HeldItineraryStatus is { } heldStatus) return Response(heldStatus, "{}");
+                }
                 if (ItineraryStatus != 200) return Response(ItineraryStatus, "{}");
             }
             if (path.EndsWith("/messages", StringComparison.Ordinal) || path.EndsWith("/history", StringComparison.Ordinal) || path.EndsWith("/conflicts", StringComparison.Ordinal))
                 if (CollaborationStatus != 200) return Response(CollaborationStatus, "{}");
+            if (path == "/api/v1/auth/session")
+            {
+                SessionRequests++;
+                if (SessionResponse is not null) return await SessionResponse(SessionRequests, cancellationToken);
+            }
             if (path == "/api/v1/auth/session" && SessionStatus != 200) return Response(SessionStatus, "{}");
-            if (request.Method != HttpMethod.Get && MutationStatus != 200) return Response(MutationStatus, "{}");
+            if (request.Method != HttpMethod.Get)
+            {
+                Mutations.Add((path, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null));
+                if (MutationStatus != 200) return Response(MutationStatus, "{}");
+            }
             var body = path switch
             {
                 "/api/v1/auth/session" => JsonSerializer.Serialize(new { userId = SessionUser, csrfToken = "synthetic-csrf" }),
@@ -363,7 +639,7 @@ public sealed class ArchivedMemberUiTests
             return Response(200, body);
         }
 
-        private static HttpResponseMessage Response(int status, string body)
+        public static HttpResponseMessage Response(int status, string body)
         {
             if (status == 0) throw new HttpRequestException("Synthetic offline");
             return new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
@@ -375,21 +651,87 @@ public sealed class ArchivedMemberUiTests
         public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
         public bool StoreItinerary { get; set; } = true;
         public QueuedMutation[] Queue { get; set; } = [];
+        public bool? OfflineEnabled { get; set; }
         public bool HoldEnqueue { get; set; }
         public TaskCompletionSource EnqueueStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseEnqueue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private OfflineItinerary? itinerary;
+        public TaskCompletionSource StopReconnect { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? HoldSetUser { get; set; }
+        public TaskCompletionSource SetUserStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseSetUser { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? ActiveUser { get; private set; }
+        public List<(string User, string Trip, string Key, string Operation)> Enqueued { get; } = [];
+        private readonly Dictionary<(string User, string Trip), OfflineItinerary> itineraries = [];
+        public void SeedItinerary(string user, string trip) => itineraries[(user, trip)] = new(trip, [new("Synthetic itinerary", null, null, null, 1)]);
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
         public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
             Calls.Add((identifier, args ?? []));
-            if (identifier == "Travel.enqueue" && HoldEnqueue) { EnqueueStarted.TrySetResult(); await ReleaseEnqueue.Task.WaitAsync(cancellationToken); }
+            if (identifier == "Travel.stopReconnect") StopReconnect.TrySetResult();
+            if (identifier == "Travel.setUser")
+            {
+                var user = (string)args![0]!;
+                if (ActiveUser is not null && ActiveUser != user) { itineraries.Clear(); Queue = []; }
+                ActiveUser = user;
+                if (HoldSetUser == user) { SetUserStarted.TrySetResult(); await ReleaseSetUser.Task.WaitAsync(cancellationToken); }
+            }
+            if (identifier == "Travel.enqueue")
+            {
+                if (HoldEnqueue) { EnqueueStarted.TrySetResult(); await ReleaseEnqueue.Task.WaitAsync(cancellationToken); }
+                Enqueued.Add(((string)args![0]!, (string)args[1]!, (string)args[2]!, (string)args[3]!));
+            }
             if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return (TValue)(object)Queue;
-            if (identifier == "Travel.saveItinerary" && StoreItinerary) itinerary = new OfflineItinerary((string)args![1]!, (OfflineEntry[])args[2]!);
+            if (identifier == "Travel.saveItinerary" && StoreItinerary)
+            {
+                ActiveUser = (string)args![0]!;
+                itineraries[(ActiveUser, (string)args[1]!)] = new OfflineItinerary((string)args[1]!, (OfflineEntry[])args[2]!);
+            }
             if (identifier == "Travel.itinerary" && typeof(TValue) == typeof(OfflineItinerary))
-                return StoreItinerary && itinerary is not null ? (TValue)(object)itinerary : default(TValue)!;
-            if (typeof(TValue) == typeof(OfflineState)) return (TValue)(object)new OfflineState(false, 0, false);
+                return StoreItinerary && ActiveUser is not null && itineraries.TryGetValue((ActiveUser, (string)args![0]!), out var itinerary) ? (TValue)(object)itinerary : default(TValue)!;
+            if (identifier == "Travel.forgetTrip")
+            {
+                if (ActiveUser is not null) itineraries.Remove((ActiveUser, (string)args![0]!));
+                Queue = [];
+            }
+            if (identifier == "Travel.clearPrivate") { itineraries.Clear(); Queue = []; ActiveUser = null; }
+            if (identifier == "Travel.dequeue") Queue = Queue.Where(item => item.Key != (string)args![2]!).ToArray();
+            if (typeof(TValue) == typeof(OfflineState))
+                return (TValue)(object)new OfflineState(OfflineEnabled ?? (ActiveUser is not null && itineraries.ContainsKey((ActiveUser, (string)args![0]!))), Queue.Length, Queue.Any(item => item.Conflict));
             return default(TValue)!;
         }
     }
+
+#pragma warning disable BL0006
+    private sealed class PageRenderer(IServiceProvider services) : Renderer(services, NullLoggerFactory.Instance)
+    {
+        public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
+        protected override void HandleException(Exception exception) => throw exception;
+        protected override Task UpdateDisplayAsync(in RenderBatch renderBatch) => Task.CompletedTask;
+        public int Mount() => AssignRootComponentId(InstantiateComponent(typeof(Trip)));
+        public Task Render(int id) => RenderRootComponentAsync(id, ParameterView.FromDictionary(new Dictionary<string, object?> { ["Id"] = "trip" }));
+        public void Remove(int id) => RemoveRootComponent(id);
+        public Task Event(int id, string text)
+        {
+            var frames = Frames(id);
+            for (var index = 0; index < frames.Length; index++)
+            {
+                var frame = frames[index];
+                if (frame.FrameType != RenderTreeFrameType.Element || frame.ElementName != "button") continue;
+                var contents = frames.Skip(index + 1).Take(frame.ElementSubtreeLength - 1).ToArray();
+                if (string.Concat(contents.Where(item => item.FrameType == RenderTreeFrameType.Text).Select(item => item.TextContent)) != text) continue;
+                var handler = contents.TakeWhile(item => item.FrameType == RenderTreeFrameType.Attribute).Single(item => item.AttributeName == "onclick");
+                return DispatchEventAsync(handler.AttributeEventHandlerId, null, new MouseEventArgs());
+            }
+            throw new InvalidOperationException($"No button found for {text}.");
+        }
+        public bool HasText(int id, string value) => Frames(id).Any(frame =>
+            frame.FrameType == RenderTreeFrameType.Text && frame.TextContent == value ||
+            frame.FrameType == RenderTreeFrameType.Markup && frame.MarkupContent.Contains(value, StringComparison.Ordinal));
+        private RenderTreeFrame[] Frames(int id)
+        {
+            var frames = GetCurrentRenderTreeFrames(id);
+            return frames.Array.Take(frames.Count).ToArray();
+        }
+    }
+#pragma warning restore BL0006
 }
