@@ -52,7 +52,7 @@ BEGIN
     WHERE id=NEW.draft_id AND source='synthetic';
   INSERT OR IGNORE INTO m08_source_owners(trip_id,source_id,draft_id)
     SELECT NEW.trip_id,json_extract(value,'$.id'),NEW.draft_id FROM m08_import_drafts d,json_each(d.payload,'$.sources')
-    WHERE d.id=NEW.draft_id AND (d.source='icalendar' OR d.created_import=1) AND
+    WHERE d.id=NEW.draft_id AND d.source='synthetic' AND d.created_import=1 AND
       NOT EXISTS(SELECT 1 FROM sources s WHERE s.trip_id=NEW.trip_id AND s.id=json_extract(value,'$.id'));
   INSERT INTO trip_imports(id,trip_id,fixture,actor_id,created_at,runs,payload)
     SELECT d.import_id,d.trip_id,d.fixture,NEW.actor_id,NEW.created_at,1,d.payload FROM m08_import_drafts d
@@ -68,11 +68,6 @@ BEGIN
     FROM reservations r JOIN m08_import_drafts d ON d.id=NEW.draft_id JOIN json_each(d.payload,'$.reservations') i ON json_extract(i.value,'$.id')=r.id
     WHERE r.trip_id=NEW.trip_id AND d.source='synthetic' AND d.created_import=1;
   UPDATE m08_import_drafts SET import_id=NEW.id WHERE id=NEW.draft_id AND source='icalendar';
-  INSERT INTO sources(id,trip_id,key,reference,type,status,checked_at,url)
-    SELECT json_extract(value,'$.id'),NEW.trip_id,json_extract(value,'$.key'),json_extract(value,'$.reference'),
-      json_extract(value,'$.type'),json_extract(value,'$.status'),json_extract(value,'$.checkedAt'),json_extract(value,'$.url')
-    FROM m08_import_drafts d,json_each(d.payload,'$.sources') WHERE d.id=NEW.draft_id AND d.source='icalendar'
-    ON CONFLICT(trip_id,key) DO NOTHING;
   INSERT INTO m08_import_versions(trip_id,record_key,draft_id,prior_record,prior_entry,prior_revision)
     SELECT NEW.trip_id,json_extract(i.value,'$.key'),NEW.draft_id,
       (SELECT json_object('draft_id',r.draft_id,'import_id',r.import_id,'candidate_id',r.candidate_id,'payload',json(r.payload)) FROM m08_import_records r WHERE r.trip_id=NEW.trip_id AND r.record_key=json_extract(i.value,'$.key')),
@@ -83,9 +78,22 @@ BEGIN
     FROM m08_import_drafts d,json_each(d.payload,'$.itinerary') i
     WHERE d.id=NEW.draft_id AND d.source='icalendar' AND (NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=NEW.trip_id AND r.record_key=json_extract(i.value,'$.key'))
       OR EXISTS(SELECT 1 FROM json_each(d.selections) s WHERE json_extract(s.value,'$.conflictId')='duplicate:'||json_extract(i.value,'$.key') AND json_extract(s.value,'$.choice')='accept-import'));
-  SELECT CASE WHEN EXISTS(SELECT 1 FROM m08_import_drafts d,json_each(d.payload,'$.itinerary') i JOIN itinerary_entries e ON e.trip_id=NEW.trip_id AND e.key=json_extract(i.value,'$.key')
-      WHERE d.id=NEW.draft_id AND d.source='icalendar' AND NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=NEW.trip_id AND r.record_key=e.key))
+  SELECT CASE WHEN EXISTS(SELECT 1 FROM m08_import_drafts d,json_each(d.payload,'$.itinerary') i JOIN itinerary_entries e ON e.trip_id=NEW.trip_id
+      AND (e.key=json_extract(i.value,'$.key') OR e.id=json_extract(i.value,'$.id') OR e.id=json_extract(i.value,'$.key') OR e.key=json_extract(i.value,'$.id'))
+      WHERE d.id=NEW.draft_id AND d.source='icalendar' AND
+        NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=NEW.trip_id AND r.record_key=e.key AND r.record_key=json_extract(i.value,'$.key') AND e.id=json_extract(i.value,'$.id')))
     THEN RAISE(ABORT,'manual itinerary collision') END;
+  INSERT OR IGNORE INTO m08_source_owners(trip_id,source_id,draft_id)
+    SELECT NEW.trip_id,json_extract(value,'$.id'),NEW.draft_id FROM m08_import_drafts d,json_each(d.payload,'$.sources')
+    WHERE d.id=NEW.draft_id AND d.source='icalendar' AND
+      EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.draft_id=NEW.draft_id) AND
+      NOT EXISTS(SELECT 1 FROM sources s WHERE s.trip_id=NEW.trip_id AND s.id=json_extract(value,'$.id'));
+  INSERT INTO sources(id,trip_id,key,reference,type,status,checked_at,url)
+    SELECT json_extract(value,'$.id'),NEW.trip_id,json_extract(value,'$.key'),json_extract(value,'$.reference'),
+      json_extract(value,'$.type'),json_extract(value,'$.status'),json_extract(value,'$.checkedAt'),json_extract(value,'$.url')
+    FROM m08_import_drafts d,json_each(d.payload,'$.sources') WHERE d.id=NEW.draft_id AND d.source='icalendar' AND
+      EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.draft_id=NEW.draft_id)
+    ON CONFLICT(trip_id,key) DO NOTHING;
   INSERT INTO m08_import_records(trip_id,record_key,draft_id,import_id,candidate_id,payload)
     SELECT NEW.trip_id,json_extract(i.value,'$.key'),NEW.draft_id,NEW.id,json_extract(i.value,'$.candidateId'),
       (SELECT c.value FROM json_each(d.payload,'$.candidates') c WHERE json_extract(c.value,'$.candidateId')=json_extract(i.value,'$.candidateId'))
