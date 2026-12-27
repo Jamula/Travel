@@ -178,14 +178,16 @@ export async function verifyM03({
     return data;
   };
   const crossDashboard = async (actor, own, target, foreign, otherTarget, label) => {
+    check(dashboardGroups.includes(own?.state), `${label}: invalid or missing authorized trip state`);
     const trusted = new Map([[target.toLowerCase(), own]]);
     for (const path of dashboardPaths) {
       const routeLabel = path === dashboardPaths[0] ? label : `${label} ${path}`;
       const data = await dashboard(actor, path, routeLabel);
-      shown(data.trips, target, routeLabel);
+      shownOnce(data.trips, target, `${routeLabel} trips`, routeLabel);
       hidden(data.trips, otherTarget, routeLabel);
       for (const group of dashboardGroups) {
-        if (group === own.state) shown(data[group], target, routeLabel);
+        if (group === own.state) shownOnce(data[group], target, `${routeLabel} group ${group}`, routeLabel);
+        else check(!visible(data[group], target), `${routeLabel}: authorized trip duplicated in unexpected group ${group}`);
         hidden(data[group], otherTarget, routeLabel);
       }
       for (const rows of [data.trips, ...dashboardGroups.map(group => data[group])]) for (const row of rows) {
@@ -236,6 +238,11 @@ export async function verifyM03({
   const visible = (rows, target) => rows.some(row => typeof row?.id === "string" && row.id.toLowerCase() === target.toLowerCase());
   const hidden = (rows, target, label) => check(!visible(rows, target), `${label}: inaccessible trip disclosed`);
   const shown = (rows, target, label) => check(visible(rows, target), `${label}: authorized trip missing`);
+  const shownOnce = (rows, target, location, label) => {
+    shown(rows, target, label);
+    check(rows.filter(row => typeof row?.id === "string" && row.id.toLowerCase() === target.toLowerCase()).length === 1,
+      `${location}: authorized trip duplicated`);
+  };
   const denial = (result, label) => {
     status(result, 404, label);
     check(isDeepStrictEqual(result.data, { error: { code: "not_found", message: "The resource was not found." } }),

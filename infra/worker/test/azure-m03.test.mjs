@@ -29,6 +29,8 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   const a = trip(tripA, "m03-synthetic-a", "M03 synthetic A");
   const b = trip(tripB, "m03-synthetic-b", "M03 synthetic B");
   a.state = aState; b.state = bState;
+  if (fault === "cross-dashboard-own-state-missing-a") a.state = undefined;
+  if (fault === "cross-dashboard-own-state-missing-b") b.state = undefined;
   if (fault === "cross-dashboard-title-collision") b.title = a.title;
   if (fault === "cross-dashboard-slug-prefix" || fault === "cross-dashboard-slug-prefix-leak") b.slug = `${a.slug}-b`;
   if (fault === "cross-dashboard-slug-prefix-reverse") a.slug = `${b.slug}-a`;
@@ -136,6 +138,14 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
       if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
       if (fault === "cross-dashboard-own-missing" && user === userA) dashboard.upcoming = [];
+      if (fault === "cross-dashboard-own-duplicate-group" && user === userA) dashboard.archived.push(view(a, user));
+      if (fault === "cross-dashboard-own-duplicate-active" && user === userB) dashboard.active.push(view(b, user));
+      if (fault === "cross-dashboard-own-wrong-group" && user === userA) {
+        dashboard.upcoming = [];
+        dashboard.archived.push(view(a, user));
+      }
+      if (fault === "cross-dashboard-own-duplicate-expected" && user === userA) dashboard.upcoming.push(view(a, user));
+      if (fault === "cross-dashboard-own-duplicate-trips" && user === userA) dashboard.trips.push(view(a, user));
       if (fault === "alias-client-leak" && path === "/api/v1/trips/dashboard" && user === userA) dashboard.archived.push(view(b, user));
       if (fault === "alias-public-leak" && path === "/api/v1/dashboard" && user === userB) dashboard.unscheduled.push(view(a, user));
       if (fault === "alias-client-missing" && path === "/api/v1/trips/dashboard" && user === userA) delete dashboard.archived;
@@ -680,6 +690,39 @@ test("M03 preserves exact enum casing, preference schema keys and trusted trip d
       assert.equal(error.message, `${label}: inaccessible trip disclosed`);
       return true;
     }, fault);
+  }
+});
+
+test("M03 rejects missing or invalid authorized states even when trips is present and all dashboard groups are empty", async () => {
+  for (const [fault, options, actor, target, label] of [
+    ["cross-dashboard-own-state-missing-a", {}, accountA, tripA, "A dashboard"],
+    ["cross-dashboard-own-state-missing-b", {}, accountB, tripB, "B dashboard"],
+    [undefined, { aState: null }, accountA, tripA, "A dashboard"],
+    [undefined, { bState: "invalid" }, accountB, tripB, "B dashboard"],
+  ]) {
+    const fixture = mock(fault, options);
+    const response = await fixture.fetchImpl(`${origin}/api/v1/trips`, {
+      method: "GET", headers: { Cookie: `__Host-travel_session=${actor.session}` },
+    });
+    const data = await response.json();
+    assert.ok(data.trips.some(row => row.id === target));
+    for (const group of ["upcoming", "active", "archived", "unscheduled", "past"]) assert.deepEqual(data[group], []);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }),
+      { message: `${label}: invalid or missing authorized trip state` });
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+});
+
+test("M03 rejects authorized trip duplicates across dashboard groups and in canonical or expected lists", async () => {
+  for (const [fault, message] of [
+    ["cross-dashboard-own-duplicate-group", "A dashboard: authorized trip duplicated in unexpected group archived"],
+    ["cross-dashboard-own-duplicate-active", "B dashboard: authorized trip duplicated in unexpected group active"],
+    ["cross-dashboard-own-wrong-group", "A dashboard: authorized trip missing"],
+    ["cross-dashboard-own-duplicate-expected", "A dashboard group upcoming: authorized trip duplicated"],
+    ["cross-dashboard-own-duplicate-trips", "A dashboard trips: authorized trip duplicated"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), { message });
   }
 });
 
