@@ -53,9 +53,8 @@ public sealed class CosmosStore(Container container) : ICosmosStore
     private static readonly PartitionKey Key = new(Partition);
     private static readonly QueryRequestOptions Options = new() { PartitionKey = Key, MaxItemCount = 100 };
     private readonly SemaphoreSlim reminderIndexLock = new(1, 1);
-    private readonly SemaphoreSlim membershipIndexLock = new(1, 1);
     private bool reminderIndexReady;
-    private bool membershipIndexReady;
+    private const int LegacyMembershipLimit = 100;
 
     public async Task<bool> Health(CancellationToken token)
     {
@@ -102,8 +101,35 @@ public sealed class CosmosStore(Container container) : ICosmosStore
     public async Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(user)) throw new DataUnavailableException();
-        await EnsureMembershipIndex(token);
-        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(MembershipQuery(user),
+        var indexed = await ReadMemberships(MembershipQuery(user), token);
+        var legacy = await ReadMemberships(LegacyMembershipQuery(LegacyMembershipLimit + 1), token);
+        return MergeMemberships(user, indexed, legacy, LegacyMembershipLimit);
+    }
+
+    internal static QueryDefinition MembershipQuery(string user) =>
+        new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.memberUserId = @user")
+            .WithParameter("@type", "member").WithParameter("@user", user);
+
+    internal static QueryDefinition LegacyMembershipQuery(int limit) =>
+        new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND NOT IS_DEFINED(c.memberUserId)")
+            .WithParameter("@limit", limit).WithParameter("@type", "member");
+
+    internal static IReadOnlyList<CosmosItem> MergeMemberships(string user, IReadOnlyList<CosmosItem> indexed, IReadOnlyList<CosmosItem> legacy, int limit = 100)
+    {
+        if (legacy.Count > limit) throw new DataUnavailableException();
+        var result = indexed.ToDictionary(item => item.Id, StringComparer.Ordinal);
+        foreach (var item in legacy)
+        {
+            if (item.Type != "member" || !item.Data.TryGetProperty("user_id", out var owner) || owner.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(owner.GetString())) throw new DataUnavailableException();
+            if (owner.GetString() == user) result.TryAdd(item.Id, item);
+        }
+        return result.Values.ToArray();
+    }
+
+    private async Task<IReadOnlyList<CosmosItem>> ReadMemberships(QueryDefinition query, CancellationToken token)
+    {
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query,
             requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 100, ConsistencyLevel = ConsistencyLevel.Strong });
         var result = new List<CosmosItem>();
         while (iterator.HasMoreResults)
@@ -114,32 +140,24 @@ public sealed class CosmosStore(Container container) : ICosmosStore
         return result;
     }
 
-    internal static QueryDefinition MembershipQuery(string user) =>
-        new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.memberUserId = @user")
-            .WithParameter("@type", "member").WithParameter("@user", user);
-
-    private async Task EnsureMembershipIndex(CancellationToken token)
+    public async Task<int> MigrateMembershipIndex(int limit, CancellationToken token)
     {
-        if (membershipIndexReady) return;
-        await membershipIndexLock.WaitAsync(token);
-        try
+        if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
+        var query = new QueryDefinition("SELECT TOP @limit c.id FROM c WHERE c.type = @type AND NOT IS_DEFINED(c.memberUserId)")
+            .WithParameter("@limit", limit).WithParameter("@type", "member");
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query,
+            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = limit, ConsistencyLevel = ConsistencyLevel.Strong });
+        var changed = 0;
+        while (iterator.HasMoreResults)
         {
-            if (membershipIndexReady) return;
-            var query = new QueryDefinition("SELECT c.id FROM c WHERE c.type = @type AND NOT IS_DEFINED(c.memberUserId)")
-                .WithParameter("@type", "member");
-            using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query,
-                requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 100, ConsistencyLevel = ConsistencyLevel.Strong });
-            while (iterator.HasMoreResults)
-            {
-                var page = await iterator.ReadNextAsync(token);
-                foreach (var item in page) await BackfillMembership(item["id"], token);
-            }
-            membershipIndexReady = true;
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page)
+                if (await BackfillMembership(item["id"], token)) changed++;
         }
-        finally { membershipIndexLock.Release(); }
+        return changed;
     }
 
-    private async Task BackfillMembership(string id, CancellationToken token)
+    private async Task<bool> BackfillMembership(string id, CancellationToken token)
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
@@ -147,13 +165,13 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             {
                 var current = await container.ReadItemAsync<Dictionary<string, string>>(id, Key,
                     new ItemRequestOptions { ConsistencyLevel = ConsistencyLevel.Strong }, token);
-                if (!BackfillMembershipIndex(current.Resource)) return;
+                if (!BackfillMembershipIndex(current.Resource)) return false;
                 await container.ReplaceItemAsync(current.Resource, id, Key,
                     new ItemRequestOptions { IfMatchEtag = current.ETag, ConsistencyLevel = ConsistencyLevel.Strong }, token);
-                return;
+                return true;
             }
             catch (CosmosException exception) when (exception.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed) { }
-            catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return; }
+            catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return false; }
         }
         throw new DataUnavailableException();
     }
@@ -389,7 +407,7 @@ public static class CosmosRegistration
             return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
         services.AddSingleton<CosmosClient>(_ =>
         {
-            var clientOptions = new CosmosClientOptions { ApplicationName = "Travel" };
+            var clientOptions = CreateClientOptions();
             if (emulator)
             {
                 clientOptions.ConnectionMode = ConnectionMode.Gateway;
@@ -405,6 +423,9 @@ public static class CosmosRegistration
         });
         return services.AddCosmosGateway(options.CosmosDatabase, options.CosmosContainer);
     }
+
+    internal static CosmosClientOptions CreateClientOptions() =>
+        new() { ApplicationName = "Travel", ConsistencyLevel = ConsistencyLevel.Session };
 
     public static string? ResolveConnectionString(IConfiguration configuration, TravelOptions options) =>
         options.CosmosConnectionString ?? configuration.GetConnectionString("cosmos");
@@ -477,6 +498,7 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
             return result;
         }
         catch (Exception exception) when (exception is CosmosException or HttpRequestException or JsonException or InvalidOperationException ||
+            command.Name == "memberships" && exception is ArgumentException ||
             exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             Observability.DataResult(activity, "query", "failure");

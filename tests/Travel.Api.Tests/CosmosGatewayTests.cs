@@ -40,6 +40,9 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, writer.MembershipReads);
         reader.FailMemberships = true;
         await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => otherClient.Query(Sql.Memberships, [user], default));
+        reader.FailMemberships = false;
+        reader.FailMembershipArgument = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => otherClient.Query(Sql.Memberships, [user], default));
     }
 
     [TestMethod]
@@ -51,6 +54,12 @@ public sealed class CosmosGatewayTests
         var query = (QueryDefinition)queryMethod.Invoke(null, ["synthetic-user"])!;
         StringAssert.Contains(query.QueryText, "c.type = @type AND c.memberUserId = @user");
         CollectionAssert.AreEqual(new[] { ("@type", (object)"member"), ("@user", (object)"synthetic-user") }, query.GetQueryParameters().ToArray());
+        var legacyQuery = (QueryDefinition)typeof(CosmosStore).GetMethod("LegacyMembershipQuery", flags)!.Invoke(null, [101])!;
+        StringAssert.Contains(legacyQuery.QueryText, "TOP @limit");
+        StringAssert.Contains(legacyQuery.QueryText, "NOT IS_DEFINED(c.memberUserId)");
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)101), ("@type", (object)"member") }, legacyQuery.GetQueryParameters().ToArray());
+        var options = (CosmosClientOptions)typeof(CosmosRegistration).GetMethod("CreateClientOptions", flags)!.Invoke(null, null)!;
+        Assert.AreEqual(ConsistencyLevel.Session, options.ConsistencyLevel);
         var encode = typeof(CosmosStore).GetMethod("Encode", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
         var data = JsonSerializer.SerializeToElement(new { trip_id = "trip", user_id = "synthetic-user", role = "viewer" });
         var encoded = (Dictionary<string, string>)encode.Invoke(null, [new CosmosItem("id", "member", "trip", data)])!;
@@ -62,6 +71,27 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual("synthetic-user", legacy["memberUserId"]);
         legacy["data"] = "{}";
         Assert.ThrowsExactly<DataUnavailableException>(() => { try { backfill.Invoke(null, [legacy]); } catch (System.Reflection.TargetInvocationException error) when (error.InnerException is DataUnavailableException) { throw error.InnerException; } });
+    }
+
+    [TestMethod]
+    public void Legacy_memberships_remain_visible_after_the_first_read_and_excess_fails_closed()
+    {
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var merge = typeof(CosmosStore).GetMethod("MergeMemberships", flags)!;
+        CosmosItem Member(string id, string user) => new(id, "member", id,
+            JsonSerializer.SerializeToElement(new { trip_id = id, user_id = user, role = "viewer" }));
+        IReadOnlyList<CosmosItem> Call(IReadOnlyList<CosmosItem> indexed, IReadOnlyList<CosmosItem> legacy, int limit = 100)
+        {
+            try { return (IReadOnlyList<CosmosItem>)merge.Invoke(null, ["synthetic", indexed, legacy, limit])!; }
+            catch (System.Reflection.TargetInvocationException error) when (error.InnerException is DataUnavailableException) { throw error.InnerException; }
+        }
+        var first = Member("one", "synthetic");
+        CollectionAssert.AreEqual(new[] { "one" }, Call([first], []).Select(item => item.Id).ToArray());
+        var later = Member("two", "synthetic");
+        var unrelated = Member("three", "other");
+        CollectionAssert.AreEquivalent(new[] { "one", "two" }, Call([first], [later, unrelated]).Select(item => item.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { "one" }, Call([first], [first]).Select(item => item.Id).ToArray());
+        Assert.ThrowsExactly<DataUnavailableException>(() => Call([first], [later, unrelated], 1));
     }
 
     [TestMethod]
@@ -859,6 +889,7 @@ public sealed class CosmosGatewayTests
         public bool FailTemplateCopy { get; set; }
         public bool HideGrantList { get; set; }
         public bool FailMemberships { get; set; }
+        public bool FailMembershipArgument { get; set; }
         public int Reads { get; private set; }
         public int GrantListReads { get; private set; }
         public int MembershipReads { get; private set; }
@@ -902,6 +933,7 @@ public sealed class CosmosGatewayTests
         {
             MembershipReads++;
             if (!Available || FailMemberships) throw new DataUnavailableException();
+            if (FailMembershipArgument) throw new ArgumentException("Consistency level is not supported.");
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "member" &&
                 item.Data.Text("user_id") == user).ToArray());
         }
