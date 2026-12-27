@@ -10,7 +10,7 @@ const trip = (title = "Synthetic dashboard trip", slug = "synthetic-dashboard") 
 });
 
 async function dashboard(page, initial = null) {
-  const state = { trip: initial, dashboardStatus: 200, inaccessible: false, conflict: false, afterConflict: null, calls: [] };
+  const state = { trip: initial, dashboardStatus: 200, memberStatus: 200, inaccessible: false, conflict: false, afterConflict: null, calls: [] };
   const origin = new URL(test.info().project.use.baseURL).origin;
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${origin}/` } } }));
   await page.route("**/api/v1/**", async route => {
@@ -23,7 +23,10 @@ async function dashboard(page, initial = null) {
     state.calls.push({ path, method, data });
     if (path === "/api/v1/auth/session") return json({ userId: member, csrfToken: "synthetic-dashboard-csrf" });
     if (path === "/api/v1/trips/dashboard" && method === "GET") {
+      if (state.dashboardStatus === 0) return route.abort("failed");
       if (state.dashboardStatus === 401) return json(failure("unauthorized", "A valid session is required."), 401);
+      if (state.dashboardStatus === 403) return json(failure("forbidden", "Dashboard access is unavailable."), 403);
+      if (state.dashboardStatus === 503) return json(failure("unavailable", "Dashboard is temporarily unavailable. Retry shortly."), 503);
       const trips = state.trip && !state.inaccessible ? [state.trip] : [];
       return json({ trips, upcoming: trips.filter(row => row.state === "upcoming"), active: trips.filter(row => row.state === "active"),
         archived: trips.filter(row => row.state === "archived"), unscheduled: trips.filter(row => row.state === "unscheduled"),
@@ -36,7 +39,7 @@ async function dashboard(page, initial = null) {
     if (path === `/api/v1/trips/${tripId}` && method === "GET")
       return state.trip && !state.inaccessible ? json(state.trip) : denied();
     if (path === `/api/v1/trips/${tripId}/members` && method === "GET")
-      return state.trip && !state.inaccessible ? json({ members: [{ userId: member, displayName: "Synthetic dashboard member", role: "owner" }] }) : denied();
+      return state.trip && !state.inaccessible && state.memberStatus === 200 ? json({ members: [{ userId: member, displayName: "Synthetic dashboard member", role: "owner" }] }) : denied();
     if (path === `/api/v1/trips/${tripId}/archive` || path === `/api/v1/trips/${tripId}/restore`) {
       if (state.inaccessible) return denied();
       if (state.conflict && data.revision !== state.trip.revision) {
@@ -120,6 +123,35 @@ test("dashboard removes inaccessible links and selected member data after a prot
   await expect(page.getByRole("button", { name: "Archive trip" })).toHaveCount(0);
   await expect(page.getByText("No trips are shared with you yet.")).toBeVisible();
 });
+
+for (const source of ["trip", "members"]) {
+  for (const status of [0, 401, 403, 503]) {
+    test(`dashboard preserves a ${status} refresh failure after a protected ${source} 404`, async ({ page }) => {
+      const state = await dashboard(page, trip());
+      await open(page);
+      await expect(page.getByRole("link", { name: "Synthetic dashboard trip" })).toBeVisible();
+      if (source === "trip") state.inaccessible = true;
+      else state.memberStatus = 404;
+      state.dashboardStatus = status;
+      await page.getByRole("button", { name: "Manage" }).click();
+      if (status === 401) {
+        await expect(page.getByText("You need to sign in to view your trips.")).toBeVisible();
+        await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
+      } else if (status === 403) {
+        await expect(page.getByRole("alert")).toHaveText("Dashboard access is unavailable.");
+      } else {
+        await expect(page.getByRole("heading", { name: "Travel is unavailable" })).toBeVisible();
+        await expect(page.getByText(status === 0 ? "Travel is unavailable. Please try again." : "Dashboard is temporarily unavailable. Retry shortly.")).toBeVisible();
+        await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+      }
+      await expect(page.getByText("This trip is unavailable or is no longer shared with you.")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Archive trip" })).toHaveCount(0);
+      expect(state.calls.filter(call => call.path === "/api/v1/trips/dashboard")).toHaveLength(2);
+      if (source === "trip") expect(state.calls.filter(call => call.path === `/api/v1/trips/${tripId}/members`)).toHaveLength(0);
+      else expect(state.calls.filter(call => call.path === `/api/v1/trips/${tripId}/members`)).toHaveLength(1);
+    });
+  }
+}
 
 for (const status of [401, 404]) {
   test(`dashboard preserves the ${status} refresh outcome when a stale lifecycle conflicts`, async ({ page }) => {

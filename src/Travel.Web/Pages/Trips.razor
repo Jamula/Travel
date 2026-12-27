@@ -175,7 +175,7 @@ else
         if (code != 404) return false;
         selected = null; members = null;
         await Load();
-        message = "This trip is unavailable or is no longer shared with you.";
+        if (status is >= 200 and <= 299) message = "This trip is unavailable or is no longer shared with you.";
         return true;
     }
 
