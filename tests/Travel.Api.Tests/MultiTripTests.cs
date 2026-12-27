@@ -27,8 +27,7 @@ public sealed class MultiTripTests
         var viewer = await host.User("Viewer", "viewer", owner, trip);
         var editor = await host.User("Editor", "editor", owner, trip);
         var other = await host.Create(owner, "another-private-trip");
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{other}/members", owner,
-            new { userId = viewer.UserId, role = "viewer" })).StatusCode);
+        await host.Add(viewer, owner, other, "viewer");
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", "/api/v1/auth/session/trips")).StatusCode);
         var response = await host.Send("GET", "/api/v1/auth/session/trips", viewer);
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
@@ -132,8 +131,7 @@ public sealed class MultiTripTests
         var other = await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", outsider));
         Assert.AreEqual(owner.Trip, other.GetProperty("trips").EnumerateArray().Single().GetProperty("id").GetString());
 
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{second}/members", owner,
-            new { userId = viewer.UserId, role = "editor" })).StatusCode);
+        await host.Add(viewer, owner, second, "editor");
         var multiple = await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", viewer));
         var rows = multiple.GetProperty("trips").EnumerateArray().ToArray();
         Assert.AreEqual(2, rows.Length);
@@ -384,8 +382,7 @@ public sealed class MultiTripTests
         var trip = await host.Create(ownerA, "shared");
         var ownerB = await host.User("Owner B", "viewer", ownerA, ownerA.Trip);
         var members = $"/api/v1/trips/{trip}/members";
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", members, ownerA,
-            new { userId = ownerB.UserId, role = "owner" })).StatusCode);
+        await host.Add(ownerB, ownerA, trip, "owner");
 
         var initial = await host.Body(await host.Send("GET", members, ownerA));
         CollectionAssert.AreEquivalent(new[] { ownerA.UserId, ownerB.UserId }, initial.GetProperty("members").EnumerateArray()
@@ -485,8 +482,7 @@ public sealed class MultiTripTests
         var remaining = await host.Body(await host.Send("GET", $"{pathA}/members", ownerA));
         Assert.AreEqual("owner", remaining.GetProperty("members").EnumerateArray().Single().GetProperty("role").GetString());
         Assert.AreEqual(ownerA.UserId, remaining.GetProperty("members")[0].GetProperty("userId").GetString());
-        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{pathA}/members", ownerA,
-            new { userId = ownerB.UserId, role = "viewer" })).StatusCode);
+        await host.Add(ownerB, ownerA, tripA, "viewer");
         Assert.AreEqual("viewer", (await host.Body(await host.Send("GET", pathA, ownerB))).GetProperty("role").GetString());
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", member, ownerA)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{pathA}/archive", ownerA, new { })).StatusCode);

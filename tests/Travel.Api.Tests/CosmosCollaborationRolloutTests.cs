@@ -282,6 +282,7 @@ public sealed class CosmosCollaborationRolloutTests
         public Task<CosmosItem?> Get(string id, CancellationToken token) => Task.FromResult<CosmosItem?>(null);
         public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(false);
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) => Task.FromResult<IReadOnlyList<CosmosItem>>([]);
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) => Task.FromResult<IReadOnlyList<CosmosItem>>([]);
         public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token) => Task.FromResult(true);
         public Task<int> BackfillCollaboration(int limit, CancellationToken token) => Backfill(token);
     }
