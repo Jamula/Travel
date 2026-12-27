@@ -30,7 +30,7 @@ function azure(args) {
 }
 
 export async function verifyCosmosIndex({
-  resourceGroup, account, database, container, az = azure, fetchImpl = fetch, attempts = 12,
+  resourceGroup, account, database, container, az = azure, attempts = 12,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console
 }) {
   resourceGroup = required(resourceGroup, "AZURE_COSMOS_RESOURCE_GROUP");
@@ -48,7 +48,7 @@ export async function verifyCosmosIndex({
     "Cosmos data-plane access token");
   const root = `https://${account}.documents.azure.com/dbs/${encodeURIComponent(database)}/colls/${encodeURIComponent(container)}`;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    const response = await fetchImpl(root, {
+    const response = await fetch(root, {
       headers: { ...headers(token), "x-ms-documentdb-populatequotainfo": "true" }, signal: AbortSignal.timeout(15000)
     });
     if (!response.ok) throw new Error(`Cosmos data-plane container read failed: HTTP ${response.status}`);
@@ -62,7 +62,7 @@ export async function verifyCosmosIndex({
       continue;
     }
     // A missing header is only accepted when Cosmos itself executes the exact production ORDER BY.
-    const probe = await fetchImpl(`${root}/docs`, {
+    const probe = await fetch(`${root}/docs`, {
       method: "POST", headers: { ...headers(token), "Content-Type": "application/query+json", "x-ms-documentdb-isquery": "true",
         "x-ms-documentdb-partitionkey": '["travel"]' }, signal: AbortSignal.timeout(15000),
       body: JSON.stringify({ query, parameters: [

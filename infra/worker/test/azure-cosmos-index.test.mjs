@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { verifyCosmosIndex } from "../../azure/verify-cosmos-index.mjs";
+import { verifyCosmosIndex as verifyReal } from "../../azure/verify-cosmos-index.mjs";
 
 const order = ["/type", "/tripId", "/collaborationActor", "/collaborationCreatedAt", "/collaborationId"];
 const index = order.map(path => ({ path, order: "ascending" }));
 const policy = { automatic: true, indexingMode: "consistent", compositeIndexes: [index] };
 const config = { resourceGroup: "rg-travel", account: "travel-test", database: "travel", container: "preview-data" };
 const logs = { log() {} };
+async function verifyCosmosIndex(options) {
+  const original = globalThis.fetch;
+  if (options.fetchImpl) globalThis.fetch = options.fetchImpl;
+  try { return await verifyReal(options); }
+  finally { globalThis.fetch = original; }
+}
 const response = (progress, ok = true, status = 200) => ({
   ok, status, headers: new Headers(progress === null ? {} : { "x-ms-documentdb-collection-index-transformation-progress": progress })
 });
