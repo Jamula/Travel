@@ -132,6 +132,9 @@ public static class TripImportReview
             return Invalid("import_selection", "Select an explicitly identified candidate for this conflict.");
         if (row.Value.Text("source") == "synthetic" && selected.Any(selection => selection.Choice == "accept-import"))
             return Invalid("import_selection", "The synthetic sources disagree and cannot confirm an imported value; choose keep-existing.");
+        if (row.Value.Text("source") == "icalendar" && selected.Any(selection => selection.Choice == "keep-existing" &&
+            view.Conflicts.Any(conflict => conflict.Id == selection.ConflictId && conflict.ExistingDraftId is null)))
+            return Invalid("import_selection", "There is no existing record to keep; explicitly select a calendar candidate.");
         var selections = JsonSerializer.Serialize(selected.OrderBy(selection => selection.ConflictId, StringComparer.Ordinal), JsonOptions);
         var payload = ResolvePayload(row.Value.Text("payload"), selected, view);
         var updated = (await data.Query(ImportSql.Confirm, [selections, Http.Stamp(clock.GetUtcNow()), payload, tripId, draftId, body.Revision, tripId, Http.Principal(context).UserId], token)).First;

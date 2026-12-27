@@ -288,6 +288,45 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task Rollback_rejects_independently_edited_synthetic_reservations()
+    {
+        await using var host = await Host.Start(false);
+        var owner = await host.Bootstrap();
+        var draft = await host.Preview(owner, null);
+        var conflict = Get(draft, "conflicts")!.Value[0];
+        await host.Confirm(owner, draft, [new { conflictId = Text(conflict, "id"), choice = "keep-existing" }]);
+        Assert.IsTrue((await host.Commit(owner, draft)).IsSuccessStatusCode);
+        await host.Gateway.Query("UPDATE reservations SET title='Independent edit' WHERE trip_id=? AND key='hotel'", [owner.Trip], default);
+        var rollback = await host.Rollback(owner, draft);
+        Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
+        var row = (await host.Gateway.Query("SELECT title FROM reservations WHERE trip_id=? AND key='hotel'", [owner.Trip], default)).First!.Value;
+        Assert.AreEqual("Independent edit", row.Text("title"));
+    }
+
+    [TestMethod]
+    public async Task Calendar_replacement_rejects_prior_draft_rollback_and_in_file_keep_requires_existing_record()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var first = await host.Preview(owner, Calendar(Event("shared", "First", "20270402T093000Z")));
+            await host.Confirm(owner, first);
+            Assert.IsTrue((await host.Commit(owner, first)).IsSuccessStatusCode);
+            var second = await host.Preview(owner, Calendar(Event("shared", "Second", "20270402T103000Z")));
+            var conflict = Get(second, "conflicts")!.Value[0];
+            await host.Confirm(owner, second, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+            Assert.IsTrue((await host.Commit(owner, second)).IsSuccessStatusCode);
+            var rollback = await host.Rollback(owner, first);
+            Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
+            var draft = await host.Preview(owner, Calendar(Event("new", "First", "20270402T093000Z"), Event("new", "Second", "20270402T103000Z")));
+            var duplicate = Get(draft, "conflicts")!.Value[0];
+            var invalid = await host.Confirm(owner, draft, [new { conflictId = Text(duplicate, "id"), choice = "keep-existing" }]);
+            Assert.AreEqual(HttpStatusCode.BadRequest, invalid.StatusCode, await invalid.Content.ReadAsStringAsync());
+        }
+    }
+
+    [TestMethod]
     public async Task Cosmos_calendar_storage_is_bounded_and_joins_suggestions_templates_and_freshness()
     {
         await using var host = await Host.Start(true);

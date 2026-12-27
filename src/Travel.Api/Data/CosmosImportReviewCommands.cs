@@ -61,6 +61,7 @@ internal static class CosmosImportReviewCommands
                     if (created?.Values.GetValueOrDefault("readiness") is Dictionary<string, object?> readiness)
                         current.Values["readiness_snapshot"] = readiness;
                     if (created is not null) current.Values["itinerary_snapshot"] = CosmosCalendar.Items(created, "itinerary");
+                    if (created is not null) current.Values["reservation_snapshot"] = CosmosCalendar.Items(created, "reservations");
                 }
             }
             else
@@ -152,6 +153,12 @@ internal static class CosmosImportReviewCommands
                             var actual = CosmosCalendar.Items(existing, "itinerary").FirstOrDefault(item => (string?)item.GetValueOrDefault("id") == (string?)raw.GetValueOrDefault("id"));
                             if (actual is not null && !CosmosCalendar.Same(raw, actual)) return [];
                         }
+                    if (current.Values.GetValueOrDefault("reservation_snapshot") is object?[] reservations)
+                        foreach (var raw in reservations.Cast<Dictionary<string, object?>>())
+                        {
+                            var actual = CosmosCalendar.Items(existing, "reservations").FirstOrDefault(item => (string?)item.GetValueOrDefault("id") == (string?)raw.GetValueOrDefault("id"));
+                            if (actual is not null && !CosmosCalendar.Same(raw, actual)) return [];
+                        }
                     foreach (var document in documents)
                     {
                         var key = (string)document["key"]!;
@@ -175,6 +182,7 @@ internal static class CosmosImportReviewCommands
                 var rollback = current.Values.GetValueOrDefault("rollback") as Dictionary<string, object?> ?? new();
                 var snapshots = current.Values.GetValueOrDefault("itinerary_snapshot") as Dictionary<string, object?> ?? new();
                 var owned = records.Where(pair => pair.Value.Text("draft_id") == id).ToArray();
+                if (snapshots.Keys.Any(key => !records.TryGetValue(key, out var record) || record.Text("draft_id") != id)) return [];
                 foreach (var item in owned)
                 {
                     if (snapshots.GetValueOrDefault(item.Key) is Dictionary<string, object?> snapshot &&
