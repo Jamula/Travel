@@ -269,7 +269,7 @@ public sealed class StackedImportReviewRegressionTests
             if (rollback.IsSuccessStatusCode)
             {
                 var metadata = await host.Send("GET", $"/api/v1/trips/{owner.Trip}/documents/{key}/metadata", owner);
-                Assert.AreEqual(HttpStatusCode.OK, metadata.StatusCode);
+                Assert.AreEqual(HttpStatusCode.OK, metadata.StatusCode, $"backend={cosmos}: {await metadata.Content.ReadAsStringAsync()}");
                 Assert.AreEqual("replacement by owner", await (await host.Send("GET", $"/api/v1/trips/{owner.Trip}/documents/{key}", owner)).Content.ReadAsStringAsync());
             }
             else Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
@@ -497,6 +497,105 @@ public sealed class StackedImportReviewRegressionTests
             Assert.AreEqual(HttpStatusCode.Conflict, commit.StatusCode, await commit.Content.ReadAsStringAsync());
             Assert.AreEqual("confirmed", Text(await host.Draft(owner, draft), "state"));
         }
+    }
+
+    [TestMethod]
+    public async Task Calendar_id_and_key_cross_collisions_are_reviewed_and_rejected_atomically()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var calendar = Calendar(Event("cross", "Calendar activity", "20270402T093000Z"));
+            var preview = await host.Preview(owner, calendar);
+            var candidate = Candidates(preview).Single();
+            var key = Text(candidate, "key")!;
+            var id = Text(candidate, "id")!;
+            var manual = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/itinerary", owner,
+                new { key = id, title = "Manual collision", localDate = "2027-04-02", timeZone = "Asia/Singapore" });
+            Assert.IsTrue(manual.IsSuccessStatusCode, await manual.Content.ReadAsStringAsync());
+            var live = await host.Draft(owner, preview);
+            var conflict = Get(live, "conflicts")!.Value.EnumerateArray().Single(item => Text(item, "id") == "duplicate:" + key);
+            Assert.AreEqual("manual", Text(conflict, "existingDraftId"));
+            var accept = await host.Confirm(owner, preview, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+            Assert.AreEqual(HttpStatusCode.BadRequest, accept.StatusCode, await accept.Content.ReadAsStringAsync());
+            var keep = await host.Confirm(owner, preview, [new { conflictId = Text(conflict, "id"), choice = "keep-existing" }]);
+            Assert.IsTrue(keep.IsSuccessStatusCode, await keep.Content.ReadAsStringAsync());
+            var noOp = await host.Commit(owner, preview);
+            Assert.IsTrue(noOp.IsSuccessStatusCode, await noOp.Content.ReadAsStringAsync());
+            Assert.IsFalse(Get(await host.Draft(owner, preview), "imported")!.Value.GetBoolean());
+            var byKey = await host.Json("GET", $"/api/v1/trips/{owner.Trip}/itinerary/{id}", owner);
+            Assert.AreEqual("Manual collision", Text(byKey, "title"));
+
+            var raced = await host.Preview(owner, Calendar(Event("raced", "Raced calendar", "20270402T103000Z")));
+            var racedCandidate = Candidates(raced).Single();
+            var racedId = Text(racedCandidate, "id")!;
+            Assert.IsTrue((await host.Confirm(owner, raced)).IsSuccessStatusCode);
+            var racedManual = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/itinerary", owner,
+                new { key = racedId, title = "Raced manual", localDate = "2027-04-02", timeZone = "Asia/Singapore" });
+            Assert.IsTrue(racedManual.IsSuccessStatusCode, await racedManual.Content.ReadAsStringAsync());
+            var rejected = await host.Commit(owner, raced);
+            Assert.AreEqual(HttpStatusCode.Conflict, rejected.StatusCode, await rejected.Content.ReadAsStringAsync());
+            Assert.AreEqual("confirmed", Text(await host.Draft(owner, raced), "state"));
+            Assert.IsFalse((await host.Itinerary(owner)).EnumerateArray().Any(item => Text(item, "title") == "Raced calendar"));
+        }
+    }
+
+    [TestMethod]
+    public async Task Empty_calendar_commit_creates_no_sources_or_source_ownership()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar());
+            var confirm = await host.Confirm(owner, preview);
+            Assert.IsTrue(confirm.IsSuccessStatusCode, await confirm.Content.ReadAsStringAsync());
+            var commit = await host.Commit(owner, preview);
+            Assert.IsTrue(commit.IsSuccessStatusCode, await commit.Content.ReadAsStringAsync());
+            var state = await host.Draft(owner, preview);
+            Assert.AreEqual("committed", Text(state, "state"));
+            Assert.IsFalse(Get(state, "imported")!.Value.GetBoolean());
+            var sources = await host.Json("GET", $"/api/v1/trips/{owner.Trip}/sources", owner);
+            Assert.IsFalse(sources.EnumerateObject().SelectMany(property => property.Value.ValueKind == JsonValueKind.Array ? property.Value.EnumerateArray() : [])
+                .Any(source => Text(source, "key") == "icalendar"), sources.GetRawText());
+            var rollback = await host.Rollback(owner, preview);
+            Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
+            if (cosmos)
+                Assert.IsFalse(host.Store!.Snapshot().Any(item => item.Type == "import-calendar" && item.TripId == owner.Trip));
+            else
+            {
+                var result = await host.Gateway.Query("SELECT COUNT(*) AS n FROM m08_source_owners WHERE trip_id=?", [owner.Trip], default);
+                Assert.AreEqual(0, result.First!.Value.Number("n"));
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task Cosmos_replacement_budgets_distinct_prior_drafts_before_confirmation()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var uids = Enumerable.Range(0, 10000).Select(index => "budget-" + index)
+            .Where(uid => { var key = ImportContract.DuplicateKey("tripit-calendar", uid); return key[0] == '0' && Convert.ToInt32(key[1].ToString(), 16) < 8; })
+            .Take(90).ToArray();
+        foreach (var uid in uids)
+        {
+            var draft = await host.Preview(owner, Calendar(Event(uid, uid, "20270402T093000Z")));
+            Assert.IsTrue((await host.Confirm(owner, draft)).IsSuccessStatusCode);
+            var commit = await host.Commit(owner, draft);
+            Assert.IsTrue(commit.IsSuccessStatusCode, await commit.Content.ReadAsStringAsync());
+        }
+        var replacement = await host.Preview(owner, Calendar(uids.Select(uid => Event(uid, "Replacement", "20270402T103000Z")).ToArray()));
+        var selections = Get(replacement, "conflicts")!.Value.EnumerateArray()
+            .Select(conflict => (object)new { conflictId = Text(conflict, "id"), choice = "accept-import" }).ToArray();
+        Assert.AreEqual(90, selections.Length);
+        var confirm = await host.Confirm(owner, replacement, selections);
+        Assert.AreEqual(HttpStatusCode.Conflict, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
+        StringAssert.Contains(await confirm.Content.ReadAsStringAsync(), "import_page_limit");
+        var itinerary = await host.Itinerary(owner);
+        Assert.AreEqual(90, itinerary.GetArrayLength());
+        Assert.IsTrue(itinerary.EnumerateArray().All(item => Text(item, "title") != "Replacement"));
     }
 
     [TestMethod]

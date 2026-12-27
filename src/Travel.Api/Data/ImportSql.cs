@@ -35,7 +35,10 @@ internal static class ImportSql
                 (json_extract(o.value,'$.draftId') IS NULL AND EXISTS(SELECT 1 FROM itinerary_entries e WHERE e.trip_id=d.trip_id AND e.key=json_extract(o.value,'$.key')))) OR
             EXISTS(SELECT 1 FROM json_each(d.payload,'$.knownRevisions') v LEFT JOIN itinerary_entries e ON e.trip_id=d.trip_id AND e.key=json_extract(v.value,'$.key')
               LEFT JOIN m02_itinerary_revisions r ON r.trip_id=e.trip_id AND r.entry_id=e.id
-              WHERE e.id IS NULL OR COALESCE(r.revision,1)<>json_extract(v.value,'$.revision'))))
+              WHERE e.id IS NULL OR COALESCE(r.revision,1)<>json_extract(v.value,'$.revision')) OR
+            EXISTS(SELECT 1 FROM json_each(d.payload,'$.itinerary') i JOIN itinerary_entries e ON e.trip_id=d.trip_id
+              AND (e.key=json_extract(i.value,'$.key') OR e.id=json_extract(i.value,'$.id') OR e.id=json_extract(i.value,'$.key') OR e.key=json_extract(i.value,'$.id'))
+              WHERE NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=d.trip_id AND r.record_key=e.key AND r.record_key=json_extract(i.value,'$.key') AND e.id=json_extract(i.value,'$.id')))))
           AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.state='committed' AND
             ((d.source='synthetic' AND EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
               WHERE v.trip_id=d.trip_id AND v.revision>1)) OR

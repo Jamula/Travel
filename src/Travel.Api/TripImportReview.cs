@@ -235,11 +235,15 @@ public static class TripImportReview
             .GroupBy(item => item.Text("record_key"), StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.First().Text("draft_id"), StringComparer.Ordinal);
         if (source == "icalendar")
         {
-            var calendarKeys = root.TryGetProperty("normalized", out var normalized) && normalized.TryGetProperty("items", out var normalizedItems)
-                ? normalizedItems.EnumerateArray().Select(item => item.Get("key")).ToHashSet(StringComparer.Ordinal) : [];
+            var calendar = root.TryGetProperty("candidates", out var all) ? all.EnumerateArray().ToArray() : [];
             foreach (var entry in (await data.Query(ImportSql.Itinerary, [trip], token)).Rows)
-                foreach (var key in new[] { entry.Text("key"), entry.Text("id") })
-                    if (calendarKeys.Contains(key) && !ownKeys.Contains(key) && !owners.ContainsKey(key)) owners[key] = "manual";
+                foreach (var candidate in calendar)
+                {
+                    var key = candidate.Get("key");
+                    var id = candidate.Optional("id");
+                    if (entry.Text("key") == key && entry.Text("id") == id && (ownKeys.Contains(key) || knownRows.Any(item => item.Text("record_key") == key))) continue;
+                    if (entry.Text("key") == key || entry.Text("id") == key || entry.Text("id") == id || entry.Text("key") == id) owners[key] = "manual";
+                }
         }
         var known = owners.Keys.ToHashSet(StringComparer.Ordinal);
         var sources = root.GetProperty("sources").EnumerateArray().Select(item => new ReviewSource(item.Get("id"), item.Get("key"), item.Get("reference"), item.Get("type"),
