@@ -42,7 +42,7 @@ $env:AZURE_COSMOS_RESOURCE_GROUP = 'rg-travel'
 $env:AZURE_COSMOS_ACCOUNT = '<actual-account>'
 $env:AZURE_COSMOS_DATABASE = 'travel'
 $env:AZURE_COSMOS_CONTAINER = 'preview-data'
-node infra/azure/verify-cosmos-index.mjs
+node infra/azure/run-cosmos-index.mjs
 ```
 
 The script checks the management-plane policy, requests data-plane index transformation progress and verifies that Cosmos executes the exact production `ORDER BY` with a synthetic trip/actor and `SELECT TOP 1 VALUE 1` (no private record or field is returned). It waits up to 12 attempts for progress to reach `100`; if the progress header is absent, it still requires that Cosmos execute the `ORDER BY` successfully. Missing policy, failed authentication, invalid progress, exhausted retries or a failed query stop release. Rerun once the operator confirms that the index transformation has completed. The policy and readiness are prerequisites; they are not live verification of consent or authenticated application behavior.

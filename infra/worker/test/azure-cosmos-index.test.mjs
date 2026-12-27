@@ -134,9 +134,9 @@ test("Azure Cosmos gate accepts absent progress only when Cosmos executes the OR
 test("Azure releases require isolated Cosmos readiness before either upload and never deploy infrastructure", async () => {
   const workflow = (await readFile(new URL("../../../.github/workflows/azure-deploy.yml", import.meta.url), "utf8")).replaceAll("\r", "");
   const script = await readFile(new URL("../../azure/verify-cosmos-index.mjs", import.meta.url), "utf8");
-  assert.match(script, /if \(import\.meta\.main\)/);
+  assert.doesNotMatch(script, /if \(import\.meta\.main\)/);
   assert.doesNotMatch(script, /process\.argv/);
-  assert.match(workflow, /cp infra\/azure\/deploy\.sh infra\/azure\/verify-release\.mjs infra\/azure\/verify-cosmos-index\.mjs artifacts\/azure\//);
+  assert.match(workflow, /cp infra\/azure\/deploy\.sh infra\/azure\/verify-release\.mjs infra\/azure\/verify-cosmos-index\.mjs infra\/azure\/run-cosmos-index\.mjs artifacts\/azure\//);
   assert.equal([...workflow.matchAll(/azure\/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5/g)].length, 2);
   assert.equal([...workflow.matchAll(/id-token: write/g)].length, 2);
   for (const [environment, fallback] of [["preview", "preview-data"], ["production", "data"]]) {
@@ -144,7 +144,7 @@ test("Azure releases require isolated Cosmos readiness before either upload and 
     assert.match(job, new RegExp(`Authenticate ${environment} Cosmos index readiness[\\s\\S]*?Verify ${environment} Cosmos collaboration index[\\s\\S]*?Deploy Azure ${environment}`));
     assert.match(job, /AZURE_COSMOS_RESOURCE_GROUP: \$\{\{ vars\.AZURE_COSMOS_RESOURCE_GROUP \}\}/);
     assert.match(job, /AZURE_COSMOS_ACCOUNT: \$\{\{ vars\.AZURE_COSMOS_ACCOUNT \}\}/);
-    assert.match(job, /node artifacts\/azure\/verify-cosmos-index\.mjs/);
+    assert.match(job, /node artifacts\/azure\/run-cosmos-index\.mjs/);
     assert.ok(job.includes(`|| '${fallback}'`));
   }
   assert.doesNotMatch(workflow, /az deployment|bicep|cosmosdb sql container create|cosmosdb sql container update/);

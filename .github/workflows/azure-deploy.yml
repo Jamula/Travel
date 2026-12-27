@@ -50,7 +50,7 @@ jobs:
           RESOLVED_SHA: ${{ needs.release-gates.outputs.resolved_sha }}
         run: |
           pwsh -NoProfile -File infra/azure/publish.ps1
-          cp infra/azure/deploy.sh infra/azure/verify-release.mjs infra/azure/verify-cosmos-index.mjs artifacts/azure/
+          cp infra/azure/deploy.sh infra/azure/verify-release.mjs infra/azure/verify-cosmos-index.mjs infra/azure/run-cosmos-index.mjs artifacts/azure/
       - name: Upload gated Azure packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -89,7 +89,7 @@ jobs:
           AZURE_COSMOS_ACCOUNT: ${{ vars.AZURE_COSMOS_ACCOUNT }}
           AZURE_COSMOS_DATABASE: ${{ vars.AZURE_COSMOS_DATABASE || 'travel' }}
           AZURE_COSMOS_CONTAINER: ${{ vars.AZURE_COSMOS_PREVIEW_CONTAINER || 'preview-data' }}
-        run: node artifacts/azure/verify-cosmos-index.mjs
+        run: node artifacts/azure/run-cosmos-index.mjs
       - name: Preflight preview Azure configuration and credentials
         env:
           DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN }}
@@ -159,7 +159,7 @@ jobs:
           AZURE_COSMOS_ACCOUNT: ${{ vars.AZURE_COSMOS_ACCOUNT }}
           AZURE_COSMOS_DATABASE: ${{ vars.AZURE_COSMOS_DATABASE || 'travel' }}
           AZURE_COSMOS_CONTAINER: ${{ vars.AZURE_COSMOS_CONTAINER || 'data' }}
-        run: node artifacts/azure/verify-cosmos-index.mjs
+        run: node artifacts/azure/run-cosmos-index.mjs
       - name: Find the last verified production artifact
         id: baseline
         env:
