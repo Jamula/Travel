@@ -53,6 +53,7 @@ The separate public `GET /healthz` readiness route checks D1 and returns `200` o
 | `GET /trips/{tripId}/documents/{key}` | Member | `200`: raw `application/octet-stream`; `404` absent |
 | `PUT /trips/{tripId}/documents/{key}` | Editor/owner; raw bytes, max 1 MiB | `200`: `{key}`; key is 1–64 ASCII letters/digits/underscore/hyphen |
 | `POST /trips/{tripId}/import` | Trip owner; `{fixture:"SG-TEST"}` | `201` first import; `200` repeat with no duplicates; returns reconciliation counts |
+| `GET /trips/{tripId}/imports/capability` | Trip owner | `200`: `{available:boolean}`; `true` only when staged preview, confirm and commit routes are registered; never writes import data |
 | `GET /trips/{tripId}/itinerary` | Member | `200`: itinerary entries and provenance |
 | `GET /trips/{tripId}/reservations` | Member | `200`: reservations and explicit source status |
 | `GET /trips/{tripId}/sources` | Member | `200`: source inventory; owner-only mutations are available |
