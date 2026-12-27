@@ -219,6 +219,8 @@ test("Azure MCP rejects malformed manifest fields without writing settings", t =
     [{ ...configuration, scopes: ["custom.read\n"] }, /distinct valid/],
     [{ ...configuration, scopes: ["custom.read\n"], scopeGrants: { "custom.read\n": "read" } }, /distinct valid/],
     [{ ...configuration, tokenAudience: "11111111-2222-4333-8444-555555555555\n" }, /exact GUID/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u0001" }, /exact GUID/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u0080" }, /exact GUID/],
     [{ ...configuration, scopeGrants: [] }, /scopeGrants must be an object/],
     [{ ...configuration, algorithms: "RS256" }, /algorithms must be an array/],
     [{ ...configuration, algorithms: [1] }, /algorithms must contain strings/],
@@ -320,6 +322,8 @@ test("manifest validation rejects table-driven unsafe shapes and values before a
     [{ ...configuration, tokenAudience: "*" }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "https://user@keys.test" }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "urn:" }, /tokenAudience/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u0001" }, /tokenAudience/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u0080" }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "plain" }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "a".repeat(2049) }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "https://keys.test/#" }, /tokenAudience/],
@@ -386,7 +390,6 @@ test("issuer documents reject duplicate properties and enforce the API byte and 
   const rootDuplicate = `{"keys":[${key}],"keys":[${key}]}`;
   for (const [target, raw, message] of [
     [oidc, valid.replace('"issuer":', '"issuer":"https://other.test","issuer":'), /duplicate JSON properties/],
-    [jwks, keyDuplicate, /duplicate JSON properties/],
     [jwks, rootDuplicate, /duplicate JSON properties/],
     [jwks, `{"keys":[],"x":${"[".repeat(17)}0${"]".repeat(17)}}`, /maximum depth/],
   ]) {
@@ -394,6 +397,13 @@ test("issuer documents reject duplicate properties and enforce the API byte and 
     await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }), message);
   }
   const jwksBody = JSON.stringify({ keys: [publicKey] });
+  const badKey = keyDuplicate.slice(9, -2);
+  const withBadKey = fixture({ [jwks]: { raw: `{"keys":[null,${badKey},${key}]}` } });
+  assert.equal((await verifyMcpOAuth(configuration, { fetchImpl: withBadKey.fetchImpl })).jwksUri, jwks);
+  const onlyBadKey = fixture({ [jwks]: { raw: keyDuplicate } });
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: onlyBadKey.fetchImpl }), /unique key ID/);
+  const nested = fixture({ [jwks]: { raw: `{"keys":[${key.replace(/}$/, ',"nested":{"a":1,"a":2}}')}]}` } });
+  assert.equal((await verifyMcpOAuth(configuration, { fetchImpl: nested.fetchImpl })).jwksUri, jwks);
   const exact = jwksBody + " ".repeat(262144 - Buffer.byteLength(jwksBody));
   const within = fixture({ [jwks]: { raw: exact } });
   assert.equal((await verifyMcpOAuth(configuration, { fetchImpl: within.fetchImpl })).jwksUri, jwks);

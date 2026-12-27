@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const defaults = new URL("./mcp-oauth.json", import.meta.url);
 const maxDocument = 262144;
+const invalidKey = Symbol("invalid JWKS key");
 const fields = new Set(["publicOrigin", "audience", "issuer", "jwksUri", "tokenAudience", "algorithms", "scopes", "scopeGrants", "discoveryUrl"]);
 const algorithms = new Set(["RS256", "ES256", "PS256"]);
 const grants = new Map([["read", "read"], ["write", "write"], ["travel:read", "read"], ["travel:write", "write"]]);
@@ -26,7 +27,7 @@ function origin(value) {
 }
 
 function tokenAudience(value) {
-  if (typeof value !== "string" || value.length > 2048 || /[\s*?#]/.test(value)) return false;
+  if (typeof value !== "string" || value.length > 2048 || /[\s*?#\u0000-\u001f\u007f-\u009f]/.test(value)) return false;
   if (guid.test(value)) return true;
   try {
     const url = new URL(value);
@@ -168,19 +169,38 @@ async function json(response, label) {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const value = JSON.parse(text);
     const stack = [];
+    const invalidKeyIndexes = new Set();
     const tokens = text.match(/"(?:\\.|[^"\\])*"|[{}[\],:]|[^\s{}[\],:]+/g) ?? [];
     for (let index = 0; index < tokens.length; index++) {
       const token = tokens[index];
       if (token === "{" || token === "[") {
-        stack.push(token === "{" ? new Set() : null);
+        const parent = stack.at(-1);
+        const field = tokens[index - 1] === ":" ? JSON.parse(tokens[index - 2]) : null;
+        const isKey = label === "Issuer JWKS" && token === "{" && parent?.keyArray;
+        const keyIndex = isKey ? parent.items : null;
+        if (parent?.keyArray && (tokens[index - 1] === "[" || tokens[index - 1] === ",")) parent.items++;
+        stack.push({ token, field, keyIndex, names: token === "{" ? new Set() : null,
+          keyArray: token === "[" && stack.length === 1 && field === "keys", items: 0 });
         if (stack.length > 16) throw new Error("maximum depth");
       } else if (token === "}" || token === "]") stack.pop();
-      else if (token.startsWith('"') && tokens[index + 1] === ":") {
-        const key = JSON.parse(token); const keys = stack.at(-1);
-        if (keys.has(key)) throw new Error("duplicate property");
-        keys.add(key);
+      else {
+        const frame = stack.at(-1);
+        if (token.startsWith('"') && tokens[index + 1] === ":") {
+          const key = JSON.parse(token);
+          if (frame.names.has(key)) {
+            if (stack.length === 1) throw new Error("duplicate property");
+            if (frame.keyIndex !== null) invalidKeyIndexes.add(frame.keyIndex);
+          }
+          frame.names.add(key);
+        } else if (frame?.keyArray && (tokens[index - 1] === "[" || tokens[index - 1] === ",")) {
+          frame.items++;
+        }
       }
     }
+    if (Array.isArray(value?.keys))
+      for (const keyIndex of invalidKeyIndexes)
+        if (value.keys[keyIndex] && typeof value.keys[keyIndex] === "object")
+          Object.defineProperty(value.keys[keyIndex], invalidKey, { value: true });
     return value;
   } catch (error) {
     if (error.message === "duplicate property") throw new Error(`${label}: duplicate JSON properties are not allowed.`);
@@ -252,6 +272,7 @@ export async function verifyMcpOAuth(configuration, { fetchImpl = fetch } = {}) 
   const matching = new Map();
   if (Array.isArray(document?.keys) && document.keys.length <= 100) {
     for (const key of document.keys) {
+      if (key?.[invalidKey]) continue;
       for (const algorithm of signingKey(key, allowed)) {
         const id = JSON.stringify([key.kid, algorithm]);
         const match = matching.get(id) ?? { count: 0, usable: false };
