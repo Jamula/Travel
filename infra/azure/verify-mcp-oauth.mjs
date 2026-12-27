@@ -12,6 +12,14 @@ const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const maxDocument = 262144;
 const maxDepth = 16;
 
+export function requireMcpOAuthRuntime(version = process.versions.node, main = import.meta.main) {
+  const [major, minor] = version.split(".").map(Number);
+  if (typeof main !== "boolean" || !(major === 22 && minor >= 18 || major === 24 && minor >= 2 || major >= 25))
+    throw new Error("MCP OAuth verifier requires Node 22.18+ (22.x) or Node 24.2+ (24.x or later); import.meta.main is unavailable on older runtimes.");
+}
+
+requireMcpOAuthRuntime();
+
 function safeUrl(value) {
   if (typeof value !== "string" || /[\s?#]/.test(value)) return;
   try {
