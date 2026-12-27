@@ -143,7 +143,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             now.AddDays(options.Value.RecoveryDays), 201);
     }
 
-    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token, int status = 201)
+    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token, int status = 201, bool requireNonmember = false)
     {
         if (!Id(body.TripId) || !Role(body.Role) || body.TargetUserId is not null && !Id(body.TargetUserId)) return Http.Error(Http.Invalid);
         var access = await TripAccess(body.TripId, context, token);
@@ -153,9 +153,11 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var invite = TokenService.NewToken();
         var expires = clock.GetUtcNow().AddMinutes(options.Value.InviteMinutes);
         var principal = Http.Principal(context);
-        var result = await data.Query(Sql.Invite, [id, body.TripId, principal.UserId, body.TargetUserId, body.Role,
+        var args = new List<object?> { id, body.TripId, principal.UserId, body.TargetUserId, body.Role,
             TokenService.Hash(invite), Http.Stamp(expires), Now, body.TripId, principal.UserId, body.TargetUserId, body.TargetUserId,
-            body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, Now], token);
+            body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, Now };
+        if (requireNonmember) { args.Add(body.TripId); args.Add(body.TargetUserId); }
+        var result = await data.Query(requireNonmember ? Sql.InviteNonmember : Sql.Invite, args.ToArray(), token);
         if (result.First is null) return Http.Error(Http.Conflict);
         return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, status);
     }
@@ -167,7 +169,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (access is null) return Http.Error(Http.NotFound);
         if (access != "owner") return Denied("invite.cancel");
         var principal = Http.Principal(context);
-        var result = await data.Query(Sql.CancelInvite, [Now, inviteId, tripId, tripId, principal.UserId], token);
+        var result = await data.Query(Sql.CancelInvite, [inviteId, tripId, principal.UserId, Now, inviteId, tripId, tripId, principal.UserId], token);
         return result.First is null ? Http.Error(Http.NotFound) : Http.Json(new { id = inviteId, revoked = true });
     }
 

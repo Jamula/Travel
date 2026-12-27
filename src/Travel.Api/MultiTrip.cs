@@ -196,7 +196,7 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
         {
             if ((await data.Query(Sql.Member, [tripId, userId], token)).First is not null) return Http.Error(Http.Conflict);
             var accessService = context.RequestServices.GetRequiredService<AccessService>();
-            return await accessService.Invite(new(tripId, role!, userId), context, token, 202);
+            return await accessService.Invite(new(tripId, role!, userId), context, token, 202, requireNonmember: true);
         }
         if (operation == "remove")
             return await context.RequestServices.GetRequiredService<AccessService>().RemoveMember(tripId, userId!, context, token);

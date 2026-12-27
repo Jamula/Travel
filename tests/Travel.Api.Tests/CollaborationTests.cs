@@ -377,12 +377,53 @@ public sealed class CollaborationTests
         Assert.AreEqual("invite_unavailable", (await Host.Body(unavailable)).GetProperty("error").GetProperty("code").GetString());
         Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(otherUser, null, true, other)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(otherTrip, null, true, target)).StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Redeeming_a_role_change_invalidates_other_invitations_and_cancellation_audits_once(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var target = await host.User("Target", "editor", owner, owner.Trip);
+        var stale = await host.Invite(owner, owner.Trip, "owner", target.UserId);
+        var viewer = await host.Invite(owner, owner.Trip, "viewer", target.UserId);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(viewer.GetProperty("token").GetString()!, null, true, target)).StatusCode);
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}", target))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(stale.GetProperty("token").GetString()!, null, true, target)).StatusCode);
+        var cancel = await host.Invite(owner, owner.Trip, "editor", target.UserId);
+        var cancelId = cancel.GetProperty("id").GetString()!;
+        var path = $"/api/v1/trips/{owner.Trip}/invites/{cancelId}";
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", path, owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", path, owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(cancel.GetProperty("token").GetString()!, null, true, target)).StatusCode);
+        var audit = (await host.Rows("audit_events", owner.Trip)).Where(row => row.Text("action") == "invite.cancel").ToArray();
+        Assert.AreEqual(1, audit.Length);
+        Assert.AreEqual(owner.UserId, audit[0].Text("actor_id"));
+        Assert.IsFalse(audit[0].GetRawText().Contains(cancelId, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Legacy_Cosmos_invitation_cancellation_finds_preupgrade_id_index()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var target = await host.User("Target", "viewer", owner, owner.Trip);
+        var invite = await host.Invite(owner, owner.Trip, "editor", target.UserId);
+        var id = invite.GetProperty("id").GetString()!;
+        var index = host.Cosmos!.Snapshot().Single(item => item.Type == "invite-id" && item.Data.Text("id") == id);
+        var legacy = index with { Data = JsonSerializer.SerializeToElement(new { id }) };
+        Assert.IsTrue(await host.Cosmos.Commit([new(legacy)], default));
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/invites/{id}", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(invite.GetProperty("token").GetString()!, null, true, target)).StatusCode);
         var authStale = (await host.Invite(owner, owner.Trip, "owner", target.UserId)).GetProperty("token").GetString()!;
         var now = Http.Stamp(DateTimeOffset.UtcNow);
         var command = await host.Query(Sql.ChangeMember, [TokenService.NewId(), owner.UserId, owner.Trip, target.UserId, "editor", now,
             owner.Trip, owner.UserId, owner.Trip, target.UserId, "editor", owner.Trip, target.UserId, owner.Trip]);
         Assert.AreEqual(1, command.Rows.Count);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(authStale, null, true, target)).StatusCode);
+        var other = await host.User("Other", "viewer", owner, owner.Trip);
         var wrong = await host.Invite(owner, owner.Trip, "owner", target.UserId);
         var denied = await host.Redeem(wrong.GetProperty("token").GetString()!, null, true, other);
         Assert.AreEqual("invite_wrong_account", (await Host.Body(denied)).GetProperty("error").GetProperty("code").GetString());

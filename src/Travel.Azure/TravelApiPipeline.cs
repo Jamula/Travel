@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Travel.Api;
 using Travel.Api.Data;
@@ -93,10 +94,18 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     internal async Task StartCollaborationIndexAsync(CancellationToken token)
     {
         if (collaborationIndexStarted) return;
-        var service = app.Services.GetServices<IHostedService>().OfType<CosmosCollaborationIndexService>().SingleOrDefault();
-        if (service is null) return;
-        await service.StartAsync(token);
-        collaborationIndexStarted = true;
+        try
+        {
+            var service = app.Services.GetServices<IHostedService>().OfType<CosmosCollaborationIndexService>().SingleOrDefault();
+            if (service is null) return;
+            await service.StartAsync(token);
+            collaborationIndexStarted = true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            app.Services.GetRequiredService<ILogger<TravelApiPipeline>>().LogWarning("Collaboration index maintenance unavailable; API liveness is unchanged.");
+        }
     }
 
     internal async Task StopCollaborationIndexAsync(CancellationToken token)

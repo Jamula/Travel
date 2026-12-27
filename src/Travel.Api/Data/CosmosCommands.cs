@@ -8,7 +8,8 @@ internal static class CosmosCommands
     [
         (Sql.Health, new("health", true, 0)), (Sql.Session, new("session", true, 2)),
         (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 21)),
-        (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.CancelInvite, new("cancel-invite", false, 5)), (Sql.Redeem, new("redeem", false, 11)),
+        (Sql.InviteNonmember, new("invite-nonmember", false, 23)),
+        (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.CancelInvite, new("cancel-invite", false, 8)), (Sql.Redeem, new("redeem", false, 11)),
         (Sql.Recovery, new("recovery", false, 10)), (Sql.RotateRecovery, new("rotate", false, 6)),
         (Sql.RevokeSession, new("revoke-session", false, 4)), (Sql.RevokeMemberSession, new("revoke-member-session", false, 6)),
         (Sql.Trips, new("trips", true, 1)), (Sql.Trip, new("trip", true, 2)), (Sql.Member, new("member", true, 2)),
@@ -165,10 +166,11 @@ internal static class CosmosCommands
                 Recovery(c, S(a[12])!, S(a[1])!, S(a[8])!, S(a[13])!);
                 c.Audit(S(a[1])!, S(a[2]), "owner.bootstrap", S(a[13])!);
                 return [CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("trip_id", a[2]), ("session_id", a[5]))];
-            case "invite":
+            case "invite" or "invite-nonmember":
                 var fence = a[3] is null ? null : await CosmosInvitations.Fence(c, S(a[1])!, S(a[3])!);
                 var pending = CosmosInvitations.Pending(fence, S(a[20]));
                 if (!await c.Owner(S(a[8]), S(a[9])) || a[3] is not null && await c.User(S(a[3])) is null ||
+                    n == "invite-nonmember" && await c.Member(S(a[21]), S(a[22])) is not null ||
                     a[3] is not null && S(a[13]) != "owner" && (await c.Member(S(a[14]), S(a[15])))?.Text("role") == "owner" && await c.Owners(S(a[16])!) == 1 ||
                     a[3] is not null && pending.Count >= 32 ||
                     await c.Invite(S(a[5])) is not null || await c.Read("invite-id", S(a[0])!) is not null) return [];
@@ -184,14 +186,20 @@ internal static class CosmosCommands
                 c.Audit(S(a[2])!, S(a[1]), "invite.create", S(a[7])!);
                 return [CosmosRow.Map(("id", a[0]))];
             case "cancel-invite":
-                var index = await c.Read("invite-id", S(a[1])!);
+                var index = await c.Read("invite-id", S(a[0])!);
                 var cancellation = index?.Text("token_hash") is { } hash ? await c.Invite(hash) : null;
-                if (cancellation is null || cancellation.Text("trip_id") != S(a[2]) || !await c.Owner(S(a[3]), S(a[4]))) return [];
-                if (cancellation.Text("consumed_at") is not null) return [CosmosRow.Map(("id", a[1]))];
-                cancellation.Values["consumed_at"] = a[0]; c.Put(cancellation);
+                if (cancellation is null) cancellation = await c.LegacyInvite(S(a[1])!, S(a[0])!);
+                if (cancellation is null || cancellation.Text("trip_id") != S(a[1]) || !await c.Owner(S(a[6]), S(a[7]))) return [];
+                if (cancellation.Text("consumed_at") is not null) return [CosmosRow.Map(("id", a[0]))];
+                if (index is not null && index.Text("token_hash") is null && cancellation.Text("token_hash") is { } tokenHash)
+                { index.Values["token_hash"] = tokenHash; c.Put(index); }
+                else if (index is null && cancellation.Text("token_hash") is { } legacyHash)
+                    c.New("invite-id", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("token_hash", legacyHash)));
+                cancellation.Values["consumed_at"] = a[3]; cancellation.Values["cancelled_by"] = a[2]; c.Put(cancellation);
                 if (cancellation.Text("target_user_id") is { } recipient)
-                    await CosmosInvitations.Release(c, S(a[2])!, recipient, cancellation.Text("token_hash")!, S(a[0]));
-                return [CosmosRow.Map(("id", a[1]))];
+                    await CosmosInvitations.Release(c, S(a[1])!, recipient, cancellation.Text("token_hash")!, S(a[3]));
+                c.Audit(S(a[2])!, S(a[1]), "invite.cancel", S(a[3])!);
+                return [CosmosRow.Map(("id", a[0]))];
             case "redeem":
                 var redeem = await c.Invite(S(a[8]));
                 if (redeem is null || redeem.Text("consumed_at") is not null || !Active(redeem.Text("expires_at"), S(a[9])) ||
@@ -207,7 +215,12 @@ internal static class CosmosCommands
                     c.New("user", [userId], CosmosRow.Map(("id", userId), ("display_name", a[5]), ("is_owner", 0), ("created_at", a[6])));
                 redeem.Values["consumed_at"] = a[6]; redeem.Values["consumed_by"] = userId; c.Put(redeem);
                 var oldMember = await c.Member(redeem.Text("trip_id"), userId);
-                if (oldMember is not null) { oldMember.Values["role"] = redeem.Text("role"); c.Put(oldMember); }
+                if (oldMember is not null)
+                {
+                    if (oldMember.Text("role") != redeem.Text("role") && redeem.Text("target_user_id") is not null)
+                        await CosmosInvitations.Invalidate(c, redeem.Text("trip_id")!, userId, S(a[0])!);
+                    oldMember.Values["role"] = redeem.Text("role"); c.Put(oldMember);
+                }
                 else c.New("member", [redeem.Text("trip_id")!, userId], CosmosRow.Map(("trip_id", redeem.Text("trip_id")),
                     ("user_id", userId), ("role", redeem.Text("role")), ("created_at", a[6])), redeem.Text("trip_id"));
                 Session(c, S(a[3])!, userId, S(a[2])!, S(a[4])!, S(a[7])!, S(a[6])!);

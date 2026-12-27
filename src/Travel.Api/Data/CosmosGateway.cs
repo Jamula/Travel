@@ -25,6 +25,12 @@ public interface ICosmosStore
     Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token);
+    async Task<CosmosItem?> LegacyInvite(string trip, string id, CancellationToken token)
+    {
+        var items = (await List("invite", trip, token)).Take(101).ToArray();
+        if (items.Length > 100) throw new DataUnavailableException();
+        return items.FirstOrDefault(item => item.Data.OptionalText("id") == id);
+    }
     async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
     {
         if (limit is < 1 or > 98) throw new ArgumentOutOfRangeException(nameof(limit));
@@ -133,6 +139,21 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
         }
         return result;
+    }
+
+    public async Task<CosmosItem?> LegacyInvite(string trip, string id, CancellationToken token)
+    {
+        var query = new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.tripId = @trip AND NOT IS_DEFINED(c.inviteId)")
+            .WithParameter("@limit", 101).WithParameter("@type", "invite").WithParameter("@trip", trip);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 101 });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+        }
+        if (result.Count > 100) throw new DataUnavailableException();
+        return result.FirstOrDefault(item => item.Data.OptionalText("id") == id);
     }
 
     public async Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token)
@@ -457,6 +478,7 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
     {
         var value = new Dictionary<string, string> { ["id"] = item.Id, ["partitionKey"] = Partition, ["type"] = item.Type, ["data"] = item.Data.GetRawText() };
         if (item.TripId is not null) value["tripId"] = item.TripId;
+        if (item.Type == "invite" && item.Data.OptionalText("id") is { } inviteId) value["inviteId"] = inviteId;
         if (item.Type == "member")
         {
             if (!item.Data.TryGetProperty("user_id", out var user) || user.ValueKind != JsonValueKind.String ||
@@ -1133,6 +1155,11 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     public async Task<CosmosRow?> Member(string? trip, string? user) => trip is null || user is null ? null : await Read("member", trip, user);
     public async Task<CosmosRow?> Session(string? id) => id is null ? null : await Read("session", id);
     public async Task<CosmosRow?> Invite(string? hash) => hash is null ? null : await Read("invite", hash);
+    public async Task<CosmosRow?> LegacyInvite(string trip, string id)
+    {
+        var item = await store.LegacyInvite(trip, id, token);
+        return item is null ? null : Cache(item);
+    }
     public async Task<CosmosRow?> Recovery(string? hash) => hash is null ? null : await Read("recovery", hash);
     public async Task<bool> Slug(string slug) => await Read("slug", slug) is not null;
     public void Reserve(string slug, string trip) => New("slug", [slug], CosmosRow.Map(("trip_id", trip)));

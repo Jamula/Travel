@@ -53,7 +53,15 @@ public sealed class TravelCollaborationIndexTests
         }
     }
 
-    private static IHost BuildHost(IndexStore store, OtherService other, string provider, string? endpoint, string? enabled, string seconds)
+    [TestMethod]
+    public async Task Maintenance_resolution_failure_does_not_block_functions_host_startup()
+    {
+        using var host = BuildHost(new(), new(), "cosmos", "https://cosmos.test", null, "1", true);
+        await host.StartAsync();
+        await host.StopAsync();
+    }
+
+    private static IHost BuildHost(IndexStore store, OtherService other, string provider, string? endpoint, string? enabled, string seconds, bool fail = false)
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -70,6 +78,7 @@ public sealed class TravelCollaborationIndexTests
                 services.RemoveAll<ICosmosStore>();
                 services.AddSingleton<ICosmosStore>(store);
                 services.AddSingleton<IHostedService>(other);
+                if (fail) services.AddSingleton<IHostedService>(_ => throw new InvalidOperationException("private maintenance sentinel"));
             }));
         builder.Services.AddTravelApiPipeline();
         return builder.Build();

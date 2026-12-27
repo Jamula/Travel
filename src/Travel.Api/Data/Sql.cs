@@ -16,7 +16,7 @@ public static class Sql
         WHERE NOT EXISTS (SELECT 1 FROM users WHERE is_owner=1)
         RETURNING id, user_id, trip_id, session_id
         """;
-    public const string Invite = """
+    private const string InviteBody = """
         INSERT INTO invites(id,trip_id,created_by,target_user_id,role,token_hash,expires_at,created_at)
         SELECT ?, ?, ?, ?, ?, ?, ?, ?
         WHERE EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
@@ -25,13 +25,15 @@ public static class Sql
             SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner'
             AND (SELECT COUNT(*) FROM trip_members WHERE trip_id=? AND role='owner')=1))
           AND (? IS NULL OR (SELECT COUNT(*) FROM invites WHERE trip_id=? AND target_user_id=? AND consumed_at IS NULL AND expires_at>?)<32)
-        RETURNING id
         """;
+    public const string Invite = InviteBody + " RETURNING id";
+    public const string InviteNonmember = InviteBody + " AND NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?) RETURNING id";
     public const string InviteTarget = "SELECT target_user_id FROM invites WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?";
     public const string CancelInvite = """
-        UPDATE invites SET consumed_at=COALESCE(consumed_at,?)
-        WHERE id=? AND trip_id=? AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
-        RETURNING id
+        INSERT INTO invite_cancel_commands(id,invite_id,trip_id,actor_id,created_at)
+        SELECT lower(hex(randomblob(16))),?,?,?,? WHERE EXISTS (SELECT 1 FROM invites WHERE id=? AND trip_id=?)
+          AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        RETURNING invite_id AS id
         """;
     public const string Redeem = """
         INSERT INTO auth_commands(id,kind,user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,created_at,session_expires_at)
