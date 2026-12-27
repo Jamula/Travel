@@ -179,7 +179,7 @@ public static class Observability
         "azure.request", "http.request", "query", "query_unsupported", "health", "document_exists", "document_get", "document_put", "unmatched",
         "archive.entry.create", "archive.export", "archive.lesson.create", "archive.lessons", "archive.memories", "archive.memory.create",
         "archive.read", "archive.restore", "auth.bootstrap", "auth.invite", "auth.logout", "auth.recovery", "auth.recovery.rotate",
-        "auth.redeem", "auth.revoke", "auth.session", "collaboration.conflicts", "collaboration.history", "collaboration.message.create",
+        "auth.redeem", "auth.revoke", "auth.session", "auth.session.trips", "collaboration.conflicts", "collaboration.history", "collaboration.message.create",
         "collaboration.message.edit", "collaboration.message.read", "collaboration.messages", "collaboration.suggestions", "collaboration.trip.edit",
         "document", "document.read", "document.write", "edit", "feedback.availability", "feedback.submit", "freshness.list", "freshness.read",
         "freshness.update", "identity.link", "identity.list", "identity.oidc.availability", "identity.oidc.callback", "identity.oidc.complete", "identity.oidc.link",

@@ -522,6 +522,38 @@ test("synthetic requirements persist across failed reruns and multiple failed ru
   assert.deepEqual(await notify(github, recovered124), { action: "closed", number: 333 });
 });
 
+test("legacy incident checks parse spaces and closed incidents do not leak synthetic runs", async () => {
+  let issue = { number: 333, state: "open", title: "Travel operational monitoring alert",
+    body: "<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic, authenticated.", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [issue]);
+    const data = JSON.parse(init.body);
+    if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const scheduled = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, scheduled), { action: "pending", number: 333, remaining: ["synthetic", "authenticated"] });
+  issue.state = "closed";
+  issue.body += "\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run-id:123 -->";
+  const ordinary = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, ordinary);
+  assert.doesNotMatch(issue.body, /travel-monitoring-synthetic-runs/);
+});
+
+test("an explicit empty synthetic list is authoritative and survives unrelated pending checks", async () => {
+  let issue = { number: 333, state: "open", title: "Travel operational monitoring alert",
+    body: "<!-- travel-monitoring-alert:v1 -->\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run-id:123 -->\n<!-- travel-monitoring-synthetic-runs: -->\n<!-- travel-monitoring-required:authenticated -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [issue]);
+    const data = JSON.parse(init.body);
+    if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const scheduled = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, scheduled), { action: "pending", number: 333, remaining: ["authenticated"] });
+  assert.match(issue.body, /travel-monitoring-synthetic-runs: -->/);
+});
+
 test("tracking never backfills failure from a different trusted incident", async () => {
   const github = githubMock(async () => response(200, []));
   const recovered = await collectEvidence({ ...options, runId: 124, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });

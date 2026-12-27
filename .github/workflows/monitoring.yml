@@ -144,6 +144,16 @@ jobs:
           REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
           ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
         run: node .github/scripts/monitoring.mjs notify
+      - name: Retain finalized dashboard and notification evidence
+        if: always() && steps.notify.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m01-monitoring-final-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/monitoring-report.md
+            ${{ runner.temp }}/monitoring-report.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Fail workflow after publishing and notifying
         if: always()
         env:

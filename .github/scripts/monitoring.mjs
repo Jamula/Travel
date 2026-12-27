@@ -512,7 +512,7 @@ function alertBody(evidence, repository, owner) {
     "", "No credentials or trip data are published. [Monitoring dashboard](https://github.com/" + repository + "/actions/workflows/monitoring.yml)."];
   if (evidence.syntheticFailureTriggered === true) lines.push("", syntheticMarker);
   if (evidence.syntheticFailureTriggered === true) lines.push("", `<!-- ${syntheticRunMarker}${evidence.runId} -->`);
-  if (evidence.syntheticRuns?.length) lines.push("", `<!-- ${syntheticRunsMarker}${evidence.syntheticRuns.join(",")} -->`);
+  if (evidence.syntheticRuns) lines.push("", `<!-- ${syntheticRunsMarker}${evidence.syntheticRuns.join(",")} -->`);
   if (evidence.requiredChecks?.length) lines.push("", `<!-- ${requiredMarker}${evidence.requiredChecks.join(",")} -->`);
   return lines.join("\n");
 }
@@ -528,18 +528,18 @@ const syntheticRun = issue => {
   return marked(issue, syntheticMarker) ? positive(legacy) : null;
 };
 const syntheticProof = (issue, runId) => marked(issue, syntheticMarker) && (syntheticRun(issue) === runId ||
-  issue.body.match(/<!-- travel-monitoring-synthetic-runs:([\d,]+) -->/)?.[1].split(",").map(positive).includes(runId));
+  syntheticRuns(issue).includes(runId));
 const syntheticRuns = issue => {
-  const ids = issue?.body?.match(/<!-- travel-monitoring-synthetic-runs:([\d,]+) -->/)?.[1];
-  const runs = ids ? ids.split(",").map(positive).filter(Boolean) : [];
+  if (issue?.state === "closed") return [];
+  const match = issue?.body?.match(/<!-- travel-monitoring-synthetic-runs:([\d,]*) -->/);
+  if (match) return [...new Set(match[1].split(",").map(positive).filter(Boolean))];
   const legacy = syntheticRun(issue);
-  if (legacy && !runs.includes(legacy)) runs.push(legacy);
-  return [...new Set(runs)];
+  return legacy ? [legacy] : [];
 };
 const setSyntheticRuns = (body, runs) => {
   const marker = `<!-- ${syntheticRunsMarker}${runs.join(",")} -->`;
-  return /<!-- travel-monitoring-synthetic-runs:[\d,]+ -->/.test(body) ?
-    body.replace(/<!-- travel-monitoring-synthetic-runs:[\d,]+ -->/, marker) : `${body}\n${marker}`;
+  return /<!-- travel-monitoring-synthetic-runs:[\d,]* -->/.test(body) ?
+    body.replace(/<!-- travel-monitoring-synthetic-runs:[\d,]* -->/, marker) : `${body}\n${marker}`;
 };
 const previousRequirements = issue => {
   const marker = issue?.body?.match(/<!-- travel-monitoring-required:([a-z0-9,-]+) -->/)?.[1];
@@ -565,12 +565,12 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   const issue = await findAlert(github);
   const previous = issue?.state === "open" ? previousRequirements(issue) : [];
   const required = [...new Set([...(evidence.status === "failed" ? previous : outstanding(issue, evidence)), ...currentFailures(evidence)])];
-  let runs = syntheticRuns(issue);
+  let runs = issue?.state === "open" ? syntheticRuns(issue) : [];
   if (evidence.syntheticFailureTriggered === true && !runs.includes(evidence.runId)) runs.push(evidence.runId);
   if (evidence.status === "passed" && evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed" &&
       evidence.checks?.["notification-tracking"]?.status === "passed")
     runs = runs.filter(id => id !== evidence.runId);
-  if (runs.length) evidence.syntheticRuns = runs;
+  if (runs.length || syntheticRuns(issue).length) evidence.syntheticRuns = runs;
   if (runs.length && !required.includes("synthetic")) required.push("synthetic");
   else if (!runs.length && required.includes("synthetic") && previousRequirements(issue).includes("synthetic") &&
     evidence.status === "passed" && evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed" &&
@@ -585,7 +585,7 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
       const remaining = required.filter(key => key === "synthetic" && runs.length ? true : !satisfied(key, evidence, issue));
       if (remaining.length) {
         let body = setRequirements(issue.body, remaining);
-        if (runs.length) body = setSyntheticRuns(body, runs);
+        if (runs.length || syntheticRuns(issue).length) body = setSyntheticRuns(body, runs);
         if (issue.title !== alertTitle || body !== issue.body) await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body } });
         return { action: "pending", number: issue.number, remaining };
       }
@@ -604,7 +604,7 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
     const priorRun = syntheticRun(issue);
     if (priorRun) body += `\n<!-- ${syntheticRunMarker}${priorRun} -->`;
   }
-  if (runs.length) body = setSyntheticRuns(body, runs);
+  if (runs.length || syntheticRuns(issue).length) body = setSyntheticRuns(body, runs);
   if (issue?.state === "open") {
     const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.syntheticFailureTriggered === true || historicalSynthetic);
     if (changedSynthetic || !issue.body.includes(actionUrl(github.repository, evidence.runId, evidence.attempt))) {
