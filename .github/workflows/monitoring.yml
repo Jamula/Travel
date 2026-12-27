@@ -122,17 +122,8 @@ jobs:
           CHECKS_OUTCOME: ${{ steps.checks.outcome }}
           TESTS_OUTCOME: ${{ steps.tests.outcome }}
         run: node .github/scripts/monitoring.mjs report
-      - name: Notify owner and clear a recovered alert
-        id: notify
-        if: always() && steps.checkout.outcome == 'success' && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure' || steps.report.outcome == 'failure' || steps.report.outputs.evidence_ready == 'true')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
-          EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
-          REPORT_FILE: ${{ runner.temp }}/monitoring-report.md
-          REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
-        run: node .github/scripts/monitoring.mjs notify
       - name: Retain sanitized dashboard artifact
+        id: artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -142,6 +133,17 @@ jobs:
             ${{ runner.temp }}/monitoring-report.json
           if-no-files-found: warn
           retention-days: 14
+      - name: Notify owner and clear a recovered alert
+        id: notify
+        if: always() && steps.checkout.outcome == 'success' && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure' || steps.report.outcome == 'failure' || steps.report.outputs.evidence_ready == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
+          EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
+          REPORT_FILE: ${{ runner.temp }}/monitoring-report.md
+          REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
+          ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
+        run: node .github/scripts/monitoring.mjs notify
       - name: Fail workflow after publishing and notifying
         if: always()
         env:
@@ -149,9 +151,10 @@ jobs:
           CHECKS_OUTCOME: ${{ steps.checks.outcome }}
           REPORT_OUTCOME: ${{ steps.report.outcome }}
           NOTIFY_OUTCOME: ${{ steps.notify.outcome }}
+          ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$TESTS_OUTCOME" != "success" || "$CHECKS_OUTCOME" != "success" || "$REPORT_OUTCOME" != "success" || "$NOTIFY_OUTCOME" != "success" ]]; then
+          if [[ "$TESTS_OUTCOME" != "success" || "$CHECKS_OUTCOME" != "success" || "$REPORT_OUTCOME" != "success" || "$NOTIFY_OUTCOME" != "success" || "$ARTIFACT_OUTCOME" != "success" ]]; then
             echo "::error::Monitoring failed; inspect the dashboard and native GitHub alert."
             exit 1
           fi

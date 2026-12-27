@@ -67,14 +67,23 @@ if ($report.DocumentElement.Name -cne 'coverage' -or
     throw 'Missing or invalid Cobertura coverage assemblies.'
 }
 if ($CurrentProducer -or $ExpectedProducerRun -or $ExpectedProducerAttempt -or $ExpectedProducerJob) {
-    if ($ExpectedProducerRun -and $ExpectedProducerRun -notmatch '^[1-9][0-9]*$' -or
-        $ExpectedProducerAttempt -and $ExpectedProducerAttempt -notmatch '^[1-9][0-9]*$' -or
-        $ExpectedProducerJob -and $ExpectedProducerJob -notmatch '^[A-Za-z0-9_.-]+$') {
+    if (($ExpectedProducerRun -and $ExpectedProducerRun -notmatch '^[1-9][0-9]*$') -or
+        ($ExpectedProducerAttempt -and $ExpectedProducerAttempt -notmatch '^[1-9][0-9]*$') -or
+        ($ExpectedProducerJob -and $ExpectedProducerJob -notmatch '^[A-Za-z0-9_.-]+$')) {
         throw 'Invalid expected GitHub Actions coverage producer.'
     }
-    $runId = if ($ExpectedProducerRun) { $ExpectedProducerRun } elseif ($CurrentProducer) { $env:GITHUB_RUN_ID } else { $null }
-    $attempt = if ($ExpectedProducerAttempt) { $ExpectedProducerAttempt } elseif ($CurrentProducer) { $env:GITHUB_RUN_ATTEMPT } else { $null }
-    $job = if ($ExpectedProducerJob) { $ExpectedProducerJob } elseif ($CurrentProducer) { $env:GITHUB_JOB } else { $null }
+    if ($CurrentProducer -and ($env:GITHUB_REPOSITORY -cne 'Jamula/Travel' -or
+        $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$' -or
+        $env:GITHUB_JOB -notmatch '^[A-Za-z0-9_.-]+$')) {
+        throw 'Missing current GitHub Actions coverage producer identity.'
+    }
+    $runId = $ExpectedProducerRun
+    $attempt = $ExpectedProducerAttempt
+    $job = $ExpectedProducerJob
+    if ($CurrentProducer) {
+        if ($data.run.id -cne $env:GITHUB_RUN_ID -or $data.run.attempt -ne $env:GITHUB_RUN_ATTEMPT -or $data.run.job -cne $env:GITHUB_JOB)
+            { throw 'Missing or stale GitHub Actions coverage provenance.' }
+    }
     if ($runId -and $data.run.id -cne $runId) { throw 'Missing or stale GitHub Actions coverage provenance.' }
     if ($attempt -and $data.run.attempt -ne $attempt) { throw 'Missing or stale GitHub Actions coverage provenance.' }
     if ($job -and $data.run.job -cne $job) { throw 'Missing or stale GitHub Actions coverage provenance.' }

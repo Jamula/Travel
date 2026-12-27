@@ -143,6 +143,11 @@ try {
     Test-Receipt 'wrong-explicit-producer-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerRun 125
     Test-Receipt 'wrong-explicit-attempt-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerAttempt 2
     Test-Receipt 'wrong-explicit-job-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerJob checks
+    Test-Receipt 'invalid-explicit-attempt-with-valid-job-fails' $data 'Invalid expected GitHub Actions coverage producer.' -ProducerAttempt 01 -ProducerJob coverage
+    $originalRun = $env:GITHUB_RUN_ID
+    [Environment]::SetEnvironmentVariable('GITHUB_RUN_ID', $null, 'Process')
+    try { Test-Receipt 'current-producer-missing-run-fails' $data 'Missing current GitHub Actions coverage producer identity.' -CurrentProducer -ProducerRun 124 }
+    finally { [Environment]::SetEnvironmentVariable('GITHUB_RUN_ID', $originalRun, 'Process') }
     $data = New-Fixture
     $data.run.repository = 'untrusted/repo'
     $data.run.attempt = [long] 1

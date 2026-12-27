@@ -475,6 +475,35 @@ test("synthetic recovery and backfill require the matching incident run", async 
   assert.deepEqual(await notify(github, matching), { action: "closed", number: 333 });
 });
 
+test("synthetic requirements persist across failed reruns and multiple failed runs", async () => {
+  let issue = null;
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const data = JSON.parse(init.body);
+    if (path.endsWith("/issues") && init.method === "POST") {
+      issue = { number: 333, state: "open", title: data.title, body: data.body, user: bot };
+      return response(201, issue);
+    }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const failed = await collectEvidence({ ...options, runId: 123, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, failed);
+  const failedRerun = await collectEvidence({ ...options, runId: 123, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, failedRerun);
+  assert.match(issue.body, /travel-monitoring-required:synthetic/);
+  const second = await collectEvidence({ ...options, runId: 124, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, second);
+  assert.match(issue.body, /travel-monitoring-synthetic-runs:123,124/);
+  const scheduled = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, scheduled), { action: "pending", number: 333, remaining: ["synthetic"] });
+  const recovered123 = await collectEvidence({ ...options, runId: 123, runAttempt: 3, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, recovered123), { action: "pending", number: 333, remaining: ["synthetic"] });
+  assert.match(issue.body, /travel-monitoring-synthetic-runs:124/);
+  const recovered124 = await collectEvidence({ ...options, runId: 124, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, recovered124), { action: "closed", number: 333 });
+});
+
 test("tracking never backfills failure from a different trusted incident", async () => {
   const github = githubMock(async () => response(200, []));
   const recovered = await collectEvidence({ ...options, runId: 124, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
@@ -670,6 +699,9 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   await writeFile(report, "");
   await writeFile(summary, "");
   await rm(evidence);
+  assert.equal(cli("notify").status, 1);
+  assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+  await writeFile(evidence, "{");
   assert.equal(cli("notify").status, 1);
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
   const prior = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
