@@ -624,6 +624,147 @@ public sealed class TripItCalendarParserTests
     }
 
     [TestMethod]
+    public void Vtimezone_supported_rules_remain_valid_and_unsupported_expansion_is_unresolved()
+    {
+        foreach (var rule in new[] { "FREQ=YEARLY;BYMONTH=3;BYDAY=2SU;BYHOUR=2", "FREQ=MONTHLY;BYMONTHDAY=15" })
+        {
+            var draft = TripItCalendarParser.Parse(Calendar(Zone("Synthetic/Zone", rule) + """
+
+                BEGIN:VEVENT
+                UID:utc
+                DTSTART:20270401T090000Z
+                END:VEVENT
+                BEGIN:VEVENT
+                UID:custom
+                DTSTART;TZID=Synthetic/Zone:20270401T090000
+                END:VEVENT
+                """), Checked);
+            Assert.AreEqual("2027-04-01T09:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+            Assert.IsNull(draft.Items[1].Time!.StartsAtUtc);
+            Assert.Contains("unresolved-timezone", draft.Warnings);
+        }
+    }
+
+    [TestMethod]
+    public void Vtimezone_count_historical_selection_is_independent_of_event_order()
+    {
+        var zone = """
+            BEGIN:VTIMEZONE
+            TZID:Synthetic/Zone
+            BEGIN:DAYLIGHT
+            DTSTART:20260315T020000
+            TZOFFSETFROM:-0500
+            TZOFFSETTO:-0400
+            RRULE:FREQ=YEARLY;INTERVAL=4;COUNT=3
+            END:DAYLIGHT
+            BEGIN:STANDARD
+            DTSTART:20271101T020000
+            TZOFFSETFROM:-0400
+            TZOFFSETTO:-0500
+            END:STANDARD
+            END:VTIMEZONE
+            """;
+        var early = "BEGIN:VEVENT\nUID:early\nDTSTART;TZID=Synthetic/Zone:20320316T120000\nEND:VEVENT";
+        var late = "BEGIN:VEVENT\nUID:late\nDTSTART;TZID=Synthetic/Zone:20351231T120000\nEND:VEVENT";
+        var forward = TripItCalendarParser.Parse(Calendar(zone + "\n" + late + "\n" + early), Checked);
+        var backward = TripItCalendarParser.Parse(Calendar(zone + "\n" + early + "\n" + late), Checked);
+        Assert.AreEqual("2032-03-16T16:00:00Z", TripImport.UtcText(forward.Items[1].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2032-03-16T16:00:00Z", TripImport.UtcText(backward.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_sparse_unbounded_rule_searches_before_observation_window()
+    {
+        var zone = """
+            BEGIN:VTIMEZONE
+            TZID:Synthetic/Zone
+            BEGIN:STANDARD
+            DTSTART:20200101T020000
+            TZOFFSETFROM:-0400
+            TZOFFSETTO:-0500
+            END:STANDARD
+            BEGIN:DAYLIGHT
+            DTSTART:20200101T020000
+            TZOFFSETFROM:-0500
+            TZOFFSETTO:-0400
+            RRULE:FREQ=YEARLY;BYYEARDAY=366
+            END:DAYLIGHT
+            END:VTIMEZONE
+            """;
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:sparse
+            DTSTART;TZID=Synthetic/Zone:20270101T120000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2027-01-01T16:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_week_year_2025_starts_in_december_2024()
+    {
+        var zone = """
+            BEGIN:VTIMEZONE
+            TZID:Synthetic/Zone
+            BEGIN:DAYLIGHT
+            DTSTART:20240101T020000
+            TZOFFSETFROM:+0100
+            TZOFFSETTO:+0200
+            RRULE:FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO
+            END:DAYLIGHT
+            END:VTIMEZONE
+            """;
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:week
+            DTSTART;TZID=Synthetic/Zone:20241230T030000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2024-12-30T01:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_year_one_week_number_uses_signed_anchors()
+    {
+        var zone = Zone("Synthetic/Zone", "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO;WKST=SU", "+0100", "+0200")
+            .Replace("20260315", "00010101");
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:week
+            DTSTART;TZID=Synthetic/Zone:00010103T030000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("0001-01-03T01:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Vtimezone_repeated_rule_numbers_are_deduplicated_and_value_is_case_insensitive()
+    {
+        var zone = Zone("Synthetic/Zone", "FREQ=YEARLY;BYMONTH=" + string.Join(',', Enumerable.Repeat("1", 800)) +
+            ";BYMONTHDAY=" + string.Join(',', Enumerable.Repeat("31", 800)) + ";COUNT=1000");
+        zone = zone.Replace("END:DAYLIGHT", "RDATE;VALUE=date-time:20270315T020000\nEND:DAYLIGHT");
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:case
+            DTSTART;TZID=Synthetic/Zone:20270315T030000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2027-03-15T07:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Zoned_maximum_date_rejects_local_duration_overflow()
+    {
+        var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(
+            "BEGIN:VEVENT\nUID:maximum\nDTSTART;TZID=Asia/Singapore:99991231T230000\nDURATION:PT2H\nEND:VEVENT"), Checked));
+        Assert.AreEqual("invalid_event_duration", error.Code);
+    }
+
+    [TestMethod]
     public void Vtimezone_count_is_bounded_and_expired_rules_keep_last_effective_offset()
     {
         var zone = DstZone.Replace("BYMONTH=11;BYDAY=1SU", "BYMONTH=11;BYDAY=1SU;COUNT=2")
