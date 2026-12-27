@@ -161,8 +161,10 @@ async function json(response, label) {
       }
     } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
     bytes = Buffer.concat(chunks, size);
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) throw new Error("UTF-8 BOM");
   } catch (error) {
     if (error.message === "document too large") throw new Error(`${label}: document exceeds ${maxDocument} bytes.`);
+    if (error.message === "UTF-8 BOM") throw new Error(`${label}: UTF-8 BOM is not allowed.`);
     throw new Error(`${label}: expected JSON.`);
   }
   try {
@@ -306,5 +308,5 @@ export async function runMcpOAuthCli(args, { fetchImpl = fetch, read = readFile,
   }
 }
 
-if (import.meta.main === true)
+if (import.meta.main === true || import.meta.main === undefined && process.argv[1] === fileURLToPath(import.meta.url))
   await runMcpOAuthCli(process.argv.slice(2));

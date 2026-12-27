@@ -400,6 +400,8 @@ test("issuer documents reject duplicate properties and enforce the API byte and 
     await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }), message);
   }
   const jwksBody = JSON.stringify({ keys: [publicKey] });
+  const bom = fixture({ [jwks]: { raw: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(jwksBody)]) } });
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: bom.fetchImpl }), /UTF-8 BOM/);
   const badKey = keyDuplicate.slice(9, -2);
   const withBadKey = fixture({ [jwks]: { raw: `{"keys":[null,${badKey},${key}]}` } });
   assert.equal((await verifyMcpOAuth(configuration, { fetchImpl: withBadKey.fetchImpl })).jwksUri, jwks);
