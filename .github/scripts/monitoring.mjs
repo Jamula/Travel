@@ -205,7 +205,7 @@ async function authenticatedChecks(origin, credentials, fetchImpl, required = fa
     const readiness = checkResponse(await request(fetchImpl, origin, "/api/v1/health", { headers: cookieHeaders }), 200, "Persistence readiness");
     jsonCondition(readiness?.status === "ok", "Persistence readiness");
     const issued = checkResponse(await request(fetchImpl, origin, "/api/v1/mcp/authorizations", {
-      method: "POST", headers: mutationHeaders, body: { tripId, scope: "read" },
+      method: "POST", headers: mutationHeaders, body: { tripId, scope: "read", expiresInSeconds: 300 },
     }), 201, "Synthetic MCP grant");
     if (typeof issued?.id === "string" && uuidPattern.test(issued.id)) grant = issued.id;
     jsonCondition(grant && typeof issued?.token === "string" && tokenPattern.test(issued.token) &&
@@ -683,7 +683,6 @@ async function main() {
     if (!paths.REPORT_FILE || !paths.REPORT_JSON) throw new Error("REPORT_FILE and REPORT_JSON are required");
     await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
-    if (paths.GITHUB_STEP_SUMMARY) await appendFile(paths.GITHUB_STEP_SUMMARY, content);
     if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence && paths.EVIDENCE_FILE) {
       evidence.finalized = true;
@@ -705,6 +704,11 @@ async function main() {
       evidence.checks ??= {};
       evidence.checks.report = result("failed", "monitoring report did not finalize evidence");
     }
+    if (env.ARTIFACT_OUTCOME && env.ARTIFACT_OUTCOME !== "success") {
+      evidence.status = "failed";
+      evidence.checks.artifact = result("failed", "sanitized dashboard artifact upload failed");
+    }
+    else if (env.ARTIFACT_OUTCOME === "success") evidence.checks.artifact = result("passed", "sanitized dashboard artifact uploaded");
     const owner = env.MONITORING_OWNER || defaultOwner;
     const recovery = evidence.status === "passed";
     let alertResult;
@@ -769,7 +773,7 @@ async function main() {
         await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
       }
     }
-    if (incomplete || failed) process.exitCode = 1;
+    if (incomplete || failed || evidence.checks.artifact?.status === "failed") process.exitCode = 1;
     return;
   }
   throw new Error("Monitoring mode must be check, report or notify");

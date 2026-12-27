@@ -108,7 +108,7 @@ test("synthetic authentication is opt-in, read-only, trip-scoped and revokes its
   assert.equal(grantCall.headers.Cookie, `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`);
   assert.equal(grantCall.headers.Origin, origin);
   assert.equal(grantCall.headers["X-Travel-CSRF"], csrf);
-  assert.deepEqual(JSON.parse(grantCall.body), { tripId, scope: "read" });
+  assert.deepEqual(JSON.parse(grantCall.body), { tripId, scope: "read", expiresInSeconds: 300 });
   const mcp = calls.filter(call => call.path === "/api/mcp");
   assert.equal(mcp[0].headers.Authorization, undefined);
   assert.equal(mcp[1].headers.Authorization, `Bearer ${bearer}`);
@@ -539,6 +539,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const reportJson = join(directory, "monitoring-report.json");
   const summary = join(commandDirectory, `step_summary_${"a".repeat(32)}`);
   const output = join(commandDirectory, `set_output_${"b".repeat(32)}_${"c".repeat(32)}`);
+  await writeFile(summary, "");
   const preload = `
     import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
@@ -579,7 +580,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   assert.equal(failed.checks["expected-revision"].status, "failed");
   assert.equal(failed.gates.public, "failed");
   const markdown = await readFile(reportFile, "utf8");
-  assert.equal(await readFile(summary, "utf8"), markdown);
+  assert.equal(await readFile(summary, "utf8"), "");
   assert.match(markdown, /public revision differs from latest verified production revision/);
   assert.equal(JSON.parse(await readFile(reportJson, "utf8")).evidence.status, "failed");
   assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
@@ -590,7 +591,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const matching = cli("success", "success", revision);
   assert.equal(matching.status, 0, matching.stderr);
   assert.equal(JSON.parse(await readFile(evidenceFile, "utf8")).status, "passed");
-  assert.match(await readFile(summary, "utf8"), /matches the latest verified production revision/);
+  assert.equal(await readFile(summary, "utf8"), "");
 
   await rm(evidenceFile);
   await writeFile(summary, "");
@@ -601,7 +602,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   assert.equal(fallback.status, "failed");
   assert.equal(fallback.gates.public, "not-verified");
   assert.match(fallback.checks.workflow.reason, /monitoring tests failed; public checks did not run/);
-  assert.match(await readFile(summary, "utf8"), /monitoring tests failed; public checks did not run/);
+  assert.equal(await readFile(summary, "utf8"), "");
   assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
 
   await writeFile(evidenceFile, JSON.stringify(run));
@@ -714,6 +715,12 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
   assert.match(await readFile(report, "utf8"), /Current checks: \*\*failed\*\*/);
   assert.equal(JSON.parse(await readFile(json, "utf8")).evidence.checks.notification.status, "failed");
+  const artifactFailure = cli("notify", { GITHUB_RUN_ATTEMPT: "2", ARTIFACT_OUTCOME: "failure" });
+  assert.equal(artifactFailure.status, 1, artifactFailure.stderr);
+  assert.equal(JSON.parse(await readFile(json, "utf8")).evidence.checks.artifact.status, "failed");
+  const artifactState = JSON.parse(await readFile(state, "utf8"));
+  artifactState.issue.body = artifactState.issue.body.replace(/<!-- travel-monitoring-required:[a-z0-9,-]+ -->/, "");
+  await writeFile(state, JSON.stringify(artifactState));
   const lookupFailure = cli("notify", { GITHUB_RUN_ATTEMPT: "2", MOCK_LOOKUP_FAIL: "true" });
   assert.equal(lookupFailure.status, 1, lookupFailure.stderr);
   assert.match(await readFile(report, "utf8"), /Current checks: \*\*failed\*\*/);
@@ -721,7 +728,7 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   const retryState = JSON.parse(await readFile(state, "utf8"));
   retryState.comments = [];
   await writeFile(state, JSON.stringify(retryState));
-  const successful = cli("notify", { GITHUB_RUN_ATTEMPT: "2" });
+  const successful = cli("notify", { GITHUB_RUN_ATTEMPT: "2", ARTIFACT_OUTCOME: "success" });
   assert.equal(successful.status, 0, successful.stderr);
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "closed");
   assert.equal(JSON.parse(await readFile(state, "utf8")).comments.length, 2);
