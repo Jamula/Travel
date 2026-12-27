@@ -101,6 +101,8 @@ async function collaboration(page) {
         }
         return json({ itinerary: secondItinerary });
       }
+      if (path.endsWith("/readiness")) return json({ tripId: secondTripId, entryStatus: "unverified", entryEligibility: "unverified" });
+      if (path.endsWith("/documents")) return json({ documents: [] });
       if (path.endsWith("/archive/memories")) return json({ memories: [{ ...memory, title: "Second trip memory", body: "Second trip memory body" }] });
       if (path.endsWith("/archive/lessons")) return json({ lessons: [{ ...lesson, title: "Second trip lesson", body: "Second trip lesson body" }] });
       if (path.endsWith("/messages")) return json({ messages: state.secondMessages, suggestions: [] });
