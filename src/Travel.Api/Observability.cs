@@ -114,7 +114,16 @@ public static class Observability
                     .AddHttpClientInstrumentation(o => o.RecordException = false)
                     .AddProcessor(new SafeActivityProcessor());
                 if (endpoint is not null)
-                    tracing.AddOtlpExporter(o => ConfigureExporter(o, endpoint, "traces"));
+                    tracing.AddProcessor(provider =>
+                    {
+                        var options = new OtlpExporterOptions();
+                        ConfigureExporter(options, endpoint, "traces");
+                        var factory = provider.GetService<IHttpClientFactory>();
+                        if (factory is not null) options.HttpClientFactory = () => factory.CreateClient("OtlpTraceExporter");
+                        var batching = new BatchExportActivityProcessorOptions();
+                        return new BatchActivityExportProcessor(new EventFreeTraceExporter(options),
+                            batching.MaxQueueSize, batching.ScheduledDelayMilliseconds, batching.ExporterTimeoutMilliseconds, batching.MaxExportBatchSize);
+                    });
             })
             .WithMetrics(metrics =>
             {
@@ -267,6 +276,7 @@ public sealed class SafeLogProcessor : BaseProcessor<OpenTelemetry.Logs.LogRecor
 {
     public override void OnEnd(OpenTelemetry.Logs.LogRecord data)
     {
+        data.EventId = default;
         data.FormattedMessage = null;
         if (data.CategoryName is null || data.CategoryName != "Travel.Api" &&
             !data.CategoryName.StartsWith("Travel.Api.", StringComparison.Ordinal))
@@ -290,5 +300,17 @@ public sealed class SafeLogProcessor : BaseProcessor<OpenTelemetry.Logs.LogRecor
                 _ => false
             }).ToArray();
         data.Body = "request";
+    }
+}
+
+public sealed class EventFreeTraceExporter(OtlpExporterOptions options) : OtlpTraceExporter(options)
+{
+    public override ExportResult Export(in Batch<Activity> batch)
+    {
+        var safe = new List<Activity>();
+        foreach (var activity in batch)
+            if (!activity.Events.Any()) safe.Add(activity);
+        if (safe.Count == 0) return ExportResult.Success;
+        return base.Export(new Batch<Activity>(safe.ToArray(), safe.Count));
     }
 }

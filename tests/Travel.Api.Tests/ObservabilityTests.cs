@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Diagnostics.Tracing;
 using System.Net;
+using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Azure.Cosmos;
@@ -67,6 +69,7 @@ public sealed class ObservabilityTests
         await Cosmos_sdk_emits_sanitized_operation_spans();
         Worker_exporter_uses_http_protobuf_and_signal_paths();
         New_fixed_operations_and_outcomes_are_preserved();
+        await Trace_exporter_serializes_only_event_free_spans();
     }
 
     private static async Task Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels()
@@ -292,18 +295,19 @@ public sealed class ObservabilityTests
 
         var logs = new ConcurrentQueue<string>();
         var categories = new ConcurrentQueue<string>();
+        var eventIds = new ConcurrentQueue<EventId>();
         using (var factory = LoggerFactory.Create(logging => logging.AddOpenTelemetry(options =>
         {
             options.IncludeFormattedMessage = true;
             options.AddProcessor(new SafeLogProcessor());
-            options.AddProcessor(new CaptureLogs(logs, categories));
+            options.AddProcessor(new CaptureLogs(logs, categories, eventIds));
         })))
         {
             var logger = factory.CreateLogger("Travel.Api.Observability");
-            logger.LogInformation("Raw {Operation} {Outcome} {Status} {Booking}", Private, Private, 999, Private);
-            factory.CreateLogger("Travel.Api." + Private).LogInformation("Raw {Token}", Private);
-            factory.CreateLogger("Travel.ApiOther").LogInformation("Raw {Token}", Private);
-            factory.CreateLogger("Travel.ApiOther." + Private).LogInformation("Raw {Token}", Private);
+            logger.LogInformation(new EventId(1, Private), "Raw {Operation} {Outcome} {Status} {Booking}", Private, Private, 999, Private);
+            factory.CreateLogger("Travel.Api." + Private).LogInformation(new EventId(2, Private), "Raw {Token}", Private);
+            factory.CreateLogger("Travel.ApiOther").LogInformation(new EventId(3, Private), "Raw {Token}", Private);
+            factory.CreateLogger("Travel.ApiOther." + Private).LogInformation(new EventId(4, Private), "Raw {Token}", Private);
         }
         Assert.IsTrue(logs.Any(log => log == "request||formatted="));
         Assert.IsTrue(logs.Any(log => log == "||formatted="));
@@ -312,6 +316,52 @@ public sealed class ObservabilityTests
         Assert.IsTrue(categories.Contains("Travel.Api"));
         Assert.IsFalse(categories.Any(category => category.Contains(Private, StringComparison.Ordinal)));
         Assert.IsTrue(categories.All(category => category == "Travel.Api" || category == "Travel.Api.Observability"));
+        Assert.AreEqual(4, eventIds.Count);
+        Assert.IsTrue(eventIds.All(id => id.Id == 0 && id.Name is null));
+    }
+
+    private static async Task Trace_exporter_serializes_only_event_free_spans()
+    {
+        var sent = new ConcurrentQueue<(string Path, byte[] Body)>();
+        var diagnostics = new ConcurrentQueue<string>();
+        using var events = new ExportDiagnostics(diagnostics);
+        var options = new OtlpExporterOptions
+        {
+            Protocol = OtlpExportProtocol.HttpProtobuf,
+            Endpoint = new Uri("https://collector.test/v1/traces"),
+            HttpClientFactory = () => new HttpClient(new TraceHandler(sent))
+        };
+        using var exporter = new EventFreeTraceExporter(options);
+        using var source = new ActivitySource("synthetic-trace");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => candidate == source,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData
+        };
+        ActivitySource.AddActivityListener(listener);
+        var safe = source.StartActivity("safe-span")!;
+        safe.SetTag("operation", "trip.read");
+        safe.Stop();
+        var unsafeSpan = source.StartActivity("unsafe-span")!;
+        unsafeSpan.AddEvent(new ActivityEvent(Private, tags: new ActivityTagsCollection
+        {
+            ["booking"] = Private, ["document"] = Private
+        }));
+        unsafeSpan.Stop();
+        var batch = new Batch<Activity>([safe, unsafeSpan], 2);
+        Assert.AreEqual(ExportResult.Success, exporter.Export(batch), string.Join("\n", diagnostics));
+        await Task.Yield();
+        Assert.AreEqual(1, sent.Count, string.Join("\n", diagnostics));
+        var wire = sent.Single();
+        Assert.AreEqual("/v1/traces", wire.Path);
+        var payload = Encoding.UTF8.GetString(wire.Body);
+        Assert.IsTrue(payload.Contains("safe-span", StringComparison.Ordinal));
+        Assert.IsFalse(payload.Contains("unsafe-span", StringComparison.Ordinal));
+        Assert.IsFalse(payload.Contains(Private, StringComparison.Ordinal));
+        Assert.IsFalse(payload.Contains("booking", StringComparison.Ordinal));
+        Assert.IsFalse(payload.Contains("document", StringComparison.Ordinal));
+        Assert.AreEqual(ExportResult.Success, exporter.Export(new Batch<Activity>(unsafeSpan)));
+        Assert.AreEqual(1, sent.Count);
     }
 
     private static void Worker_exporter_uses_http_protobuf_and_signal_paths()
@@ -442,13 +492,40 @@ public sealed class ObservabilityTests
         public override void OnEnd(Activity activity) => spans.Enqueue(activity);
     }
 
-    private sealed class CaptureLogs(ConcurrentQueue<string> logs, ConcurrentQueue<string>? categories = null) : BaseProcessor<LogRecord>
+    private sealed class CaptureLogs(ConcurrentQueue<string> logs, ConcurrentQueue<string>? categories = null,
+        ConcurrentQueue<EventId>? eventIds = null) : BaseProcessor<LogRecord>
     {
         public override void OnEnd(LogRecord log)
         {
             logs.Enqueue($"{log.Body}|{string.Join("|", (log.Attributes ?? []).Select(item => $"{item.Key}={item.Value}"))}|formatted={log.FormattedMessage}");
             if (log.CategoryName is not null) categories?.Enqueue(log.CategoryName);
+            eventIds?.Enqueue(log.EventId);
         }
+    }
+
+    private sealed class TraceHandler(ConcurrentQueue<(string Path, byte[] Body)> sent) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            sent.Enqueue((request.RequestUri!.AbsolutePath, await request.Content!.ReadAsByteArrayAsync(cancellationToken)));
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            sent.Enqueue((request.RequestUri!.AbsolutePath, request.Content!.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult()));
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    private sealed class ExportDiagnostics(ConcurrentQueue<string> messages) : EventListener
+    {
+        protected override void OnEventSourceCreated(EventSource source)
+        {
+            if (source.Name == "OpenTelemetry-Exporter-OpenTelemetryProtocol") EnableEvents(source, EventLevel.Error);
+        }
+        protected override void OnEventWritten(EventWrittenEventArgs data) =>
+            messages.Enqueue($"{data.EventName}|{string.Join("|", data.Payload ?? [])}");
     }
 
     private sealed class CosmosHandler : HttpMessageHandler
