@@ -23,7 +23,7 @@
     {
         <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
     }
-    else if (status == 404 && accessDenied)
+    else if (status == 404)
     {
         <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
     }
@@ -89,7 +89,6 @@
     private CancellationTokenSource? expiry;
     private bool unavailable;
     private bool retrying;
-    private bool accessDenied;
     private DateTimeOffset serverAtReceipt;
     private long received;
 
@@ -122,7 +121,6 @@
         var result = await Api.ReadinessAsync(trip);
         if (trip != TripId || current != request || Unavailable) return;
         status = result.Status;
-        accessDenied = result.AccessStatus is not null;
         readiness = result.Value;
         error = result.Error;
         received = Stopwatch.GetTimestamp();

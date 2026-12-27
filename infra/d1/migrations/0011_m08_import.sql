@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS m08_itinerary_owners (
   trip_id TEXT NOT NULL REFERENCES trips(id), entry_id TEXT NOT NULL, draft_id TEXT NOT NULL REFERENCES m08_import_drafts(id),
   snapshot TEXT NOT NULL, PRIMARY KEY(trip_id,entry_id,draft_id)
 );
+CREATE TABLE IF NOT EXISTS m08_reservation_owners (
+  trip_id TEXT NOT NULL REFERENCES trips(id), reservation_id TEXT NOT NULL, draft_id TEXT NOT NULL REFERENCES m08_import_drafts(id),
+  snapshot TEXT NOT NULL, PRIMARY KEY(trip_id,reservation_id,draft_id)
+);
 CREATE TABLE IF NOT EXISTS m08_readiness_owners (
   trip_id TEXT NOT NULL REFERENCES trips(id), draft_id TEXT NOT NULL REFERENCES m08_import_drafts(id), snapshot TEXT NOT NULL,
   PRIMARY KEY(trip_id,draft_id)
@@ -56,6 +60,11 @@ BEGIN
   INSERT OR IGNORE INTO m08_readiness_owners(trip_id,draft_id,snapshot)
     SELECT NEW.trip_id,NEW.draft_id,json_object('display',display_time_zone,'dietary',dietary_requirement,'options',json(suitable_options),'entry',entry_requirement,'status',entry_status,'source',source_id,'reference',source_reference,'url',source_url,'checked',checked_at)
     FROM travel_readiness WHERE trip_id=NEW.trip_id AND EXISTS(SELECT 1 FROM m08_import_drafts WHERE id=NEW.draft_id AND source='synthetic' AND created_import=1);
+  INSERT OR IGNORE INTO m08_reservation_owners(trip_id,reservation_id,draft_id,snapshot)
+    SELECT NEW.trip_id,r.id,NEW.draft_id,json_object('key',r.key,'title',r.title,'category',r.category,'reference',r.reference,'status',r.status,
+      'source',r.source_id,'sourceReference',r.source_reference,'start',r.starts_at_utc,'end',r.ends_at_utc,'zone',r.time_zone)
+    FROM reservations r JOIN m08_import_drafts d ON d.id=NEW.draft_id JOIN json_each(d.payload,'$.reservations') i ON json_extract(i.value,'$.id')=r.id
+    WHERE r.trip_id=NEW.trip_id AND d.source='synthetic' AND d.created_import=1;
   UPDATE m08_import_drafts SET import_id=NEW.id WHERE id=NEW.draft_id AND source='icalendar';
   INSERT INTO sources(id,trip_id,key,reference,type,status,checked_at,url)
     SELECT json_extract(value,'$.id'),NEW.trip_id,json_extract(value,'$.key'),json_extract(value,'$.reference'),
@@ -137,6 +146,7 @@ BEGIN
   DELETE FROM m08_itinerary_owners WHERE trip_id=NEW.trip_id AND draft_id=NEW.draft_id;
   DELETE FROM reservations WHERE trip_id=NEW.trip_id AND id IN
     (SELECT json_extract(value,'$.id') FROM m08_import_drafts d,json_each(d.payload,'$.reservations') WHERE d.id=NEW.draft_id AND d.source='synthetic');
+  DELETE FROM m08_reservation_owners WHERE trip_id=NEW.trip_id AND draft_id=NEW.draft_id;
   DELETE FROM sources WHERE trip_id=NEW.trip_id AND id IN
     (SELECT source_id FROM m08_source_owners WHERE trip_id=NEW.trip_id AND draft_id=NEW.draft_id) AND
     NOT EXISTS(SELECT 1 FROM itinerary_entries i WHERE i.trip_id=NEW.trip_id AND i.source_id=sources.id) AND

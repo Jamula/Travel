@@ -500,6 +500,8 @@ else if (trip is not null)
         if (Id.Length == 0) return;
         readinessUnavailable = false;
         readinessGeneration++;
+        var priorUser = user;
+        if (priorUser is not null) await Replay();
         var session = await Api.SessionAsync();
         user = session.Value?.UserId;
         var tripId = Id;
