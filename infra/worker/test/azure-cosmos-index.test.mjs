@@ -112,6 +112,9 @@ test("Azure Cosmos gate accepts absent progress only when Cosmos executes the OR
 
 test("Azure releases require isolated Cosmos readiness before either upload and never deploy infrastructure", async () => {
   const workflow = (await readFile(new URL("../../../.github/workflows/azure-deploy.yml", import.meta.url), "utf8")).replaceAll("\r", "");
+  const script = await readFile(new URL("../../azure/verify-cosmos-index.mjs", import.meta.url), "utf8");
+  assert.match(script, /if \(import\.meta\.main\)/);
+  assert.doesNotMatch(script, /process\.argv/);
   assert.match(workflow, /cp infra\/azure\/deploy\.sh infra\/azure\/verify-release\.mjs infra\/azure\/verify-cosmos-index\.mjs artifacts\/azure\//);
   assert.equal([...workflow.matchAll(/azure\/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5/g)].length, 2);
   assert.equal([...workflow.matchAll(/id-token: write/g)].length, 2);

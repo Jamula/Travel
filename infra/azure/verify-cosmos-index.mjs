@@ -1,7 +1,5 @@
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 
 const progressHeader = "x-ms-documentdb-collection-index-transformation-progress";
 const order = ["/type", "/tripId", "/collaborationActor", "/collaborationCreatedAt", "/collaborationId"];
@@ -78,7 +76,7 @@ export async function verifyCosmosIndex({
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (import.meta.main) {
   await verifyCosmosIndex({
     resourceGroup: process.env.AZURE_COSMOS_RESOURCE_GROUP, account: process.env.AZURE_COSMOS_ACCOUNT,
     database: process.env.AZURE_COSMOS_DATABASE || "travel", container: process.env.AZURE_COSMOS_CONTAINER
