@@ -3,7 +3,12 @@ namespace Travel.Api.Data;
 internal static class ImportSql
 {
     internal const string Import = """
-        INSERT INTO trip_imports(id,trip_id,fixture,actor_id,created_at,runs,payload) VALUES(?,?,?,?,?,1,?)
+        WITH input AS (SELECT ? AS id,? AS trip_id,? AS fixture,? AS actor_id,? AS created_at,? AS payload)
+        INSERT INTO trip_imports(id,trip_id,fixture,actor_id,created_at,runs,payload)
+        SELECT id,trip_id,fixture,actor_id,created_at,1,payload FROM input
+        WHERE EXISTS(SELECT 1 FROM trip_imports WHERE trip_id=input.trip_id AND fixture=input.fixture)
+          OR NOT EXISTS(SELECT 1 FROM json_each(input.payload,'$.itinerary') p JOIN itinerary_entries i ON i.trip_id=input.trip_id
+            WHERE i.id=json_extract(p.value,'$.id') AND i.key=json_extract(p.value,'$.key'))
         ON CONFLICT(trip_id,fixture) DO UPDATE SET runs=trip_imports.runs+1
         RETURNING id,trip_id,fixture,runs
         """;
@@ -11,10 +16,65 @@ internal static class ImportSql
     internal const string Itinerary = """
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
           i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
-          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
+          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          COALESCE(r.revision,1) AS revision
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        LEFT JOIN m02_itinerary_revisions r ON r.trip_id=i.trip_id AND r.entry_id=i.id
         WHERE i.trip_id=? ORDER BY i.position,i.key
+        """;
+
+    internal const string ItineraryEntry = """
+        SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
+          i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
+          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          COALESCE(r.revision,1) AS revision
+        FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        LEFT JOIN m02_itinerary_revisions r ON r.trip_id=i.trip_id AND r.entry_id=i.id
+        WHERE i.trip_id=? AND (i.id=? OR i.key=?) ORDER BY CASE WHEN i.id=? THEN 0 ELSE 1 END LIMIT 1
+        """;
+
+    internal const string ItineraryCommand = """
+        SELECT id,entry_id,operation,fingerprint FROM m02_itinerary_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?
+        """;
+
+    internal const string ItineraryCreate = """
+        INSERT INTO m02_itinerary_commands(id,trip_id,actor_id,idempotency_key,fingerprint,entry_id,entry_key,operation,source_id,payload,created_at)
+        SELECT ?,?,?,?,?,?,?,'create',?,?,?
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+          AND NOT EXISTS(SELECT 1 FROM itinerary_entries WHERE trip_id=? AND (id=? OR key=? OR id=? OR key=?))
+          AND NOT EXISTS(SELECT 1 FROM m02_itinerary_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?)
+        RETURNING id,entry_id,operation,fingerprint
+        """;
+
+    internal const string ItineraryEdit = """
+        WITH command AS (SELECT ? AS id,? AS trip,? AS actor,? AS command_key,? AS fingerprint,? AS entry,? AS entry_key,? AS revision,? AS payload,? AS created_at),
+        source AS (
+          SELECT s.status,s.checked_at,f.stale,f.max_age_seconds,c.created_at FROM command c
+          JOIN itinerary_entries i ON i.trip_id=c.trip AND i.id=c.entry
+          JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
+          LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        ), timing AS (
+          SELECT *,CAST(strftime('%s',substr(created_at,1,19) || CASE WHEN substr(created_at,-1)='Z' THEN 'Z' ELSE substr(created_at,-6) END) AS INTEGER) AS now_seconds,
+            CAST(strftime('%s',substr(checked_at,1,19) || CASE WHEN substr(checked_at,-1)='Z' THEN 'Z' ELSE substr(checked_at,-6) END) AS INTEGER) AS checked_seconds,
+            CASE WHEN substr(created_at,20,1)='.' THEN CAST(substr(substr(created_at,21,length(created_at)-20-
+              CASE WHEN substr(created_at,-1)='Z' THEN 1 ELSE 6 END) || '0000000',1,7) AS INTEGER) ELSE 0 END AS now_fraction,
+            CASE WHEN substr(checked_at,20,1)='.' THEN CAST(substr(substr(checked_at,21,length(checked_at)-20-
+              CASE WHEN substr(checked_at,-1)='Z' THEN 1 ELSE 6 END) || '0000000',1,7) AS INTEGER) ELSE 0 END AS checked_fraction
+          FROM source
+        )
+        INSERT INTO m02_itinerary_commands(id,trip_id,actor_id,idempotency_key,fingerprint,entry_id,entry_key,operation,revision,payload,created_at)
+        SELECT id,trip,actor,command_key,fingerprint,entry,entry_key,'edit',revision,payload,created_at FROM command c
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+          AND EXISTS(SELECT 1 FROM itinerary_entries i LEFT JOIN m02_itinerary_revisions r ON r.trip_id=i.trip_id AND r.entry_id=i.id
+            WHERE i.trip_id=? AND i.id=? AND COALESCE(r.revision,1)=?)
+          AND NOT EXISTS(SELECT 1 FROM m02_itinerary_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?)
+          AND (json_extract(c.payload,'$.status') IS NOT 'confirmed' OR json_extract(c.payload,'$.preserveConfirmed')=1 OR
+            EXISTS(SELECT 1 FROM timing t WHERE t.status='confirmed' AND t.checked_at IS NOT NULL AND COALESCE(t.stale,0)=0 AND
+              (t.max_age_seconds IS NULL OR t.now_seconds-t.checked_seconds<t.max_age_seconds OR
+                (t.now_seconds-t.checked_seconds=t.max_age_seconds AND t.now_fraction<t.checked_fraction))))
+        RETURNING id,entry_id,operation,fingerprint
         """;
 
     internal const string Reservations = """
