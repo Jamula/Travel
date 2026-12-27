@@ -12,6 +12,7 @@ internal static class CosmosCommands
         (Sql.Recovery, new("recovery", false, 10)), (Sql.RotateRecovery, new("rotate", false, 6)),
         (Sql.RevokeSession, new("revoke-session", false, 4)), (Sql.RevokeMemberSession, new("revoke-member-session", false, 6)),
         (Sql.Trips, new("trips", true, 1)), (Sql.Trip, new("trip", true, 2)), (Sql.Member, new("member", true, 2)),
+        (Sql.Memberships, new("memberships", true, 1)),
         (Sql.EditTrip, new("edit-trip", false, 7)), (Sql.Members, new("members", true, 1)),
         (Sql.ChangeMember, new("change-member", false, 14)), (Sql.RemoveMember, new("remove-member", false, 12)),
         (Sql.Document, new("document", true, 2)), (Sql.SaveDocument, new("save-document", false, 5)),
@@ -28,6 +29,8 @@ internal static class CosmosCommands
         (TemplateItinerarySql.Copy, new("template-copy", false, 3)), (TemplateItinerarySql.CleanupEntries, new("template-cleanup-entries", false, 2)),
         (TemplateItinerarySql.CleanupSource, new("template-cleanup-source", false, 2)),
         (ImportSql.Import, new("import", false, 6)), (ImportSql.Itinerary, new("itinerary", true, 1)),
+        (ImportSql.ItineraryEntry, new("itinerary-entry", true, 4)), (ImportSql.ItineraryCommand, new("itinerary-command", true, 3)),
+        (ImportSql.ItineraryCreate, new("itinerary-create", false, 20)), (ImportSql.ItineraryEdit, new("itinerary-edit", false, 18)),
         (ImportSql.Reservations, new("reservations", true, 1)), (ImportSql.Sources, new("sources", true, 1)),
         (ImportSql.Source, new("source", true, 2)), (ImportSql.UpdateSource, new("update-source", false, 6)),
         (ImportSql.Documents, new("import-documents", true, 1)), (ImportSql.Document, new("import-document", true, 2)),
@@ -128,6 +131,10 @@ internal static class CosmosCommands
                 return trips.OrderBy(row => n == "m03-trips" && Field(row, "archived_at") is not null ? 1 : 0)
                     .ThenBy(row => n == "m03-trips" ? Field(row, "start_date") ?? "9999-12-31" : Field(row, "slug"), StringComparer.Ordinal)
                     .ThenBy(row => Field(row, "slug"), StringComparer.Ordinal).ToArray();
+            case "memberships":
+                return (await c.Memberships(S(a[0])!))
+                    .OrderBy(member => member.Text("trip_id"), StringComparer.Ordinal)
+                    .Select(member => (object?)CosmosRow.Map(("id", member.Text("trip_id")), ("role", member.Text("role")))).ToArray();
             case "trip" or "m03-trip":
                 var membership = await c.Member(S(a[1]), S(a[0]));
                 return membership is not null && await c.Trip(S(a[1])) is { } current ? [Trip(current, membership, n == "m03-trip")] : [];

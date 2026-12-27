@@ -1,6 +1,6 @@
 @inherits LayoutComponentBase
 
-<a class="skip-link" href="#main">Skip to main content</a>
+<a class="skip-link" href="#main" @onclick="SkipToMain" @onclick:preventDefault>Skip to main content</a>
 <header class="site-header">
     <a class="brand" href="/" aria-label="Jamula Travel home">
         <img src="icon.svg" alt="" width="36" height="36" />
@@ -13,10 +13,15 @@
         <NavLink href="/help">Help</NavLink>
     </nav>
 </header>
-<main id="main" tabindex="-1">
+<main id="main" tabindex="-1" @ref="mainContent">
     @Body
 </main>
 <footer class="site-footer">
     <span>Plan together. Travel smarter. Remember everything.</span>
     <div class="footer-links"><a href="/help">Need a hand?</a><FeedbackLink /></div>
 </footer>
+
+@code {
+    private ElementReference mainContent;
+    private async Task SkipToMain() => await mainContent.FocusAsync();
+}
