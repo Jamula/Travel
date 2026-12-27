@@ -20,6 +20,21 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public async Task Reservation_list_rejects_successful_but_incomplete_payloads()
+    {
+        foreach (var body in new[] { "{}", """{"reservations":[]}""", """{"conflicts":[]}""" })
+        {
+            var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+            var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+            var result = await api.ReservationsAsync("trip");
+            Assert.AreEqual(200, result.Status);
+            Assert.IsNull(result.Value);
+            Assert.AreEqual("The service returned an unreadable response.", result.Error);
+        }
+    }
+
+    [TestMethod]
     public async Task Reservation_routes_preserve_revisions_safe_payload_and_source_status()
     {
         var requests = new List<(string Path, string Method, string? Body, string? Csrf)>();

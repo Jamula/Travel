@@ -8,6 +8,8 @@ public sealed partial class TravelApi
     {
         var result = await GetAsync<ManualReservationList>($"api/v1/trips/{Uri.EscapeDataString(trip)}/reservation-editor");
         await ClearDeniedAsync(trip, result.Status);
+        if (result.IsSuccess && (result.Value?.Reservations is null || result.Value.Conflicts is null))
+            return new(result.Status, null, "The service returned an unreadable response.");
         return result;
     }
     public Task<ApiResult<ManualReservation>> AddReservationAsync(string trip, ManualReservationEdit value) =>
