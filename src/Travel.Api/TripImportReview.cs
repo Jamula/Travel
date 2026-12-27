@@ -139,6 +139,8 @@ public static class TripImportReview
         var payload = ResolvePayload(row.Value.Text("payload"), selected, view);
         var updated = (await data.Query(ImportSql.Confirm, [selections, Http.Stamp(clock.GetUtcNow()), payload, tripId, draftId, body.Revision, tripId, Http.Principal(context).UserId], token)).First;
         if (updated is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before confirming it."));
+        if (updated.Value.OptionalText("error") == "import_page_limit")
+            return Http.Error(new ApiError(409, "import_page_limit", "This import spans too many existing Cosmos pages. Split it into smaller owner-reviewed batches."));
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "confirmed"));
         return await Read(tripId, draftId, context, data, token);
     }

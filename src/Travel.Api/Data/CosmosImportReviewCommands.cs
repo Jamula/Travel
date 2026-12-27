@@ -36,6 +36,15 @@ internal static class CosmosImportReviewCommands
         {
             var draft = await c.Read("import-draft", S(a[3])!, S(a[4])!);
             if (draft is null || draft.Text("state") != "draft" || draft.Number("revision") != N(a[5]) || !await c.Owner(S(a[6]), S(a[7]))) return [];
+            if (draft.Text("source") == "icalendar")
+            {
+                using var data = JsonDocument.Parse(S(a[2])!);
+                var fields = CosmosRow.ValuesOf(data.RootElement);
+                var items = fields.GetValueOrDefault("itinerary") is object?[] proposed ? proposed.Cast<Dictionary<string, object?>>().Select(item => (string)item["key"]!).ToArray() : [];
+                var pages = (await c.List("import-calendar-page", S(a[3])!)).ToList();
+                var records = await CosmosCalendar.Records(c, S(a[3])!, pages);
+                if (CosmosCalendar.PageWrites(items, records, pages) > 80) return [CosmosRow.Map(("error", "import_page_limit"))];
+            }
             draft.Values["selections"] = a[0]; draft.Values["updated_at"] = a[1]; draft.Values["payload"] = a[2]; draft.Values["state"] = "confirmed"; draft.Values["revision"] = draft.Number("revision") + 1;
             c.Put(draft);
             return [CosmosRow.Map(("id", draft.Text("id")))];
@@ -87,7 +96,7 @@ internal static class CosmosImportReviewCommands
                     var existing = records.GetValueOrDefault(key);
                     var selection = selected.FirstOrDefault(value => value.ConflictId == "duplicate:" + key);
                     if (existing is not null && selection?.Choice != "accept-import") continue;
-                    var page = await CosmosCalendar.Page(c, trip, key, records, pages);
+                    var page = await CosmosCalendar.Page(c, trip, key, records, pages, true);
                     var pageRecords = CosmosCalendar.PageRecords(page);
                     var previous = existing?.Values;
                     if (previous is null)
@@ -288,13 +297,43 @@ internal static class CosmosCalendar
         return result.Values.ToArray();
     }
 
+    internal static int PageWrites(IEnumerable<string> keys, Dictionary<string, CosmosRow> records, IReadOnlyList<CosmosRow> pages)
+    {
+        var writes = new HashSet<string>(StringComparer.Ordinal);
+        var absent = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var key in keys.Distinct(StringComparer.Ordinal))
+        {
+            if (records.TryGetValue(key, out var record))
+            {
+                writes.Add(string.IsNullOrEmpty(record.Key) ? "legacy" : record.Key);
+                continue;
+            }
+            var shard = Shard(key);
+            absent[shard] = absent.GetValueOrDefault(shard) + 1;
+        }
+        foreach (var pair in absent)
+        {
+            var latest = pages.Where(page => page.Text("shard") == pair.Key).OrderByDescending(page => page.Number("page")).FirstOrDefault();
+            var available = latest is null ? 0 : Math.Max(0, PageRecordsLimit - PageRecords(latest).Count);
+            if (available > 0) writes.Add(latest!.Key);
+            var remaining = Math.Max(0, pair.Value - available);
+            for (var index = 0; index < (remaining + PageRecordsLimit - 1) / PageRecordsLimit; index++) writes.Add(pair.Key + ":" + index);
+        }
+        return writes.Count;
+    }
+
+    private static string Shard(string key)
+    {
+        var prefix = key.Length >= 2 && key[..2].All(character => character is >= '0' and <= '9' or >= 'A' and <= 'F' or >= 'a' and <= 'f')
+            ? key[..2] : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..2];
+        return (Convert.ToInt32(prefix[..1], 16) * 2 + (Convert.ToInt32(prefix.AsSpan(1, 1).ToString(), 16) < 8 ? 0 : 1)).ToString();
+    }
+
     internal static async Task<CosmosRow> Page(CosmosContext c, string trip, string key, Dictionary<string, CosmosRow> records, List<CosmosRow>? all = null, bool reuseExisting = false)
     {
         if (reuseExisting && records.TryGetValue(key, out var existing) && !string.IsNullOrEmpty(existing.Key))
             return (all ?? (await c.List("import-calendar-page", trip)).ToList()).First(page => page.Key == existing.Key);
-        var prefix = key.Length >= 2 && key[..2].All(character => character is >= '0' and <= '9' or >= 'A' and <= 'F' or >= 'a' and <= 'f')
-            ? key[..2] : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..2];
-        var shard = (Convert.ToInt32(prefix[..1], 16) * 2 + (Convert.ToInt32(prefix.AsSpan(1, 1).ToString(), 16) < 8 ? 0 : 1)).ToString();
+        var shard = Shard(key);
         var collection = all ?? (await c.List("import-calendar-page", trip)).ToList();
         var pages = collection.Where(page => page.Text("shard") == shard).OrderBy(page => page.Number("page")).ToArray();
         var latest = pages.LastOrDefault();
