@@ -224,6 +224,9 @@ internal static class CosmosImportReviewCommands
                         item.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> actual && !CosmosCalendar.Same(snapshot, actual)) return [];
                 }
                 var pages = (await c.List("import-calendar-page", trip)).ToList();
+                var restored = owned.Where(item => rollback.GetValueOrDefault(item.Key) is Dictionary<string, object?>)
+                    .Select(item => (item.Key, (Dictionary<string, object?>)rollback[item.Key]!)).ToArray();
+                if (!CosmosCalendar.Plan(restored, records, pages)) return [];
                 foreach (var item in owned)
                 {
                     if (string.IsNullOrEmpty(item.Value.Key))
