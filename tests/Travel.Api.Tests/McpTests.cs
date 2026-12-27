@@ -1123,9 +1123,14 @@ public sealed class McpTests
         foreach (var prompt in new string?[] { null, "optional" })
         {
             var plan = await host.Gateway.Query("EXPLAIN QUERY PLAN " + McpSqlText("Suggestions"), [owner.Trip, null, prompt], default);
-            Assert.IsTrue(plan.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip (trip_id=?)", StringComparison.Ordinal)),
+            Assert.IsTrue(plan.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip_order (trip_id=?)", StringComparison.Ordinal)),
                 string.Join(Environment.NewLine, plan.Rows.Select(row => row.Text("detail"))));
+            Assert.IsFalse(plan.Rows.Any(row => row.Text("detail").Contains("TEMP B-TREE", StringComparison.Ordinal)));
         }
+        var page = await host.Gateway.Query("EXPLAIN QUERY PLAN " + McpSqlText("SuggestionPage"), [owner.Trip, "optional", "optional", 1, "entry"], default);
+        Assert.IsTrue(page.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip_order (trip_id=? AND (position,key)>(?,?))", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, page.Rows.Select(row => row.Text("detail"))));
+        Assert.IsFalse(page.Rows.Any(row => row.Text("detail").Contains("TEMP B-TREE", StringComparison.Ordinal)));
     }
 
     [TestMethod]
@@ -1278,6 +1283,31 @@ public sealed class McpTests
         var absent = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "absent" });
         Assert.AreEqual("unverified", absent.Structured.GetProperty("status").GetString());
         Assert.AreEqual(0, absent.Structured.GetProperty("suggestions").GetArrayLength());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_no_match_paginates_equal_positions_without_repeating_rows(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2027-12-31", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 200)
+            .Select(index => new TemplateEntry($"Other {index}", index - 1, 1)).ToArray(), default);
+        if (!cosmos)
+            Assert.AreEqual(200L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM itinerary_entries WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        var absent = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "absent" });
+        Assert.AreEqual("unverified", absent.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, absent.Structured.GetProperty("suggestions").GetArrayLength());
+        if (!cosmos)
+        {
+            Assert.AreEqual(1, host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions")));
+            Assert.AreEqual(10, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
+        }
     }
 
     [TestMethod]

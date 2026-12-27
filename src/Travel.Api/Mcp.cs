@@ -768,10 +768,10 @@ internal static class McpSql
     private const string SuggestionColumns = """
         SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,i.position,i.key FROM itinerary_entries i
-        JOIN filters p ON i.trip_id=p.trip
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
-        WHERE (p.source IS NULL OR s.key=p.source) AND i.reservation_id IS NULL
+        WHERE i.trip_id=(SELECT trip FROM filters) AND ((SELECT source FROM filters) IS NULL OR s.key=(SELECT source FROM filters))
+          AND i.reservation_id IS NULL
           AND length(trim(i.source_id,
         """ + SuggestionWhitespace + "))>0 AND length(trim(i.source_reference," + SuggestionWhitespace + "))>0 AND i.source_reference=s.reference";
     internal const string Grant = """
@@ -848,5 +848,5 @@ internal static class McpSql
     internal const string Suggestions = "WITH filters(trip,source,prompt) AS (VALUES(?,?,?)) " + SuggestionColumns +
         " ORDER BY i.position,i.key LIMIT 20";
     internal const string SuggestionPage = "WITH filters(trip,source,prompt,cursor_position,cursor_key) AS (VALUES(?,?,?,?,?)) " + SuggestionColumns +
-        " AND (i.position>p.cursor_position OR i.position=p.cursor_position AND i.key>p.cursor_key) ORDER BY i.position,i.key LIMIT 20";
+        " AND (i.position,i.key)>((SELECT cursor_position FROM filters),(SELECT cursor_key FROM filters)) ORDER BY i.position,i.key LIMIT 20";
 }
