@@ -157,7 +157,7 @@ internal static class CosmosImportCommands
         var names = n switch
         {
             "itinerary" or "itinerary-entry" => new[] { "id", "key", "title", "kind", "status", "source_id", "source_reference", "reservation_id", "local_date",
-                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
+                "starts_at_utc", "ends_at_utc", "time_zone", "source_time_zone", "date_only", "position", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
             "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone",
                 "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference",
@@ -347,9 +347,16 @@ internal static class CosmosImportCommands
                 if (record.Value is not null && !string.IsNullOrEmpty(record.Value.Key))
                 {
                     var page = (await c.List("import-calendar-page", trip)).First(row => row.Key == record.Value.Key);
+                    var stored = record.Value.Values.GetValueOrDefault("entry") as Dictionary<string, object?>;
+                    if (stored is not null) foreach (var pair in current) stored[pair.Key] = pair.Value;
                     c.Put(page);
                 }
-                else if (calendar is not null) c.Put(calendar);
+                else if (calendar is not null)
+                {
+                    var stored = Items(calendar, "itinerary").FirstOrDefault(item => Text(item, "id") == entry);
+                    if (stored is not null) foreach (var pair in current) stored[pair.Key] = pair.Value;
+                    c.Put(calendar);
+                }
             }
         }
         c.New("itinerary-command", [trip, actor, key], CosmosRow.Map(("id", a[0]), ("entry_id", entry), ("operation", operation),

@@ -342,11 +342,15 @@ public sealed class StackedImportReviewRegressionTests
             var second = await host.Preview(owner, Calendar(Event("shared", "Second", "20270402T103000Z")));
             var conflict = Get(second, "conflicts")!.Value[0];
             await host.Confirm(owner, second, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+            var confirmed = (await host.Gateway.Query(Sql("ImportSql", "Draft", "Travel.Api.Data"), [owner.Trip, Text(second, "draftId")], default)).First!.Value;
+            using var confirmedPayload = JsonDocument.Parse(confirmed.Text("payload"));
+            Assert.IsTrue(confirmedPayload.RootElement.TryGetProperty("knownRevisions", out var revisions), confirmedPayload.RootElement.GetRawText());
+            Assert.AreEqual(1, revisions[0].GetProperty("revision").GetInt64());
             var edit = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
                 new { title = "Independent edit", revision = entry.GetProperty("revision").GetInt64() });
             Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
             var commit = await host.Commit(owner, second);
-            Assert.AreEqual(HttpStatusCode.Conflict, commit.StatusCode, await commit.Content.ReadAsStringAsync());
+            Assert.AreEqual(HttpStatusCode.Conflict, commit.StatusCode, $"cosmos={cosmos}: {await commit.Content.ReadAsStringAsync()}");
             Assert.AreEqual("Independent edit", (await host.Itinerary(owner))[0].GetProperty("title").GetString());
         }
     }
