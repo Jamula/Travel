@@ -135,11 +135,16 @@ internal static class ImportSql
         """;
 
     internal const string Reservations = """
-        SELECT r.id,r.key,r.title,r.category,r.reference,r.status,r.source_id,r.source_reference,r.starts_at_utc,
-          r.ends_at_utc,r.time_zone,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
+        SELECT r.id,r.key,COALESCE(v.title,r.title) AS title,COALESCE(v.category,r.category) AS category,r.reference,
+          COALESCE(v.status,r.status) AS status,r.source_id,r.source_reference,
+          CASE WHEN v.revision>1 THEN v.starts_at_utc ELSE r.starts_at_utc END AS starts_at_utc,
+          CASE WHEN v.revision>1 THEN v.ends_at_utc ELSE r.ends_at_utc END AS ends_at_utc,
+          CASE WHEN v.revision>1 THEN v.time_zone ELSE r.time_zone END AS time_zone,
+          s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM reservations r JOIN sources s ON s.trip_id=r.trip_id AND s.id=r.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        LEFT JOIN m02_reservation_revisions v ON v.trip_id=r.trip_id AND v.reservation_id=r.id AND s.key='manual-reservation'
         WHERE r.trip_id=? ORDER BY r.key
         """;
 

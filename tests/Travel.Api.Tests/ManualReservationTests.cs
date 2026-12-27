@@ -54,19 +54,53 @@ public sealed class ManualReservationTests
         Assert.IsFalse(row.GetProperty("confirmed").GetBoolean());
         Assert.IsTrue(row.GetProperty("editableStatus").GetBoolean());
         Assert.IsFalse(row.TryGetProperty("reference", out _));
+        var legacyResponse = await factory.Send("GET", path, viewer);
+        Assert.AreEqual(HttpStatusCode.OK, legacyResponse.StatusCode);
+        var legacy = (await Body(legacyResponse)).GetProperty("reservations")[0];
+        Assert.AreEqual("Synthetic hotel", legacy.Get("title"));
+        Assert.AreEqual("unverified", legacy.Get("status"));
+        Assert.AreEqual("2027-04-02T01:30:00.0000000Z", legacy.Get("startsAtUtc"));
+        Assert.AreEqual("2027-04-02T02:30:00.0000000Z", legacy.Get("endsAtUtc"));
+        Assert.AreEqual("Asia/Singapore", legacy.Get("timeZone"));
+        Assert.AreEqual("", legacy.Get("reference"));
+        Assert.IsFalse(legacy.TryGetProperty("revision", out _));
         Assert.AreEqual(HttpStatusCode.Conflict, (await factory.Send("PATCH", path + "/" + key, owner, new { title = "Wrong revision", category = "hotel", revision = 2 })).StatusCode);
         var edited = await factory.Send("PATCH", path + "/" + key, owner, new { title = "Synthetic changed", category = "activity", status = "optional", revision = 1 });
         Assert.AreEqual(HttpStatusCode.OK, edited.StatusCode, await edited.Content.ReadAsStringAsync());
         var updated = await Body(edited);
+        Assert.AreEqual("Synthetic changed", updated.Get("title"));
+        Assert.AreEqual("activity", updated.Get("category"));
         Assert.AreEqual("optional", updated.Get("status"));
         Assert.AreEqual("unverified", updated.Get("sourceStatus"));
         Assert.AreEqual(2, updated.GetProperty("revision").GetInt32());
         Assert.IsFalse(updated.GetProperty("confirmed").GetBoolean());
         Assert.AreEqual(JsonValueKind.Null, updated.GetProperty("startsAtUtc").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, updated.GetProperty("endsAtUtc").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, updated.GetProperty("timeZone").ValueKind);
+        legacy = (await Body(await factory.Send("GET", path, viewer))).GetProperty("reservations")[0];
+        Assert.AreEqual("Synthetic changed", legacy.Get("title"));
+        Assert.AreEqual("activity", legacy.Get("category"));
+        Assert.AreEqual("optional", legacy.Get("status"));
+        Assert.AreEqual(JsonValueKind.Null, legacy.GetProperty("startsAtUtc").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, legacy.GetProperty("endsAtUtc").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, legacy.GetProperty("timeZone").ValueKind);
+        Assert.AreEqual("", legacy.Get("reference"));
+        Assert.AreEqual("unverified", legacy.Get("sourceStatus"));
+        Assert.IsFalse(legacy.TryGetProperty("revision", out _));
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PATCH", path + "/" + key, viewer, new { title = "No", category = "hotel", revision = 2 })).StatusCode);
         var list = (await Body(await factory.Send("GET", editorPath, viewer))).GetProperty("reservations");
         Assert.AreEqual(1, list.GetArrayLength());
         Assert.AreEqual("Synthetic changed", list[0].Get("title"));
+        var retimed = await factory.Send("PATCH", path + "/" + key, owner, new { title = "Synthetic retimed", category = "hotel", revision = 2,
+            startsAtUtc = "2027-04-03T08:00+08:00", endsAtUtc = "2027-04-03T09:00+08:00", timeZone = "UTC" });
+        Assert.AreEqual(HttpStatusCode.OK, retimed.StatusCode, await retimed.Content.ReadAsStringAsync());
+        legacy = (await Body(await factory.Send("GET", path, viewer))).GetProperty("reservations")[0];
+        Assert.AreEqual("Synthetic retimed", legacy.Get("title"));
+        Assert.AreEqual("hotel", legacy.Get("category"));
+        Assert.AreEqual("optional", legacy.Get("status"));
+        Assert.AreEqual("2027-04-03T00:00:00.0000000Z", legacy.Get("startsAtUtc"));
+        Assert.AreEqual("2027-04-03T01:00:00.0000000Z", legacy.Get("endsAtUtc"));
+        Assert.AreEqual("UTC", legacy.Get("timeZone"));
         var sources = (await Body(await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/sources", viewer))).GetProperty("sources");
         Assert.AreEqual("manual:reservation", sources[0].Get("reference"));
         Assert.AreEqual("unverified", sources[0].Get("status"));
@@ -92,6 +126,9 @@ public sealed class ManualReservationTests
         Assert.AreEqual("SG-TEST-R1", legacy[1].Get("reference"));
         Assert.AreEqual("SG-TEST-R2", legacy[0].Get("reference"));
         Assert.IsFalse(legacy[1].TryGetProperty("revision", out _));
+        Assert.AreEqual("2027-04-02T14:00:00Z", legacy[1].Get("startsAtUtc"));
+        Assert.AreEqual("2027-04-04T04:00:00Z", legacy[1].Get("endsAtUtc"));
+        Assert.AreEqual("Asia/Singapore", legacy[1].Get("timeZone"));
         var before = (await Body(await factory.Send("GET", editorPath, editor))).GetProperty("reservations");
         Assert.AreEqual("confirmed", before[1].Get("status"));
         Assert.IsFalse(before[1].TryGetProperty("reference", out _));
@@ -101,7 +138,7 @@ public sealed class ManualReservationTests
         await factory.Gateway.Query("UPDATE sources SET url=? WHERE trip_id=? AND key='hotel'", ["https://example.test/source", owner.Trip], default);
         var safeUrl = (await Body(await factory.Send("GET", editorPath, editor))).GetProperty("reservations")[1];
         Assert.AreEqual("https://example.test/source", safeUrl.Get("sourceUrl"));
-        var changed = await factory.Send("PATCH", path + "/hotel", editor, new { title = "Synthetic hotel edit", category = "hotel", revision = 1 });
+        var changed = await factory.Send("PATCH", path + "/hotel", editor, new { title = "Synthetic hotel edit", category = "lodging", revision = 1 });
         Assert.AreEqual(HttpStatusCode.OK, changed.StatusCode, await changed.Content.ReadAsStringAsync());
         var hotel = await Body(changed);
         Assert.AreEqual("SG-TEST:hotel", hotel.Get("sourceReference"));
@@ -111,6 +148,8 @@ public sealed class ManualReservationTests
         Assert.IsFalse(hotel.GetProperty("editableStatus").GetBoolean());
         Assert.AreEqual("Synthetic hotel", hotel.GetProperty("original").GetProperty("title").GetString());
         Assert.AreEqual("confirmed", hotel.GetProperty("original").GetProperty("status").GetString());
+        Assert.AreEqual("2027-04-02T14:00:00Z", hotel.GetProperty("original").GetProperty("startsAtUtc").GetString());
+        Assert.AreEqual(JsonValueKind.Null, hotel.GetProperty("startsAtUtc").ValueKind);
         Assert.IsFalse(hotel.TryGetProperty("reference", out _));
         var baseline = (await factory.Gateway.Query("SELECT title,status FROM reservations WHERE key='hotel'", [], default)).First!.Value;
         Assert.AreEqual("Synthetic hotel", baseline.Text("title"));
@@ -118,7 +157,11 @@ public sealed class ManualReservationTests
         legacy = (await Body(await factory.Send("GET", path, editor))).GetProperty("reservations");
         Assert.AreEqual("SG-TEST-R1", legacy[1].Get("reference"));
         Assert.AreEqual("Synthetic hotel", legacy[1].Get("title"));
+        Assert.AreEqual("hotel", legacy[1].Get("category"));
         Assert.AreEqual("confirmed", legacy[1].Get("status"));
+        Assert.AreEqual("2027-04-02T14:00:00Z", legacy[1].Get("startsAtUtc"));
+        Assert.AreEqual("2027-04-04T04:00:00Z", legacy[1].Get("endsAtUtc"));
+        Assert.AreEqual("Asia/Singapore", legacy[1].Get("timeZone"));
         var edits = (await factory.Gateway.Query("SELECT revision,status FROM m02_reservation_edits WHERE reservation_id=?", [hotel.Get("id")], default)).Rows;
         Assert.AreEqual(1, edits.Count);
         Assert.AreEqual("unverified", edits[0].Text("status"));
@@ -143,14 +186,19 @@ public sealed class ManualReservationTests
         await gateway.Query(Sql.Invite, [TokenService.NewId(), trip, owner, null, "editor", TokenService.Hash("invite"), "2027-01-01T00:00:00Z", now, trip, owner, null, null, null, "editor", trip, null, trip], default);
         await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), TokenService.NewId(), TokenService.Hash("editor-csrf"), "Synthetic editor", now, "2027-01-01T00:00:00Z", TokenService.Hash("invite"), now], default);
         var key = "manual-synthetic"; var id = TokenService.NewId();
-        var result = await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("create", trip, editor, key, id, 0), default);
+        var result = await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("create", trip, editor, key, id, 0,
+            starts: "2027-04-02T01:30:00Z", ends: "2027-04-02T02:30:00Z", zone: "Asia/Singapore"), default);
         Assert.AreEqual(1, result.Rows.Count);
         var row = (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, key], default)).First!.Value;
         Assert.AreEqual("unverified", row.Text("source_status"));
         Assert.AreEqual("manual:reservation", row.Text("source_reference"));
         Assert.AreEqual(1L, row.Number("revision"));
         var legacyManual = (await gateway.Query(SqlText("ImportSql", "Reservations"), [trip], default)).Rows.Single(item => item.Text("key") == key);
+        Assert.AreEqual("Synthetic", legacyManual.Text("title"));
         Assert.AreEqual("", legacyManual.Text("reference"));
+        Assert.AreEqual("2027-04-02T01:30:00Z", legacyManual.Text("starts_at_utc"));
+        Assert.AreEqual("2027-04-02T02:30:00Z", legacyManual.Text("ends_at_utc"));
+        Assert.AreEqual("Asia/Singapore", legacyManual.Text("time_zone"));
         Assert.IsFalse(legacyManual.TryGetProperty("revision", out _));
         var manualSource = (await gateway.Query(SqlText("ImportSql", "Source"), [trip, "manual-reservation"], default)).First!.Value;
         Assert.AreEqual("unverified", manualSource.Text("status"));
@@ -166,19 +214,31 @@ public sealed class ManualReservationTests
         Assert.AreEqual(verified, row.Text("source_checked_at"));
         Assert.AreEqual("unverified", row.Text("source_status"));
         Assert.AreEqual(0, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, editor, key, id, 2), default)).Rows.Count);
-        Assert.AreEqual(1, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, editor, key, id, 1), default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, editor, key, id, 1,
+            title: "Synthetic changed", category: "activity", status: "optional"), default)).Rows.Count);
         Assert.AreEqual(2L, (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, key], default)).First!.Value.Number("revision"));
+        legacyManual = (await gateway.Query(SqlText("ImportSql", "Reservations"), [trip], default)).Rows.Single(item => item.Text("key") == key);
+        Assert.AreEqual("Synthetic changed", legacyManual.Text("title"));
+        Assert.AreEqual("activity", legacyManual.Text("category"));
+        Assert.AreEqual("optional", legacyManual.Text("status"));
+        Assert.IsNull(legacyManual.OptionalText("starts_at_utc"));
+        Assert.IsNull(legacyManual.OptionalText("ends_at_utc"));
+        Assert.IsNull(legacyManual.OptionalText("time_zone"));
+        Assert.AreEqual("", legacyManual.Text("reference"));
+        Assert.IsFalse(legacyManual.TryGetProperty("revision", out _));
         var source = TokenService.NewId(); var hotel = TokenService.NewId();
         var fixture = JsonSerializer.Serialize(new
         {
             sources = new[] { new { id = source, key = "hotel", reference = "synthetic:hotel", type = "synthetic", status = "confirmed", checkedAt = now } },
             reservations = new[] { new { id = hotel, key = "hotel", title = "Synthetic hotel", category = "hotel", reference = "synthetic",
-                status = "confirmed", sourceId = source, sourceReference = "synthetic:hotel" } },
+                status = "confirmed", sourceId = source, sourceReference = "synthetic:hotel",
+                startsAtUtc = "2027-04-02T14:00:00Z", endsAtUtc = "2027-04-04T04:00:00Z", timeZone = "Asia/Singapore" } },
             itinerary = Array.Empty<object>(), documents = Array.Empty<object>(), conflicts = Array.Empty<object>(), transportation = Array.Empty<object>(),
             readiness = new { displayTimeZone = "UTC", dietaryRequirement = "synthetic", suitableOptions = Array.Empty<string>(), entryRequirement = "synthetic", entryStatus = "unverified" }
         });
         await gateway.Query(SqlText("ImportSql", "Import"), [TokenService.NewId(), trip, "SG-TEST", owner, now, fixture], default);
-        Assert.AreEqual(1, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, owner, "hotel", hotel, 1), default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, owner, "hotel", hotel, 1,
+            category: "lodging"), default)).Rows.Count);
         var imported = (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, "hotel"], default)).First!.Value;
         Assert.AreEqual("unverified", imported.Text("status"));
         Assert.AreEqual("synthetic:hotel", imported.Text("source_reference"));
@@ -186,14 +246,19 @@ public sealed class ManualReservationTests
         var legacyImported = (await gateway.Query(SqlText("ImportSql", "Reservations"), [trip], default)).Rows.Single(item => item.Text("key") == "hotel");
         Assert.AreEqual("synthetic", legacyImported.Text("reference"));
         Assert.AreEqual("Synthetic hotel", legacyImported.Text("title"));
+        Assert.AreEqual("hotel", legacyImported.Text("category"));
         Assert.AreEqual("confirmed", legacyImported.Text("status"));
+        Assert.AreEqual("2027-04-02T14:00:00Z", legacyImported.Text("starts_at_utc"));
+        Assert.AreEqual("2027-04-04T04:00:00Z", legacyImported.Text("ends_at_utc"));
+        Assert.AreEqual("Asia/Singapore", legacyImported.Text("time_zone"));
         var archive = (await gateway.Query(SqlText("M07Sql", "Reservations"), [trip], default)).Rows;
         Assert.IsTrue(archive.Any(item => item.Text("key") == key));
         Assert.AreEqual("unverified", archive.Single(item => item.Text("key") == "hotel").Text("status"));
     }
 
-    private static object?[] Arguments(string kind, string trip, string actor, string key, string id, long revision) =>
-        [TokenService.NewId(), kind, trip, actor, id, key, "Synthetic", "hotel", kind == "create" ? "unverified" : null, null, null, null,
+    private static object?[] Arguments(string kind, string trip, string actor, string key, string id, long revision, string title = "Synthetic",
+        string category = "hotel", string? status = null, string? starts = null, string? ends = null, string? zone = null) =>
+        [TokenService.NewId(), kind, trip, actor, id, key, title, category, kind == "create" ? status ?? "unverified" : status, starts, ends, zone,
             typeof(ManualReservations).GetMethod("SourceId", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [trip]),
             revision, "2026-12-21T00:00:00Z", trip, actor, kind, trip, key, kind, trip, key, revision];
 
