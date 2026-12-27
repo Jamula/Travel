@@ -49,6 +49,7 @@ function Invoke-RestMethod {
   $global:calls += 'rest'
   $global:bodyUri=$Uri
   $global:bodyHeaders=@{}; foreach ($entry in $Headers.GetEnumerator()) { $global:bodyHeaders[$entry.Key]=$entry.Value }
+  $global:rawBody=$Body
   $global:payload=$Body | ConvertFrom-Json -AsHashtable
   $global:written=@($global:payload.properties.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
   if (${quote(failure)} -eq 'rest') { throw 'synthetic private failure' }
@@ -58,7 +59,7 @@ try {
 } finally {
   $summary = @{calls=$global:calls;deleted=$global:deleted;written=$global:written}
   if (${quote(failure)} -eq 'rest') { $summary.written=@() }
-  if ($global:payload) { if (${quote(failure)} -ne 'rest') { $summary.payload=$global:payload }; $summary.bodyUri=$global:bodyUri; $summary.bodyHeaders=$global:bodyHeaders }
+  if ($global:payload) { if (${quote(failure)} -ne 'rest') { $summary.payload=$global:payload; $summary.rawBody=$global:rawBody }; $summary.bodyUri=$global:bodyUri; $summary.bodyHeaders=$global:bodyHeaders }
   if ($global:listHeaders) { $summary.listHeaders=$global:listHeaders; $summary.listUri=$global:listUri }
   $summary | ConvertTo-Json -Depth 5 -Compress
 }
@@ -74,11 +75,13 @@ function run(args = "", current = {}, supplied = true) {
 }
 
 test("Azure MCP configuration preserves unrelated secrets and replaces only stale indexed settings", () => {
-  const result = run("", { Travel__BootstrapSecret: "keep-secret", Travel__McpOAuthScopes__9: "stale", Unrelated: "keep" });
+  const result = run("", { Travel__BootstrapSecret: "keep-secret", Travel__McpOAuthScopes__9: "stale", Unrelated: "keep",
+    UnrelatedTimestamp: "2026-06-01T12:00:00+05:30" });
   assert.deepEqual(result.deleted, []);
   assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthScopes__9"), false);
   assert.equal(result.payload.properties.Travel__BootstrapSecret, "keep-secret");
   assert.equal(result.payload.properties.Unrelated, "keep");
+  assert.equal(JSON.parse(result.rawBody).properties.UnrelatedTimestamp, "2026-06-01T12:00:00+05:30");
   assert.equal(Object.hasOwn(result, "bodyPath"), false);
   assert.equal(result.bodyUri, "https://management.azure.com/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web/config/appsettings?api-version=2024-11-01");
   assert.equal(result.bodyHeaders["If-Match"], "synthetic-etag");

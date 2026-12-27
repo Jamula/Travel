@@ -44,9 +44,22 @@ function Get-Settings([string]$Site, [string]$Group) {
     $headers = @{ Authorization = "Bearer $token" }
     try {
         $response = Invoke-WebRequest -Method Post -Uri "$url/listAppSettings?api-version=2024-11-01" -Headers $headers -ErrorAction Stop -Verbose:$false -Debug:$false
-        $content = $response.Content | ConvertFrom-Json
-        if ($null -ne $content.PSObject.Properties['properties']) { $content = $content.properties }
-        if ($null -eq $content -or $content -isnot [pscustomobject]) { throw 'Invalid app settings.' }
+        $document = [System.Text.Json.JsonDocument]::Parse([string]$response.Content)
+        try {
+            $root = $document.RootElement
+            if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
+            $properties = $root
+            $wrapper = [System.Text.Json.JsonElement]::new()
+            if ($root.TryGetProperty('properties', [ref]$wrapper)) { $properties = $wrapper }
+            if ($properties.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
+            $content = [ordered]@{}
+            foreach ($property in $properties.EnumerateObject()) {
+                if ($property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $content[$property.Name] = $property.Value.GetString() }
+                elseif ($property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $content[$property.Name] = $null }
+                else { throw 'Invalid app setting value.' }
+            }
+            $content = [pscustomobject]$content
+        } finally { $document.Dispose() }
         $etag = $response.Headers['ETag']
         if ($etag -is [array]) { $etag = $etag[0] }
         if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot.' }
