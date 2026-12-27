@@ -7,6 +7,7 @@ const origin = "https://azure.test";
 const sha = "e".repeat(64);
 const tripA = "00000000-0000-4000-8000-000000000001";
 const tripB = "00000000-0000-4000-8000-000000000002";
+const tripC = "00000000-0000-4000-8000-000000000003";
 const accountA = { session: "a".repeat(43), csrf: "b".repeat(43) };
 const accountB = { session: "c".repeat(43), csrf: "d".repeat(43) };
 const base = { origin, buildId: sha, tripA, tripB, accountA, accountB };
@@ -16,6 +17,7 @@ const forbidden = () => ({ status: 403, body: { error: { code: "forbidden" } } }
 const conflict = () => ({ status: 409, body: { error: { code: "conflict" } } });
 const ok = (body, status = 200) => ({ status, body });
 const noDelay = () => Promise.resolve();
+const dashboardPaths = ["/api/v1/trips", "/api/v1/trips/dashboard", "/api/v1/dashboard"];
 
 function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   const calls = [];
@@ -48,9 +50,23 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   if (fault === "short-title-reverse-slug" || fault === "short-title-reverse-time-zone") a.title = "Rome";
   if (fault === "short-title-reverse-slug") b.slug = "m03-synthetic-rome";
   if (fault === "short-title-reverse-time-zone") b.timeZone = "Europe/Rome";
+  if (fault?.startsWith("currency-")) b.title = "USD";
+  if (fault === "currency-own" || fault === "currency-nested" || fault === "currency-free-text" || fault === "currency-key") a.currency = "USD";
+  if (fault === "currency-unknown" || fault === "currency-foreign") a.currency = "EUR";
+  if (fault?.startsWith("multi-")) b.title = "Rome";
+  if (fault === "property-schema") b.title = "Archived";
+  if (fault === "multi-own" || fault === "multi-nested" || fault === "multi-unknown" || fault === "multi-foreign" ||
+    fault === "multi-denied" || fault === "multi-key" || fault === "multi-foreign-title" || fault === "multi-schema") a.timeZone = "UTC";
   if (fault === "cross-dashboard-short-title-own" || fault === "cross-dashboard-short-title-own-leak") a.title = "M03 Rome itinerary";
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
   const trips = new Map([[tripA, a], [tripB, b]]); const templates = new Map();
+  const c = trip(tripC, "m03-synthetic-c", "M03 synthetic C");
+  c.members.set(userA, "viewer");
+  if (fault?.startsWith("multi-")) {
+    c.timeZone = fault === "multi-unknown" ? "UTC" : "Europe/Rome";
+    c.currency = "USD";
+    trips.set(tripC, c);
+  }
   let archiveFailed = false;
   const role = (item, user) => item?.members.get(user);
   const view = (item, user) => ({ id: item.id, slug: item.slug, title: item.title, revision: item.revision, role: role(item, user),
@@ -77,7 +93,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
     if (path === "/api/live") result = ok({ status: "alive", buildId: fault === "wrong-build" ? "b".repeat(64) : sha.toUpperCase() });
     else if (path === "/api/v1/health") result = fault === "health" ? { status: 503, body: { error: "private-diagnostic" } } : ok({ status: "ok" });
     else if (path === "/api/v1/auth/session") result = ok(session && fault === "global-owner" && user === userA ? { ...session, isOwner: true } : session);
-    else if (path === "/api/v1/trips" && method === "GET") {
+    else if (dashboardPaths.includes(path) && method === "GET") {
       const visible = [...trips.values()].filter(item => role(item, user));
       if (fault === "cross-dashboard" && user === userA) visible.push(b);
       const groups = ["upcoming", "active", "archived", "unscheduled", "past"];
@@ -108,6 +124,26 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "cross-dashboard-private-value" && user === userB) dashboard.metadata = [privateValues[2]];
       if (fault === "cross-dashboard-missing-group" && user === userA) delete dashboard.unscheduled;
       if (fault === "cross-dashboard-own-missing" && user === userA) dashboard.upcoming = [];
+      if (fault === "alias-client-leak" && path === "/api/v1/trips/dashboard" && user === userA) dashboard.archived.push(view(b, user));
+      if (fault === "alias-public-leak" && path === "/api/v1/dashboard" && user === userB) dashboard.unscheduled.push(view(a, user));
+      if (fault === "alias-client-missing" && path === "/api/v1/trips/dashboard" && user === userA) delete dashboard.archived;
+      if (fault === "alias-public-missing" && path === "/api/v1/dashboard" && user === userB) delete dashboard.unscheduled;
+      if (fault === "alias-client-invalid" && path === "/api/v1/trips/dashboard" && user === userA) dashboard.upcoming.push({ id: "invalid" });
+      if (fault === "currency-nested" && user === userA) dashboard.upcoming[0].metadata = { currency: "USD" };
+      if (fault === "currency-free-text" && user === userA) dashboard.upcoming[0].metadata = { reference: "Foreign currency USD" };
+      if (fault === "currency-key" && user === userA) dashboard.upcoming[0].metadata = { USD: true };
+      if (fault === "currency-unknown" && user === userA) dashboard.upcoming[0].currency = "USD";
+      if (fault === "currency-foreign" && user === userA) dashboard.upcoming[0].currency = b.slug;
+      if (fault === "property-dashboard" && user === userA) dashboard.upcoming[0].metadata = { [b.title]: true };
+      if (fault === "property-dashboard-root" && user === userA) dashboard[b.title] = true;
+      if (fault?.startsWith("multi-") && user === userA) {
+        const row = dashboard.upcoming.find(item => item.id === tripC);
+        if (fault === "multi-nested") row.metadata = { timeZone: c.timeZone };
+        if (fault === "multi-unknown") row.timeZone = "Europe/Rome";
+        if (fault === "multi-foreign") row.timeZone = b.slug;
+        if (fault === "multi-key") row.metadata = { Rome: true };
+        if (fault === "multi-foreign-title") row.title = b.title;
+      }
       result = ok(dashboard);
     } else if (path === "/api/v1/templates" && method === "GET") {
       result = ok({ templates: [...templates.values()].filter(item => item.owner === user).map(item => ({ id: item.id, name: item.name })) });
@@ -136,6 +172,9 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       }
     } else if (pathParts[2] === "trips" && pathParts[3]) {
       const target = trips.get(pathParts[3]); const access = role(target, user);
+      if (fault === "multi-denied" && target === c && user === userA && !pathParts[4]) {
+        return new Response(JSON.stringify(notFound().body), { status: 404 });
+      }
       if (!access) {
         result = fault === "cross-trip" && target === b && user === userA ? ok({ secret: privateValues[0] }) : notFound();
         if (fault === "denied-extra" && target === a && user === userB) result.body.trip = view(a, user);
@@ -154,6 +193,9 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
           summary.metadata = { timeZone: a.timeZone };
         if (fault === "short-title-details-free-text" && target === a && user === userA && pathParts[4] === "details")
           summary.reference = a.timeZone;
+        if (fault === "property-summary" && target === a && user === userA) summary.metadata = { [b.title]: true };
+        if (fault === "property-summary-details" && target === a && user === userA && pathParts[4] === "details")
+          summary.metadata = { [b.title]: true };
         if (fault === "summary-private" && target === b && user === userB) summary.preferences = { bookingReference: privateValues[0] };
         result = ok(summary);
       }
@@ -333,8 +375,8 @@ test("M03 read-only isolates archived and unscheduled dashboard summaries and co
     const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
     assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
     assert.ok(fixture.calls.every(call => call.method === "GET"));
-    const unknown = fixture.calls.filter(call => /^\/api\/v1\/trips\/[^/]+$/.test(call.path) &&
-      ![tripA, tripB].some(id => call.path.endsWith(id)));
+    const unknown = fixture.calls.filter(call => /^\/api\/v1\/trips\/[0-9a-f-]{36}$/.test(call.path) &&
+      ![tripA, tripB, tripC].some(id => call.path.endsWith(id)));
     assert.equal(unknown.length, 2);
     assert.equal(unknown[0].path, unknown[1].path);
     assert.deepEqual(unknown.map(call => call.headers.Cookie.split(";")[0].split("=")[1]), [accountA.session, accountB.session]);
@@ -345,6 +387,9 @@ test("M03 read-only isolates archived and unscheduled dashboard summaries and co
     }
     for (const [id, session] of [[tripA, accountA.session], [tripB, accountB.session]]) {
       assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${id}/details` && call.headers.Cookie.includes(session)));
+    }
+    for (const path of dashboardPaths) for (const session of [accountA.session, accountB.session]) {
+      assert.ok(fixture.calls.some(call => call.path === path && call.headers.Cookie.includes(session)));
     }
     assert.doesNotMatch(JSON.stringify(result), new RegExp(`${tripA}|${tripB}|${accountA.session}|${accountB.session}`));
   }
@@ -408,6 +453,65 @@ test("M03 exempts only known authorized slug and time zone values at actual summ
     const fixture = mock(fault);
     await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
       assert.equal(error.message, `${label}: inaccessible trip disclosed`);
+      return true;
+    });
+  }
+});
+
+test("M03 verifies the client-facing dashboard and public alias independently for both accounts", async () => {
+  for (const [fault, label] of [
+    ["alias-client-leak", "A dashboard /api/v1/trips/dashboard: inaccessible trip disclosed"],
+    ["alias-public-leak", "B dashboard /api/v1/dashboard: inaccessible trip disclosed"],
+    ["alias-client-missing", "A dashboard /api/v1/trips/dashboard: missing archived list"],
+    ["alias-public-missing", "B dashboard /api/v1/dashboard: missing unscheduled list"],
+    ["alias-client-invalid", "A dashboard /api/v1/trips/dashboard: dashboard trip: expected a UUID"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.equal(error.message, label);
+      return true;
+    });
+    const path = fault.startsWith("alias-client") ? "/api/v1/trips/dashboard" : "/api/v1/dashboard";
+    assert.ok(fixture.calls.some(call => call.path === path));
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+});
+
+test("M03 distinguishes authorized currency and schema keys from foreign titles in arbitrary property names", async () => {
+  for (const fault of ["currency-own", "property-schema"]) {
+    const fixture = mock(fault);
+    await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
+  }
+  for (const [fault, label] of [
+    ["currency-nested", "A dashboard"], ["currency-free-text", "A dashboard"], ["currency-key", "A dashboard"],
+    ["currency-unknown", "A dashboard"], ["currency-foreign", "A dashboard"],
+    ["property-dashboard", "A dashboard"], ["property-dashboard-root", "A dashboard"],
+    ["property-summary", "Synthetic trip A"], ["property-summary-details", "Synthetic trip A details"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.equal(error.message, `${label}: inaccessible trip disclosed`);
+      return true;
+    });
+  }
+});
+
+test("M03 authorizes and applies per-trip summary exemptions without hiding leaks from additional dashboard trips", async () => {
+  const fixture = mock("multi-own");
+  await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
+  assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${tripC}` && call.method === "GET").length, 1);
+  assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripC}` && call.headers.Cookie.includes(accountA.session)));
+  for (const [fault, label] of [
+    ["multi-nested", "A dashboard: inaccessible trip disclosed"],
+    ["multi-unknown", "A dashboard: inaccessible trip disclosed"],
+    ["multi-foreign", "A dashboard: inaccessible trip disclosed"],
+    ["multi-key", "A dashboard: inaccessible trip disclosed"],
+    ["multi-foreign-title", "A dashboard: inaccessible trip disclosed"],
+    ["multi-denied", "A dashboard: dashboard trip is not authorized"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.equal(error.message, label);
       return true;
     });
   }

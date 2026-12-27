@@ -11,6 +11,10 @@ const privateFields = ["bookingReference", "privateDocument", "travelerName"];
 const privateValues = ["M03-BOOKING-SENTINEL", "M03-DOCUMENT-SENTINEL", "M03-PII-SENTINEL"];
 const privateKeys = new Set(privateFields.map(field => field.toLowerCase()));
 const dashboardGroups = ["upcoming", "active", "archived", "unscheduled", "past"];
+const dashboardPaths = ["/api/v1/trips", "/api/v1/trips/dashboard", "/api/v1/dashboard"];
+const dashboardKeys = new Set(["trips", ...dashboardGroups]);
+const summaryKeys = new Set(["id", "slug", "title", "revision", "role", "startDate", "endDate", "archivedAt", "state", "status",
+  "budget", "currency", "timeZone", "preferences", "travelerPreferences"]);
 const configuration = [
   ["M03_PUBLIC_ORIGIN", "origin"], ["M03_BUILD_ID", "buildId"], ["M03_A_TRIP_ID", "tripA"], ["M03_B_TRIP_ID", "tripB"],
   ["M03_A_SESSION", "accountA", "session"], ["M03_A_CSRF", "accountA", "csrf"],
@@ -122,31 +126,34 @@ export async function verifyM03({
     };
     check(!unsafe(data), `${label}: private sentinel leaked`);
   };
-  const crossTrip = (data, foreign, target, own, label, dashboard = false) => {
+  const crossTrip = (data, foreign, target, own, label, dashboard = false, trusted = new Map()) => {
     const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const ids = [target, target.replaceAll("-", "")].map(marker =>
       new RegExp(`(?<![0-9a-f])${escape(marker)}(?![0-9a-f])`, "i"));
     const slug = new RegExp(`(?<![a-z0-9-])${escape(foreign.slug)}(?![a-z0-9-])`, "i");
     const title = typeof foreign.title === "string" && foreign.title.trim().length > 0 ? foreign.title.trim() : null;
-    const ownTitle = typeof own.title === "string" ? own.title.trim().toLowerCase() : null;
-    const titleMarker = title && title.toLowerCase() !== ownTitle ? title.toLowerCase() : null;
+    const titleMarker = title?.toLowerCase();
     const titlePattern = titleMarker && new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_])${escape(titleMarker)}(?![\\p{L}\\p{N}\\p{M}_])`, "iu");
-    const summary = path => dashboard ? path.length === 2 && ["trips", ...dashboardGroups].includes(path[0]) && typeof path[1] === "number" :
-      path.length === 0;
-    const enumValue = (key, value, path) => {
-      if (!summary(path) || typeof value !== "string") return false;
-      if (key === "state" || key === "status") return dashboardGroups.includes(value.toLowerCase());
-      return key === "role" && ["owner", "editor", "viewer"].includes(value.toLowerCase());
-    };
-    const authorizedSummaryValue = (key, value, path) => summary(path) &&
-      (key === "slug" && typeof own.slug === "string" && value === own.slug.toLowerCase() ||
-        key === "timeZone" && typeof own.timeZone === "string" && value === own.timeZone.toLowerCase());
+    const summary = path => dashboard ? path.length === 2 && dashboardKeys.has(path[0]) && typeof path[1] === "number" : path.length === 0;
+    const ownFor = path => dashboard && summary(path) && validId(data[path[0]]?.[path[1]]?.id) ?
+      trusted.get(data[path[0]][path[1]].id.toLowerCase()) ?? {} : own;
+    const schemaKey = (key, path) => dashboard && path.length === 1 && dashboardKeys.has(key) ||
+      summary(path.slice(0, -1)) && summaryKeys.has(key);
+    const enumValue = (key, value) => (key === "state" || key === "status") && dashboardGroups.includes(value.toLowerCase()) ||
+      key === "role" && ["owner", "editor", "viewer"].includes(value.toLowerCase());
+    const authorizedSummaryValue = (key, value, owner) => ["slug", "timeZone", "currency"].includes(key) &&
+      typeof owner?.[key] === "string" && value === owner[key].toLowerCase();
     const matches = (value, key, path) => {
       if (typeof value !== "string") return false;
       const text = value.toLowerCase();
-      return ids.some(marker => marker.test(text)) || slug.test(text) ||
-        !key && titleMarker !== null && text.trim() !== ownTitle && !enumValue(path.at(-1), value, path.slice(0, -1)) &&
-        !authorizedSummaryValue(path.at(-1), text, path.slice(0, -1)) && titlePattern.test(text);
+      if (ids.some(marker => marker.test(text)) || slug.test(text)) return true;
+      if (titleMarker === undefined || key && schemaKey(value, path)) return false;
+      const parent = path.slice(0, -1);
+      const owner = ownFor(parent);
+      const ownTitle = typeof owner?.title === "string" ? owner.title.trim().toLowerCase() : null;
+      return titleMarker !== ownTitle && (key || text.trim() !== ownTitle) &&
+        (key || !summary(parent) || !enumValue(path.at(-1), value) && !authorizedSummaryValue(path.at(-1), text, owner)) &&
+        titlePattern.test(text);
     };
     const unsafe = (value, path = []) => {
       if (Array.isArray(value)) return value.some((child, index) => unsafe(child, [...path, index]));
@@ -156,21 +163,38 @@ export async function verifyM03({
     };
     check(!unsafe(data), `${label}: inaccessible trip disclosed`);
   };
-  const dashboard = async (actor, label) => {
-    const data = await request(actor, "/api/v1/trips", 200, label);
+  const dashboard = async (actor, path, label) => {
+    const data = await request(actor, path, 200, label);
     check(Array.isArray(data?.trips), `${label}: missing trips`);
     for (const group of dashboardGroups) check(Array.isArray(data[group]), `${label}: missing ${group} list`);
     noPrivateFields(data, label);
     return data;
   };
   const crossDashboard = async (actor, own, target, foreign, otherTarget, label) => {
-    const data = await dashboard(actor, label);
-    shown(data.trips, target, label);
-    for (const group of dashboardGroups) {
-      if (group === own.state) shown(data[group], target, label);
-      hidden(data[group], otherTarget, label);
+    const trusted = new Map([[target.toLowerCase(), own]]);
+    for (const path of dashboardPaths) {
+      const routeLabel = path === dashboardPaths[0] ? label : `${label} ${path}`;
+      const data = await dashboard(actor, path, routeLabel);
+      shown(data.trips, target, routeLabel);
+      hidden(data.trips, otherTarget, routeLabel);
+      for (const group of dashboardGroups) {
+        if (group === own.state) shown(data[group], target, routeLabel);
+        hidden(data[group], otherTarget, routeLabel);
+      }
+      for (const rows of [data.trips, ...dashboardGroups.map(group => data[group])]) for (const row of rows) {
+        id(row?.id, `${routeLabel}: dashboard trip`);
+        if (trusted.has(row.id.toLowerCase())) continue;
+        const key = row.id.toLowerCase();
+        const result = await call(actor, tripPath(row.id));
+        check(result.status === 200, `${routeLabel}: dashboard trip is not authorized`);
+        sameId(result.data?.id, row.id, `${routeLabel}: dashboard trip`);
+        check(["owner", "editor", "viewer"].includes(result.data.role), `${routeLabel}: dashboard trip role is invalid`);
+        noPrivateFields(result.data, routeLabel);
+        crossTrip(result.data, foreign, otherTarget, result.data, routeLabel);
+        trusted.set(key, result.data);
+      }
+      crossTrip(data, foreign, otherTarget, own, routeLabel, true, trusted);
     }
-    crossTrip(data, foreign, otherTarget, own, label, true);
   };
   const unique = (values, label) => {
     check(values.every(validId) && new Set(values.map(value => value.toLowerCase())).size === values.length, `${label}: expected distinct UUIDs`);
