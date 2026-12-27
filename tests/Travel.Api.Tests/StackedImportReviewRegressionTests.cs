@@ -270,6 +270,44 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task Cosmos_synthetic_rollback_rejects_independent_source_freshness_changes()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var draft = await host.Preview(owner, null);
+        var conflict = Get(draft, "conflicts")!.Value[0];
+        await host.Confirm(owner, draft, [new { conflictId = Text(conflict, "id"), choice = "keep-existing" }]);
+        Assert.IsTrue((await host.Commit(owner, draft)).IsSuccessStatusCode);
+        var refresh = await host.Send("PUT", $"/api/v1/trips/{owner.Trip}/sources/hotel", owner, new { checkedAt = Now });
+        Assert.IsTrue(refresh.IsSuccessStatusCode, await refresh.Content.ReadAsStringAsync());
+        var rollback = await host.Rollback(owner, draft);
+        Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
+        Assert.AreEqual(Now, (await host.Json("GET", $"/api/v1/trips/{owner.Trip}/sources/hotel", owner)).GetProperty("checkedAt").GetString());
+    }
+
+    [TestMethod]
+    public async Task Cosmos_replacement_rejects_a_page_that_would_exceed_the_full_record_limit()
+    {
+        await using var host = await Host.Start(true);
+        var owner = await host.Bootstrap();
+        var first = ImportContract.DuplicateKey("tripit-calendar", "first");
+        var second = Enumerable.Range(0, 1000).Select(index => "second-" + index)
+            .First(value => ImportContract.DuplicateKey("tripit-calendar", value)[0] == first[0] &&
+                (Convert.ToInt32(ImportContract.DuplicateKey("tripit-calendar", value)[1].ToString(), 16) < 8) == (Convert.ToInt32(first[1].ToString(), 16) < 8));
+        var initial = await host.Preview(owner, Calendar(
+            Event("first", "First", "20270402T093000Z", extra: "DESCRIPTION:" + new string('a', 100_000)),
+            Event(second, "Second", "20270402T103000Z", extra: "DESCRIPTION:" + new string('b', 100_000))));
+        await host.Confirm(owner, initial);
+        Assert.IsTrue((await host.Commit(owner, initial)).IsSuccessStatusCode);
+        var replacement = await host.Preview(owner, Calendar(Event("first", "Replacement", "20270402T093000Z",
+            extra: "DESCRIPTION:" + new string('c', 160_000))));
+        var conflict = Get(replacement, "conflicts")!.Value[0];
+        var confirm = await host.Confirm(owner, replacement, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+        Assert.AreEqual(HttpStatusCode.Conflict, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
+        StringAssert.Contains(await confirm.Content.ReadAsStringAsync(), "import_page_limit");
+    }
+
+    [TestMethod]
     public async Task Rollback_preserves_sources_created_by_another_draft_and_rejects_independent_itinerary_edits()
     {
         await using var host = await Host.Start(false);
