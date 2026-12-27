@@ -111,24 +111,12 @@ function Get-Rate($value) {
 }
 
 function Get-BranchCovered($rate, $total, $knownCovered = $null) {
-    if ($null -ne $knownCovered) {
-        if ($total -gt 0 -and [Math]::Abs([decimal] $knownCovered / $total - $rate) -gt 0.0001D) {
-            throw 'Invalid Cobertura branch coverage rate.'
-        }
-        return $knownCovered
-    }
-    $covered = [long] [Math]::Round($rate * $total, 0, [MidpointRounding]::AwayFromZero)
-    # Coverlet's method/class rates have four decimal places; large totals can make the rate ambiguous.
-    if ($total -gt 0 -and [Math]::Abs([decimal] $covered / $total - $rate) -gt 0.0001D) {
+    if ($null -eq $knownCovered) { throw 'Missing exact Coverlet branch coverage count.' }
+    $truncated = if ($total -gt 0) { [Math]::Floor([decimal] $knownCovered * 10000 / $total) / 10000 } else { 0D }
+    if ($total -gt 0 -and [Math]::Abs($rate - $truncated) -gt 0.000000000001D) {
         throw 'Invalid Cobertura branch coverage rate.'
     }
-    if ($total -gt 0 -and $total -ge 10000 -and
-        $total * 0.0001D -ge 1 -and
-        (($covered -gt 0 -and [Math]::Abs([decimal] ($covered - 1) / $total - $rate) -lt 0.0001D) -or
-        ($covered -lt $total -and [Math]::Abs([decimal] ($covered + 1) / $total - $rate) -lt 0.0001D))) {
-        throw 'Ambiguous Cobertura branch coverage rate.'
-    }
-    return $covered
+    return $knownCovered
 }
 
 function Get-LineDetail($nodes, [switch] $AllowDuplicate) {
@@ -178,14 +166,21 @@ function Test-LineMultiplicity($classEntries, $methodEntries) {
     if ($classEntries.Count -ne $methodEntries.Count) { throw 'Inconsistent Cobertura class coverage lines.' }
     $counts = @{}
     foreach ($entry in $methodEntries) {
-        $key = "$($entry.hits)|$($entry.branchCovered)|$($entry.branchTotal)"
+        $key = Get-LineMultiplicityKey $entry
         $counts[$key]++
     }
     foreach ($entry in $classEntries) {
-        $key = "$($entry.hits)|$($entry.branchCovered)|$($entry.branchTotal)"
+        $key = Get-LineMultiplicityKey $entry
         if (-not $counts.ContainsKey($key) -or $counts[$key] -le 0) { throw 'Inconsistent Cobertura class coverage lines.' }
         $counts[$key]--
     }
+}
+
+function Get-LineMultiplicityKey($entry) {
+    $conditions = @($entry.conditions.Keys | Sort-Object | ForEach-Object {
+        "$_=$($entry.conditions[$_].ToString('G29', [Globalization.CultureInfo]::InvariantCulture))"
+    }) -join ','
+    return "$($entry.hits)|$($entry.branchCovered)|$($entry.branchTotal)|$conditions"
 }
 
 function Get-DocumentKey($path, $assembly) {
@@ -216,7 +211,25 @@ function Get-RawMethodIdentity($key) {
     return @{ name = $tail.Substring(0, $open); signature = $tail.Substring($open) }
 }
 
-function Get-CoberturaDetail($report) {
+function Get-RawClassBranches($raw, $key) {
+    if ($raw.classes.ContainsKey($key)) { return $raw.classes[$key] }
+    if ($key -match '^([^|]+)\|\|(.+)$') {
+        $assembly = $Matches[1]
+        $class = $Matches[2]
+        $count = $null
+        foreach ($rawKey in $raw.classes.Keys) {
+            if ($rawKey.StartsWith("$assembly|") -and $rawKey.EndsWith("|$class")) {
+                if (-not $count) { $count = @{ covered = 0L; total = 0L } }
+                $count.covered += $raw.classes[$rawKey].covered
+                $count.total += $raw.classes[$rawKey].total
+            }
+        }
+        if ($count) { return $count }
+    }
+    throw "Missing exact Coverlet class branch coverage: $key."
+}
+
+function Get-CoberturaDetail($report, $raw) {
     $detail = @{ lines = @{ covered = 0L; total = 0L }; branches = @{ covered = 0L; total = 0L }; assemblies = @{}; assemblyLines = @{}; methods = @{}; hidden = @{} }
     foreach ($package in $report.coverage.packages.package) {
         $classes = @($package.SelectNodes('classes/class'))
@@ -236,12 +249,17 @@ function Get-CoberturaDetail($report) {
             $methodComplexity = 0L
             $complexities = 0
             $methodBranches = @{ covered = 0L; total = 0L }
+            $methodRawBranches = @{ covered = 0L; total = 0L }
             foreach ($method in $methods) {
                 $methodDetail = Get-LineDetail @($method.SelectNodes('lines/line'))
                 $key = Get-MethodKey $document $class.GetAttribute('name') $method.GetAttribute('name') $method.GetAttribute('signature')
                 $key = "$($package.name)|$key"
                 if ($detail.methods.ContainsKey($key)) { throw 'Duplicate Cobertura coverage method identity.' }
                 $detail.methods[$key] = @{ lines = $methodDetail.byNumber; hidden = @{ covered = 0L; total = 0L } }
+                if (-not $raw.methods.ContainsKey($key)) { throw "Missing Coverlet coverage method: $key." }
+                $rawMethod = $raw.methods[$key].all
+                $methodRawBranches.covered += $rawMethod.covered
+                $methodRawBranches.total += $rawMethod.total
                 foreach ($number in $methodDetail.byNumber.Keys) {
                     if (-not $methodLines.ContainsKey($number)) { $methodLines[$number] = [Collections.Generic.List[object]]::new() }
                     foreach ($line in $methodDetail.byNumber[$number]) { $methodLines[$number].Add($line) }
@@ -252,13 +270,10 @@ function Get-CoberturaDetail($report) {
                     $methodComplexity += $complexity
                     $branches = if ($complexity -gt 1) { $complexity } else { 0L }
                     if ($methodDetail.branches.total -gt $branches) { throw 'Inconsistent Cobertura method branch coverage detail.' }
-                    $covered = $methodDetail.branches.covered
+                    if ($branches -ne $rawMethod.total) { throw 'Inconsistent Cobertura method branch coverage total.' }
+                    $covered = $rawMethod.covered
                     if ($branches -gt 0 -and $method.HasAttribute('branch-rate')) {
-                        if ($methodDetail.branches.total -eq $branches) {
-                            $null = Get-BranchCovered (Get-Rate $method.GetAttribute('branch-rate')) $branches $covered
-                        } else {
-                            $covered = Get-BranchCovered (Get-Rate $method.GetAttribute('branch-rate')) $branches
-                        }
+                        $null = Get-BranchCovered (Get-Rate $method.GetAttribute('branch-rate')) $branches $covered
                     } elseif ($methodDetail.branches.total -ne $branches) {
                         throw 'Missing Cobertura method branch coverage detail.'
                     }
@@ -311,9 +326,12 @@ function Get-CoberturaDetail($report) {
                     if ($extra -lt 0) { throw 'Inconsistent Cobertura class branch complexity.' }
                     if ($extra -gt 0) {
                         if (-not $class.HasAttribute('branch-rate')) { throw 'Missing Cobertura class branch coverage detail.' }
-                        $classCovered = Get-BranchCovered (Get-Rate $class.GetAttribute('branch-rate')) ($branches.total + $extra)
-                        $extraCovered = $classCovered - $branches.covered
+                        $rawClass = Get-RawClassBranches $raw $classKey
+                        $extraCovered = $rawClass.covered - $methodRawBranches.covered
+                        if ($rawClass.total - $methodRawBranches.total -ne $extra) { throw 'Inconsistent Cobertura class branch coverage total.' }
                         if ($extraCovered -lt 0 -or $extraCovered -gt $extra) { throw 'Inconsistent Cobertura class branch coverage detail.' }
+                        $classCovered = $branches.covered + $extraCovered
+                        $null = Get-BranchCovered (Get-Rate $class.GetAttribute('branch-rate')) ($branches.total + $extra) $classCovered
                         $branches.covered += $extraCovered
                         $branches.total += $extra
                         $detail.hidden[$classKey] = @{ covered = $extraCovered; total = $extra }
@@ -323,7 +341,11 @@ function Get-CoberturaDetail($report) {
                 $class.HasAttribute('branch-rate')) {
                 # Coverlet emits branch-only compiler-generated methods as a class with complexity and a rate.
                 $branches.total = Get-RawInteger $class.GetAttribute('complexity')
-                if ($branches.total -gt 1) { $branches.covered = Get-BranchCovered (Get-Rate $class.GetAttribute('branch-rate')) $branches.total }
+                if ($branches.total -gt 1) {
+                    $rawClass = Get-RawClassBranches $raw $classKey
+                    if ($rawClass.total -ne $branches.total) { throw 'Inconsistent Cobertura class branch coverage total.' }
+                    $branches.covered = Get-BranchCovered (Get-Rate $class.GetAttribute('branch-rate')) $branches.total $rawClass.covered
+                }
                 elseif ($branches.total -eq 1) { $branches.total = 0 }
                 if ($branches.total -gt 0) { $packageBranchOnly = $true }
                 if ($branches.total -gt 0) { $detail.hidden[$classKey] = @{ covered = $branches.covered; total = $branches.total } }
@@ -350,7 +372,7 @@ function Get-CoverletCounts($modules) {
     if ($modules -isnot [hashtable]) { throw 'Missing or invalid Coverlet JSON modules.' }
     $expected = @($assemblies | ForEach-Object { "$_.dll" } | Sort-Object)
     if (Compare-Object $expected @($modules.Keys | Sort-Object) -CaseSensitive) { throw 'Missing or invalid Coverlet JSON assemblies.' }
-    $counts = @{ methods = @{} }
+    $counts = @{ methods = @{}; classes = @{} }
     foreach ($assembly in $assemblies) {
         $module = $modules["$assembly.dll"]
         if ($module -isnot [hashtable] -or -not $module.Count) { throw "Missing or invalid Coverlet JSON detail for $assembly." }
@@ -363,6 +385,8 @@ function Get-CoverletCounts($modules) {
             foreach ($className in $document.Keys) {
                 $class = $document[$className]
                 if ($class -isnot [hashtable]) { throw "Missing or invalid Coverlet JSON detail for $assembly." }
+                $classKey = "$assembly|$documentKey|$className"
+                if (-not $counts.classes.ContainsKey($classKey)) { $counts.classes[$classKey] = @{ covered = 0L; total = 0L } }
                 foreach ($methodKey in $class.Keys) {
                     $method = $class[$methodKey]
                     if ($method -isnot [hashtable] -or -not $method.Contains('Lines') -or $method.Lines -isnot [hashtable]) {
@@ -375,7 +399,7 @@ function Get-CoverletCounts($modules) {
                     $identity = Get-RawMethodIdentity $methodKey
                     $key = "$assembly|$(Get-MethodKey $documentKey $className $identity.name $identity.signature)"
                     if ($counts.methods.ContainsKey($key)) { throw "Duplicate Coverlet coverage method identity for $assembly." }
-                    $entry = @{ lines = @{}; branches = @{}; hidden = @{ covered = 0L; total = 0L }; class = "$assembly|$documentKey|$className" }
+                    $entry = @{ lines = @{}; branches = @{}; hidden = @{ covered = 0L; total = 0L }; all = @{ covered = 0L; total = 0L }; class = $classKey }
                     $counts.methods[$key] = $entry
                     foreach ($line in $method.Lines.Keys) {
                         $hits = $method.Lines[$line]
@@ -402,7 +426,13 @@ function Get-CoverletCounts($modules) {
                         if ($identities.ContainsKey($identity)) { throw "Duplicate Coverlet JSON branch identity for $assembly." }
                         $identities[$identity] = $true
                         $count.branches.total++
-                        if ($branch.Hits -gt 0) { $count.branches.covered++ }
+                        $entry.all.total++
+                        $counts.classes[$classKey].total++
+                        if ($branch.Hits -gt 0) {
+                            $count.branches.covered++
+                            $entry.all.covered++
+                            $counts.classes[$classKey].covered++
+                        }
                         if (-not $entry.lines.ContainsKey([long] $branch.Line)) {
                             $entry.hidden.total++
                             if ($branch.Hits -gt 0) { $entry.hidden.covered++ }
@@ -614,9 +644,9 @@ $below = foreach ($metric in 'lines', 'branches') {
     Write-Host "${metric}: $covered/$total ($percent%)"
     if (100 * [decimal] $covered -lt $floors[$metric] * [decimal] $total) { $metric }
 }
-try { $detail = Get-CoberturaDetail $report }
-catch { throw "Missing or invalid Cobertura coverage detail: $($_.Exception.Message)" }
 $coverletCounts = Get-CoverletCounts $modules
+try { $detail = Get-CoberturaDetail $report $coverletCounts }
+catch { throw "Missing or invalid Cobertura coverage detail: $($_.Exception.Message)" }
 $rawLines = @{ covered = 0L; total = 0L }
 foreach ($assembly in $assemblies) {
     $rawLines.covered += $coverletCounts[$assembly].lines.covered

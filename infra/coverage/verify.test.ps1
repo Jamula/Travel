@@ -93,8 +93,8 @@ function New-Cobertura($coveredLines, $coveredBranches, $total) {
         $remainingLines -= $packageLines
         $remainingBranches -= $packageBranches
         $remainingTotal -= $packageTotal
-        $rate = if ($packageTotal) { ([decimal] $packageBranches / $packageTotal).ToString('0.0000', [Globalization.CultureInfo]::InvariantCulture) } else { '1' }
-        $lineRate = if ($packageTotal) { ([decimal] $packageLines / $packageTotal).ToString('0.0000', [Globalization.CultureInfo]::InvariantCulture) } else { '1' }
+        $rate = Get-FixtureRate $packageBranches $packageTotal
+        $lineRate = Get-FixtureRate $packageLines $packageTotal
         $complexity = [Math]::Max(1, $packageTotal)
         $null = $xml.AppendLine("<package name=`"$name`" line-rate=`"$lineRate`" branch-rate=`"$rate`" complexity=`"$complexity`"><classes>")
         $null = $xml.AppendLine("<class name=`"$name.Fixture`" filename=`"$name/Fixture.cs`" line-rate=`"$lineRate`" branch-rate=`"$rate`" complexity=`"$complexity`"><methods>")
@@ -123,6 +123,11 @@ function New-Cobertura($coveredLines, $coveredBranches, $total) {
     }
     $null = $xml.AppendLine('</packages></coverage>')
     $xml.ToString()
+}
+
+function Get-FixtureRate($covered, $total) {
+    if (-not $total) { return '1' }
+    ([Math]::Floor([decimal] $covered * 10000 / $total) / 10000).ToString('0.0000', [Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Set-Cobertura($data, $xml) {
@@ -532,7 +537,7 @@ try {
     $method = $class.Values | Select-Object -First 1
     $method.Branches[0].Hits = 0
     Set-Coverlet $data $json
-    Test-Receipt 'coverlet-branch-hits-mismatch-fails' $data 'Stale receipt assembly branch counts for Travel.Azure: does not match Coverlet.'
+    Test-Receipt 'coverlet-branch-hits-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage rate.'
     $data = New-Fixture
     $json = Get-Coverlet
     $module = $json['Travel.Azure.dll'].Values | Select-Object -First 1
@@ -541,7 +546,7 @@ try {
     $method.Branches[0].Hits = 0
     Set-Coverlet $data $json
     $data.assemblyBranches.'Travel.Azure'.covered--
-    Test-Receipt 'coverlet-and-receipt-disagree-with-cobertura-fails' $data 'Stale Cobertura assembly branch counts for Travel.Azure: does not match Coverlet.'
+    Test-Receipt 'coverlet-and-receipt-disagree-with-cobertura-fails' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage rate.'
     foreach ($field in @('Line', 'Offset', 'EndOffset', 'Path', 'Ordinal')) {
         $data = New-Fixture
         $json = Get-Coverlet
@@ -586,14 +591,14 @@ try {
     $class.Remove('System.Void Travel.Api.Fixture::Fixture()')
     $class['System.Void Travel.Api.Fixture::Other()'] = $method
     Set-Coverlet $data $json
-    Test-Receipt 'coverlet-method-identity-mismatch-fails' $data 'Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
+    Test-Receipt 'coverlet-method-identity-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
     $data = New-Fixture
     $json = Get-Coverlet
     $document = $json['Travel.Api.dll']['Travel.Api/Fixture.cs']
     $json['Travel.Api.dll'].Remove('Travel.Api/Fixture.cs')
     $json['Travel.Api.dll']['Travel.Api/Other.cs'] = $document
     Set-Coverlet $data $json
-    Test-Receipt 'coverlet-document-identity-mismatch-fails' $data 'Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
+    Test-Receipt 'coverlet-document-identity-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
     $data = New-Fixture
     Add-Content -LiteralPath $raw ' '
     Test-Receipt 'stale-cobertura-fails' $data 'Stale Cobertura coverage report: SHA-256 does not match the receipt.'
@@ -671,13 +676,31 @@ try {
         $line.SetAttribute('condition-coverage', '0% (0/2)')
     }
     Set-Cobertura $data $xml
-    Test-Receipt 'cobertura-branch-detail-does-not-match-method-rate' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage rate.'
+    Test-Receipt 'cobertura-branch-detail-does-not-match-method-rate' $data 'Missing or invalid Cobertura coverage detail: Inconsistent Cobertura method branch coverage detail.'
     $data = New-Fixture
     $xml = Get-Cobertura
     $line = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class/lines/line[@number="1"]')
     $line.SetAttribute('condition-coverage', '0% (2/2)')
     Set-Cobertura $data $xml
     Test-Receipt 'cobertura-branch-percentage-does-not-match-counts' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage percentage.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $condition = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class/lines/line[@number="1"]/conditions/condition')
+    $condition.SetAttribute('number', '2')
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-class-only-condition-offset-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Inconsistent Cobertura class coverage lines.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $condition = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class/lines/line[@number="1"]/conditions/condition')
+    $condition.SetAttribute('coverage', '50%')
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-class-only-condition-coverage-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Inconsistent Cobertura class coverage lines.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $condition = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Web"]/classes/class/lines/line[@number="142"]/conditions/condition')
+    $condition.SetAttribute('coverage', '50.00000000000000001%')
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-class-only-condition-precision-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Inconsistent Cobertura class coverage lines.'
     $data = New-Fixture
     $xml = Get-Cobertura
     foreach ($class in $xml.SelectNodes('//class')) { $null = $class.RemoveChild($class.SelectSingleNode('methods')) }
@@ -700,6 +723,45 @@ try {
     Set-Cobertura $data $xml
     Add-FixtureBranches $data 'Travel.Api' 2 2 'Travel.Api.Generated'
     Test-Receipt 'cobertura-branch-only-generated-class-reconciles' $data $null
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $classes = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes')
+    $generated = $xml.CreateElement('class')
+    $generated.SetAttribute('name', 'Travel.Api.Generated')
+    $generated.SetAttribute('complexity', '9999')
+    $generated.SetAttribute('branch-rate', '0.9500')
+    $null = $generated.AppendChild($xml.CreateElement('methods'))
+    $null = $generated.AppendChild($xml.CreateElement('lines'))
+    $null = $classes.AppendChild($generated)
+    $xml.coverage.SetAttribute('branches-covered', '10450')
+    $xml.coverage.SetAttribute('branches-valid', '10999')
+    $data.branches.covered = 10450
+    $data.branches.total = 10999
+    Set-Cobertura $data $xml
+    Add-FixtureBranches $data 'Travel.Api' 9500 9999 'Travel.Api.Generated'
+    Test-Receipt 'cobertura-truncated-rate-uses-exact-json-count-passes' $data $null
+    foreach ($rate in @('0.95004', '0.94999')) {
+        $generated.SetAttribute('branch-rate', $rate)
+        Set-Cobertura $data $xml
+        Test-Receipt "cobertura-nontruncated-rate-$($rate.Replace('.', '-'))-fails" $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage rate.'
+    }
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $classes = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes')
+    $generated = $xml.CreateElement('class')
+    $generated.SetAttribute('name', 'Travel.Api.Generated')
+    $generated.SetAttribute('complexity', '3')
+    $generated.SetAttribute('branch-rate', '0.6667')
+    $null = $generated.AppendChild($xml.CreateElement('methods'))
+    $null = $generated.AppendChild($xml.CreateElement('lines'))
+    $null = $classes.AppendChild($generated)
+    $xml.coverage.SetAttribute('branches-covered', '952')
+    $xml.coverage.SetAttribute('branches-valid', '1003')
+    $data.branches.covered = 952
+    $data.branches.total = 1003
+    Set-Cobertura $data $xml
+    Add-FixtureBranches $data 'Travel.Api' 2 3 'Travel.Api.Generated'
+    Test-Receipt 'cobertura-rounded-up-rate-does-not-match-exact-json-fails' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage rate.'
     $data = New-Fixture
     $xml = Get-Cobertura
     $class = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class')
@@ -800,7 +862,7 @@ try {
         $null = $generated.AppendChild($xml.CreateElement('lines'))
         $null = $classes.AppendChild($generated)
         Set-Cobertura $data $xml
-        Test-Receipt "cobertura-one-sided-branch-rate-ambiguity-$($rate.Replace('.', '-'))-fails" $data 'Missing or invalid Cobertura coverage detail: Ambiguous Cobertura branch coverage rate.'
+        Test-Receipt "cobertura-one-sided-branch-rate-without-json-$($rate.Replace('.', '-'))-fails" $data 'Missing or invalid Cobertura coverage detail: Missing exact Coverlet class branch coverage: Travel.Api||Travel.Api.Generated.'
     }
 } finally {
     foreach ($key in $original.Keys) { [Environment]::SetEnvironmentVariable($key, $original[$key], 'Process') }
