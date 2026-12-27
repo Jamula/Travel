@@ -327,6 +327,48 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task Calendar_replacement_rejects_an_editor_change_after_confirmation_and_advances_revision()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var first = await host.Preview(owner, Calendar(Event("shared", "First", "20270402T093000Z")));
+            await host.Confirm(owner, first);
+            Assert.IsTrue((await host.Commit(owner, first)).IsSuccessStatusCode);
+            var entry = (await host.Itinerary(owner))[0];
+            var second = await host.Preview(owner, Calendar(Event("shared", "Second", "20270402T103000Z")));
+            var conflict = Get(second, "conflicts")!.Value[0];
+            await host.Confirm(owner, second, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
+            var edit = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { title = "Independent edit", revision = entry.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
+            var commit = await host.Commit(owner, second);
+            Assert.AreEqual(HttpStatusCode.Conflict, commit.StatusCode, await commit.Content.ReadAsStringAsync());
+            Assert.AreEqual("Independent edit", (await host.Itinerary(owner))[0].GetProperty("title").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Synthetic_collision_returns_conflict_without_marking_draft_committed()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var manual = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/itinerary", owner,
+                new { key = "arrival", title = "Manual arrival", localDate = "2027-04-02", timeZone = "Asia/Singapore" });
+            Assert.IsTrue(manual.IsSuccessStatusCode, await manual.Content.ReadAsStringAsync());
+            var draft = await host.Preview(owner, null);
+            var conflict = Get(draft, "conflicts")!.Value[0];
+            await host.Confirm(owner, draft, [new { conflictId = Text(conflict, "id"), choice = "keep-existing" }]);
+            var commit = await host.Commit(owner, draft);
+            Assert.AreEqual(HttpStatusCode.Conflict, commit.StatusCode, await commit.Content.ReadAsStringAsync());
+            Assert.AreEqual("confirmed", Text(await host.Draft(owner, draft), "state"));
+        }
+    }
+
+    [TestMethod]
     public async Task Cosmos_calendar_storage_is_bounded_and_joins_suggestions_templates_and_freshness()
     {
         await using var host = await Host.Start(true);

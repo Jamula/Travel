@@ -135,8 +135,16 @@ public static class TripImportReview
         if (row.Value.Text("source") == "icalendar" && selected.Any(selection => selection.Choice == "keep-existing" &&
             view.Conflicts.Any(conflict => conflict.Id == selection.ConflictId && conflict.ExistingDraftId is null)))
             return Invalid("import_selection", "There is no existing record to keep; explicitly select a calendar candidate.");
+        var revisions = new List<object>();
+        if (row.Value.Text("source") == "icalendar")
+            foreach (var key in view.Conflicts.Where(conflict => conflict.ExistingDraftId is not null).Select(conflict => conflict.Id["duplicate:".Length..]))
+            {
+                var entryId = Id(tripId, "itinerary", key);
+                var entry = (await data.Query(ImportSql.ItineraryEntry, [tripId, entryId, key, entryId], token)).First;
+                if (entry is { } current) revisions.Add(new { key, revision = current.Number("revision") });
+            }
         var selections = JsonSerializer.Serialize(selected.OrderBy(selection => selection.ConflictId, StringComparer.Ordinal), JsonOptions);
-        var payload = ResolvePayload(row.Value.Text("payload"), selected, view);
+        var payload = ResolvePayload(row.Value.Text("payload"), selected, view, revisions);
         var updated = (await data.Query(ImportSql.Confirm, [selections, Http.Stamp(clock.GetUtcNow()), payload, tripId, draftId, body.Revision, tripId, Http.Principal(context).UserId], token)).First;
         if (updated is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before confirming it."));
         if (updated.Value.OptionalText("error") == "import_page_limit")
@@ -162,6 +170,16 @@ public static class TripImportReview
         }
         if (state != "confirmed" || row.Value.Number("revision") != body.Revision)
             return Http.Error(new ApiError(409, "import_not_confirmed", "The owner must confirm this exact draft revision before commit."));
+        if (row.Value.Text("source") == "synthetic" && (await data.Query(ImportSql.Existing, [tripId], token)).First is null)
+        {
+            using var payload = JsonDocument.Parse(row.Value.Text("payload"));
+            var proposed = payload.RootElement.GetProperty("itinerary").EnumerateArray().ToArray();
+            var current = (await data.Query(ImportSql.Itinerary, [tripId], token)).Rows;
+            if (current.Any(entry => proposed.Any(item => (item.Get("key") == entry.Text("key") || item.Get("id") == entry.Text("id") ||
+                item.Get("key") == entry.Text("id") || item.Get("id") == entry.Text("key")) &&
+                (item.Get("id") != entry.Text("id") || item.Get("key") != entry.Text("key")))))
+                return Http.Error(new ApiError(409, "itinerary_collision", "An existing itinerary key conflicts with the synthetic fixture; no entries were overwritten."));
+        }
         if (row.Value.Text("source") == "icalendar")
         {
             var review = await View(row.Value, data, token);
@@ -365,7 +383,7 @@ public static class TripImportReview
             item.TryGetProperty("reviewReasons", out var reasons) ? reasons.EnumerateArray().Select(value => value.GetString()!).ToArray() : []);
     }
 
-    private static string ResolvePayload(string payload, ImportSelection[] selected, ReviewView view)
+    private static string ResolvePayload(string payload, ImportSelection[] selected, ReviewView view, IReadOnlyList<object>? revisions = null)
     {
         using var document = JsonDocument.Parse(payload);
         var root = CosmosRow.ValuesOf(document.RootElement);
@@ -391,6 +409,7 @@ public static class TripImportReview
         root["itinerary"] = items.Cast<object?>().ToArray();
         root["knownOwners"] = view.Candidates.Select(candidate => candidate.Key).Distinct(StringComparer.Ordinal)
             .Select(key => new { key, draftId = view.Conflicts.FirstOrDefault(conflict => conflict.Id == "duplicate:" + key)?.ExistingDraftId }).ToArray();
+        if (revisions is not null) root["knownRevisions"] = revisions.ToArray();
         root["conflicts"] = view.Conflicts.Select(conflict => new { id = conflict.Id, key = conflict.Id.StartsWith("duplicate:", StringComparison.Ordinal) ? conflict.Id["duplicate:".Length..] : null,
             targetType = conflict.TargetType, targetId = conflict.TargetId, sourceId = conflict.SourceId, otherSourceId = conflict.OtherSourceId, detail = conflict.Detail }).ToArray();
         return JsonSerializer.Serialize(root, JsonOptions);

@@ -449,6 +449,8 @@ else if (trip is not null)
         if (await AccessDenied(tripId, session.Status, navigation))
         {
             ResetImport();
+            calendarInput = "";
+            importInputSource = "synthetic";
             ResetItinerary();
             itineraryOwner = null;
             if (Current(tripId, navigation)) loading = false;
@@ -1373,6 +1375,8 @@ else if (trip is not null)
     {
         var error = status == 401 ? "Sign in again to manage imports." : "Only a trip owner can preview, confirm or commit an import.";
         ResetImport();
+        calendarInput = "";
+        importInputSource = "synthetic";
         importErrorStatus = status;
         importError = error;
         if (trip is not null) trip = trip with { Role = null };
