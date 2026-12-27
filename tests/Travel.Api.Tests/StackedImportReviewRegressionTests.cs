@@ -213,11 +213,13 @@ public sealed class StackedImportReviewRegressionTests
             Assert.IsTrue(committed.IsSuccessStatusCode, await committed.Content.ReadAsStringAsync());
             var entry = (await host.Itinerary(owner)).EnumerateArray().Single();
             Assert.AreEqual("Updated", entry.GetProperty("title").GetString());
+            Assert.IsTrue(entry.GetProperty("revision").GetInt64() > 1);
             var rollback = await host.Rollback(owner, second);
             Assert.IsTrue(rollback.IsSuccessStatusCode, await rollback.Content.ReadAsStringAsync());
             entry = (await host.Itinerary(owner)).EnumerateArray().Single();
             Assert.AreEqual("Original", entry.GetProperty("title").GetString());
             Assert.AreEqual("2027-04-02T09:30:00Z", entry.GetProperty("startsAtUtc").GetString());
+            Assert.IsTrue(entry.GetProperty("revision").GetInt64() > 2);
         }
     }
 

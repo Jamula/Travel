@@ -135,13 +135,16 @@ public static class TripImportReview
         if (row.Value.Text("source") == "icalendar" && selected.Any(selection => selection.Choice == "keep-existing" &&
             view.Conflicts.Any(conflict => conflict.Id == selection.ConflictId && conflict.ExistingDraftId is null)))
             return Invalid("import_selection", "There is no existing record to keep; explicitly select a calendar candidate.");
-        var revisions = new List<object>();
+        if (row.Value.Text("source") == "icalendar" && selected.Any(selection => selection.Choice == "accept-import" &&
+            view.Conflicts.Any(conflict => conflict.Id == selection.ConflictId && conflict.ExistingDraftId == "manual")))
+            return Invalid("import_selection", "A manual itinerary entry cannot be overwritten by this import; choose keep-existing.");
+        var revisions = new List<(string Key, long Revision)>();
         if (row.Value.Text("source") == "icalendar")
             foreach (var key in view.Conflicts.Where(conflict => conflict.ExistingDraftId is not null).Select(conflict => conflict.Id["duplicate:".Length..]))
             {
                 var entryId = Id(tripId, "itinerary", key);
                 var entry = (await data.Query(ImportSql.ItineraryEntry, [tripId, entryId, key, entryId], token)).First;
-                if (entry is { } current) revisions.Add(new { key, revision = current.Number("revision") });
+                if (entry is { } current) revisions.Add((key, current.Number("revision")));
             }
         var selections = JsonSerializer.Serialize(selected.OrderBy(selection => selection.ConflictId, StringComparer.Ordinal), JsonOptions);
         var payload = ResolvePayload(row.Value.Text("payload"), selected, view, revisions);
@@ -228,6 +231,14 @@ public static class TripImportReview
         var existing = source == "synthetic" ? (await data.Query(ImportSql.Existing, [trip], token)).First : null;
         var owners = source == "icalendar" ? (await data.Query(ImportSql.Known, [trip], token)).Rows.Where(item => item.Text("draft_id") != row.Text("id"))
             .GroupBy(item => item.Text("record_key"), StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.First().Text("draft_id"), StringComparer.Ordinal) : [];
+        if (source == "icalendar")
+        {
+            var calendarKeys = root.TryGetProperty("normalized", out var normalized) && normalized.TryGetProperty("items", out var normalizedItems)
+                ? normalizedItems.EnumerateArray().Select(item => item.Get("key")).ToHashSet(StringComparer.Ordinal) : [];
+            foreach (var entry in (await data.Query(ImportSql.Itinerary, [trip], token)).Rows)
+                foreach (var key in new[] { entry.Text("key"), entry.Text("id") })
+                    if (calendarKeys.Contains(key) && !owners.ContainsKey(key)) owners[key] = "manual";
+        }
         var known = owners.Keys.ToHashSet(StringComparer.Ordinal);
         var sources = root.GetProperty("sources").EnumerateArray().Select(item => new ReviewSource(item.Get("id"), item.Get("key"), item.Get("reference"), item.Get("type"),
             item.Get("status"), item.Optional("checkedAt"), item.Optional("confidence") ?? (item.Get("status") == "confirmed" ? "confirmed" : "unverified"),
@@ -383,7 +394,7 @@ public static class TripImportReview
             item.TryGetProperty("reviewReasons", out var reasons) ? reasons.EnumerateArray().Select(value => value.GetString()!).ToArray() : []);
     }
 
-    private static string ResolvePayload(string payload, ImportSelection[] selected, ReviewView view, IReadOnlyList<object>? revisions = null)
+    private static string ResolvePayload(string payload, ImportSelection[] selected, ReviewView view, IReadOnlyList<(string Key, long Revision)>? revisions = null)
     {
         using var document = JsonDocument.Parse(payload);
         var root = CosmosRow.ValuesOf(document.RootElement);
@@ -407,9 +418,11 @@ public static class TripImportReview
             else if (candidate.GetValueOrDefault("reviewOnly") is not true) items.Add(projected);
         }
         root["itinerary"] = items.Cast<object?>().ToArray();
-        root["knownOwners"] = view.Candidates.Select(candidate => candidate.Key).Distinct(StringComparer.Ordinal)
+        var projected = items.Select(item => (string)item["key"]!).ToHashSet(StringComparer.Ordinal);
+        root["knownOwners"] = projected
             .Select(key => new { key, draftId = view.Conflicts.FirstOrDefault(conflict => conflict.Id == "duplicate:" + key)?.ExistingDraftId }).ToArray();
-        if (revisions is not null) root["knownRevisions"] = revisions.ToArray();
+        if (revisions is not null) root["knownRevisions"] = revisions.Where(item => projected.Contains(item.Key))
+            .Select(item => new { key = item.Key, revision = item.Revision }).ToArray();
         root["conflicts"] = view.Conflicts.Select(conflict => new { id = conflict.Id, key = conflict.Id.StartsWith("duplicate:", StringComparison.Ordinal) ? conflict.Id["duplicate:".Length..] : null,
             targetType = conflict.TargetType, targetId = conflict.TargetId, sourceId = conflict.SourceId, otherSourceId = conflict.OtherSourceId, detail = conflict.Detail }).ToArray();
         return JsonSerializer.Serialize(root, JsonOptions);
