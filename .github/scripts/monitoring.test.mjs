@@ -858,6 +858,10 @@ test("workflow keeps native Actions, evidence and alerts scoped to main live run
   assert.match(workflow, /id: notify/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY|REPORT_FILE/);
   assert.match(workflow, /SYNTHETIC_ACTOR: \$\{\{ github\.actor \}\}/);
+  assert.match(workflow, /MONITORING_TRIP_ID: \$\{\{ secrets\.MONITORING_TRIP_ID \}\}/);
+  assert.match(workflow, /id: artifact[\s\S]*?steps\.report\.outputs\.evidence_ready == 'true'/);
+  assert.match(workflow, /name: m01-monitoring-final-/);
+  assert.doesNotMatch(workflow, /overwrite: true/);
   assert.match(workflow, /id: checkout/);
   assert.match(workflow, /if: \$\{\{ failure\(\) && steps\.checkout\.outcome == 'failure' \}\}/);
   assert.match(workflow, /gh api --paginate "\/repos\/\$\{GITHUB_REPOSITORY\}\/issues\/109\/comments/);

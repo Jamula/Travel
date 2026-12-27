@@ -105,7 +105,7 @@ jobs:
           MONITORING_EXPECTED_REVISION: ${{ vars.MONITORING_EXPECTED_REVISION }}
           MONITORING_SESSION: ${{ secrets.MONITORING_SESSION }}
           MONITORING_CSRF: ${{ secrets.MONITORING_CSRF }}
-          MONITORING_TRIP_ID: ${{ vars.MONITORING_TRIP_ID }}
+          MONITORING_TRIP_ID: ${{ secrets.MONITORING_TRIP_ID }}
           MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
           SYNTHETIC_FAILURE: ${{ inputs.synthetic_failure }}
           SYNTHETIC_ACTOR: ${{ github.actor }}
@@ -124,7 +124,7 @@ jobs:
         run: node .github/scripts/monitoring.mjs report
       - name: Retain sanitized dashboard artifact
         id: artifact
-        if: always() && steps.report.outcome == 'success'
+        if: always() && steps.report.outputs.evidence_ready == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -147,16 +147,27 @@ jobs:
           ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
         run: node .github/scripts/monitoring.mjs notify
       - name: Retain final sanitized dashboard artifact
+        id: final-artifact
         if: always() && steps.notify.outcome != 'skipped' && steps.artifact.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: m01-monitoring-${{ github.run_id }}-${{ github.run_attempt }}
+          name: m01-monitoring-final-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/monitoring-report.md
             ${{ runner.temp }}/monitoring-report.json
           if-no-files-found: warn
           retention-days: 14
-          overwrite: true
+      - name: Record final artifact failure and reopen alert
+        if: always() && steps.final-artifact.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITORING_OWNER: ${{ vars.MONITORING_OWNER || 'cyrusjamula' }}
+          EVIDENCE_FILE: ${{ runner.temp }}/monitoring-evidence.json
+          REPORT_FILE: ${{ runner.temp }}/monitoring-report.md
+          REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
+          ARTIFACT_OUTCOME: failure
+        run: node .github/scripts/monitoring.mjs notify
       - name: Publish final dashboard fallback
         if: always() && steps.notify.outcome == 'skipped' && steps.checkout.outcome == 'success'
         env:
@@ -171,9 +182,10 @@ jobs:
           REPORT_OUTCOME: ${{ steps.report.outcome }}
           NOTIFY_OUTCOME: ${{ steps.notify.outcome }}
           ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
+          FINAL_ARTIFACT_OUTCOME: ${{ steps.final-artifact.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$TESTS_OUTCOME" != "success" || "$CHECKS_OUTCOME" != "success" || "$REPORT_OUTCOME" != "success" || "$NOTIFY_OUTCOME" != "success" || "$ARTIFACT_OUTCOME" != "success" ]]; then
+          if [[ "$TESTS_OUTCOME" != "success" || "$CHECKS_OUTCOME" != "success" || "$REPORT_OUTCOME" != "success" || "$NOTIFY_OUTCOME" != "success" || "$ARTIFACT_OUTCOME" != "success" || "$FINAL_ARTIFACT_OUTCOME" == "failure" ]]; then
             echo "::error::Monitoring failed; inspect the dashboard and native GitHub alert."
             exit 1
           fi
