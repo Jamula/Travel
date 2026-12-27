@@ -47,6 +47,10 @@ public sealed class ArchivedMemberVerificationTests
             new { title = "Synthetic archived title", revision = archivedTrip.GetProperty("revision").GetInt64(), idempotencyKey = "synthetic-archive-title" });
         Assert.AreEqual(archivedAt, renamed.GetProperty("archivedAt").GetString());
         Assert.AreEqual(archivedAt, (await host.Read(viewer, host.Path(owner.Trip))).GetProperty("archivedAt").GetString());
+        var content = await host.Read(editor, $"{host.Path(owner.Trip)}/content", "PATCH",
+            new { title = "Synthetic archived content", revision = renamed.GetProperty("revision").GetInt64() });
+        Assert.AreEqual(archivedAt, content.GetProperty("archivedAt").GetString());
+        Assert.AreEqual(archivedAt, (await host.Read(viewer, $"{host.Path(owner.Trip)}/details")).GetProperty("archivedAt").GetString());
 
         foreach (var member in new[] { viewer, editor })
         {
@@ -83,7 +87,11 @@ public sealed class ArchivedMemberVerificationTests
         await host.Denied("GET", $"{host.Path(other)}/archive/memories", viewer, HttpStatusCode.NotFound);
 
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{host.Path(owner.Trip)}/archive/restore", owner)).StatusCode);
-        Assert.AreEqual(JsonValueKind.Null, (await host.Read(viewer, host.Path(owner.Trip))).GetProperty("archivedAt").ValueKind);
+        var restored = await host.Read(viewer, host.Path(owner.Trip));
+        Assert.AreEqual(JsonValueKind.Null, restored.GetProperty("archivedAt").ValueKind);
+        var restoredContent = await host.Read(editor, $"{host.Path(owner.Trip)}/content", "PATCH",
+            new { title = "Synthetic restored content", revision = restored.GetProperty("revision").GetInt64() });
+        Assert.AreEqual(JsonValueKind.Null, restoredContent.GetProperty("archivedAt").ValueKind);
         await host.AssertEntries(viewer, owner.Trip, "memories", memory, false);
         await host.AssertEntries(viewer, owner.Trip, "lessons", lesson, false);
         await host.Denied("GET", $"{host.Path(owner.Trip)}/archive/memories", viewer, HttpStatusCode.Conflict);

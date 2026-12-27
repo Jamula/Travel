@@ -224,7 +224,8 @@ internal static class CosmosCommands
                 if (edit is null || edit.Number("revision") != N(a[4]) || !await c.Editor(S(a[5]), S(a[6]))) return [];
                 if (edit.Text("title") != S(a[0])) c.Audit(S(a[2])!, S(a[3]), "trip.edit", S(a[1])!, edit.Number("revision") + 1);
                 edit.Values["title"] = a[0]; edit.Values["revision"] = edit.Number("revision") + 1; edit.Values["updated_at"] = a[1]; edit.Values["updated_by"] = a[2]; c.Put(edit);
-                return [CosmosRow.Map(("id", edit.Text("id")), ("slug", edit.Text("slug")), ("title", edit.Text("title")), ("revision", edit.Number("revision")))];
+                return [CosmosRow.Map(("id", edit.Text("id")), ("slug", edit.Text("slug")), ("title", edit.Text("title")), ("revision", edit.Number("revision")),
+                    ("archived_at", edit.Text("archived_at")))];
             case "change-member" or "remove-member":
                 var targetMember = await c.Member(S(a[2]), S(a[3]));
                 if (!await c.Owner(S(n == "change-member" ? a[6] : a[5]), S(n == "change-member" ? a[7] : a[6])) || targetMember is null ||

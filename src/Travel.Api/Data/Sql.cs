@@ -73,7 +73,7 @@ public static class Sql
     public const string EditTrip = """
         UPDATE trips SET title=?, revision=revision+1, updated_at=?, updated_by=?
         WHERE id=? AND revision=? AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
-        RETURNING id, slug, title, revision
+        RETURNING id, slug, title, revision, (SELECT l.archived_at FROM trip_lifecycle l WHERE l.trip_id=trips.id) AS archived_at
         """;
     public const string Members = """
         SELECT u.id AS user_id, u.display_name, m.role FROM trip_members m

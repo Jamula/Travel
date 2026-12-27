@@ -561,16 +561,16 @@ else if (trip is not null)
         }
         if (!await RefreshArchiveEntries(tripId, version) || Id != tripId || version != refreshVersion) return itineraryResult;
         var messageResult = await Api.MessagesAsync(tripId, false);
-        if (Id != tripId || version != refreshVersion) return itineraryResult;
         if (await AccessDenied(tripId, messageResult.Status, navigation, false, version, authorization)) return itineraryResult;
+        if (Id != tripId || version != refreshVersion) return itineraryResult;
         messages = messageResult.Value;
         var historyResult = await Api.HistoryAsync(tripId, false);
-        if (Id != tripId || version != refreshVersion) return itineraryResult;
         if (await AccessDenied(tripId, historyResult.Status, navigation, false, version, authorization)) return itineraryResult;
+        if (Id != tripId || version != refreshVersion) return itineraryResult;
         history = historyResult.Value;
         var conflictResult = await Api.ConflictsAsync(tripId, false);
-        if (Id != tripId || version != refreshVersion) return itineraryResult;
         if (await AccessDenied(tripId, conflictResult.Status, navigation, false, version, authorization)) return itineraryResult;
+        if (Id != tripId || version != refreshVersion) return itineraryResult;
         conflicts = conflictResult.Value;
         return itineraryResult;
     }
@@ -691,11 +691,12 @@ else if (trip is not null)
         {
             if (authorization is not null && !cleaned && Current(tripId, navigation))
             {
-                if (refresh is not null && refresh != refreshVersion) return true;
                 var probeRefresh = refreshVersion;
                 var probeAuthorization = Api.AuthorizationGeneration;
                 var currentSession = await Api.SessionAsync(false);
-                if (probeRefresh != refreshVersion) return true;
+                if (probeRefresh != refreshVersion)
+                    return currentSession.Status == 401 && Current(tripId, navigation)
+                        ? await AccessDenied(tripId, 401, navigation, false, refreshVersion, Api.AuthorizationGeneration) : true;
                 if (probeAuthorization != Api.AuthorizationGeneration)
                     return await AccessDenied(tripId, 401, navigation, false, probeRefresh, Api.AuthorizationGeneration);
                 if (currentSession.Status == 401 && CurrentRequest(tripId, navigation, probeRefresh, probeAuthorization))
@@ -833,6 +834,9 @@ else if (trip is not null)
         }
         if (!CurrentRequest(tripId, navigation, refresh, authorization)) return true;
         ClearTrip(result);
+        itineraryDetails = null;
+        itineraryOwner = null;
+        ResetItinerary();
         loading = false;
         title = null;
         body = null;
@@ -877,12 +881,13 @@ else if (trip is not null)
         var tripId = Id;
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
+        var currentUser = user;
         OfflineState current;
         var gate = OfflineGate(tripId);
         await gate.WaitAsync();
         try
         {
-            await Api.ForgetTripAsync(tripId, authorization);
+            await Api.ForgetTripAsync(tripId, authorization, currentUser);
             current = await Api.OfflineStateAsync(tripId);
         }
         finally { gate.Release(); }
@@ -1037,7 +1042,7 @@ else if (trip is not null)
         if (result.Status == 0 && optedIn && currentUser is not null)
         {
             var queued = await QueueForTrip(tripId, authorization, generation => messageId is null ? Api.QueueMessageAsync(currentUser, tripId, messageKind, messageBody, key, generation) : Api.QueueMessageEditAsync(currentUser, tripId, messageId, messageBody, revision, key, generation));
-            if (!CurrentRequest(tripId, navigation, version, authorization)) return;
+            if (!CurrentRequest(tripId, navigation, null, authorization)) return;
             notice = queued.Queued ? "Queued while offline; it will replay when connected." : queued.Consented
                 ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
         }
@@ -1074,7 +1079,7 @@ else if (trip is not null)
         if (result.Status == 0 && optedIn && currentUser is not null)
         {
             var queued = await QueueForTrip(tripId, authorization, generation => Api.QueueTripEditAsync(currentUser, tripId, input, revision, key, generation));
-            if (!CurrentRequest(tripId, navigation, version, authorization)) return;
+            if (!CurrentRequest(tripId, navigation, null, authorization)) return;
             notice = queued.Queued ? "Queued while offline; it will replay when connected." : queued.Consented
                 ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
         }
@@ -1107,8 +1112,8 @@ else if (trip is not null)
             var parentVersion = refreshVersion;
             var parentAuthorization = Api.AuthorizationGeneration;
             var parent = await Api.TripAsync(tripId, false);
+            if (await AccessDenied(tripId, parent.Status, navigation, false, parentVersion, parentAuthorization)) { if (Current(tripId, navigation)) busy = false; return; }
             if (!CurrentRequest(tripId, navigation, parentVersion, parentAuthorization)) return;
-            if (await AccessDenied(tripId, parent.Status, navigation, false, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
             if (!CurrentRequest(tripId, navigation, version, authorization)) return;
             notice = parent.IsSuccess ? "A queued message edit is no longer available. Refresh before retrying."
                 : parent.Status == 403 ? "Access changed; queued changes were not replayed."

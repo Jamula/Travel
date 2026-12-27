@@ -71,22 +71,33 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     private async Task<bool> SetUser(string user, string? csrf, long? sequence = null)
     {
-        bool changed;
+        bool changed = false;
+        bool current = false;
         await authorizationGate.WaitAsync();
         try
         {
             if (sequence is not null && !CurrentSession(sequence.Value)) return false;
             changed = observedUser is not null && observedUser != user;
+            if (changed || sessionDenied && observedUser is not null) Interlocked.Increment(ref authorizationGeneration);
+            if (changed)
+            {
+                observedUser = user;
+                csrfToken = null;
+                sessionDenied = true;
+            }
             await PrivateAsync<object?>("setUser", user);
             if (sequence is not null && !CurrentSession(sequence.Value)) return false;
-            if (changed || sessionDenied && observedUser is not null) Interlocked.Increment(ref authorizationGeneration);
             observedUser = user;
             csrfToken = csrf;
             sessionDenied = false;
+            current = true;
         }
-        finally { authorizationGate.Release(); }
-        if (changed) SessionUserChanged?.Invoke(user);
-        return true;
+        finally
+        {
+            authorizationGate.Release();
+            if (changed) SessionUserChanged?.Invoke(user);
+        }
+        return current;
     }
     private bool Authorized(string user, int generation) =>
         generation == AuthorizationGeneration && !sessionDenied && (observedUser is null || observedUser == user);
@@ -265,13 +276,13 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         finally { authorizationGate.Release(); }
     }
-    public async Task ForgetTripAsync(string trip, int? generation = null)
+    public async Task ForgetTripAsync(string trip, int? generation = null, string? user = null)
     {
         var authorization = generation ?? AuthorizationGeneration;
         await authorizationGate.WaitAsync();
         try
         {
-            if (authorization != AuthorizationGeneration) return;
+            if (authorization != AuthorizationGeneration || user is not null && observedUser != user) return;
             tripWrites.AddOrUpdate(trip, 1, (_, value) => value + 1);
             await PrivateAsync<object?>("forgetTrip", trip);
         }

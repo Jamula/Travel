@@ -263,6 +263,51 @@ public sealed class ArchivedMemberUiTests
     }
 
     [TestMethod]
+    public async Task Newer_session_503_during_account_switch_fences_old_account_opt_ins()
+    {
+        var fixture = new Fixture { HoldItinerary = true };
+        var newerResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.SessionResponse = (index, _) =>
+        {
+            if (index == 3)
+            {
+                newerResponse.TrySetResult();
+                return Task.FromResult(Fixture.Response(503, "{}"));
+            }
+            return Task.FromResult(Fixture.Response(200, index == 1
+                ? """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""
+                : """{"userId":"renewed-user","csrfToken":"renewed-csrf"}"""));
+        };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var generation = api.AuthorizationGeneration;
+        var pending = api.OptInAsync("synthetic-user", "trip", false, generation);
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.Runtime.HoldSetUser = "renewed-user";
+        var switching = api.SessionAsync(false);
+        await fixture.Runtime.SetUserStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var newer = api.SessionAsync(false);
+        await newerResponse.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var duringSwitch = api.OptInAsync("synthetic-user", "trip", false);
+        fixture.Runtime.ReleaseSetUser.SetResult();
+        fixture.ReleaseItinerary.SetResult();
+        Assert.AreEqual(503, (await newer.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.AreEqual(0, (await switching.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        var pendingResult = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, pendingResult.Status);
+        Assert.IsFalse(pendingResult.Value);
+        var duringResult = await duringSwitch.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, duringResult.Status);
+        Assert.IsFalse(duringResult.Value);
+        var after = await api.OptInAsync("synthetic-user", "trip", false);
+        Assert.AreEqual(401, after.Status);
+        Assert.IsFalse(after.Value);
+        Assert.AreEqual(1, fixture.ItineraryRequests);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.saveItinerary"));
+    }
+
+    [TestMethod]
     public async Task Replay_can_defer_unauthorized_cleanup_for_the_current_page()
     {
         var fixture = new Fixture { MutationStatus = 401 };
