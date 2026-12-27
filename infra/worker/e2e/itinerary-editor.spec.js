@@ -9,13 +9,15 @@ const initial = { id: "entry", key: "entry", title: "Synthetic existing walk", k
 const failure = (code, message) => ({ error: { code, message } });
 
 async function setup(page, role = "editor") {
-  const state = { role, entries: [initial], requests: [], itineraryReads: 0, conflict: false, itineraryUnavailable: false, itineraryAccessStatus: 200, loseCreateResponse: false, creates: [], pauseCreate: null };
+  const state = { role, entries: [initial], requests: [], itineraryReads: 0, conflict: false, itineraryUnavailable: false, itineraryAccessStatus: 200, sessionStatus: 200, tripStatus: 200, loseCreateResponse: false, creates: [], pauseCreate: null };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: new URL(route.request().url()).origin + "/" } } }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
     const json = (value, status = 200) => route.fulfill({ status, json: value });
-    if (path === "/api/v1/auth/session") return json({ userId: "synthetic", csrfToken: "synthetic-csrf" });
-    if (path === `/api/v1/trips/${trip}`) return json({ id: trip, title: "Synthetic itinerary trip", revision: 1, role: state.role });
+    if (path === "/api/v1/auth/session") return state.sessionStatus === 200
+      ? json({ userId: "synthetic", csrfToken: "synthetic-csrf" }) : json(failure("unauthorized", "A valid session is required."), state.sessionStatus);
+    if (path === `/api/v1/trips/${trip}`) return state.tripStatus === 200
+      ? json({ id: trip, title: "Synthetic itinerary trip", revision: 1, role: state.role }) : json(failure("not_found", "This trip is unavailable."), state.tripStatus);
     if (path === `/api/v1/trips/${trip}/itinerary` && method === "GET") {
       state.itineraryReads++;
       if (state.itineraryUnavailable) return route.abort("internetdisconnected");
@@ -48,6 +50,8 @@ async function setup(page, role = "editor") {
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
+    if (path.endsWith("/memories")) return json({ memories: [] });
+    if (path.endsWith("/lessons")) return json({ lessons: [] });
     if (path.endsWith("/readiness")) return json({ tripId: trip, entryStatus: "unverified", entryEligibility: "unverified", suitableOptions: [], transferBuffers: [] });
     if (path.endsWith("/documents")) return json({ documents: [] });
     return json(failure("not_found", "Not found"), 404);
@@ -101,6 +105,8 @@ for (const [role, status] of [["editor", 401], ["owner", 404]]) {
     await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
     await expect(page.getByRole("button", { name: "Remove offline data and queued changes" })).toBeVisible();
     state.itineraryAccessStatus = status;
+    if (status === 401) state.sessionStatus = 401;
+    if (status === 404) state.tripStatus = 404;
     await page.getByRole("button", { name: "Refresh itinerary" }).click();
     await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
     await expect(page.getByText("Synthetic existing walk", { exact: false })).toHaveCount(0);
@@ -116,6 +122,8 @@ for (const [role, status] of [["editor", 401], ["owner", 404]]) {
     if (status === 401) await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
 
     state.itineraryAccessStatus = 200;
+    state.sessionStatus = 200;
+    state.tripStatus = 200;
     await Promise.all([page.waitForResponse(response => response.url().endsWith("/itinerary") && response.request().method() === "GET"),
       page.evaluate(() => window.dispatchEvent(new Event("online")))]);
     await expect(page.getByText(`Your trip role: ${role}`)).toBeVisible();

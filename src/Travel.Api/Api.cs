@@ -271,7 +271,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.EditTrip, [body.Title.Trim(), Now, principal.UserId, tripId, body.Revision, tripId, principal.UserId], token);
         if (result.First is not { } row) return Http.Error(Http.Conflict);
-        return Http.Json(new { id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = access });
+        return Http.Json(new { id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = access,
+            archivedAt = row.OptionalText("archived_at") });
     }
 
     public async Task<IResult> Members(string tripId, HttpContext context, CancellationToken token)
@@ -363,7 +364,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
 
     private static object TripView(System.Text.Json.JsonElement row) => new
     {
-        id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = row.Text("role")
+        id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = row.Text("role"),
+        archivedAt = row.OptionalText("archived_at")
     };
 
     private static IResult Denied(string operation)
