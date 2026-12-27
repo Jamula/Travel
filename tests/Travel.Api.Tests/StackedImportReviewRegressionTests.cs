@@ -180,6 +180,20 @@ public sealed class StackedImportReviewRegressionTests
             var edited = (await host.Itinerary(owner))[0];
             Assert.AreEqual("UTC", edited.GetProperty("timeZone").GetString());
             Assert.AreEqual("Synthetic/Zone", edited.GetProperty("sourceTimeZone").GetString());
+            Assert.AreEqual("2027-04-02", edited.GetProperty("localDate").GetString());
+            var title = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { title = "Title only", revision = edited.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(title.IsSuccessStatusCode, await title.Content.ReadAsStringAsync());
+            var titled = (await host.Itinerary(owner))[0];
+            Assert.AreEqual("2027-04-02", titled.GetProperty("day").GetString());
+            Assert.AreEqual("2027-04-02", titled.GetProperty("localDate").GetString());
+            Assert.AreEqual("2027-04-01T20:00:00Z", titled.GetProperty("startsAtUtc").GetString());
+            var end = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { endsAtUtc = "2027-04-01T21:00:00Z", revision = titled.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(end.IsSuccessStatusCode, await end.Content.ReadAsStringAsync());
+            var ended = (await host.Itinerary(owner))[0];
+            Assert.AreEqual("2027-04-02", ended.GetProperty("localDate").GetString());
+            Assert.AreEqual("2027-04-01T21:00:00Z", ended.GetProperty("endsAtUtc").GetString());
         }
     }
 

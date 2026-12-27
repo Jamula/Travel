@@ -139,15 +139,17 @@ internal static class ItineraryEditor
         var start = request.Has(nameof(request.StartsAtUtc)) ? request.StartsAtUtc : current?.OptionalText("starts_at_utc");
         var end = request.Has(nameof(request.EndsAtUtc)) ? request.EndsAtUtc : current?.OptionalText("ends_at_utc");
         var zone = request.Has(nameof(request.TimeZone)) ? request.TimeZone : current?.OptionalText("time_zone");
-        var custom = current is { } existing && zone is not null && !ValidZone(zone) && existing.OptionalText("source_time_zone") == zone &&
+        var preserveLocalDate = current is { } existing && zone is not null &&
             existing.OptionalText("starts_at_utc") is not null && existing.OptionalText("local_date") is not null &&
-            !request.Has(nameof(request.TimeZone)) && !request.Has(nameof(request.StartsAtUtc)) && !request.Has(nameof(request.EndsAtUtc)) &&
-            !request.Has(nameof(request.LocalDate)) && !request.Has(nameof(request.DateOnly));
+            !request.Has(nameof(request.StartsAtUtc)) &&
+            !request.Has(nameof(request.LocalDate)) && !request.Has(nameof(request.DateOnly)) &&
+            (existing.OptionalText("source_time_zone") == zone && !ValidZone(zone) && !request.Has(nameof(request.TimeZone)) ||
+                existing.OptionalText("source_time_zone") is not null && existing.OptionalText("time_zone") == zone);
         var position = request.Has(nameof(request.Position)) ? request.Position : current is { } row ? (int)row.Number("position") : 0;
         if (title is null || title.Trim().Length is < 1 or > 160 || title.Any(char.IsControl) || PrivateIdentifier(title) ||
             kind is null || !Kind.IsMatch(kind) || PrivateIdentifier(kind) ||
             status is not ("confirmed" or "optional" or "unverified" or "conflicted") ||
-            position is null or < 0 || zone is not null && (zone.Length is < 1 or > 100 || !ValidZone(zone) && !custom)) return null;
+            position is null or < 0 || zone is not null && (zone.Length is < 1 or > 100 || !ValidZone(zone) && !preserveLocalDate)) return null;
         if (dateOnly == true)
         {
             if (request.Has(nameof(request.DateOnly)) && request.DateOnly == true && current is not null && !current.Value.Boolean("date_only"))
@@ -164,12 +166,12 @@ internal static class ItineraryEditor
         {
             if (request.Has(nameof(request.DateOnly)) && request.DateOnly == false && current is not null && current.Value.Boolean("date_only") &&
                 !request.Has(nameof(request.LocalDate))) date = null;
-            if ((request.Has(nameof(request.StartsAtUtc)) || request.Has(nameof(request.TimeZone))) && !request.Has(nameof(request.LocalDate))) date = null;
+            if (!preserveLocalDate && (request.Has(nameof(request.StartsAtUtc)) || request.Has(nameof(request.TimeZone))) && !request.Has(nameof(request.LocalDate))) date = null;
             if (start is null || start.Length > 64 || !Timestamp(start) || end is not null && (end.Length > 64 || !Timestamp(end)) || zone is null) return null;
             var starts = TripImport.ToUtc(start);
             if (end is not null && TripImport.ToUtc(end) < starts) return null;
-            var local = custom ? date : TripImport.LocalDate(starts, zone);
-            if (custom && (local is null || !DateOnly.TryParseExact(local, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))) return null;
+            var local = preserveLocalDate ? date : TripImport.LocalDate(starts, zone);
+            if (preserveLocalDate && (local is null || !DateOnly.TryParseExact(local, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))) return null;
             if (date is not null && date != local) return null;
             date = local;
             var fractional = start.Contains('.') || end?.Contains('.') == true;
