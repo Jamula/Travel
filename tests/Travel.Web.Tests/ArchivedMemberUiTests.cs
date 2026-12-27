@@ -413,6 +413,94 @@ public sealed class ArchivedMemberUiTests
     }
 
     [TestMethod]
+    public async Task Disposed_page_stale_401_does_not_clear_or_notify_after_account_renewal()
+    {
+        var fixture = new Fixture { HoldItinerary = true, HoldItineraryOnRequest = 2, HeldItineraryStatus = 401 };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        var notifications = 0;
+        api.SessionRevoked += () => notifications++;
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new PageRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root);
+            return root;
+        });
+        Task pending = Task.CompletedTask;
+        await renderer.Dispatcher.InvokeAsync(() => { pending = renderer.Event(page, "Save approved itinerary for offline use"); });
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await renderer.Dispatcher.InvokeAsync(() => renderer.Remove(page));
+        fixture.SessionUser = "renewed-user";
+        await api.SessionAsync(false);
+        fixture.Runtime.SeedItinerary("renewed-user", "trip");
+        fixture.ReleaseItinerary.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, notifications);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsTrue((await api.OfflineStateAsync("trip")).Enabled);
+    }
+
+    [TestMethod]
+    public async Task Confirmed_page_401_cleans_private_state_and_later_session_503_does_not_restore_it()
+    {
+        var fixture = new Fixture { HoldItinerary = true, HoldItineraryOnRequest = 2, HeldItineraryStatus = 401 };
+        fixture.Runtime.SeedItinerary("synthetic-user", "trip");
+        fixture.Runtime.OfflineEnabled = false;
+        fixture.SessionResponse = (index, _) => Task.FromResult(Fixture.Response(index == 1 ? 200 : index == 2 ? 401 : 503,
+            """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""));
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new PageRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root);
+            return root;
+        });
+        Task pending = Task.CompletedTask;
+        await renderer.Dispatcher.InvokeAsync(() => { pending = renderer.Event(page, "Save approved itinerary for offline use"); });
+        await fixture.ItineraryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.ReleaseItinerary.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(503, (await api.SessionAsync(false)).Status);
+        Assert.AreEqual(1, fixture.Runtime.Calls.Count(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsNull(fixture.Runtime.ActiveUser);
+        fixture.Runtime.OfflineEnabled = null;
+        Assert.IsFalse((await api.OfflineStateAsync("trip")).Enabled);
+        await renderer.Dispatcher.InvokeAsync(() => Assert.IsTrue(renderer.HasText(page, "You need to sign in to view this trip.")));
+    }
+
+    [TestMethod]
+    public async Task Parent_401_with_same_user_session_200_is_retryable_without_stuck_loading()
+    {
+        var fixture = new Fixture { TripStatus = 401 };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await using var services = new ServiceCollection().AddLogging().AddSingleton<IJSRuntime>(fixture.Runtime).AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new PageRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root);
+            return root;
+        });
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsTrue(renderer.HasText(page, "Travel could not load this trip. Please try again."));
+            Assert.IsFalse(renderer.HasText(page, "Loading trip…"));
+            Assert.IsTrue(renderer.HasText(page, "Retry dietary and transfer options"));
+        });
+        fixture.TripStatus = 200;
+        await renderer.Dispatcher.InvokeAsync(() => renderer.Event(page, "Retry dietary and transfer options"));
+        await renderer.Dispatcher.InvokeAsync(() => Assert.IsTrue(renderer.HasText(page, "Memories and lessons")));
+        Assert.AreEqual(2, fixture.TripRequests);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Opt_out_from_old_account_cannot_forget_new_account_storage_after_switch()
     {
         var fixture = new Fixture();
@@ -716,6 +804,8 @@ public sealed class ArchivedMemberUiTests
             for (var index = 0; index < frames.Length; index++)
             {
                 var frame = frames[index];
+                if (frame.FrameType == RenderTreeFrameType.Component && HasText(frame.ComponentId, text))
+                    return Event(frame.ComponentId, text);
                 if (frame.FrameType != RenderTreeFrameType.Element || frame.ElementName != "button") continue;
                 var contents = frames.Skip(index + 1).Take(frame.ElementSubtreeLength - 1).ToArray();
                 if (string.Concat(contents.Where(item => item.FrameType == RenderTreeFrameType.Text).Select(item => item.TextContent)) != text) continue;
@@ -726,7 +816,8 @@ public sealed class ArchivedMemberUiTests
         }
         public bool HasText(int id, string value) => Frames(id).Any(frame =>
             frame.FrameType == RenderTreeFrameType.Text && frame.TextContent == value ||
-            frame.FrameType == RenderTreeFrameType.Markup && frame.MarkupContent.Contains(value, StringComparison.Ordinal));
+            frame.FrameType == RenderTreeFrameType.Markup && frame.MarkupContent.Contains(value, StringComparison.Ordinal) ||
+            frame.FrameType == RenderTreeFrameType.Component && HasText(frame.ComponentId, value));
         private RenderTreeFrame[] Frames(int id)
         {
             var frames = GetCurrentRenderTreeFrames(id);
