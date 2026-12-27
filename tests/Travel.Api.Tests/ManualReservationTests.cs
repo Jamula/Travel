@@ -320,6 +320,9 @@ public sealed class ManualReservationTests
         public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(items.ContainsKey(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "member" &&
+                item.Data.GetProperty("user_id").GetString() == user).ToArray());
         public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
             foreach (var write in writes)
