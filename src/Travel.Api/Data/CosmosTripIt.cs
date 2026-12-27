@@ -147,8 +147,9 @@ internal static class CosmosTripIt
         }
         if (n == "tripit-delete-draft")
         {
+            if (!await c.Owner(S(a[0]), S(a[1])) || await Generation(c, S(a[0])!, S(a[1])!) != N(a[3])) return [];
             var existing = await c.Read("tripit-draft", S(a[0])!, S(a[1])!, S(a[2])!);
-            if (existing is null) return [];
+            if (existing is null || existing.Number("generation") != N(a[3])) return [];
             c.Delete(existing);
             return [CosmosRow.Map(("id", existing.Text("id")))];
         }
@@ -191,15 +192,9 @@ internal static class CosmosTripIt
 
     private static async Task MarkCleanup(CosmosContext c, string trip, string user, long generation)
     {
-        var states = (await c.TripItOlder("tripit-state", trip, user, generation, 1)).Count > 0;
-        var drafts = (await c.TripItOlder("tripit-draft", trip, user, generation, 1)).Count > 0;
         var marker = await c.Read("tripit-cleanup", trip, user);
-        if (states || drafts)
-        {
-            if (marker is null) marker = c.New("tripit-cleanup", [trip, user], CosmosRow.Map(("trip_id", trip), ("owner_id", user)), trip);
-            marker.Values["generation"] = generation; c.Put(marker);
-        }
-        else if (marker is not null) c.Delete(marker);
+        if (marker is null) marker = c.New("tripit-cleanup", [trip, user], CosmosRow.Map(("trip_id", trip), ("owner_id", user)), trip);
+        marker.Values["generation"] = generation; c.Put(marker);
     }
 
     private static void QueueRevocation(CosmosContext c, string id, string credentialId, string token, string secret, string created) =>

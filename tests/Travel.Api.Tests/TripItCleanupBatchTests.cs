@@ -120,6 +120,22 @@ public sealed class TripItCleanupBatchTests
     }
 
     [TestMethod]
+    public async Task Draft_deletion_rejects_stale_ownership_generation_and_remains_idempotent()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        await factory.Draft(owner, 1);
+        await factory.Query("INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES(?,?,1)", [owner.Trip, owner.User]);
+        var stale = await factory.Query(Statement("DeleteDraft"), [owner.Trip, owner.User, "1", 0, owner.Trip, owner.User, owner.Trip, owner.User, 0]);
+        Assert.AreEqual(0, stale.Rows.Count);
+        Assert.AreEqual(1, await factory.Count("tripit_drafts"));
+        var response = await factory.Send("DELETE", $"/api/v1/trips/{owner.Trip}/integrations/tripit/drafts/1", owner);
+        Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode);
+        var missing = await factory.Send("DELETE", $"/api/v1/trips/{owner.Trip}/integrations/tripit/drafts/999", owner);
+        Assert.AreEqual(HttpStatusCode.OK, missing.StatusCode);
+    }
+
+    [TestMethod]
     public async Task Hosted_cleanup_retries_protected_provider_revocations_for_the_worker_gateway()
     {
         var gateway = new CleanupGateway();

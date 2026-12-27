@@ -402,7 +402,10 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     public async Task<IResult> Discard(string trip, string user, string providerTripId, CancellationToken token) => await Run(async () =>
     {
         if (!await Owner(trip, user, token)) return Http.Error(Http.Forbidden);
-        await data.Query(TripItSql.DeleteDraft, [trip, user, providerTripId], token);
+        var generation = await Generation(trip, user, token);
+        var deleted = (await data.Query(TripItSql.DeleteDraft, [trip, user, providerTripId, generation, trip, user, trip, user, generation], token)).First;
+        if (deleted is null && (await data.Query(TripItSql.Draft, [trip, user, providerTripId], token)).First is not null)
+            return Http.Error(Http.Conflict);
         return Http.Json(new { discarded = true, committed = false });
     });
 

@@ -32,7 +32,7 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), ["pending"], default)).Rows.Count);
         await gateway.Query(TripItStatement("DeleteState"), [state], default);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), [state], default)).Rows.Count);
-        await gateway.Query(TripItStatement("DeleteDraft"), [trip, owner, "100"], default);
+        await gateway.Query(TripItStatement("DeleteDraft"), [trip, owner, "100", 0, trip, owner, trip, owner, 0], default);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("Draft"), [trip, owner, "100"], default)).Rows.Count);
     }
 
@@ -56,6 +56,25 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(25, rows.Rows.Count);
         Assert.AreEqual(initialLists, store.TripItListReads);
         Assert.AreEqual(1, store.TripItIndexReads);
+    }
+
+    [TestMethod]
+    public async Task TripIt_revoke_keeps_cleanup_marker_for_large_draft_inventory()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string future = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("tripit-recovery"), now, future);
+        for (var index = 0; index < 130; index++)
+            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0], default);
+        await gateway.Query(TripItStatement("Revoke"), ["generation", "access", trip, owner, now, trip, owner], default);
+        Assert.AreEqual(1, (await gateway.Query(TripItStatement("PendingCleanup"), [], default)).Rows.Count);
+        await TripItCleanupService.Drain(gateway, NullLogger.Instance, default);
+        Assert.AreEqual(0, (await gateway.Query(TripItStatement("PendingCleanup"), [], default)).Rows.Count);
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "tripit-draft" && item.TripId == trip));
     }
 
     [TestMethod]

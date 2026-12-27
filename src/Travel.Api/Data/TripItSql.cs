@@ -87,7 +87,12 @@ internal static class TripItSql
         RETURNING id
         """;
     internal const string Draft = "SELECT payload,generation FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND provider_trip_id=?";
-    internal const string DeleteDraft = "DELETE FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND provider_trip_id=? RETURNING id";
+    internal const string DeleteDraft = """
+        DELETE FROM tripit_drafts WHERE trip_id=? AND owner_id=? AND provider_trip_id=? AND generation=?
+        AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        AND COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=? AND owner_id=?),0)=?
+        RETURNING id
+        """;
     internal const string SaveDraft = """
         INSERT INTO tripit_drafts(id,trip_id,owner_id,provider_trip_id,payload,created_at,updated_at,generation)
         SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
