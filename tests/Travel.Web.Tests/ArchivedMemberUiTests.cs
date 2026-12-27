@@ -626,6 +626,46 @@ public sealed class ArchivedMemberUiTests
         Assert.IsNull(fixture.Mutations[0].Csrf);
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Older_session_401_remains_available_for_page_revalidation_without_clearing_renewed_user(bool clearDenied)
+    {
+        var fixture = new Fixture();
+        var older = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.SessionResponse = (index, token) =>
+        {
+            if (index == 2)
+            {
+                started.SetResult();
+                return older.Task.WaitAsync(token);
+            }
+            return Task.FromResult(Fixture.Response(200, index == 1
+                ? """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""
+                : """{"userId":"renewed-user","csrfToken":"renewed-csrf"}"""));
+        };
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        fixture.Runtime.SeedItinerary("synthetic-user", "trip");
+        var stale = api.SessionAsync(clearDenied);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var current = await api.SessionAsync(false).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("renewed-user", current.Value?.UserId);
+        fixture.Runtime.SeedItinerary("renewed-user", "trip");
+        older.SetResult(Fixture.Response(401, """{"error":{"code":"unauthorized","message":"Synthetic revoked session"}}"""));
+        var staleResult = await stale.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, staleResult.Status);
+        Assert.AreEqual("Synthetic revoked session", staleResult.Error);
+        Assert.IsNull(staleResult.Value);
+        Assert.AreEqual("renewed-user", fixture.Runtime.ActiveUser);
+        Assert.IsTrue((await api.OfflineStateAsync("trip")).Enabled);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        await api.MessageAsync("trip", "message", "synthetic", "key");
+        Assert.AreEqual("renewed-csrf", fixture.Mutations[0].Csrf);
+    }
+
     private static Task<bool> Queue(TravelApi api, string operation, int? generation = null) => operation switch
     {
         "message" => api.QueueMessageAsync("synthetic-user", "trip", "message", "synthetic", "key", generation),

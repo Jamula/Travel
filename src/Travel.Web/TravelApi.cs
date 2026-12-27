@@ -55,7 +55,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         var sequence = NewSessionRequest();
         var result = await SendAsync<SessionInfo>(HttpMethod.Get, "api/v1/auth/session", sessionSequence: sequence);
-        if (!CurrentSession(sequence)) return new(0, null, null);
+        if (!CurrentSession(sequence)) return result.Status == 401 ? new(401, null, result.Error) : new(0, null, null);
         if (result.Value?.UserId is { } user && activeUser != user) { activeUser = user; InvalidateReadiness(); }
         if (result.Status == 401)
         {

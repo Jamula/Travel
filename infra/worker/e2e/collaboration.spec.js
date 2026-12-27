@@ -346,6 +346,7 @@ for (const status of [401, 404]) {
       await openArchive(page, state);
       state.denyItineraryOn = state.itineraryReads + (phase === "initial opt-in" ? 1 : 2);
       state.denyItineraryStatus = status;
+      if (status === 401) state.session = 401;
       await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
       await expect(page.getByText(status === 401 ? "You need to sign in to view this trip." : "This trip is unavailable or could not be found.")).toBeVisible();
       await expect.poll(() => state.itineraryReads).toBe(state.denyItineraryOn);
