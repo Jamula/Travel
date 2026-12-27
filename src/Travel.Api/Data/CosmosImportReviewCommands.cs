@@ -43,7 +43,9 @@ internal static class CosmosImportReviewCommands
                 var items = fields.GetValueOrDefault("itinerary") is object?[] proposed ? proposed.Cast<Dictionary<string, object?>>().Select(item => (string)item["key"]!).ToArray() : [];
                 var pages = (await c.List("import-calendar-page", S(a[3])!)).ToList();
                 var records = await CosmosCalendar.Records(c, S(a[3])!, pages);
-                if (CosmosCalendar.PageWrites(items, records, pages) > 80) return [CosmosRow.Map(("error", "import_page_limit"))];
+                if (CosmosCalendar.PageWrites(items, records, pages) > 80 || (fields.GetValueOrDefault("candidates") is object?[] candidates &&
+                    candidates.Any(candidate => JsonSerializer.SerializeToUtf8Bytes(candidate).Length > 256 * 1024 - 1024)))
+                    return [CosmosRow.Map(("error", "import_page_limit"))];
             }
             draft.Values["selections"] = a[0]; draft.Values["updated_at"] = a[1]; draft.Values["payload"] = a[2]; draft.Values["state"] = "confirmed"; draft.Values["revision"] = draft.Number("revision") + 1;
             c.Put(draft);
@@ -65,7 +67,8 @@ internal static class CosmosImportReviewCommands
                 current.Values["created_import"] = existing is null ? 1 : 0;
                 if (existing is null)
                 {
-                    await CosmosImportCommands.Write("import", [a[0], trip, current.Text("fixture"), actor, now, current.Text("payload")], c);
+                    var written = await CosmosImportCommands.Write("import", [a[0], trip, current.Text("fixture"), actor, now, current.Text("payload")], c);
+                    if (written.Count == 0) return [];
                     var created = await c.Read("import", trip);
                     if (created?.Values.GetValueOrDefault("readiness") is Dictionary<string, object?> readiness)
                         current.Values["readiness_snapshot"] = readiness;
@@ -84,6 +87,9 @@ internal static class CosmosImportReviewCommands
                 var snapshots = fields.GetValueOrDefault("knownOwners") is object?[] owners ? owners.Cast<Dictionary<string, object?>>()
                     .ToDictionary(item => (string)item["key"]!, item => item.GetValueOrDefault("draftId") as string, StringComparer.Ordinal) : [];
                 if (snapshots.Any(pair => pair.Value != records.GetValueOrDefault(pair.Key)?.Text("draft_id"))) return [];
+                if (fields.GetValueOrDefault("knownRevisions") is object?[] revisions && revisions.Cast<Dictionary<string, object?>>().Any(item =>
+                    records.TryGetValue((string)item["key"]!, out var record) && record.Values.GetValueOrDefault("entry") is Dictionary<string, object?> entry &&
+                    (CosmosRow.OptionalNumber(entry.GetValueOrDefault("revision")) ?? 1) != CosmosRow.OptionalNumber(item.GetValueOrDefault("revision")))) return [];
                 var selected = current.Text("selections") is { } text ? JsonSerializer.Deserialize<ImportSelection[]>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [] : [];
                 var candidates = fields.GetValueOrDefault("candidates") is object?[] supplied ? supplied.Cast<Dictionary<string, object?>>().ToArray() : [];
                 var added = false;
@@ -96,7 +102,7 @@ internal static class CosmosImportReviewCommands
                     var existing = records.GetValueOrDefault(key);
                     var selection = selected.FirstOrDefault(value => value.ConflictId == "duplicate:" + key);
                     if (existing is not null && selection?.Choice != "accept-import") continue;
-                    var page = await CosmosCalendar.Page(c, trip, key, records, pages, true);
+                    var page = await CosmosCalendar.Page(c, trip, key, records, pages, true, item);
                     var pageRecords = CosmosCalendar.PageRecords(page);
                     var previous = existing?.Values;
                     if (previous is null)
@@ -107,6 +113,9 @@ internal static class CosmosImportReviewCommands
                     }
                     if (previous is not null) rollback[key] = CosmosCalendar.Prior(previous);
                     var entrySnapshot = Normalize(CosmosCalendar.Entry(item));
+                    if (existing?.Values.GetValueOrDefault("entry") is Dictionary<string, object?> priorEntry)
+                        entrySnapshot["revision"] = (CosmosRow.OptionalNumber(priorEntry.GetValueOrDefault("revision")) ?? 1) + 1;
+                    else entrySnapshot["revision"] = 1;
                     var record = CosmosRow.Map(("draft_id", id), ("import_id", a[0]), ("candidate_id", item.GetValueOrDefault("candidateId")),
                         ("entry", entrySnapshot), ("candidate", candidates.FirstOrDefault(candidate => (string?)candidate.GetValueOrDefault("candidateId") == (string?)item.GetValueOrDefault("candidateId"))),
                         ("prior", null));
@@ -212,8 +221,19 @@ internal static class CosmosImportReviewCommands
                     }
                     var page = await CosmosCalendar.Page(c, trip, item.Key, records, pages, true);
                     var pageRecords = CosmosCalendar.PageRecords(page);
-                    if (rollback.GetValueOrDefault(item.Key) is Dictionary<string, object?> prior) pageRecords[item.Key] = prior;
-                    else pageRecords.Remove(item.Key);
+                    if (rollback.GetValueOrDefault(item.Key) is Dictionary<string, object?> prior)
+                    {
+                        if (prior.GetValueOrDefault("entry") is Dictionary<string, object?> priorEntry)
+                            priorEntry["revision"] = Math.Max(CosmosRow.OptionalNumber(priorEntry.GetValueOrDefault("revision")) ?? 1,
+                                CosmosRow.OptionalNumber(item.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> currentEntry ? currentEntry.GetValueOrDefault("revision") : null) ?? 1) + 1;
+                        pageRecords[item.Key] = prior;
+                    }
+                    else
+                        foreach (var historical in pages)
+                        {
+                            var historicalRecords = CosmosCalendar.PageRecords(historical);
+                            if (historicalRecords.Remove(item.Key)) c.Put(historical);
+                        }
                     c.Put(page);
                 }
                 var calendar = await c.Read("import-calendar", trip);
@@ -253,7 +273,7 @@ internal static class CosmosCalendar
     private const int PageRecordsLimit = 8;
     private const int PageBytesLimit = 256 * 1024;
     private static readonly string[] EntryFields = ["id", "key", "title", "kind", "status", "sourceId", "sourceReference", "reservationId", "localDate", "startsAtUtc",
-        "endsAtUtc", "timeZone", "dateOnly", "position"];
+        "endsAtUtc", "timeZone", "dateOnly", "position", "revision"];
 
     internal static Dictionary<string, object?> Entry(Dictionary<string, object?> input) => input.Where(pair => EntryFields.Contains(pair.Key, StringComparer.Ordinal))
         .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
@@ -329,7 +349,7 @@ internal static class CosmosCalendar
         return (Convert.ToInt32(prefix[..1], 16) * 2 + (Convert.ToInt32(prefix.AsSpan(1, 1).ToString(), 16) < 8 ? 0 : 1)).ToString();
     }
 
-    internal static async Task<CosmosRow> Page(CosmosContext c, string trip, string key, Dictionary<string, CosmosRow> records, List<CosmosRow>? all = null, bool reuseExisting = false)
+    internal static async Task<CosmosRow> Page(CosmosContext c, string trip, string key, Dictionary<string, CosmosRow> records, List<CosmosRow>? all = null, bool reuseExisting = false, Dictionary<string, object?>? incoming = null)
     {
         if (reuseExisting && records.TryGetValue(key, out var existing) && !string.IsNullOrEmpty(existing.Key))
             return (all ?? (await c.List("import-calendar-page", trip)).ToList()).First(page => page.Key == existing.Key);
@@ -338,7 +358,9 @@ internal static class CosmosCalendar
         var pages = collection.Where(page => page.Text("shard") == shard).OrderBy(page => page.Number("page")).ToArray();
         var latest = pages.LastOrDefault();
         var next = latest is null ? 0 : latest.Number("page") + 1;
-        if (latest is null || PageRecords(latest).Count >= PageRecordsLimit || JsonSerializer.SerializeToUtf8Bytes(PageRecords(latest)).Length >= PageBytesLimit)
+        var prospective = latest is null ? new() : new Dictionary<string, object?>(PageRecords(latest));
+        if (incoming is not null) prospective[key] = incoming;
+        if (latest is null || PageRecords(latest).Count >= PageRecordsLimit || JsonSerializer.SerializeToUtf8Bytes(prospective).Length > PageBytesLimit)
         {
             latest = c.New("import-calendar-page", [trip, shard, next.ToString()], CosmosRow.Map(("shard", shard), ("page", next), ("records", new Dictionary<string, object?>())), trip);
             collection.Add(latest);
