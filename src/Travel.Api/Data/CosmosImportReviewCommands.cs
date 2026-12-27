@@ -241,8 +241,17 @@ internal static class CosmosImportReviewCommands
                     if (rollback.GetValueOrDefault(item.Key) is Dictionary<string, object?> prior)
                     {
                         if (prior.GetValueOrDefault("entry") is Dictionary<string, object?> priorEntry)
+                        {
                             priorEntry["revision"] = Math.Max(CosmosRow.OptionalNumber(priorEntry.GetValueOrDefault("revision")) ?? 1,
                                 CosmosRow.OptionalNumber(item.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> currentEntry ? currentEntry.GetValueOrDefault("revision") : null) ?? 1) + 1;
+                            if (prior.GetValueOrDefault("draft_id") is string priorDraftId)
+                            {
+                                var priorDraft = await c.Read("import-draft", trip, priorDraftId);
+                                if (priorDraft?.Values.GetValueOrDefault("itinerary_snapshot") is Dictionary<string, object?> priorSnapshots)
+                                    priorSnapshots[item.Key] = new Dictionary<string, object?>(priorEntry);
+                                if (priorDraft is not null) c.Put(priorDraft);
+                            }
+                        }
                         pageRecords[item.Key] = prior;
                     }
                     else

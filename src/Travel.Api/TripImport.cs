@@ -299,11 +299,11 @@ public static class TripImport
     {
         var dateOnly = row.Boolean("date_only");
         var starts = row.OptionalText("starts_at_utc");
-        var zone = row.OptionalText("source_time_zone") ?? row.OptionalText("time_zone");
+        var zone = row.OptionalText("time_zone");
         var day = dateOnly || row.OptionalText("local_date") is not null ? row.Text("local_date") : LocalDate(ToUtc(starts!), zone!);
         return new(row.Text("id"), row.Text("key"), row.Text("title"), row.Text("kind"), row.Text("status"), row.Text("source_id"),
             row.Text("source_reference"), row.OptionalText("reservation_id"), NestedSource(row, clock), dateOnly, day, starts,
-            row.OptionalText("ends_at_utc"), zone, row.Number("position"), day, row.Number("revision") == 0 ? 1 : row.Number("revision"));
+            row.OptionalText("ends_at_utc"), zone, row.Number("position"), day, row.Number("revision") == 0 ? 1 : row.Number("revision"), row.OptionalText("source_time_zone"));
     }
 
     private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token)
@@ -537,7 +537,7 @@ public static class TripImport
         string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long? BufferMinutes, long? RequiredBufferMinutes,
         string BufferStatus, string Status, string EvidenceStatus, string VerificationStatus, bool Stale, string? CheckedAt, string? SourceUrl, bool BookingConfirmed, string? ExpiresAt);
     internal sealed record ItineraryViewData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
-        string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate, long Revision);
+        string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate, long Revision, string? SourceTimeZone = null);
 }
 
 public sealed record ImportRequest(string? Fixture, string? Scenario = null, string? FixtureId = null)

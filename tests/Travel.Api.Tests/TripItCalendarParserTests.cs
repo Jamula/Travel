@@ -380,5 +380,13 @@ public sealed class TripItCalendarParserTests
         CollectionAssert.Contains(overlapDraft.Warnings.ToArray(), "ambiguous-local-time");
     }
 
+    [TestMethod]
+    public void Custom_timezone_utc_until_includes_the_transition_at_the_cutoff()
+    {
+        var zone = "BEGIN:VTIMEZONE\nTZID:Synthetic/Until\nBEGIN:DAYLIGHT\nDTSTART:20270328T030000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0300\nEND:DAYLIGHT\nBEGIN:STANDARD\nDTSTART:20271031T030000\nTZOFFSETFROM:+0300\nTZOFFSETTO:+0200\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20271031T000000Z\nEND:STANDARD\nEND:VTIMEZONE";
+        var draft = TripItCalendarParser.Parse(Calendar(zone + "\nBEGIN:VEVENT\nUID:until\nDTSTART;TZID=Synthetic/Until:20271101T090000\nEND:VEVENT"), Checked);
+        Assert.AreEqual("2027-11-01T07:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
     private static string Calendar(string content) => "BEGIN:VCALENDAR\nVERSION:2.0\n" + content + "\nEND:VCALENDAR\n";
 }
