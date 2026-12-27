@@ -461,7 +461,6 @@ else if (trip is not null)
     [JSInvokable] public async Task Reconnect()
     {
         if (Id.Length == 0) return;
-        if (user is not null) await Replay();
         readinessUnavailable = false;
         readinessGeneration++;
         var session = await Api.SessionAsync();
@@ -523,19 +522,21 @@ else if (trip is not null)
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
         var currentOffline = await Api.OfflineStateAsync(tripId);
-        if (Id != tripId || version != refreshVersion) return new(0, null, null);
-        offline = await Api.OfflineStateAsync(Id);
-        var itineraryResult = await Api.ItineraryDetailsAsync(Id, false);
+        if (!CurrentRequest(tripId, navigation, version, authorization)) return new(0, null, null);
+        offline = currentOffline;
+        var itineraryResult = await Api.ItineraryDetailsAsync(tripId, false);
         if (itineraryResult.Status == 0)
         {
-            var cached = await Api.ItineraryAsync(Id);
+            var cached = await Api.ItineraryAsync(tripId, false);
+            if (cached.Status is 401 or 404 && await AccessDenied(tripId, cached.Status, navigation, false, version, authorization)) return new(cached.Status, null, cached.Error);
+            if (!CurrentRequest(tripId, navigation, version, authorization)) return itineraryResult;
             if (cached.Status is 401 or 404) itineraryResult = new(cached.Status, null, cached.Error);
             else if (itineraryDetails is null) itinerary = cached.Value;
         }
+        if (itineraryResult.Status is 401 or 404 && await AccessDenied(tripId, itineraryResult.Status, navigation, false, version, authorization)) return itineraryResult;
+        if (!CurrentRequest(tripId, navigation, version, authorization)) return itineraryResult;
         if (itineraryResult.Status is 401 or 404)
         {
-            if (Id != tripId || version != refreshVersion) return itineraryResult;
-            if (await AccessDenied(tripId, itineraryResult.Status, navigation, false, version, authorization)) return itineraryResult;
             status = itineraryResult.Status;
             trip = null;
             itineraryOwner = null;
@@ -556,7 +557,7 @@ else if (trip is not null)
         if (itineraryResult.IsSuccess && itineraryResult.Value is not null)
         {
             itineraryDetails = itineraryResult.Value.Itinerary;
-            itinerary = TravelApi.SafeItinerary(Id, itineraryResult.Value);
+            itinerary = TravelApi.SafeItinerary(tripId, itineraryResult.Value);
         }
         if (!await RefreshArchiveEntries(tripId, version) || Id != tripId || version != refreshVersion) return itineraryResult;
         var messageResult = await Api.MessagesAsync(tripId, false);

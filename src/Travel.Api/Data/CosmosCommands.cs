@@ -261,9 +261,9 @@ internal static class CosmosCommands
     internal static Dictionary<string, object?> Trip(CosmosRow trip, CosmosRow member, bool extended)
     {
         var result = CosmosRow.Map(("id", trip.Text("id")), ("slug", trip.Text("slug")), ("title", trip.Text("title")),
-            ("revision", trip.Number("revision")), ("role", member.Text("role")));
+            ("revision", trip.Number("revision")), ("role", member.Text("role")), ("archived_at", trip.Text("archived_at")));
         if (extended)
-            foreach (var key in new[] { "start_date", "end_date", "archived_at", "budget", "currency", "time_zone", "preferences" })
+            foreach (var key in new[] { "start_date", "end_date", "budget", "currency", "time_zone", "preferences" })
                 result[key] = trip.Values.GetValueOrDefault(key);
         return result;
     }

@@ -334,37 +334,81 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         var done = 0;
         foreach (var mutation in queue)
         {
+            if (observedUser is null && !sessionDenied)
+            {
+                var session = await SessionAsync(false);
+                if (session.Status == 401) return ReplayResult(401, start);
+                if (session.Value?.UserId != user) return ReplayResult(401, start);
+            }
+            var authorization = AuthorizationGeneration;
+            if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
             if (mutation.Conflict) return ReplayResult(409, start);
             var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
-            if (operation is null) { await DiscardAsync(user, trip, mutation.Key); continue; }
+            if (operation is null) { if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue")) return ReplayResult(401, start); continue; }
             var result = operation switch
             {
                 "message" => await MessageAsync(trip, mutation.Payload.GetProperty("kind").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Key) is { } message ? (message.Status, message.Error) : (0, null),
                 "trip.edit" => await EditTripAsync(trip, mutation.Payload.GetProperty("title").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key) is { } edit ? (edit.Status, edit.Error) : (0, null),
                 _ => await EditMessageAsync(trip, mutation.Payload.GetProperty("message").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key) is { } edit ? (edit.Status, edit.Error) : (0, null)
             };
-            if (result.Status is >= 200 and < 300) { await DiscardAsync(user, trip, mutation.Key); done++; continue; }
-            if (result.Status == 409) { await PrivateAsync<object?>("markConflict", user, trip, mutation.Key); return ReplayResult(409, start); }
+            if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
+            if (result.Status is >= 200 and < 300)
+            {
+                if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue")) return ReplayResult(401, start);
+                done++; continue;
+            }
+            if (result.Status == 409)
+            {
+                if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "markConflict")) return ReplayResult(401, start);
+                return ReplayResult(409, start);
+            }
             if (result.Status is 401 or 403 or 404)
             {
-                if (result.Status == 403) await PrivateAsync<object?>("clearQueue", user, trip);
+                if (result.Status == 403)
+                {
+                    if (!await ReplayPrivate(user, trip, null, authorization, "clearQueue")) return ReplayResult(401, start);
+                }
                 else if (result.Status == 404 && operation == "message.edit")
                 {
                     var parent = await TripAsync(trip, false);
+                    if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
                     if (parent.IsSuccess)
                     {
-                        await DiscardAsync(user, trip, mutation.Key);
+                        if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue")) return ReplayResult(401, start);
                         return ReplayResult(410, start);
                     }
-                    if (clearDenied) await ClearDeniedAsync(trip, parent.Status);
+                    if (clearDenied) await ReplayDenied(trip, parent.Status, authorization);
                     return ReplayResult(parent.Status, start);
                 }
-                else if (clearDenied) await ClearDeniedAsync(trip, result.Status);
+                else if (clearDenied) await ReplayDenied(trip, result.Status, authorization);
                 return ReplayResult(result.Status, start);
             }
             return ReplayResult(result.Status, start);
         }
         return done > 0 ? ReplayResult(200, start) : 0;
+    }
+    private async Task<bool> ReplayAuthorized(string user, int authorization)
+    {
+        await authorizationGate.WaitAsync();
+        try { return observedUser == user && Authorized(user, authorization); }
+        finally { authorizationGate.Release(); }
+    }
+    private async Task<bool> ReplayPrivate(string user, string trip, string? key, int authorization, string operation)
+    {
+        await authorizationGate.WaitAsync();
+        try
+        {
+            if (!Authorized(user, authorization) || observedUser != user) return false;
+            if (key is null) await PrivateAsync<object?>(operation, user, trip);
+            else await PrivateAsync<object?>(operation, user, trip, key);
+            return true;
+        }
+        finally { authorizationGate.Release(); }
+    }
+    private async Task ReplayDenied(string trip, int status, int authorization)
+    {
+        if (status == 401) await ClearPrivateAsync(authorization);
+        else if (status == 404) await ForgetTripAsync(trip, authorization);
     }
     private int ReplayResult(int status, long start)
     {

@@ -61,13 +61,13 @@ public static class Sql
         RETURNING id
         """;
     public const string Trips = """
-        SELECT t.id, t.slug, t.title, t.revision, m.role FROM trips t
-        JOIN trip_members m ON m.trip_id=t.id WHERE m.user_id=? ORDER BY t.slug
+        SELECT t.id, t.slug, t.title, t.revision, m.role, l.archived_at FROM trips t
+        JOIN trip_members m ON m.trip_id=t.id LEFT JOIN trip_lifecycle l ON l.trip_id=t.id WHERE m.user_id=? ORDER BY t.slug
         """;
     public const string Memberships = "SELECT trip_id AS id,role FROM trip_members WHERE user_id=? ORDER BY trip_id";
     public const string Trip = """
-        SELECT t.id, t.slug, t.title, t.revision, m.role FROM trips t
-        JOIN trip_members m ON m.trip_id=t.id WHERE m.user_id=? AND t.id=?
+        SELECT t.id, t.slug, t.title, t.revision, m.role, l.archived_at FROM trips t
+        JOIN trip_members m ON m.trip_id=t.id LEFT JOIN trip_lifecycle l ON l.trip_id=t.id WHERE m.user_id=? AND t.id=?
         """;
     public const string Member = "SELECT role FROM trip_members WHERE trip_id=? AND user_id=?";
     public const string EditTrip = """

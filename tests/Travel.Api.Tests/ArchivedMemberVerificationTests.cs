@@ -40,6 +40,13 @@ public sealed class ArchivedMemberVerificationTests
         await host.Denied("POST", $"{host.Path(owner.Trip)}/lessons", viewer, HttpStatusCode.Forbidden, new { title = "Denied", body = "Denied" });
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{host.Path(owner.Trip)}/archive", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{host.Path(other)}/archive", owner)).StatusCode);
+        var archivedTrip = await host.Read(viewer, host.Path(owner.Trip));
+        var archivedAt = archivedTrip.GetProperty("archivedAt").GetString();
+        Assert.IsFalse(string.IsNullOrWhiteSpace(archivedAt));
+        var renamed = await host.Read(editor, $"{host.Path(owner.Trip)}/collaboration", "PATCH",
+            new { title = "Synthetic archived title", revision = archivedTrip.GetProperty("revision").GetInt64(), idempotencyKey = "synthetic-archive-title" });
+        Assert.AreEqual(archivedAt, renamed.GetProperty("archivedAt").GetString());
+        Assert.AreEqual(archivedAt, (await host.Read(viewer, host.Path(owner.Trip))).GetProperty("archivedAt").GetString());
 
         foreach (var member in new[] { viewer, editor })
         {
@@ -76,6 +83,7 @@ public sealed class ArchivedMemberVerificationTests
         await host.Denied("GET", $"{host.Path(other)}/archive/memories", viewer, HttpStatusCode.NotFound);
 
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{host.Path(owner.Trip)}/archive/restore", owner)).StatusCode);
+        Assert.AreEqual(JsonValueKind.Null, (await host.Read(viewer, host.Path(owner.Trip))).GetProperty("archivedAt").ValueKind);
         await host.AssertEntries(viewer, owner.Trip, "memories", memory, false);
         await host.AssertEntries(viewer, owner.Trip, "lessons", lesson, false);
         await host.Denied("GET", $"{host.Path(owner.Trip)}/archive/memories", viewer, HttpStatusCode.Conflict);

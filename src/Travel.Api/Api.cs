@@ -355,7 +355,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
 
     private static object TripView(System.Text.Json.JsonElement row) => new
     {
-        id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = row.Text("role")
+        id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = row.Text("role"),
+        archivedAt = row.OptionalText("archived_at")
     };
 
     private static IResult Denied(string operation)

@@ -274,6 +274,32 @@ public sealed class ArchivedMemberUiTests
     }
 
     [TestMethod]
+    [DataRow(200)]
+    [DataRow(401)]
+    [DataRow(409)]
+    public async Task Replay_account_switch_does_not_dequeue_or_clear_new_user_when_old_request_finishes(int status)
+    {
+        var fixture = new Fixture { HoldMutation = true, HeldMutationStatus = status };
+        fixture.Runtime.Queue = [new("first", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false),
+            new("second", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "second" }), false)];
+        using var client = new HttpClient(fixture) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, fixture.Runtime);
+        await api.SessionAsync(false);
+        var pending = api.ReplayAsync("synthetic-user", "trip");
+        await fixture.MutationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.SessionUser = "renewed-user";
+        await api.SessionAsync(false);
+        fixture.Runtime.SeedItinerary("renewed-user", "trip");
+        fixture.ReleaseMutation.SetResult();
+        Assert.AreEqual(401, await pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(1, fixture.Mutations.Count);
+        Assert.AreEqual("synthetic-csrf", fixture.Mutations[0].Csrf);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.dequeue" or "Travel.markConflict" or "Travel.clearQueue" or "Travel.clearPrivate"));
+        Assert.IsTrue((await api.OfflineStateAsync("trip")).Enabled);
+        Assert.AreEqual("renewed-user", fixture.Runtime.ActiveUser);
+    }
+
+    [TestMethod]
     public async Task Queue_writes_are_serialized_with_global_revocation()
     {
         var fixture = new Fixture();
@@ -700,6 +726,10 @@ public sealed class ArchivedMemberUiTests
         public string SessionUser { get; set; } = "synthetic-user";
         public int CollaborationStatus { get; set; } = 200;
         public int MutationStatus { get; set; } = 200;
+        public bool HoldMutation { get; set; }
+        public int HeldMutationStatus { get; set; } = 200;
+        public TaskCompletionSource MutationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseMutation { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int TripRequests { get; private set; }
         public bool RestoreAfterArchiveRead { get; set; }
         public bool HoldItinerary { get; set; }
@@ -752,6 +782,13 @@ public sealed class ArchivedMemberUiTests
             if (request.Method != HttpMethod.Get)
             {
                 Mutations.Add((path, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null));
+                if (HoldMutation)
+                {
+                    HoldMutation = false;
+                    MutationStarted.TrySetResult();
+                    await ReleaseMutation.Task.WaitAsync(cancellationToken);
+                    return Response(HeldMutationStatus, "{}");
+                }
                 if (MutationStatus != 200) return Response(MutationStatus, "{}");
             }
             var body = path switch
