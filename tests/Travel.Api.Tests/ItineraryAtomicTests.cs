@@ -169,6 +169,7 @@ public sealed class ItineraryAtomicTests
         public Task<CosmosItem?> Get(string id, CancellationToken token) => raw.Get(id, token);
         public Task<bool> Exists(string id, CancellationToken token) => raw.Exists(id, token);
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? trip, CancellationToken token) => raw.List(type, trip, token);
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) => raw.Memberships(user, token);
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
             if (BeforeCommit is { } hook && writes.Any(write => write.Item.Type == "itinerary-command"))

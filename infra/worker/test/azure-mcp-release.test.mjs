@@ -29,9 +29,23 @@ function mock(failure) {
     if (path === "/api/v1/auth/session") {
       if (!options.headers?.Cookie) return response(401);
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
-      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret" });
+      return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret",
+        ...(failure === "missing-owner" ? {} : { isOwner: failure === "global-owner" }) });
     }
     if (path === "/api/v1/auth/bootstrap") return response(403);
+    if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, title: "private fixture title" }] });
+    if (path === "/api/v1/auth/session/trips") {
+      assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
+      if (failure === "trips-unavailable") return response(503);
+      if (failure === "membership-endpoint-missing") return response(404);
+      const trips = [{ id: tripId, role: "viewer" }];
+      if (failure === "no-trips") trips.length = 0;
+      if (failure === "extra-trip" || failure === "multiple-trips") trips.push({ id: "other-synthetic-trip", role: "viewer" });
+      if (failure === "wrong-configured-trip") trips[0].id = "other-synthetic-trip";
+      if (failure === "wrong-role") trips[0].role = "owner";
+      if (failure === "missing-role") delete trips[0].role;
+      return response(200, failure === "invalid-trips" ? { trips: {} } : { trips });
+    }
     if (path === "/api/v1/mcp/authorizations") {
       assert.equal(options.method, "POST");
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
@@ -47,17 +61,24 @@ function mock(failure) {
       assert.equal(options.method, "POST");
       assert.equal(options.headers["Content-Type"], "application/json");
       assert.equal(options.headers.Accept, "application/json");
-      assert.equal(options.headers.Cookie, undefined);
-      assert.equal(options.headers.Origin, undefined);
-      assert.equal(options.headers["X-Travel-CSRF"], undefined);
+      const bearerOnly = !options.headers.Cookie;
+      if (options.headers.Cookie) {
+        assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
+        assert.equal(options.headers.Origin, origin);
+        assert.equal(options.headers["X-Travel-CSRF"], "csrf-secret");
+        if (failure === "mismatched-session") return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
+      } else {
+        assert.equal(options.headers.Origin, undefined);
+        assert.equal(options.headers["X-Travel-CSRF"], undefined);
+      }
       if (!options.headers.Authorization) return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
-      if (failure === "wrong-token" || options.headers.Authorization !== `Bearer ${mcpToken}`)
+      if (bearerOnly && failure === "wrong-token" || options.headers.Authorization !== `Bearer ${mcpToken}`)
         return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
-      if (failure === "missing-handler") return response(404);
-      if (failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32003 } });
-      if (failure === "wrong-rpc-id") return response(200, rpc(body.id + 1, {}));
+      if (bearerOnly && failure === "missing-handler") return response(404);
+      if (bearerOnly && failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32003 } });
+      if (bearerOnly && failure === "wrong-rpc-id") return response(200, rpc(body.id + 1, {}));
       if (body.method === "tools/list")
-        return response(200, rpc(body.id, { tools: failure === "missing-tool" ? [] : failure === "missing-feedback" ?
+        return response(200, rpc(body.id, { tools: bearerOnly && failure === "missing-tool" ? [] : bearerOnly && failure === "missing-feedback" ?
           [{ name: "travel.get_trip" }] : [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] }));
       assert.equal(body.method, "tools/call");
       assert.equal(body.params.name, "travel.get_trip");
@@ -83,10 +104,63 @@ test("Azure full verification defaults on and only exact false allows a foundati
   const { requests, fetchImpl } = mock();
   await verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/", "/build.json", "/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/auth/session/trips", "/api/v1/health", "/api/mcp", "/api/mcp", "/api/mcp"]);
   for (const key of ["session", "csrf", "tripId", "mcpToken"]) {
     await assert.rejects(verify({ ...credentials, [key]: undefined, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_/);
   }
+});
+
+test("Azure rejects a global owner or a release account with access outside its sole viewer trip", async () => {
+  for (const failure of ["global-owner", "missing-owner"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /release account must not have global-owner privilege/);
+    assert.equal(requests.some(({ path }) => path === "/api/v1/auth/session/trips"), false);
+  }
+  for (const failure of ["no-trips", "extra-trip", "wrong-configured-trip", "wrong-role", "missing-role", "invalid-trips"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }),
+      /(?:access only to the configured dedicated synthetic trip|requires viewer access|expected a trips list)/);
+    assert.equal(requests.some(({ path }) => path === "/api/v1/health"), false);
+  }
+  const { fetchImpl } = mock("trips-unavailable");
+  await assert.rejects(verify({ ...credentials, fetchImpl, sleep: noDelay, log: quiet }), /Release account trips: expected HTTP 200, got 503/);
+  const missing = mock("membership-endpoint-missing");
+  await assert.rejects(verify({ ...credentials, fetchImpl: missing.fetchImpl, sleep: noDelay, log: quiet }),
+    /Release account trips: expected HTTP 200, got 404/);
+  assert.equal(missing.requests.some(({ path }) => path === "/api/v1/trips"), false);
+});
+
+test("Azure legacy preflight and production rollback tolerate only missing minimal memberships without a dashboard fallback", async t => {
+  const dir = join(process.cwd(), ".azure-legacy-membership-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "token");
+  const legacy = mock("membership-endpoint-missing");
+  const logs = [];
+  await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
+    preflight: true, mintToken: true, tokenFile, fetchImpl: legacy.fetchImpl, sleep: noDelay,
+    log: { log: message => logs.push(message), error() {} } });
+  assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
+  assert.ok(logs.some(message => message.includes("normal post-deployment verification enforces it")));
+  assert.equal(legacy.requests.some(({ path }) => path === "/api/v1/trips"), false);
+  assert.ok(legacy.requests.some(({ path }) => path === "/api/v1/mcp/authorizations"));
+  assert.equal(legacy.requests.some(({ body }) => body?.method === "tools/call"), false);
+  assert.equal(legacy.requests.filter(({ body }) => body?.method === "tools/list" && body.id > 1).length, 2);
+  const rollback = mock("membership-endpoint-missing");
+  await verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
+    rollback: true, fetchImpl: rollback.fetchImpl, sleep: noDelay, log: quiet });
+  assert.equal(rollback.requests.some(({ path }) => path === "/api/v1/trips"), false);
+  assert.equal(rollback.requests.some(({ body }) => body?.method === "tools/call"), false);
+  assert.equal(rollback.requests.filter(({ body }) => body?.method === "tools/list" && body.id > 1).length, 2);
+  for (const failure of ["trips-unavailable", "extra-trip"]) {
+    const failed = mock(failure);
+    await assert.rejects(verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
+      rollback: true, fetchImpl: failed.fetchImpl, sleep: noDelay, log: quiet }), /Release account trips/);
+  }
+  await assert.rejects(verify({ ...credentials, rollback: true, fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }),
+    /only available for production rollback/);
+  await assert.rejects(verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
+    rollback: true, preflight: true, fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /only available for production rollback/);
 });
 
 test("Azure MCP verification fails closed when the bearer endpoint or trip-scoped token is unusable", async () => {
@@ -102,7 +176,21 @@ test("Azure MCP verification fails closed when the bearer endpoint or trip-scope
     return fetchImpl(url, options);
   }, sleep: delay => { delays.push(delay); return Promise.resolve(); }, log: quiet });
   assert.deepEqual(delays, [5000]);
-  assert.equal(requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization).length, 2);
+  assert.equal(requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization).length, 3);
+});
+
+test("Azure standalone verification rejects another session's bearer token but retains bearer-only probes", async () => {
+  const failed = mock("mismatched-session");
+  await assert.rejects(verify({ ...credentials, fetchImpl: failed.fetchImpl, sleep: noDelay, log: quiet }),
+    /Release session MCP binding: expected HTTP 200, got 401/);
+  const calls = failed.requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization);
+  assert.equal(calls.length, 18);
+  assert.ok(calls.every(item => item.options.headers.Cookie && item.body.method === "tools/list"));
+  const success = mock();
+  await verify({ ...credentials, fetchImpl: success.fetchImpl, sleep: noDelay, log: quiet });
+  const verified = success.requests.filter(item => item.path === "/api/mcp" && item.options.headers.Authorization);
+  assert.deepEqual(verified.map(item => Boolean(item.options.headers.Cookie)), [true, false, false]);
+  assert.deepEqual(verified.map(item => item.body.method), ["tools/list", "tools/list", "tools/call"]);
 });
 
 test("Azure preflight acquires and probes a fresh private MCP token before upload", async t => {
@@ -114,7 +202,8 @@ test("Azure preflight acquires and probes a fresh private MCP token before uploa
   await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
     preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/api/live", "/api/v1/auth/session", "/api/mcp",
-    "/api/v1/auth/session", "/api/v1/mcp/authorizations", "/api/v1/auth/session", "/api/v1/health", "/api/mcp", "/api/mcp"]);
+    "/api/v1/auth/session", "/api/v1/auth/session/trips", "/api/v1/mcp/authorizations", "/api/v1/auth/session", "/api/v1/health",
+    "/api/mcp", "/api/mcp", "/api/mcp"]);
   assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
   if (process.platform !== "win32") assert.equal((await import("node:fs")).statSync(tokenFile).mode & 0o777, 0o600);
   for (const failure of ["grant", "wrong-grant-trip", "wrong-grant-scope", "malformed-grant-token"]) {
@@ -124,6 +213,39 @@ test("Azure preflight acquires and probes a fresh private MCP token before uploa
   }
   await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, fetchImpl, sleep: noDelay, log: quiet }), /private token file/);
   await assert.rejects(verify({ ...credentials, environment: "production", preflight: true, fetchImpl, sleep: noDelay, log: quiet }), /distinct preview/);
+});
+
+test("Azure preflight validates release-account scope before minting and reports only missing credentials", async () => {
+  for (const failure of ["global-owner", "extra-trip"]) {
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "unused",
+      fetchImpl, sleep: noDelay, log: quiet }), /(?:release account|Release account)/);
+    assert.equal(requests.some(({ path }) => path === "/api/v1/mcp/authorizations"), false);
+  }
+  const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
+  const env = { ...process.env, PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_MODE: "preflight",
+    RELEASE_MCP_TOKEN_FILE: "unused", RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "" };
+  const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.trim(), "Authenticated Azure verification requires RELEASE_SESSION, RELEASE_CSRF, RELEASE_TRIP_ID");
+  assert.doesNotMatch(result.stderr, /RELEASE_MCP_TOKEN/);
+  const { fetchImpl } = mock();
+  await assert.rejects(verify({ ...credentials, mcpToken: undefined, fetchImpl, sleep: noDelay, log: quiet }),
+    /requires RELEASE_MCP_TOKEN/);
+});
+
+test("Azure preflight rejects a global owner or cross-trip account before minting a token", async t => {
+  const dir = join(process.cwd(), ".azure-release-account-test-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [failure, message] of [["global-owner", /global-owner privilege/], ["multiple-trips", /access only/]]) {
+    const tokenFile = join(dir, failure);
+    const { requests, fetchImpl } = mock(failure);
+    await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
+      fetchImpl, sleep: noDelay, log: quiet }), message);
+    assert.ok(requests.every(({ path }) => path !== "/api/v1/mcp/authorizations"));
+    assert.throws(() => readFileSync(tokenFile), { code: "ENOENT" });
+  }
 });
 
 test("Azure preflight does not overwrite an existing token file or retry a local write failure", async t => {

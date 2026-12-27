@@ -18,7 +18,7 @@ Use an identity with data-plane item read/query/write and container metadata rea
 
 | Area | SQL constants |
 | --- | --- |
-| M01 | `Sql.Health`, `Session`, `Bootstrap`, `Invite`, `InviteTarget`, `Redeem`, `Recovery`, `RotateRecovery`, `RevokeSession`, `RevokeMemberSession`, `Trips`, `Trip`, `Member`, `EditTrip`, `Members`, `ChangeMember`, `RemoveMember`, `Document`, `SaveDocument` |
+| M01 | `Sql.Health`, `Session`, `Bootstrap`, `Invite`, `InviteTarget`, `Redeem`, `Recovery`, `RotateRecovery`, `RevokeSession`, `RevokeMemberSession`, `Trips`, `Memberships`, `Trip`, `Member`, `EditTrip`, `Members`, `ChangeMember`, `RemoveMember`, `Document`, `SaveDocument` |
 | M02 | `ImportSql.Import`, `Itinerary`, `Reservations`, `Sources`, `Source`, `UpdateSource`, `ClearStale`, `Documents`, `Document`, `Conflicts`, `Transportation`, `Readiness` |
 | M03 | `M03Sql.Trips`, `Trip`, `TripCreate`, `Settings`, `Lifecycle`, `Member`, `Templates`, `Template`, `TemplateEntries`, `TemplateCreate`, `TemplateUpdate`, `TemplateDelete`, `Clone`, `ClonedEntries`, `RollbackClone` |
 | M04 | `M04Sql.Messages`, `Message`, `Trip`, `Command`, `Conflicts`, `Conflict`, `History`, `Identities`, `Identity`, `IdentityLink`, `IdentityUnlink`, `Create`, `EditMessage`, `EditTrip` |
@@ -27,6 +27,21 @@ Use an identity with data-plane item read/query/write and container metadata rea
 | M07 | `M07Sql.Access`, `Trip`, `Reminder`, `ReminderByKey`, `Reminders`, `Schedule`, `Retry`, `Due`, `ClaimDue`, `Finish`, `Interrupted`, `Sources`, `Source`, `Freshness`, `Entries`, `Entry`, `AddEntry`, `Itinerary`, `Reservations` |
 
 All data uses the same logical partition to support cross-entity transactional batches. Each mutation includes an ETag-protected coordinator document, so global owner/slug/identity uniqueness and last-owner rules cannot race. The adapter retries optimistic conflicts up to ten times and rejects transactions above Cosmos's 100-operation limit; it never splits an atomic operation into independently committed pieces. Session revocation may touch every active session for an owner, and interrupted reminder recovery can touch many reminders; when a transaction would exceed the SDK limit it returns 503 without partial writes. This is a deliberately bounded single-partition foundation, not an unbounded multi-tenant design: there is no cross-partition transaction or distributed saga, and a single partition has a 20 GB service limit. Individual documents are bounded by Cosmos's 2 MB limit; raw uploads are capped at the API's 1,048,576 bytes (base64 encoded in the SDK document). Synthetic import and template entries are packed to avoid one operation per fixture record.
+
+The single-region Azure account must use `Strong` consistency so release membership queries see prior writes from other API clients. The operator must approve and apply that account change separately before deploying this API; package upload does not change Cosmos account consistency. Verify `az cosmosdb show --name <account> --resource-group rg-travel --query consistencyPolicy.defaultConsistencyLevel -o tsv` returns `Strong`. Ordinary client reads default to `Session` to preserve the lower RU cost; only membership reads and index migration explicitly use `Strong`. Strong reads on a single-region account use roughly twice the RU of equivalent Session reads; the database still shares its 1,000 RU/s hard cap, so do not raise provisioned throughput without explicit owner approval.
+
+Memberships are indexed by top-level `memberUserId`. The request path never backfills: it checks indexed memberships and a bounded set of up to 100 legacy unindexed membership records, so a legacy writer cannot silently hide another trip after the first request. If more than 100 unindexed records remain, it fails closed with `503`; do not increase that limit on the request path. The operator can run a bounded, resumable migration ahead of deployment or whenever the endpoint reports a backlog. It processes up to 25 records per invocation by default, ETag-protects changes and can safely be rerun; after a conflict it may be retried on the next invocation. The query returns only matching membership IDs/roles and never scans trip documents or returns trip details. Existing writers may continue to create unindexed records during transition; the read path still checks for them, and migration should be rerun until zero remain.
+
+With an operator-authorized data-plane identity (for example Cosmos DB Built-in Data Contributor) and separate approval for the account consistency change, run:
+
+```powershell
+$env:TRAVEL_COSMOS_ENDPOINT = 'https://<account>.documents.azure.com:443/'
+$env:TRAVEL_COSMOS_DATABASE = 'travel'
+$env:TRAVEL_COSMOS_CONTAINER = 'data'
+dotnet run --project infra/azure/MembershipIndexMigration -- --limit 25
+```
+
+The output is only `updated=<count>`; rerun until it reports zero, separately for `preview-data` when applicable. The migration does not use application secrets or real trip data and does not change account consistency. A `Session`-configured account rejects the Strong request; do not bypass that failure or deploy as authenticated-ready before operator verification.
 
 The store abstraction permits deterministic fake tests for contract behavior, transaction rollback/retry and privacy. The real SDK store uses point reads, parameterized fixed-partition queries and `TransactionalBatch`. Azure resource provisioning and local emulator verification are separate from application-level restore and transaction acceptance.
 

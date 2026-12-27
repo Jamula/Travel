@@ -599,6 +599,9 @@ public sealed class ReminderSchedulerTests
         public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(items.ContainsKey(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<CosmosItem>>(ReadList(type, tripId));
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "member" &&
+                item.Data.Text("user_id") == user).ToArray());
         public Task<IReadOnlyList<CosmosItem>> Reminders(CosmosReminderQuery query, string threshold, string? tripId, int limit, CancellationToken token)
         {
             Queries.Add((query, tripId, limit));
