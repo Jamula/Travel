@@ -427,6 +427,7 @@ public static class TripItCalendarParser
             }
             return new(local.Add(span), start.Add(span), from.Zone, false, false);
         }
+        catch (TripItCalendarParseException error) when (error.Code == "invalid_event_time") { throw Invalid("invalid_event_duration"); }
         catch (ArgumentOutOfRangeException) { throw Invalid("invalid_event_duration"); }
     }
 
@@ -632,7 +633,7 @@ public static class TripItCalendarParser
                 rule.Keys.Any(key => key is "BYSECOND" or "BYMINUTE" or "BYHOUR");
             interval = rule.TryGetValue("INTERVAL", out var step) ? int.Parse(step, CultureInfo.InvariantCulture) : 1;
             count = rule.TryGetValue("COUNT", out var total) ? int.Parse(total, CultureInfo.InvariantCulture) : null;
-            if (count > MaximumObservances) throw Invalid("invalid_recurrence_rule");
+            if (!Unsupported && count > MaximumObservances) throw Invalid("invalid_recurrence_rule");
             if (rule.TryGetValue("UNTIL", out var until))
             {
                 dateOnly = TryCalendarDate(until, out var date);
@@ -723,7 +724,7 @@ public static class TripItCalendarParser
             if (rule.Count == 0 || Unsupported || year <= 2) yield break;
             if (history.TryGetValue(year, out var saved)) { if (saved is { } prior) yield return prior; yield break; }
             if (count is not null && year > through) Generate(year);
-            var cutoff = new System.DateTime(year - 1, 1, 1);
+            var cutoff = new System.DateTime(year, 1, 1);
             var latest = years.Where(pair => pair.Key <= year - 1).SelectMany(pair => pair.Value)
                 .Concat(dates).Append(Start).Where(date => date < cutoff).DefaultIfEmpty().Max();
             if (count is null)
@@ -751,9 +752,9 @@ public static class TripItCalendarParser
 
         private System.DateTime[] Expand(int year)
         {
+            budget.Year();
             if (year < Start.Year || (year - Start.Year) % interval != 0) return [];
             if (limit is { } && year > LastYear) return [];
-            budget.Year();
             var months = rule.TryGetValue("BYMONTH", out var monthValue) ? Numbers(monthValue) :
                 rule.Keys.Any(key => key is "BYMONTHDAY" or "BYDAY" or "BYYEARDAY" or "BYWEEKNO") ? Enumerable.Range(1, 12).ToArray() : [Start.Month];
             var days = months.Where(month => month is >= 1 and <= 12).SelectMany(month =>
@@ -775,7 +776,8 @@ public static class TripItCalendarParser
             if (rule.TryGetValue("BYYEARDAY", out var yearDays))
             {
                 var values = Numbers(yearDays);
-                days = days.Where(day => values.Contains(day.DayOfYear) || values.Contains(day.DayOfYear - (System.DateTime.IsLeapYear(year) ? 366 : 365) - 1));
+                days = days.Where(day => day.Year == year && (values.Contains(day.DayOfYear) ||
+                    values.Contains(day.DayOfYear - (System.DateTime.IsLeapYear(year) ? 366 : 365) - 1)));
             }
             if (rule.TryGetValue("BYWEEKNO", out var weekNumbers))
             {
