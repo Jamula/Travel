@@ -11,7 +11,7 @@ public static class TripImportReview
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private const int MaxContent = 256 * 1024;
-    private const int MaxRequestBytes = MaxContent + 8192;
+    private const int MaxRequestBytes = 2 * 1024 * 1024;
     private const int MaxItems = 200;
     private static readonly Counter<long> Operations = Observability.Meter.CreateCounter<long>("travel.import.review.count");
     private static readonly Counter<long> Duplicates = Observability.Meter.CreateCounter<long>("travel.import.review.duplicates");

@@ -181,18 +181,18 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
-    public async Task Calendar_unknown_kind_is_preserved_in_review_and_itinerary()
+    public async Task Calendar_unknown_kind_is_preserved_as_review_only()
     {
         foreach (var cosmos in new[] { false, true })
         {
             await using var host = await Host.Start(cosmos);
             var owner = await host.Bootstrap();
-            var preview = await host.Preview(owner, Calendar(Event("unknown", "Unclassified activity", "20270402T093000Z")));
-            Assert.AreEqual("unknown", preview.GetProperty("changes")[0].GetProperty("itemKind").GetString());
+            var preview = await host.Preview(owner, Calendar(Event("unknown", "Unclassified activity", "20270402T093000Z").Replace("X-TRIPIT-TYPE:activity", "X-TRIPIT-TYPE:unsupported")));
+            Assert.AreEqual("unknown", preview.GetProperty("candidates")[0].GetProperty("itemKind").GetString());
+            Assert.IsTrue(preview.GetProperty("candidates")[0].GetProperty("reviewOnly").GetBoolean());
             Assert.IsTrue((await host.Confirm(owner, preview)).IsSuccessStatusCode);
-            Assert.IsTrue((await host.Commit(owner, preview)).IsSuccessStatusCode);
-            var entry = (await host.Itinerary(owner)).EnumerateArray().Single();
-            Assert.AreEqual("unknown", entry.GetProperty("kind").GetString());
+            Assert.AreEqual(HttpStatusCode.Conflict, (await host.Commit(owner, preview)).StatusCode);
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
         }
     }
 
@@ -728,7 +728,7 @@ public sealed class StackedImportReviewRegressionTests
         if (response.StatusCode == HttpStatusCode.BadRequest)
             Assert.IsTrue(body.Contains("bounded", StringComparison.OrdinalIgnoreCase) || body.Contains("limit", StringComparison.OrdinalIgnoreCase) ||
                 body.Contains("large", StringComparison.OrdinalIgnoreCase) || body.Contains("invalid_calendar", StringComparison.OrdinalIgnoreCase), body);
-        var unknown = new ChunkedContent("{\"source\":\"synthetic\",\"fixture\":\"SG-TEST\",\"unknown\":\"" + new string('x', 300_000) + "\"}");
+        var unknown = new ChunkedContent("{\"source\":\"synthetic\",\"fixture\":\"SG-TEST\",\"unknown\":\"" + new string('x', 2 * 1024 * 1024) + "\"}");
         unknown.Headers.ContentType = new("application/json");
         var rejected = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/preview", owner, unknown);
         Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, rejected.StatusCode, await rejected.Content.ReadAsStringAsync());
