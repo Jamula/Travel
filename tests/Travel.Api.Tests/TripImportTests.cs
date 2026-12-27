@@ -1257,7 +1257,7 @@ public sealed class TripImportTests
             builder.Services.RemoveAll<TimeProvider>();
             builder.Services.AddSingleton<TimeProvider>(clock);
             var app = builder.Build();
-            app.UseTravelApi();
+            app.UseTravelApi(includeImportReview: false);
             var api = app.MapGroup("/api/v1");
             var staged = new[] { ("/trips/{tripId}/imports/preview", "trip.import.preview"),
                 ("/trips/{tripId}/imports/{draftId}/confirm", "trip.import.confirm"),

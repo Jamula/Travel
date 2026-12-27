@@ -493,7 +493,7 @@ public sealed class StackedImportReviewRegressionTests
     private static string Event(string uid, string title, string? start, string parameters = "", string? status = null, string? extra = null) =>
         "BEGIN:VEVENT\r\nUID:" + uid + "\r\nDTSTAMP:20261221T120000Z\r\n" +
         (start is null ? "" : "DTSTART" + parameters + ":" + start + "\r\n") +
-        (status is null ? "" : "STATUS:" + status + "\r\n") + "SUMMARY:" + title + "\r\n" +
+        (status is null ? "" : "STATUS:" + status + "\r\n") + "SUMMARY:" + title + "\r\nX-TRIPIT-TYPE:activity\r\n" +
         (extra is null ? "" : extra + "\r\n") + "END:VEVENT\r\n";
     private static bool HasConflict(JsonElement value) => Get(value, "conflicts") is { ValueKind: JsonValueKind.Array } items && items.GetArrayLength() > 0;
     private static bool Cancelled(JsonElement item) =>

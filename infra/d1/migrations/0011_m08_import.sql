@@ -83,6 +83,9 @@ BEGIN
     FROM m08_import_drafts d,json_each(d.payload,'$.itinerary') i
     WHERE d.id=NEW.draft_id AND d.source='icalendar' AND (NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=NEW.trip_id AND r.record_key=json_extract(i.value,'$.key'))
       OR EXISTS(SELECT 1 FROM json_each(d.selections) s WHERE json_extract(s.value,'$.conflictId')='duplicate:'||json_extract(i.value,'$.key') AND json_extract(s.value,'$.choice')='accept-import'));
+  SELECT CASE WHEN EXISTS(SELECT 1 FROM m08_import_drafts d,json_each(d.payload,'$.itinerary') i JOIN itinerary_entries e ON e.trip_id=NEW.trip_id AND e.key=json_extract(i.value,'$.key')
+      WHERE d.id=NEW.draft_id AND d.source='icalendar' AND NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=NEW.trip_id AND r.record_key=e.key))
+    THEN RAISE(ABORT,'manual itinerary collision') END;
   INSERT INTO m08_import_records(trip_id,record_key,draft_id,import_id,candidate_id,payload)
     SELECT NEW.trip_id,json_extract(i.value,'$.key'),NEW.draft_id,NEW.id,json_extract(i.value,'$.candidateId'),
       (SELECT c.value FROM json_each(d.payload,'$.candidates') c WHERE json_extract(c.value,'$.candidateId')=json_extract(i.value,'$.candidateId'))

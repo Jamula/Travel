@@ -27,6 +27,7 @@ public sealed class ExistingTripImportE2ETests
         DTSTART;TZID=Asia/Singapore:20270402T093000
         DTEND;TZID=Asia/Singapore:20270402T103000
         SUMMARY:Synthetic E2E arrival
+        X-TRIPIT-TYPE:activity
         END:VEVENT
         END:VCALENDAR
         """;

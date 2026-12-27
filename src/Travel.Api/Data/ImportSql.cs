@@ -31,7 +31,8 @@ internal static class ImportSql
           AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.source='icalendar' AND d.state='confirmed' AND
             (EXISTS(SELECT 1 FROM json_each(d.payload,'$.knownOwners') o
               LEFT JOIN m08_import_records r ON r.trip_id=d.trip_id AND r.record_key=json_extract(o.value,'$.key')
-              WHERE r.draft_id IS NOT json_extract(o.value,'$.draftId')) OR
+              WHERE r.draft_id IS NOT json_extract(o.value,'$.draftId') OR
+                (json_extract(o.value,'$.draftId') IS NULL AND EXISTS(SELECT 1 FROM itinerary_entries e WHERE e.trip_id=d.trip_id AND e.key=json_extract(o.value,'$.key')))) OR
             EXISTS(SELECT 1 FROM json_each(d.payload,'$.knownRevisions') v LEFT JOIN itinerary_entries e ON e.trip_id=d.trip_id AND e.key=json_extract(v.value,'$.key')
               LEFT JOIN m02_itinerary_revisions r ON r.trip_id=e.trip_id AND r.entry_id=e.id
               WHERE e.id IS NULL OR COALESCE(r.revision,1)<>json_extract(v.value,'$.revision'))))

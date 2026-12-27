@@ -229,15 +229,17 @@ public static class TripImportReview
         var source = row.Text("source");
         var state = row.Text("state");
         var existing = source == "synthetic" ? (await data.Query(ImportSql.Existing, [trip], token)).First : null;
-        var owners = source == "icalendar" ? (await data.Query(ImportSql.Known, [trip], token)).Rows.Where(item => item.Text("draft_id") != row.Text("id"))
-            .GroupBy(item => item.Text("record_key"), StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.First().Text("draft_id"), StringComparer.Ordinal) : [];
+        var knownRows = source == "icalendar" ? (await data.Query(ImportSql.Known, [trip], token)).Rows : [];
+        var ownKeys = knownRows.Where(item => item.Text("draft_id") == row.Text("id")).Select(item => item.Text("record_key")).ToHashSet(StringComparer.Ordinal);
+        var owners = knownRows.Where(item => item.Text("draft_id") != row.Text("id"))
+            .GroupBy(item => item.Text("record_key"), StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.First().Text("draft_id"), StringComparer.Ordinal);
         if (source == "icalendar")
         {
             var calendarKeys = root.TryGetProperty("normalized", out var normalized) && normalized.TryGetProperty("items", out var normalizedItems)
                 ? normalizedItems.EnumerateArray().Select(item => item.Get("key")).ToHashSet(StringComparer.Ordinal) : [];
             foreach (var entry in (await data.Query(ImportSql.Itinerary, [trip], token)).Rows)
                 foreach (var key in new[] { entry.Text("key"), entry.Text("id") })
-                    if (calendarKeys.Contains(key) && !owners.ContainsKey(key)) owners[key] = "manual";
+                    if (calendarKeys.Contains(key) && !ownKeys.Contains(key) && !owners.ContainsKey(key)) owners[key] = "manual";
         }
         var known = owners.Keys.ToHashSet(StringComparer.Ordinal);
         var sources = root.GetProperty("sources").EnumerateArray().Select(item => new ReviewSource(item.Get("id"), item.Get("key"), item.Get("reference"), item.Get("type"),
@@ -352,6 +354,7 @@ public static class TripImportReview
         var unknowns = item.UnknownFields.ToList();
         if (item.Time?.Floating == true && !unknowns.Contains("timezone", StringComparer.OrdinalIgnoreCase)) unknowns.Add("timezone");
         var reasons = new List<string>();
+        if (item.Kind == ImportItemKind.Unknown) reasons.Add("The calendar event type is unknown and cannot be committed as an itinerary activity.");
         if (item.Cancelled) reasons.Add("Cancellation is review-only; it does not create an active itinerary entry.");
         if (item.Time is null) reasons.Add("No start time was supplied.");
         else if (item.Time.Floating) reasons.Add("A floating time has no timezone and cannot be persisted as an instant.");
@@ -429,7 +432,7 @@ public static class TripImportReview
     }
 
     private static string Kind(ImportItemKind kind) => kind switch { ImportItemKind.Flight => "flight", ImportItemKind.Lodging => "lodging",
-        ImportItemKind.GroundTransport => "transportation", ImportItemKind.Trip => "trip", _ => "activity" };
+        ImportItemKind.GroundTransport => "transportation", ImportItemKind.Trip => "trip", ImportItemKind.Unknown => "unknown", _ => "activity" };
     private static string Status(ImportItem item) => item.Cancelled ? "unverified" : item.Status.Status switch
     { ImportFieldStatus.Confirmed => "optional", ImportFieldStatus.Suggested => "optional", ImportFieldStatus.Conflicted => "conflicted", _ => "unverified" };
 

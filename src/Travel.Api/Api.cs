@@ -45,7 +45,7 @@ public static class Api
         services.AddLogging(logging => Observability.Configure(services, logging, options));
     }
 
-    public static void UseTravelApi(this WebApplication app)
+    public static void UseTravelApi(this WebApplication app, bool includeImportReview = true)
     {
         if (app.Environment.IsProduction()) app.UseHsts();
         app.UseRouting();
@@ -65,6 +65,7 @@ public static class Api
         api.MapPost("/feedback", (HttpContext context, FeedbackService service, CancellationToken token) =>
             service.Submit(context, token)).WithMetadata(new OperationName("feedback.submit")).RequireRateLimiting("public-feedback");
         api.MapTripImport();
+        if (includeImportReview) api.MapTripImportReview();
         api.MapPdfImport();
         api.MapTripItCalendarPreview();
         api.MapMultiTrip();

@@ -19,7 +19,7 @@ namespace Travel.Api.Tests;
 public sealed class TripImportReviewTests
 {
     private const string Origin = "https://travel.test";
-    private const string Calendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Travel//Synthetic//EN\r\nBEGIN:VEVENT\r\nUID:synthetic-event\r\nDTSTAMP:20261221T120000Z\r\nDTSTART:20270402T093000Z\r\nDTEND:20270402T103000Z\r\nSUMMARY:Synthetic calendar activity\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    private const string Calendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Travel//Synthetic//EN\r\nBEGIN:VEVENT\r\nUID:synthetic-event\r\nDTSTAMP:20261221T120000Z\r\nDTSTART:20270402T093000Z\r\nDTEND:20270402T103000Z\r\nSUMMARY:Synthetic calendar activity\r\nX-TRIPIT-TYPE:activity\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     [TestMethod]
     public async Task Preview_is_owner_only_and_commit_requires_exact_confirmation_and_conflict_selection()
@@ -182,8 +182,8 @@ public sealed class TripImportReviewTests
         await using var host = await Host.Start();
         var owner = await host.Bootstrap();
         var path = $"/api/v1/trips/{owner.Trip}/imports";
-        var first = "BEGIN:VEVENT\r\nUID:synthetic-duplicate\r\nDTSTAMP:20261221T120000Z\r\nDTSTART:20270402T093000Z\r\nSUMMARY:First candidate\r\nEND:VEVENT\r\n";
-        var second = "BEGIN:VEVENT\r\nUID:synthetic-duplicate\r\nDTSTAMP:20261221T120000Z\r\nDTSTART:20270402T093000Z\r\nSUMMARY:Selected candidate\r\nEND:VEVENT\r\n";
+        var first = "BEGIN:VEVENT\r\nUID:synthetic-duplicate\r\nDTSTAMP:20261221T120000Z\r\nDTSTART:20270402T093000Z\r\nSUMMARY:First candidate\r\nX-TRIPIT-TYPE:activity\r\nEND:VEVENT\r\n";
+        var second = "BEGIN:VEVENT\r\nUID:synthetic-duplicate\r\nDTSTAMP:20261221T120000Z\r\nDTSTART:20270402T093000Z\r\nSUMMARY:Selected candidate\r\nX-TRIPIT-TYPE:activity\r\nEND:VEVENT\r\n";
         var calendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + first + second + "END:VCALENDAR\r\n";
         var draft = await Body(await host.Send("POST", path + "/preview", owner, new { source = "icalendar", content = calendar }));
         var id = draft.Get("draftId");
