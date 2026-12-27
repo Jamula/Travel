@@ -15,7 +15,8 @@ tool/version and .NET SDK, and the raw Cobertura filename and SHA-256. It exits
 unsuccessfully if the exact-head receipt is invalid, either metric is below 95%,
 or either raw report is missing, stale or inconsistent, without discarding the
 measured counts. The receipt also binds the final Coverlet JSON filename and
-SHA-256 plus per-assembly branch counts, which are reconciled with Cobertura.
+SHA-256 plus per-assembly branch counts; method line and branch entries are
+validated and reconciled with Cobertura and the receipt.
 Use synthetic data only; the command refuses to run when
 `TRAVEL_TEST_COSMOS` is configured.
 

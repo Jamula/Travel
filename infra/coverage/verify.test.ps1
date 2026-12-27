@@ -168,6 +168,12 @@ function Get-Coverlet {
     Get-Content -Raw -LiteralPath $coverlet | ConvertFrom-Json -AsHashtable
 }
 
+function Get-FixtureMethod($json, $assembly) {
+    $document = $json["$assembly.dll"].Values | Select-Object -First 1
+    $class = $document.Values | Select-Object -First 1
+    $class.Values | Select-Object -First 1
+}
+
 function Set-Coverlet($data, $json) {
     $json | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath $coverlet
     $data.coverletSha256 = (Get-FileHash -LiteralPath $coverlet -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -434,6 +440,59 @@ try {
     $json.Remove('Travel.Azure.dll')
     Set-Coverlet $data $json
     Test-Receipt 'missing-coverlet-assembly-fails' $data 'Missing or invalid Coverlet JSON assemblies.'
+    $data = New-Fixture 9 9 $head 9
+    $json = Get-Coverlet
+    foreach ($assembly in @('Travel.Api', 'Travel.Azure', 'Travel.Web')) {
+        $method = Get-FixtureMethod $json $assembly
+        foreach ($line in @($method.Lines.Keys)) { $method.Lines[$line] = 0 }
+    }
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-line-hits-contradict-full-receipt-fails' $data 'Stale Coverlet lines coverage counts: receipt does not match Coverlet.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Api'
+    $method.Remove('Lines')
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-missing-method-lines-fails' $data 'Missing or invalid Coverlet JSON line detail for Travel.Api.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Api'
+    $method.Lines = @()
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-invalid-method-lines-type-fails' $data 'Missing or invalid Coverlet JSON line detail for Travel.Api.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $document = $json['Travel.Api.dll'].Values | Select-Object -First 1
+    $class = $document.Values | Select-Object -First 1
+    $class['CompilerMethod'] = @{ Lines = @{}; Branches = @() }
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-empty-compiler-method-lines-pass' $data $null
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Api'
+    $method.Lines['1'] = -1
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-negative-method-line-hits-fails' $data 'Missing or invalid Coverlet JSON line detail for Travel.Api.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Api'
+    $method.Lines['0'] = 1
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-invalid-method-line-number-fails' $data 'Missing or invalid Coverlet JSON line detail for Travel.Api.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json 'Travel.Api'
+    $method.Lines.Remove('1')
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-line-total-mismatch-fails' $data 'Stale Coverlet lines coverage counts: receipt does not match Coverlet.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $api = Get-FixtureMethod $json 'Travel.Api'
+    $web = Get-FixtureMethod $json 'Travel.Web'
+    $api.Lines['1'] = 0
+    $web.Lines['284'] = 1
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-assembly-line-hits-mismatch-fails' $data 'Stale Cobertura assembly line counts for Travel.Api: does not match Coverlet.'
     $data = New-Fixture
     $data.assemblyBranches.Remove('Travel.Azure')
     Test-Receipt 'missing-receipt-assembly-branches-fails' $data 'Missing or invalid receipt assembly branch counts.'

@@ -179,11 +179,12 @@ function Test-LineMultiplicity($classEntries, $methodEntries) {
 }
 
 function Get-CoberturaDetail($report) {
-    $detail = @{ lines = @{ covered = 0L; total = 0L }; branches = @{ covered = 0L; total = 0L }; assemblies = @{} }
+    $detail = @{ lines = @{ covered = 0L; total = 0L }; branches = @{ covered = 0L; total = 0L }; assemblies = @{}; assemblyLines = @{} }
     foreach ($package in $report.coverage.packages.package) {
         $classes = @($package.SelectNodes('classes/class'))
         if (-not $classes.Count) { throw "Missing or invalid Cobertura coverage detail for $($package.name)." }
         $packageLines = 0L
+        $packageCoveredLines = 0L
         $packageBranchLines = 0L
         $packageBranches = 0L
         $packageBranchOnly = $false
@@ -250,6 +251,7 @@ function Get-CoberturaDetail($report) {
                 }
             }
             $packageLines += $lineDetail.lines.total
+            $packageCoveredLines += $lineDetail.lines.covered
             $packageBranchLines += $lineDetail.branches.total
             $detail.lines.covered += $lineDetail.lines.covered
             $detail.lines.total += $lineDetail.lines.total
@@ -291,11 +293,12 @@ function Get-CoberturaDetail($report) {
             throw "Missing or invalid Cobertura branch coverage detail for $($package.name)."
         }
         $detail.assemblies[$package.name] = @{ covered = $packageBranchCovered; total = $packageBranches }
+        $detail.assemblyLines[$package.name] = @{ covered = $packageCoveredLines; total = $packageLines }
     }
     return $detail
 }
 
-function Get-CoverletBranches($modules) {
+function Get-CoverletCounts($modules) {
     if ($modules -isnot [hashtable]) { throw 'Missing or invalid Coverlet JSON modules.' }
     $expected = @($assemblies | ForEach-Object { "$_.dll" } | Sort-Object)
     if (Compare-Object $expected @($modules.Keys | Sort-Object) -CaseSensitive) { throw 'Missing or invalid Coverlet JSON assemblies.' }
@@ -303,24 +306,36 @@ function Get-CoverletBranches($modules) {
     foreach ($assembly in $assemblies) {
         $module = $modules["$assembly.dll"]
         if ($module -isnot [hashtable] -or -not $module.Count) { throw "Missing or invalid Coverlet JSON detail for $assembly." }
-        $count = @{ covered = 0L; total = 0L }
+        $count = @{ lines = @{ covered = 0L; total = 0L }; branches = @{ covered = 0L; total = 0L } }
         $methods = 0
         foreach ($document in $module.Values) {
             if ($document -isnot [hashtable]) { throw "Missing or invalid Coverlet JSON detail for $assembly." }
             foreach ($class in $document.Values) {
                 if ($class -isnot [hashtable]) { throw "Missing or invalid Coverlet JSON detail for $assembly." }
                 foreach ($method in $class.Values) {
-                    if ($method -isnot [hashtable] -or -not $method.Contains('Branches') -or $method.Branches -isnot [array]) {
+                    if ($method -isnot [hashtable] -or -not $method.Contains('Lines') -or $method.Lines -isnot [hashtable]) {
+                        throw "Missing or invalid Coverlet JSON line detail for $assembly."
+                    }
+                    if (-not $method.Contains('Branches') -or $method.Branches -isnot [array]) {
                         throw "Missing or invalid Coverlet JSON branch detail for $assembly."
                     }
                     $methods++
+                    foreach ($line in $method.Lines.Keys) {
+                        $hits = $method.Lines[$line]
+                        if ($line -isnot [string] -or $line -cnotmatch '^[1-9]\d*$' -or
+                            ($hits -isnot [int] -and $hits -isnot [long]) -or $hits -lt 0) {
+                            throw "Missing or invalid Coverlet JSON line detail for $assembly."
+                        }
+                        $count.lines.total++
+                        if ($hits -gt 0) { $count.lines.covered++ }
+                    }
                     foreach ($branch in $method.Branches) {
                         if ($branch -isnot [hashtable] -or -not $branch.Contains('Hits') -or
                             ($branch.Hits -isnot [int] -and $branch.Hits -isnot [long]) -or $branch.Hits -lt 0) {
                             throw "Missing or invalid Coverlet JSON branch detail for $assembly."
                         }
-                        $count.total++
-                        if ($branch.Hits -gt 0) { $count.covered++ }
+                        $count.branches.total++
+                        if ($branch.Hits -gt 0) { $count.branches.covered++ }
                     }
                 }
             }
@@ -439,9 +454,20 @@ $below = foreach ($metric in 'lines', 'branches') {
 }
 try { $detail = Get-CoberturaDetail $report }
 catch { throw "Missing or invalid Cobertura coverage detail: $($_.Exception.Message)" }
-$coverletBranches = Get-CoverletBranches $modules
+$coverletCounts = Get-CoverletCounts $modules
+$rawLines = @{ covered = 0L; total = 0L }
 foreach ($assembly in $assemblies) {
-    $rawCount = $coverletBranches[$assembly]
+    $rawLines.covered += $coverletCounts[$assembly].lines.covered
+    $rawLines.total += $coverletCounts[$assembly].lines.total
+}
+if ($detail.lines.covered -ne $data.lines.covered -or $detail.lines.total -ne $data.lines.total) {
+    throw 'Stale Cobertura lines coverage detail: does not match report totals.'
+}
+if ($rawLines.covered -ne $data.lines.covered -or $rawLines.total -ne $data.lines.total) {
+    throw 'Stale Coverlet lines coverage counts: receipt does not match Coverlet.'
+}
+foreach ($assembly in $assemblies) {
+    $rawCount = $coverletCounts[$assembly].branches
     $receiptCount = $data.assemblyBranches[$assembly]
     $xmlCount = $detail.assemblies[$assembly]
     if ($receiptCount.covered -ne $rawCount.covered -or $receiptCount.total -ne $rawCount.total) {
@@ -450,11 +476,14 @@ foreach ($assembly in $assemblies) {
     if ($xmlCount.covered -ne $rawCount.covered -or $xmlCount.total -ne $rawCount.total) {
         throw "Stale Cobertura assembly branch counts for ${assembly}: does not match Coverlet."
     }
-}
-foreach ($metric in 'lines', 'branches') {
-    if ($detail[$metric].covered -ne $data[$metric].covered -or $detail[$metric].total -ne $data[$metric].total) {
-        throw "Stale Cobertura $metric coverage detail: does not match report totals."
+    $rawLineCount = $coverletCounts[$assembly].lines
+    $xmlLineCount = $detail.assemblyLines[$assembly]
+    if ($xmlLineCount.covered -ne $rawLineCount.covered -or $xmlLineCount.total -ne $rawLineCount.total) {
+        throw "Stale Cobertura assembly line counts for ${assembly}: does not match Coverlet."
     }
+}
+if ($detail.branches.covered -ne $data.branches.covered -or $detail.branches.total -ne $data.branches.total) {
+    throw 'Stale Cobertura branches coverage detail: does not match report totals.'
 }
 if ($below) {
     throw "Coverage below 95% for $($below -join ' and ')."
