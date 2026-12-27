@@ -230,5 +230,5 @@ export async function runMcpOAuthCli(args, { fetchImpl = fetch, read = readFile,
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]))
+if (import.meta.main)
   await runMcpOAuthCli(process.argv.slice(2));
