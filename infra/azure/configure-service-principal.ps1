@@ -6,10 +6,12 @@ param(
     [string]$Database = 'travel',
     [string]$Container = 'data',
     [switch]$Preview,
-    [int]$CredentialYears = 1
+    [int]$CredentialYears = 1,
+    [string]$SettingsLockUri
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'app-settings-lock.ps1')
 if ($CredentialYears -lt 1 -or $CredentialYears -gt 2) { throw 'CredentialYears must be between 1 and 2.' }
 if ($Preview -and -not $PSBoundParameters.ContainsKey('SiteName')) { $SiteName = 'travel-web-preview' }
 if ($Preview -and $PrincipalName -eq 'Travel Cosmos API') { $PrincipalName = 'Travel Cosmos Preview' }
@@ -54,6 +56,7 @@ $accessToken = az account get-access-token --resource-type arm --query accessTok
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accessToken)) { throw 'Azure Resource Manager access token could not be resolved.' }
 $siteUrl = "$($resourceManager.TrimEnd('/'))$siteId"
 $headers = @{ Authorization = "Bearer $accessToken" }
+Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $SiteName -LockUri $SettingsLockUri -Action {
 try {
     $currentSettings = Invoke-RestMethod -Method Post -Uri "$siteUrl/listAppSettings?api-version=2024-11-01" -Headers $headers -ErrorAction Stop -Verbose:$false -Debug:$false
     if ($null -eq $currentSettings) { throw 'Missing app settings.' }
@@ -78,6 +81,7 @@ try {
     $protectedCertificate = $null
     $body = $null
     $null = $settings.Remove('Travel__CosmosClientCertificate')
+}
 }
 $principalParameter = if ($Preview) { 'previewCosmosPrincipalId' } else { 'cosmosPrincipalId' }
 $siteParameter = if ($Preview) { 'previewSiteName' } else { 'siteName' }

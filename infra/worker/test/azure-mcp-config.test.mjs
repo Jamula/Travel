@@ -32,6 +32,7 @@ $global:secretPreserved = $false
 $global:putUrl = $null
 $global:authorized = $false
 $global:contentType = $null
+$global:rawPayload = $null
 $initial = ConvertFrom-Json -InputObject ${quote(JSON.stringify({ properties: current }))}
 function az {
   if ($args[0] -eq 'staticwebapp' -and $args[1] -eq 'appsettings' -and $args[2] -eq 'list') {
@@ -54,13 +55,14 @@ function Invoke-RestMethod {
   $global:authorized = $Headers.Authorization -ceq 'Bearer synthetic-test-token'
   $global:contentType = $ContentType
   $payload = ConvertFrom-Json -InputObject $Body
+  $global:rawPayload = $Body
   $global:deleted = @($initial.properties.PSObject.Properties.Name | Where-Object { $_ -notin $payload.properties.PSObject.Properties.Name })
   $global:written = @($payload.properties.PSObject.Properties | Where-Object { $_.Name -like 'Travel__Mcp*' } | ForEach-Object { "$($_.Name)=$($_.Value)" })
   $global:preserved = @($payload.properties.PSObject.Properties | Where-Object { $_.Name -notlike 'Travel__Mcp*' } | ForEach-Object { $_.Name })
   $global:secretPreserved = $payload.properties.PSObject.Properties['Travel__BootstrapSecret'].Value -ceq 'keep-secret'
 }
 & ${quote(script)} ${supplied ? `-PublicOrigin 'https://travel.test' -Audience 'https://travel.test/api/mcp' -Issuer 'https://issuer.test/tenant' -JwksUri 'https://keys.test/' -TokenAudience '49b3e142-2061-4918-8928-4ca4d638957e' -Scopes @('api://49b3e142-2061-4918-8928-4ca4d638957e/read') -ScopeGrants @{'api://49b3e142-2061-4918-8928-4ca4d638957e/read'='read'}` : ""} ${args}
-@{calls=$global:calls;deleted=$global:deleted;written=$global:written;preserved=$global:preserved;secretPreserved=$global:secretPreserved;putUrl=$global:putUrl;authorized=$global:authorized;contentType=$global:contentType} | ConvertTo-Json -Depth 4 -Compress
+@{calls=$global:calls;deleted=$global:deleted;written=$global:written;preserved=$global:preserved;secretPreserved=$global:secretPreserved;putUrl=$global:putUrl;authorized=$global:authorized;contentType=$global:contentType;rawPayload=$global:rawPayload} | ConvertTo-Json -Depth 4 -Compress
 `;
   return spawnSync("pwsh", ["-NoProfile", "-Command", mock], { encoding: "utf8", input });
 }
@@ -166,6 +168,8 @@ test("Azure MCP parameters reject non-exact and duplicate public values before c
     [`${base} -TokenAudience '{11111111-2222-4333-8444-555555555555}'`, /exact GUID/],
     [`${base} -TokenAudience "11111111-2222-4333-8444-555555555555\`n"`, /exact GUID/],
     [`${base} -TokenAudience "11111111-2222-4333-8444-555555555555\`r\`n"`, /exact GUID/],
+    [`${base} -TokenAudience "urn:travel:api\`0"`, /exact GUID/],
+    [`${base} -TokenAudience "urn:travel:api\`u{0085}"`, /exact GUID/],
     [`${base} -TokenAudience ''`, /nonempty string/],
     [`${base} -JwksUri ''`, /nonempty string/],
     [`${base} -DiscoveryUrl ''`, /nonempty string/],
@@ -202,8 +206,8 @@ test("Azure MCP confirms one replacement and declining skips mutation", () => {
   const declined = invoke(`${base} -Confirm`, current, false, "n\n");
   assert.ifError(declined.error);
   assert.equal(declined.status, 0, declined.stdout + declined.stderr);
-  assert.deepEqual(JSON.parse(declined.stdout.trim().split("\n").at(-1)), { calls: ["list"], deleted: [], written: [], preserved: [],
-    secretPreserved: false, putUrl: null, authorized: false, contentType: null });
+  assert.deepEqual(JSON.parse(declined.stdout.trim().split("\n").at(-1)), { calls: [], deleted: [], written: [], preserved: [],
+    secretPreserved: false, putUrl: null, authorized: false, contentType: null, rawPayload: null });
   assert.equal(declined.stdout.includes("Configured public"), false);
   const accepted = invoke(`${base} -Confirm`, current, false, "y\n");
   assert.ifError(accepted.error);
@@ -211,6 +215,43 @@ test("Azure MCP confirms one replacement and declining skips mutation", () => {
   const result = JSON.parse(accepted.stdout.trim().split("\n").at(-1));
   assert.deepEqual(result.calls, ["list", "show", "cloud", "token", "put"]);
   assert.deepEqual(result.deleted, ["Travel__McpOAuthScopes__9"]);
+});
+
+test("Azure MCP preserves date-like unrelated strings exactly and reads only after confirmation", () => {
+  const result = run("", { Unrelated: "2026-12-27T00:00:00.000Z", Another: "2026-12-27" });
+  const properties = JSON.parse(result.rawPayload).properties;
+  assert.equal(properties.Unrelated, "2026-12-27T00:00:00.000Z");
+  assert.equal(properties.Another, "2026-12-27");
+  const declined = invoke("-PublicOrigin https://travel.test -Audience https://travel.test/api/mcp -Issuer https://issuer.test/tenant -Confirm", {}, false, "n\n");
+  assert.equal(declined.status, 0, declined.stderr);
+  assert.deepEqual(JSON.parse(declined.stdout.trim().split("\n").at(-1)).calls, []);
+});
+
+test("shared Azure app-settings lock protects same-site writers and validates a remote lease URL", () => {
+  const helper = fileURLToPath(new URL("../../azure/app-settings-lock.ps1", import.meta.url));
+  const mock = `
+$global:LASTEXITCODE=0
+$global:calls=@()
+function az {
+  $global:calls += ($args -join ' ')
+  if ($args -contains 'acquire') { return 'lease-id' }
+}
+. ${quote(helper)}
+Invoke-TravelAppSettingsLock -ResourceGroup rg -SiteName site -Action { $global:calls += 'local' }
+Invoke-TravelAppSettingsLock -ResourceGroup rg -SiteName site -LockUri 'https://synthetic.blob.core.windows.net/locks/site' -Action { $global:calls += 'remote' }
+$global:calls | ConvertTo-Json -Compress
+`;
+  const result = spawnSync("pwsh", ["-NoProfile", "-Command", mock], { encoding: "utf8" });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const calls = JSON.parse(result.stdout);
+  assert.equal(calls[0], "local");
+  assert.match(calls[1], /lease acquire.*--lease-duration -1.*--auth-mode login/);
+  assert.equal(calls[2], "remote");
+  assert.match(calls[3], /lease release.*--lease-id lease-id.*--auth-mode login/);
+  const invalid = spawnSync("pwsh", ["-NoProfile", "-Command", `. ${quote(helper)}; Invoke-TravelAppSettingsLock -ResourceGroup rg -SiteName site -LockUri 'https://untrusted.test/lock' -Action {}`], { encoding: "utf8" });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /HTTPS Azure Blob URL/);
 });
 
 test("Azure MCP rejects malformed manifest fields without writing settings", t => {
@@ -346,6 +387,10 @@ test("manifest validation rejects table-driven unsafe shapes and values before a
     [{ ...configuration, tokenAudience: "plain" }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "a".repeat(2049) }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "https://keys.test/#" }, /tokenAudience/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u0000" }, /tokenAudience/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u001f" }, /tokenAudience/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u007f" }, /tokenAudience/],
+    [{ ...configuration, tokenAudience: "urn:travel:api\u0085" }, /tokenAudience/],
     [{ ...configuration, discoveryUrl: "https://issuer.test/metadata", jwksUri: undefined }, /explicit jwksUri pin/],
     [{ ...configuration, discoveryUrl: "http://issuer.test/metadata" }, /issuer or pinned/],
     [{ ...configuration, discoveryUrl: "https://other.test/metadata" }, /issuer or pinned/],
@@ -478,6 +523,9 @@ test("JWKS validates key type, metadata and encoded key material before matching
     { ...publicKey, key_ops: ["sign"] }, { ...publicKey, kty: "oct" }, { ...publicKey, n: "YWJj" },
     { ...publicKey, n: "!" }, { ...publicKey, n: "AB" }, { ...publicKey, e: "AQA" },
     { ...publicKey, e: "AQAA" }, { ...publicKey, alg: "HS256" },
+    { ...publicKey, n: Buffer.alloc(256).toString("base64url") },
+    { ...publicKey, n: Buffer.concat([Buffer.from([0]), Buffer.alloc(255, 1)]).toString("base64url") },
+    { ...publicKey, e: Buffer.from([0, 1, 1]).toString("base64url") },
     { ...ec, crv: "P-384" }, { ...ec, x: "AA" }, { ...ec, y: "!" }, { ...ec, alg: "RS256" }];
   for (const key of invalid) {
     const mock = fixture({ [jwks]: { body: { keys: [key] } } });
@@ -503,7 +551,11 @@ test("CLI handles help, overrides, success output and failures without exposing 
   const explicit = fixture({ [custom]: { body: { issuer, jwks_uri: jwks } } });
   await runMcpOAuthCli(["--discovery-url", custom], { fetchImpl: explicit.fetchImpl, read, log });
   assert.equal(explicit.requests.some(([url]) => url === custom), true);
-  await assert.rejects(runMcpOAuthCli([], { read: async () => "{", log }), SyntaxError);
+  await assert.rejects(runMcpOAuthCli([], { read: async () => "{private-sentinel", log }), error => {
+    assert.equal(error.message, "OAuth configuration file must contain valid JSON.");
+    assert.equal(error.message.includes("private-sentinel"), false);
+    return true;
+  });
   await assert.rejects(runMcpOAuthCli([], { read: async () => JSON.stringify({ ...configuration, issuer: "http://issuer.test" }), fetchImpl: mock.fetchImpl, log }), /issuer must/);
   const help = spawnSync(process.execPath, [verifier, "--help"], { encoding: "utf8" });
   assert.ifError(help.error);

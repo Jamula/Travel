@@ -11,10 +11,12 @@ param(
     [string[]]$Scopes = @(),
     [hashtable]$ScopeGrants = @{},
     [string[]]$Algorithms = @('RS256'),
-    [string]$DiscoveryUrl
+    [string]$DiscoveryUrl,
+    [string]$SettingsLockUri
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'app-settings-lock.ps1')
 function Test-Uri([string]$Value) {
     $uri = $null
     if (-not [uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri)) { return $false }
@@ -22,7 +24,7 @@ function Test-Uri([string]$Value) {
 }
 function Test-TokenAudience([string]$Value) {
     if ($Value -match '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') { return $true }
-    if ($Value.Length -gt 2048 -or $Value -match '[\s*?#]') { return $false }
+    if ($Value.Length -gt 2048 -or $Value -match '[\s*?#\x00-\x1F\x7F-\x9F]') { return $false }
     $uri = $null
     if (-not [uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri)) { return $false }
     return -not $uri.UserInfo -and (($uri.Scheme -in @('https','api') -and $uri.Host) -or ($uri.Scheme -eq 'urn' -and $Value.Length -gt 4))
@@ -119,19 +121,17 @@ if ($WhatIfPreference) {
     Write-Output "Would configure $($settings.Count) public MCP OAuth settings for $SiteName; Azure was not contacted."
     return
 }
-$currentJson = az staticwebapp appsettings list --name $SiteName --resource-group $ResourceGroup --output json
-if ($LASTEXITCODE -ne 0 -or -not $currentJson) { throw "Azure app settings could not be read for $SiteName." }
-try { $current = ConvertFrom-Json -InputObject ($currentJson -join "`n") } catch { throw "Azure app settings could not be read for $SiteName." }
-if ($null -ne $current.PSObject.Properties['properties']) { $current = $current.properties }
-if ($null -eq $current -or $current -isnot [pscustomobject]) { throw "Azure app settings could not be read for $SiteName." }
 $desired = @($settings | ForEach-Object { $_.Split('=', 2)[0] })
 if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and remove obsolete settings')) {
+    Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $SiteName -LockUri $SettingsLockUri -Action {
+    $currentJson = az staticwebapp appsettings list --name $SiteName --resource-group $ResourceGroup --output json
+    if ($LASTEXITCODE -ne 0 -or -not $currentJson) { throw "Azure app settings could not be read for $SiteName." }
+    try { $current = Read-TravelAppSettingsJson ($currentJson -join "`n") } catch { throw "Azure app settings could not be read for $SiteName." }
     $merged = @{}
-    foreach ($property in $current.PSObject.Properties) {
-        $name = $property.Name
+    foreach ($name in $current.Keys) {
         if ($name -in $desired -or $name -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience') -or
             $name -match '^Travel__Mcp(OAuthScopes__.*|OAuthIssuers__0__(ScopeGrants__.*|ScopeMappings__.*|Algorithms__.*))$') { continue }
-        $merged[$name] = $property.Value
+        $merged[$name] = $current[$name]
     }
     foreach ($setting in $settings) {
         $name, $value = $setting.Split('=', 2)
@@ -154,6 +154,7 @@ if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and re
         throw "MCP OAuth settings could not be updated for $SiteName."
     } finally {
         $accessToken = $null; $headers = $null; $body = $null; $merged = $null; $current = $null
+    }
     }
     Write-Output "Configured public MCP OAuth settings for $SiteName; existing unrelated settings and secrets were preserved."
 }
