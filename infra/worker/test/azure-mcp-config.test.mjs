@@ -234,21 +234,22 @@ $global:LASTEXITCODE=0
 $global:calls=@()
 function az {
   $global:calls += ($args -join ' ')
-  if ($args -contains 'acquire') { return 'lease-id' }
+  if ($args -contains 'acquire') { $global:proposed = $args[[Array]::IndexOf($args, '--proposed-lease-id') + 1] }
 }
 . ${quote(helper)}
 Invoke-TravelAppSettingsLock -ResourceGroup rg -SiteName site -Action { $global:calls += 'local' }
-Invoke-TravelAppSettingsLock -ResourceGroup rg -SiteName site -LockUri 'https://synthetic.blob.core.windows.net/locks/site' -Action { $global:calls += 'remote' }
-$global:calls | ConvertTo-Json -Compress
+Invoke-TravelAppSettingsLock -ResourceGroup rg -SiteName site -LockUri 'https://synthetic.blob.core.windows.net/locks/nested%2Fsite' -Action { $global:calls += 'remote' }
+@{calls=$global:calls;proposed=$global:proposed} | ConvertTo-Json -Compress
 `;
   const result = spawnSync("pwsh", ["-NoProfile", "-Command", mock], { encoding: "utf8" });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  const calls = JSON.parse(result.stdout);
+  const { calls, proposed } = JSON.parse(result.stdout);
   assert.equal(calls[0], "local");
-  assert.match(calls[1], /lease acquire.*--lease-duration -1.*--auth-mode login/);
+  assert.match(calls[1], /lease acquire --account-name synthetic --container-name locks --blob-name nested\/site --lease-duration -1 --proposed-lease-id [0-9a-f-]+ --auth-mode login --output none/);
   assert.equal(calls[2], "remote");
-  assert.match(calls[3], /lease release.*--lease-id lease-id.*--auth-mode login/);
+  assert.ok(calls[3].includes(`--lease-id ${proposed}`));
+  assert.match(calls[3], /lease release --account-name synthetic --container-name locks --blob-name nested\/site.*--auth-mode login/);
   const invalid = spawnSync("pwsh", ["-NoProfile", "-Command", `. ${quote(helper)}; Invoke-TravelAppSettingsLock -ResourceGroup rg -SiteName site -LockUri 'https://untrusted.test/lock' -Action {}`], { encoding: "utf8" });
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /HTTPS Azure Blob URL/);
@@ -452,6 +453,8 @@ test("verifier defaults to RS256 and accounts for unique expanded RSA and EC alg
   const ec = { kty: "EC", kid: "ec", crv: "P-256", x: "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY", y: "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU" };
   const cases = [
     [[rsa, publicKey], undefined, false],
+    [[publicKey, { ...publicKey, n: Buffer.concat([Buffer.from([0]), Buffer.alloc(255, 1)]).toString("base64url") }], undefined, false],
+    [[publicKey, { ...publicKey, e: Buffer.from([0, 1, 1]).toString("base64url") }], undefined, false],
     [[rsa, { ...publicKey, kid: "another" }], undefined, true],
     [[publicKey, publicKey], undefined, false],
     [[publicKey, publicKey, { ...publicKey, kid: "another" }], undefined, true],

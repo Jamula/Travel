@@ -1,26 +1,32 @@
 function Invoke-TravelAppSettingsLock {
     param([string]$ResourceGroup, [string]$SiteName, [string]$LockUri, [scriptblock]$Action)
-    if ($LockUri) {
+    $id = "$($ResourceGroup.ToLowerInvariant())/$($SiteName.ToLowerInvariant())"
+    $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($id))).Replace('-', '')
+    $name = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { "Global\TravelAzureSettings-$hash" } else { "TravelAzureSettings-$hash" }
+    $mutex = [Threading.Mutex]::new($false, $name)
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne([TimeSpan]::FromSeconds(30)) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw 'An Azure app-settings writer is already running on this host; retry after it finishes.' }
+        if (-not $LockUri) { return & $Action }
         $uri = $null
         if (-not [uri]::TryCreate($LockUri, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.Host -notmatch '\.blob\.core\.windows\.net$') {
             throw 'SettingsLockUri must be an HTTPS Azure Blob URL without credentials, query or fragment.'
         }
-        $lease = az storage blob lease acquire --blob-url $LockUri --lease-duration -1 --auth-mode login --query leaseId -o tsv --only-show-errors
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($lease)) { throw 'Azure app-settings lock could not be acquired; no settings were changed.' }
+        $parts = $uri.AbsolutePath.TrimStart('/').Split('/', 2)
+        if ($parts.Count -ne 2 -or -not $parts[0] -or -not $parts[1]) { throw 'SettingsLockUri must contain a container and blob name.' }
+        $account = $uri.Host.Split('.')[0]
+        $container = [uri]::UnescapeDataString($parts[0])
+        $blob = [uri]::UnescapeDataString($parts[1])
+        $lease = [guid]::NewGuid().ToString()
+        az storage blob lease acquire --account-name $account --container-name $container --blob-name $blob --lease-duration -1 --proposed-lease-id $lease --auth-mode login --output none --only-show-errors
+        if ($LASTEXITCODE -ne 0) { throw 'Azure app-settings lock could not be acquired; no settings were changed.' }
         try { return & $Action }
         finally {
-            az storage blob lease release --blob-url $LockUri --lease-id $lease --auth-mode login --output none --only-show-errors
+            az storage blob lease release --account-name $account --container-name $container --blob-name $blob --lease-id $lease --auth-mode login --output none --only-show-errors
             if ($LASTEXITCODE -ne 0) { Write-Warning 'Azure app-settings lock could not be released; an operator must inspect the lease before retrying.' }
         }
-    }
-    $id = "$($ResourceGroup.ToLowerInvariant())/$($SiteName.ToLowerInvariant())"
-    $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($id))).Replace('-', '')
-    $mutex = [Threading.Mutex]::new($false, "TravelAzureSettings-$hash")
-    $held = $false
-    try {
-        $held = $mutex.WaitOne([TimeSpan]::FromSeconds(30))
-        if (-not $held) { throw 'An Azure app-settings writer is already running on this host; retry after it finishes.' }
-        return & $Action
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()

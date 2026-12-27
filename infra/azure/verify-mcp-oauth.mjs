@@ -59,7 +59,7 @@ function signingKey(key, allowed) {
     (!Array.isArray(key.key_ops) || key.key_ops.some(value => typeof value !== "string") || !key.key_ops.includes("verify"))) return [];
   if (key.kty === "RSA") {
     const n = base64url(key.n); const e = base64url(key.e);
-    if (!(n?.length >= 256 && n.length <= 1024 && n[0] !== 0 && e?.length >= 3 && e.length <= 8 && e[0] !== 0 && (e[e.length - 1] & 1) === 1)) return [];
+    if (!(n?.length >= 256 && n.length <= 1024 && e?.length >= 3 && e.length <= 8 && (e[e.length - 1] & 1) === 1)) return [];
     return key.alg === undefined ? allowed.filter(value => ["RS256", "PS256"].includes(value)) :
       ["RS256", "PS256"].includes(key.alg) && allowed.includes(key.alg) ? [key.alg] : [];
   }
@@ -71,7 +71,7 @@ function signingKey(key, allowed) {
 }
 
 function importSigningKey(key, algorithm) {
-  if (algorithm !== "ES256") return true;
+  if (algorithm !== "ES256") return base64url(key.n)[0] !== 0 && base64url(key.e)[0] !== 0;
   try {
     createPublicKey({ format: "jwk", key: { kty: "EC", crv: "P-256", x: key.x, y: key.y } });
     return true;
