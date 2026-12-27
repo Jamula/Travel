@@ -35,7 +35,7 @@ function origin(value) {
 }
 
 function tokenAudience(value) {
-  if (typeof value !== "string" || value.length > 2048 || /[\s*?#]/.test(value)) return false;
+  if (typeof value !== "string" || value.length > 2048 || /[\s*?#\u0000-\u001f\u007f-\u009f]/.test(value)) return false;
   if (guid.test(value)) return true;
   try {
     const url = new URL(value);
@@ -59,7 +59,7 @@ function signingKey(key, allowed) {
     (!Array.isArray(key.key_ops) || key.key_ops.some(value => typeof value !== "string") || !key.key_ops.includes("verify"))) return [];
   if (key.kty === "RSA") {
     const n = base64url(key.n); const e = base64url(key.e);
-    if (!(n?.length >= 256 && n.length <= 1024 && e?.length >= 3 && e.length <= 8 && (e[e.length - 1] & 1) === 1)) return [];
+    if (!(n?.length >= 256 && n.length <= 1024 && n[0] !== 0 && e?.length >= 3 && e.length <= 8 && e[0] !== 0 && (e[e.length - 1] & 1) === 1)) return [];
     return key.alg === undefined ? allowed.filter(value => ["RS256", "PS256"].includes(value)) :
       ["RS256", "PS256"].includes(key.alg) && allowed.includes(key.alg) ? [key.alg] : [];
   }
@@ -321,7 +321,9 @@ export async function runMcpOAuthCli(args, { fetchImpl = fetch, read = readFile,
       } else if (index === 0 && !arg.startsWith("--")) file = resolve(arg);
       else throw new Error("Unknown argument; use --help.");
     }
-    const config = JSON.parse(await read(file, "utf8"));
+    const text = await read(file, "utf8");
+    let config;
+    try { config = JSON.parse(text); } catch { throw new Error("OAuth configuration file must contain valid JSON."); }
     const result = await verifyMcpOAuth({ ...config, ...overrides }, { fetchImpl });
     log(JSON.stringify({ ...result, tokenClaimVerified: false, chatgptConnectionVerified: false }));
   }
