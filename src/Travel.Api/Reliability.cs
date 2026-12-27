@@ -145,7 +145,8 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         if (row is { } created)
         {
             Record(RemindersCount, "schedule", "ok");
-            return Http.Json(await ReminderView(created, token, preserveCommitted: true), 201);
+            return Http.Json(body.SourceKey is null ? ReminderView(created, null, Freshness(null, null, clock)) :
+                await ReminderView(created, token, preserveCommitted: true), 201);
         }
         var winner = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
         if (winner is { } raced) return await Match(raced, body, due, token) ? Http.Json(await ReminderView(raced, token, preserveCommitted: true)) : Http.Error(Http.Conflict);
@@ -414,7 +415,10 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             if (verified > now) valid = false;
             if (valid && age is { } seconds && now - verified >= TimeSpan.FromSeconds(seconds)) stale = true;
         }
-        return (stale ? "stale" : status == "confirmed" && valid ? "confirmed" : status is "conflicted" or "suggested" ? status : "unverified", stale);
+        if (status == "conflicted") return ("conflicted", stale);
+        if (stale) return ("stale", true);
+        if (!valid) return ("unverified", false);
+        return (status is "confirmed" or "suggested" ? status : "unverified", false);
     }
 
     internal static async Task<SourceFreshness> SourceFreshnessAsync(IWorkerGateway data, string tripId, string? key, TimeProvider clock, CancellationToken token)

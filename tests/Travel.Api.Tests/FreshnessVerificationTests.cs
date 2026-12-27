@@ -264,7 +264,7 @@ public sealed class FreshnessVerificationTests
         var legacy = await host.Schedule(owner, "legacy", null);
         Assert.AreEqual(JsonValueKind.Null, legacy.GetProperty("sourceKey").ValueKind);
         Assert.AreEqual("unverified", legacy.GetProperty("sourceStatus").GetString());
-        Assert.AreEqual(cosmos ? 0 : 1, host.Queries(Sql("ReminderSource")), "Legacy SQLite rows still fall back to the point association lookup.");
+        Assert.AreEqual(0, host.Queries(Sql("ReminderSource")), "A newly scheduled unlinked reminder cannot have an association.");
         host.Reset();
         var legacyList = (await host.Get(trip, "reminders", owner)).GetProperty("reminders");
         Assert.AreEqual(1, legacyList.GetArrayLength());
@@ -494,6 +494,54 @@ public sealed class FreshnessVerificationTests
         AssertLink(metadata, "confirmed", "official-domain", OfficialUrl);
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Dietary_reminders_and_readiness_share_missing_and_conflicted_freshness(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        var reminder = await host.Schedule(owner, "dietary", "dietary");
+        await host.SetSourceState(trip, "dietary", "suggested", null);
+        var readiness = await host.Get(trip, "readiness", owner);
+        var linked = await host.Get(trip, $"reminders/{reminder.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual("unverified", readiness.GetProperty("dietaryEvidenceStatus").GetString());
+        Assert.AreEqual("unverified", linked.GetProperty("sourceStatus").GetString());
+        Assert.IsFalse(linked.GetProperty("sourceFreshness").GetProperty("confirmed").GetBoolean());
+
+        await host.SetSourceState(trip, "dietary", "conflicted", "2026-12-21T12:00:00Z");
+        var patch = await host.Send("PATCH", $"/api/v1/trips/{trip}/freshness/dietary", owner, new { stale = true });
+        Assert.AreEqual(HttpStatusCode.OK, patch.StatusCode, await patch.Content.ReadAsStringAsync());
+        readiness = await host.Get(trip, "readiness", owner);
+        linked = await host.Get(trip, $"reminders/{reminder.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual("conflicted", readiness.GetProperty("dietaryEvidenceStatus").GetString());
+        Assert.AreEqual("conflicted", linked.GetProperty("sourceStatus").GetString());
+        Assert.IsTrue(readiness.GetProperty("dietaryStale").GetBoolean());
+        Assert.IsTrue(linked.GetProperty("sourceFreshness").GetProperty("stale").GetBoolean());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Readiness_without_a_source_keeps_only_the_top_level_timestamp(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        const string timestamp = "2026-12-21T11:00:00Z";
+        await host.SetReadinessTimestampWithoutSource(trip, timestamp);
+        var readiness = await host.Get(trip, "readiness", owner);
+        Assert.AreEqual(timestamp, readiness.GetProperty("checkedAt").GetString());
+        Assert.AreEqual("unverified", readiness.GetProperty("sourceStatus").GetString());
+        var freshness = readiness.GetProperty("sourceFreshness");
+        Assert.AreEqual(JsonValueKind.Null, freshness.GetProperty("key").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, freshness.GetProperty("checkedAt").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, freshness.GetProperty("lastVerifiedAt").ValueKind);
+    }
+
     private static void AssertLink(JsonElement row, string status, string provenance, string? url)
     {
         var link = row.GetProperty("officialLink");
@@ -610,6 +658,36 @@ public sealed class FreshnessVerificationTests
             var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
             var source = data["sources"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
             source["url"] = url;
+            Assert.IsTrue(await store.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task SetSourceState(string trip, string key, string status, string? checkedAt)
+        {
+            if (store is null)
+            {
+                await gateway.Query("UPDATE sources SET status=?,checked_at=? WHERE trip_id=? AND key=?", [status, checkedAt, trip, key], default);
+                return;
+            }
+            var item = store.Snapshot().Single(value => value.Type == "import" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
+            var source = data["sources"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
+            source["status"] = status; source["checked_at"] = checkedAt;
+            Assert.IsTrue(await store.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task SetReadinessTimestampWithoutSource(string trip, string timestamp)
+        {
+            if (store is null)
+            {
+                await gateway.Query("PRAGMA ignore_check_constraints=ON", [], default);
+                await gateway.Query("UPDATE travel_readiness SET source_id=NULL,source_reference=NULL,source_url=NULL,checked_at=? WHERE trip_id=?", [timestamp, trip], default);
+                await gateway.Query("PRAGMA ignore_check_constraints=OFF", [], default);
+                return;
+            }
+            var item = store.Snapshot().Single(value => value.Type == "import" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
+            var readiness = data["readiness"]!;
+            readiness["source_id"] = null; readiness["source_reference"] = null; readiness["source_url"] = null; readiness["checked_at"] = timestamp;
             Assert.IsTrue(await store.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
         }
 

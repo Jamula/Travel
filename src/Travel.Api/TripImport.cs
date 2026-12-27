@@ -337,9 +337,10 @@ public static class TripImport
         var checkedAt = Field("source_id") is not null ? Field("source_checked_at") : Field("checked_at");
         var sourceKey = Field("source_key");
         var url = ReliabilityService.SafeUrl(Field("source_id") is not null ? Field("linked_source_url") : Field("source_url"));
+        var sourceCheckedAt = Field("source_id") is not null ? Field("source_checked_at") : null;
         var freshness = new SourceFreshness(sourceKey, source, source == "confirmed",
             readiness is { } staleRow && staleRow.TryGetProperty("source_stale", out var stale) && stale.ValueKind != JsonValueKind.Null && stale.GetInt64() == 1 ||
-                source == "stale", checkedAt, checkedAt,
+                source == "stale", sourceCheckedAt, sourceCheckedAt,
             readiness is { } ageRow && ageRow.TryGetProperty("source_max_age_seconds", out var age) && age.ValueKind != JsonValueKind.Null ? age.GetInt32() : null,
             ReliabilityService.OfficialLinkFor(url, source));
         var entryStatus = status == "confirmed" && source != "confirmed" ? "unverified" : status;
@@ -407,12 +408,8 @@ public static class TripImport
         var valid = !string.IsNullOrWhiteSpace(verified) && Timestamp(verified);
         var maxAge = value.TryGetProperty(age, out var maximum) && maximum.ValueKind == JsonValueKind.Number ? maximum.GetInt64() : (long?)null;
         var expiry = valid && maxAge is >= 0 && maxAge <= 31536000 ? ToUtc(verified!).AddSeconds(maxAge.Value) : (DateTimeOffset?)null;
-        var explicitStale = value.TryGetProperty(stale, out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
-        var isStale = explicitStale || expiry is { } end && clock.GetUtcNow() >= end;
-        if (raw == "conflicted") return ("conflicted", isStale, expiry is { } conflictExpiry ? ExpiryText(conflictExpiry) : null);
-        if (!valid) return ("unverified", isStale, null);
-        var label = isStale ? "stale" : ReliabilityService.SourceState(raw ?? "unverified", verified, value, stale, age, clock).Status;
-        return (label, isStale, expiry is { } sourceExpiry ? ExpiryText(sourceExpiry) : null);
+        var evidence = ReliabilityService.SourceState(raw ?? "unverified", verified, value, stale, age, clock);
+        return (evidence.Status, evidence.Stale, expiry is { } sourceExpiry ? ExpiryText(sourceExpiry) : null);
     }
 
     private static string? SafeUrl(string? value) => ReliabilityService.SafeUrl(value);
