@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using OpenTelemetry;
+using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
@@ -113,13 +114,13 @@ public static class Observability
                     .AddHttpClientInstrumentation(o => o.RecordException = false)
                     .AddProcessor(new SafeActivityProcessor());
                 if (endpoint is not null)
-                    tracing.AddOtlpExporter(o => o.Endpoint = endpoint);
+                    tracing.AddOtlpExporter(o => ConfigureExporter(o, endpoint, "traces"));
             })
             .WithMetrics(metrics =>
             {
                 metrics.AddMeter(Source);
                 if (endpoint is not null)
-                    metrics.AddOtlpExporter(o => o.Endpoint = endpoint);
+                    metrics.AddOtlpExporter(o => ConfigureExporter(o, endpoint, "metrics"));
             });
         logging.AddOpenTelemetry(logs =>
         {
@@ -128,8 +129,22 @@ public static class Observability
             logs.ParseStateValues = true;
             logs.AddProcessor(new SafeLogProcessor());
             if (endpoint is not null)
-                logs.AddOtlpExporter(o => o.Endpoint = endpoint);
+                logs.AddOtlpExporter(o => ConfigureExporter(o, endpoint, "logs"));
         });
+    }
+
+    public static void ConfigureExporter(OtlpExporterOptions options, Uri endpoint, string signal)
+    {
+        if (signal is not ("traces" or "metrics" or "logs")) throw new ArgumentOutOfRangeException(nameof(signal));
+        if (IsWorkerEndpoint(endpoint))
+        {
+            options.Protocol = OtlpExportProtocol.HttpProtobuf;
+            options.Endpoint = new Uri(endpoint, "/v1/" + signal);
+        }
+        else
+        {
+            options.Endpoint = endpoint;
+        }
     }
 
     internal static void EnableCosmosTracing() => AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", true);
@@ -176,7 +191,7 @@ public static class Observability
 
     private static readonly HashSet<string> Operations = new(StringComparer.Ordinal)
     {
-        "azure.request", "http.request", "query", "query_unsupported", "health", "document_exists", "document_get", "document_put", "unmatched",
+        "azure.request", "http.request", "query", "query_unsupported", "health", "document_get", "document_exists", "document_put", "unmatched",
         "archive.entry.create", "archive.export", "archive.lesson.create", "archive.lessons", "archive.memories", "archive.memory.create",
         "archive.read", "archive.restore", "auth.bootstrap", "auth.invite", "auth.logout", "auth.recovery", "auth.recovery.rotate",
         "auth.redeem", "auth.revoke", "auth.session", "auth.session.trips", "collaboration.conflicts", "collaboration.history", "collaboration.message.create",
@@ -192,7 +207,7 @@ public static class Observability
         "template.list", "template.read", "template.update", "trip.archive", "trip.create", "trip.dashboard", "trip.document.metadata",
         "trip.documents", "trip.edit", "trip.import", "trip.itinerary", "trip.itinerary.create", "trip.itinerary.read", "trip.itinerary.edit",
         "trip.list", "trip.read", "trip.readiness", "trip.reservations",
-        "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete",
+        "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import",
         "trip.restore", "trip.settings", "trip.source.delete", "trip.source.read", "trip.source.update", "trip.sources", "trip.template_entries",
         "origin", "session", "schedule", "retry", "read", "update", "entry.create", "memories", "lessons", "export", "restore", "message.create", "message.edit",
         "delivery", "failure", "unknown", "cosmos.operation"
@@ -206,7 +221,7 @@ public static class Observability
         "server_error", "invalid_response", "sourced", "unverified", "superseded"
     };
 
-    internal static bool AllowedTag(string key, object? value) => key switch
+    public static bool AllowedTag(string key, object? value) => key switch
     {
         "http.request.method" => value is string method && method is "GET" or "POST" or "PUT" or "PATCH" or "DELETE" or "HEAD" or "OPTIONS",
         "http.response.status_code" => value is int status && status is >= 100 and <= 599,
@@ -256,6 +271,7 @@ public sealed class SafeLogProcessor : BaseProcessor<OpenTelemetry.Logs.LogRecor
         if (data.CategoryName is null || data.CategoryName != "Travel.Api" &&
             !data.CategoryName.StartsWith("Travel.Api.", StringComparison.Ordinal))
         {
+            data.CategoryName = "Travel.Api";
             data.Body = null;
             data.Attributes = null;
             data.Exception = null;

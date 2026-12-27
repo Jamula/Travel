@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using OpenTelemetry;
+using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -64,6 +65,8 @@ public sealed class ObservabilityTests
         Data_boundary_rejects_unapproved_operation_and_outcome_values();
         Export_destination_requires_explicit_remote_approval_and_rejects_sensitive_url_components();
         await Cosmos_sdk_emits_sanitized_operation_spans();
+        Worker_exporter_uses_http_protobuf_and_signal_paths();
+        New_fixed_operations_and_outcomes_are_preserved();
     }
 
     private static async Task Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels()
@@ -300,6 +303,7 @@ public sealed class ObservabilityTests
             logger.LogInformation("Raw {Operation} {Outcome} {Status} {Booking}", Private, Private, 999, Private);
             factory.CreateLogger("Travel.Api." + Private).LogInformation("Raw {Token}", Private);
             factory.CreateLogger("Travel.ApiOther").LogInformation("Raw {Token}", Private);
+            factory.CreateLogger("Travel.ApiOther." + Private).LogInformation("Raw {Token}", Private);
         }
         Assert.IsTrue(logs.Any(log => log == "request||formatted="));
         Assert.IsTrue(logs.Any(log => log == "||formatted="));
@@ -307,6 +311,37 @@ public sealed class ObservabilityTests
         Assert.IsFalse(logs.Any(log => log.Contains(Private, StringComparison.Ordinal)));
         Assert.IsTrue(categories.Contains("Travel.Api"));
         Assert.IsFalse(categories.Any(category => category.Contains(Private, StringComparison.Ordinal)));
+        Assert.IsTrue(categories.All(category => category == "Travel.Api" || category == "Travel.Api.Observability"));
+    }
+
+    private static void Worker_exporter_uses_http_protobuf_and_signal_paths()
+    {
+        var worker = Observability.ResolveEndpoint(Observability.WorkerOtelEndpoint, null)!;
+        foreach (var signal in new[] { "traces", "metrics", "logs" })
+        {
+            var options = new OtlpExporterOptions();
+            Observability.ConfigureExporter(options, worker, signal);
+            Assert.AreEqual(OtlpExportProtocol.HttpProtobuf, options.Protocol);
+            Assert.AreEqual($"http://travel-otel.internal/v1/{signal}", options.Endpoint.AbsoluteUri);
+        }
+        var approved = new Uri("https://approved.test/custom");
+        var explicitOptions = new OtlpExporterOptions();
+        Observability.ConfigureExporter(explicitOptions, approved, "traces");
+        Assert.AreEqual(approved, explicitOptions.Endpoint);
+    }
+
+    private static void New_fixed_operations_and_outcomes_are_preserved()
+    {
+        foreach (var operation in new[] { "document_exists", "identity.oidc.complete", "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import" })
+            Assert.IsTrue(Observability.AllowedTag("operation", operation), operation);
+        Assert.IsTrue(Observability.AllowedTag("outcome", "superseded"));
+        var activity = new Activity("data.gateway");
+        var sanitizer = new SafeActivityProcessor();
+        activity.SetTag("operation", "document_exists");
+        activity.SetTag("outcome", "superseded");
+        sanitizer.OnEnd(activity);
+        Assert.AreEqual("document_exists", activity.GetTagItem("operation"));
+        Assert.AreEqual("superseded", activity.GetTagItem("outcome"));
     }
 
     private static void Data_boundary_rejects_unapproved_operation_and_outcome_values()
