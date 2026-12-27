@@ -176,4 +176,4 @@ BEGIN
   INSERT INTO audit_events(id,actor_id,trip_id,action,revision,created_at)
     VALUES(lower(hex(randomblob(16))),NEW.actor_id,NEW.trip_id,'import.rollback',(SELECT revision FROM m08_import_drafts WHERE id=NEW.draft_id),NEW.created_at);
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(11,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(13,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
