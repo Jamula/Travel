@@ -530,6 +530,10 @@ const trackingRuns = issue => {
   if (issue?.state !== "open" || !marked(issue, alertMarker)) return [];
   return [...new Set([...issue.body.matchAll(/<!-- travel-monitoring-tracking:(\d+) -->/g)].map(match => positive(match[1])).filter(Boolean))];
 };
+const trustedTracking = async (github, run) => {
+  const comments = await github.pages(`/issues/${trackingIssue}/comments`, "comments", Infinity);
+  return comments.some(comment => marked(comment, `<!-- travel-monitoring-synthetic-run:${run}:failure -->`));
+};
 const originRuns = issue => {
   if (issue?.state !== "open" || !marked(issue, syntheticMarker)) return [];
   return [...new Set([...issue.body.matchAll(/<!-- travel-monitoring-synthetic-run:(\d+) -->/g)].map(match => positive(match[1])).filter(Boolean))];
@@ -722,7 +726,8 @@ async function main() {
       const incident = lookup.value;
       const remaining = outstanding(incident, evidence).filter(key => key !== "notification-tracking");
       const tracking = trackingRuns(incident);
-      const candidates = tracking.length ? tracking : evidence.syntheticFailureRequested && evidence.attempt > 1 ? [evidence.runId] : [];
+      const candidates = [...new Set([...tracking, ...(evidence.syntheticFailureRequested && evidence.attempt > 1 &&
+        (originRuns(incident).includes(evidence.runId) || await trustedTracking(github, evidence.runId)) ? [evidence.runId] : [])])];
       evidence.trackingRuns = candidates;
       const results = remaining.length ? [{ status: "fulfilled", value: { action: "pending", remaining } }] :
         await Promise.allSettled(candidates.map(run => {

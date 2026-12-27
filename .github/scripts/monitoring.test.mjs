@@ -517,6 +517,17 @@ test("cross-run synthetic recovery comments link the actual verifier while prese
   assert.doesNotMatch(posts[0].body, /actions\/runs\/123\/attempts\/2/);
 });
 
+test("current rerun tracking is reconciled from trusted comments even when incident IDs differ", async () => {
+  const issue = { state: "open", body: "<!-- travel-monitoring-alert:v1 -->\n<!-- travel-monitoring-tracking:122 -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, path.endsWith("/109/comments") ?
+      [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }] : [issue]);
+    return response(201, {});
+  });
+  const data = { ...await collectEvidence({ ...options, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
+  assert.deepEqual(await notifyTrackingIssue(github, data, "cyrusjamula", issue), { action: "recovery-commented", number: 109 });
+});
+
 test("lookup failures add a named check and revocation failures preserve primary probe errors", async () => {
   const { fetchImpl } = fixture({ revoke: 503 });
   const calls = [];
