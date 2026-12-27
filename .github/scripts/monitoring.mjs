@@ -399,7 +399,9 @@ export async function releaseRollout(github) {
 
 export async function releaseBaseline(github) {
   const runs = await github.pages("/actions/workflows/azure-deploy.yml/runs?event=workflow_dispatch&status=success", "workflow_runs", 3);
+  const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
   const candidates = uniqueRuns(runs.map(workflowRun)).filter(run => run.id && run.attempt && run.revision &&
+    (!run.at || Date.parse(run.at) >= cutoff) &&
     (run.conclusion === "success" || !run.conclusion) && (run.branch === "main" || /^v[0-9A-Za-z._-]+$/.test(run.branch ?? "")));
   const qualifying = [];
   for (let index = 0; index < candidates.length; index += 8) {
@@ -541,8 +543,8 @@ const setSyntheticRuns = (body, runs) => {
 };
 const previousRequirements = issue => {
   const marker = issue?.body?.match(/<!-- travel-monitoring-required:([a-z0-9,-]+) -->/)?.[1];
-  const legacy = issue?.body?.match(/Failed checks: ([a-z0-9,-]+)\./)?.[1];
-  return [...new Set((marker ?? legacy ?? "").split(",").filter(key => checkKey.test(key)))];
+  const legacy = issue?.body?.match(/Failed checks: ([a-z0-9, -]+)\./)?.[1];
+  return [...new Set((marker ?? legacy ?? "").split(",").map(key => key.trim()).filter(key => checkKey.test(key)))];
 };
 const satisfied = (key, evidence, issue = null) => key === "public" ? publicGate(evidence.checks) === "observed" :
   key === "synthetic" ? evidence.status === "passed" && evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed" &&
@@ -561,19 +563,21 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
   const issue = await findAlert(github);
-  const required = [...new Set([...outstanding(issue, evidence), ...currentFailures(evidence)])];
+  const previous = issue?.state === "open" ? previousRequirements(issue) : [];
+  const required = [...new Set([...(evidence.status === "failed" ? previous : outstanding(issue, evidence)), ...currentFailures(evidence)])];
   let runs = syntheticRuns(issue);
   if (evidence.syntheticFailureTriggered === true && !runs.includes(evidence.runId)) runs.push(evidence.runId);
-  if (evidence.status === "passed" && evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed")
+  if (evidence.status === "passed" && evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed" &&
+      evidence.checks?.["notification-tracking"]?.status === "passed")
     runs = runs.filter(id => id !== evidence.runId);
   if (runs.length) evidence.syntheticRuns = runs;
   if (runs.length && !required.includes("synthetic")) required.push("synthetic");
   else if (!runs.length && required.includes("synthetic") && previousRequirements(issue).includes("synthetic") &&
     evidence.status === "passed" && evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed" &&
+    evidence.checks?.["notification-tracking"]?.status === "passed" &&
     (!syntheticRun(issue) || syntheticRun(issue) === evidence.runId) && !syntheticRuns(issue).length)
     required.splice(required.indexOf("synthetic"), 1);
-  if (evidence.status === "failed" && evidence.checks?.synthetic?.status === "passed" &&
-      evidence.syntheticFailureRequested === true && evidence.attempt > 1 && syntheticRuns(issue).includes(evidence.runId) &&
+  if (evidence.status === "failed" && previousRequirements(issue).includes("synthetic") &&
       !required.includes("synthetic")) required.push("synthetic");
   evidence.requiredChecks = required;
   if (evidence.status === "passed") {

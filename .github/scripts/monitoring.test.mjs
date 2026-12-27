@@ -356,6 +356,21 @@ test("release baseline selects job completion order and rejects absent, expired,
   assert.deepEqual(artifactRequests.sort((a, b) => a - b), [10, 50, 60, 70, 80, 90]);
 });
 
+test("release baseline skips historical runs outside artifact retention", async () => {
+  const calls = [];
+  const github = githubMock(async path => {
+    calls.push(path);
+    if (path.endsWith("/runs")) return response(200, { workflow_runs: [
+      { id: 1, run_attempt: 1, head_branch: "main", head_sha: revision, updated_at: "2020-01-01T00:00:00Z" },
+      { id: 2, run_attempt: 1, head_branch: "main", head_sha: revision, updated_at: new Date().toISOString() },
+    ] });
+    if (path.endsWith("/2/jobs")) return response(200, { jobs: [] });
+    throw new Error("Unexpected GitHub path");
+  });
+  assert.equal(await releaseBaseline(github), null);
+  assert.equal(calls.some(path => path.includes("/1/jobs") || path.includes("/1/artifacts")), false);
+});
+
 test("a discovered production baseline mismatch fails the workflow, and an invalid explicit override is not ignored", async () => {
   const evidence = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
   assert.equal(evidence.status, "passed");
@@ -472,6 +487,7 @@ test("synthetic recovery and backfill require the matching incident run", async 
   assert.deepEqual(await notify(github, older), { action: "pending", number: 333, remaining: ["synthetic"] });
   assert.equal(issue.state, "open");
   const matching = await collectEvidence({ ...options, runId: 123, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  matching.checks["notification-tracking"] = { status: "passed" };
   assert.deepEqual(await notify(github, matching), { action: "closed", number: 333 });
 });
 
@@ -498,9 +514,11 @@ test("synthetic requirements persist across failed reruns and multiple failed ru
   const scheduled = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
   assert.deepEqual(await notify(github, scheduled), { action: "pending", number: 333, remaining: ["synthetic"] });
   const recovered123 = await collectEvidence({ ...options, runId: 123, runAttempt: 3, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  recovered123.checks["notification-tracking"] = { status: "passed" };
   assert.deepEqual(await notify(github, recovered123), { action: "pending", number: 333, remaining: ["synthetic"] });
   assert.match(issue.body, /travel-monitoring-synthetic-runs:124/);
   const recovered124 = await collectEvidence({ ...options, runId: 124, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  recovered124.checks["notification-tracking"] = { status: "passed" };
   assert.deepEqual(await notify(github, recovered124), { action: "closed", number: 333 });
 });
 
@@ -780,6 +798,7 @@ test("native owner alert is created, retained for repeated failures and closed o
   await notify(github, evidence, { owner: "cyrusjamula" });
   assert.equal(mutations.filter(item => item.path.endsWith("/comments")).length, 0);
   const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
+  recovered.checks["notification-tracking"] = { status: "passed" };
   assert.deepEqual(await notify(github, recovered, { owner: "cyrusjamula" }), { action: "closed", number: 333 });
   assert.match(mutations.find(item => item.path.endsWith("/comments")).body.body, /Recovery verified/);
   assert.equal(mutations.find(item => item.body.state === "closed").body.state_reason, "completed");
