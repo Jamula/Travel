@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createPublicKey } from "node:crypto";
 
 const defaults = new URL("./mcp-oauth.json", import.meta.url);
 const fields = new Set(["publicOrigin", "audience", "issuer", "jwksUri", "tokenAudience", "algorithms", "scopes", "scopeGrants", "discoveryUrl"]);
@@ -8,6 +9,8 @@ const algorithms = new Set(["RS256", "ES256", "PS256"]);
 const grants = new Map([["read", "read"], ["write", "write"], ["travel:read", "read"], ["travel:write", "write"]]);
 const scopeToken = value => typeof value === "string" && value.length <= 256 && /^[\x21\x23-\x5b\x5d-\x7e]+$/.test(value);
 const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const maxDocument = 262144;
+const maxDepth = 16;
 
 function safeUrl(value) {
   if (typeof value !== "string" || /[\s?#]/.test(value)) return;
@@ -57,6 +60,14 @@ function signingKey(key, allowed) {
       (key.alg === undefined || key.alg === "ES256") && allowed.includes("ES256") ? ["ES256"] : [];
   }
   return [];
+}
+
+function importSigningKey(key, algorithm) {
+  if (algorithm !== "ES256") return true;
+  try {
+    createPublicKey({ format: "jwk", key: { kty: "EC", crv: "P-256", x: key.x, y: key.y } });
+    return true;
+  } catch { return false; }
 }
 
 export function validateMcpOAuthConfiguration(value) {
@@ -132,8 +143,81 @@ async function request(fetchImpl, target, label, options = {}) {
   return response;
 }
 
-async function json(response, label) {
-  try { return await response.json(); } catch { throw new Error(`${label}: expected JSON.`); }
+async function documentBytes(response, label) {
+  const length = response.headers?.get("content-length");
+  if (length !== null && length !== undefined && /^\d+$/.test(length) && Number(length) > maxDocument) {
+    if (response.body?.cancel) void response.body.cancel().catch(() => {});
+    throw new Error(`${label}: expected JSON (maximum ${maxDocument} bytes).`);
+  }
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxDocument) {
+        void reader.cancel().catch(() => {});
+        throw new Error(`${label}: expected JSON (maximum ${maxDocument} bytes).`);
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks, size);
+  } finally { reader.releaseLock(); }
+}
+
+function jsonProperties(text, kind, invalidKeys, label) {
+  const stack = [];
+  const tokens = /"(?:\\.|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:]+/g;
+  for (const [token] of text.matchAll(tokens)) {
+    const frame = stack.at(-1);
+    if (token === "{" || token === "[") {
+      const root = stack.length === 0;
+      const keys = token === "[" && frame?.kind === "root" && frame.property === "keys" && kind === "jwks";
+      const key = token === "{" && frame?.kind === "keys";
+      stack.push({ token, kind: root && token === "{" ? "root" : keys ? "keys" : key ? "key" : "",
+        property: undefined, expectKey: token === "{", index: 0, names: new Set(), keyIndex: key ? frame.index : undefined });
+      if (stack.length > maxDepth) throw new Error(`${label}: expected JSON (maximum depth ${maxDepth}).`);
+    } else if (token === "}" || token === "]") {
+      stack.pop();
+    } else if (token === ",") {
+      if (frame?.token === "{") { frame.expectKey = true; frame.property = undefined; }
+      else if (frame?.token === "[") frame.index++;
+    } else if (frame?.expectKey && token.startsWith('"')) {
+      const name = JSON.parse(token);
+      frame.expectKey = false;
+      frame.property = name;
+      if ((frame.kind === "root" && ["discovery", "jwks"].includes(kind)) || frame.kind === "key") {
+        if (frame.names.has(name)) {
+          if (frame.kind === "root") throw new Error(`${label}: expected JSON without duplicate property names.`);
+          invalidKeys.add(frame.keyIndex);
+        }
+        frame.names.add(name);
+      }
+    }
+  }
+}
+
+async function json(response, label, kind, invalidKeys = new Set()) {
+  let bytes;
+  try { bytes = await documentBytes(response, label); }
+  catch (error) {
+    if (error.message === `${label}: expected JSON (maximum ${maxDocument} bytes).`) throw error;
+    throw new Error(`${label}: expected JSON.`);
+  }
+  let text;
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { throw new Error(`${label}: expected JSON (invalid UTF-8).`); }
+  try {
+    jsonProperties(text, kind, invalidKeys, label);
+    return JSON.parse(text);
+  } catch (error) {
+    if (error.message === `${label}: expected JSON (maximum depth ${maxDepth}).` ||
+      error.message === `${label}: expected JSON without duplicate property names.`) throw error;
+    throw new Error(`${label}: expected JSON.`);
+  }
 }
 
 async function discovery(fetchImpl, config) {
@@ -144,7 +228,7 @@ async function discovery(fetchImpl, config) {
       const response = await request(fetchImpl, path, "Issuer discovery", { headers: { Accept: "application/json" } });
       if (response.status === 404) continue;
       if (response.status !== 200) throw new Error(`Issuer discovery: expected HTTP 200, got ${response.status}.`);
-      const document = await json(response, "Issuer discovery");
+      const document = await json(response, "Issuer discovery", "discovery");
       same(document?.issuer, config.issuer, "Issuer discovery: issuer");
       if (!safeUrl(document.jwks_uri)) throw new Error("Issuer discovery: jwks_uri must be HTTPS without credentials, query or fragment.");
       if (config.jwksUri) same(document.jwks_uri, config.jwksUri, "Issuer discovery: jwks_uri");
@@ -194,19 +278,24 @@ export async function verifyMcpOAuth(configuration, { fetchImpl = fetch } = {}) 
   const jwks = await discovery(fetchImpl, config);
   const keysResponse = await request(fetchImpl, jwks, "Issuer JWKS", { headers: { Accept: "application/json" } });
   if (keysResponse.status !== 200) throw new Error(`Issuer JWKS: expected HTTP 200, got ${keysResponse.status}.`);
-  const document = await json(keysResponse, "Issuer JWKS");
+  const invalidKeys = new Set();
+  const document = await json(keysResponse, "Issuer JWKS", "jwks", invalidKeys);
   const allowed = config.algorithms ?? ["RS256"];
   const matching = new Map();
   if (Array.isArray(document?.keys) && document.keys.length <= 100) {
-    for (const key of document.keys) {
+    for (const [index, key] of document.keys.entries()) {
+      if (invalidKeys.has(index)) continue;
       for (const algorithm of signingKey(key, allowed)) {
         const id = JSON.stringify([key.kid, algorithm]);
-        matching.set(id, (matching.get(id) ?? 0) + 1);
+        const group = matching.get(id);
+        if (group) group.count++;
+        else matching.set(id, { key, algorithm, count: 1 });
       }
     }
   }
-  if (![...matching.values()].includes(1))
-    throw new Error("Issuer JWKS: expected at least one usable approved signing key with a unique key ID and algorithm pair.");
+  if (![...matching.values()].some(group => group.count === 1 && importSigningKey(group.key, group.algorithm)))
+    throw new Error("Issuer JWKS: expected at least one usable approved signing key with a unique key ID and algorithm pair." +
+      (invalidKeys.size ? " Duplicate signing-key property names are not usable." : ""));
   return { resource: config.audience, issuer: config.issuer, jwksUri: jwks, tokenAudience: config.tokenAudience ?? null };
 }
 
