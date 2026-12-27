@@ -81,7 +81,7 @@ if ($CurrentProducer -or $ExpectedProducerRun -or $ExpectedProducerAttempt -or $
     if ($data.run -isnot [hashtable] -or $data.run.repository -cne 'Jamula/Travel' -or
         $data.run.workflow -isnot [string] -or -not $data.run.workflow -or
         $data.run.job -isnot [string] -or -not $data.run.job -or $data.run.id -isnot [string] -or $data.run.id -notmatch '^[1-9][0-9]*$' -or
-        $data.run.attempt -isnot [int] -and $data.run.attempt -isnot [long] -or $data.run.attempt -lt 1 -or
+        ($data.run.attempt -isnot [int] -and $data.run.attempt -isnot [long]) -or $data.run.attempt -lt 1 -or
         $data.run.event -isnot [string] -or -not $data.run.event -or
         $data.run.url -cne "https://github.com/Jamula/Travel/actions/runs/$($data.run.id)/attempts/$($data.run.attempt)") {
         throw 'Missing or stale GitHub Actions coverage provenance.'
@@ -90,7 +90,7 @@ if ($CurrentProducer -or $ExpectedProducerRun -or $ExpectedProducerAttempt -or $
 elseif ($data.ContainsKey('run') -and $null -ne $data.run -and
     ($data.run -isnot [hashtable] -or $data.run.repository -cne 'Jamula/Travel' -or
     $data.run.id -isnot [string] -or $data.run.id -notmatch '^[1-9][0-9]*$' -or
-    $data.run.attempt -isnot [int] -and $data.run.attempt -isnot [long] -or $data.run.attempt -lt 1 -or
+    ($data.run.attempt -isnot [int] -and $data.run.attempt -isnot [long]) -or $data.run.attempt -lt 1 -or
     $data.run.workflow -isnot [string] -or -not $data.run.workflow -or $data.run.job -isnot [string] -or -not $data.run.job -or
     $data.run.event -isnot [string] -or -not $data.run.event -or
     $data.run.url -cne "https://github.com/Jamula/Travel/actions/runs/$($data.run.id)/attempts/$($data.run.attempt)")) {

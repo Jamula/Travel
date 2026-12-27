@@ -144,6 +144,15 @@ try {
     Test-Receipt 'wrong-explicit-attempt-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerAttempt 2
     Test-Receipt 'wrong-explicit-job-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ProducerJob checks
     $data = New-Fixture
+    $data.run.repository = 'untrusted/repo'
+    $data.run.attempt = [long] 1
+    Test-Receipt 'int64-attempt-does-not-bypass-repository' $data 'Missing or stale GitHub Actions coverage provenance.'
+    Test-Receipt 'int64-attempt-does-not-bypass-producer-repository' $data 'Missing or stale GitHub Actions coverage provenance.' -CurrentProducer
+    $data = New-Fixture
+    $data.run.id = 'invalid'
+    $data.run.attempt = [long] 1
+    Test-Receipt 'int64-attempt-does-not-bypass-run-id' $data 'Missing or stale GitHub Actions coverage provenance.'
+    $data = New-Fixture
     $data.run.url = 'https://github.com/untrusted/repo/actions/runs/123/attempts/1'
     Test-Receipt 'invalid-hosted-url-fails-independent-verification' $data 'Missing or stale GitHub Actions coverage provenance.'
     $data = New-Fixture

@@ -55,6 +55,7 @@ public static class Observability
                 var status = context.Response.StatusCode;
                 activity?.SetTag("http.response.status_code", status);
                 activity?.SetTag("outcome", StatusOutcome(status));
+                if (status >= 500) activity?.SetStatus(ActivityStatusCode.Error);
             }
             catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
             {
@@ -175,13 +176,13 @@ public static class Observability
 
     private static readonly HashSet<string> Operations = new(StringComparer.Ordinal)
     {
-        "azure.request", "http.request", "query", "query_unsupported", "health", "document_get", "document_put", "unmatched",
+        "azure.request", "http.request", "query", "query_unsupported", "health", "document_exists", "document_get", "document_put", "unmatched",
         "archive.entry.create", "archive.export", "archive.lesson.create", "archive.lessons", "archive.memories", "archive.memory.create",
         "archive.read", "archive.restore", "auth.bootstrap", "auth.invite", "auth.logout", "auth.recovery", "auth.recovery.rotate",
         "auth.redeem", "auth.revoke", "auth.session", "collaboration.conflicts", "collaboration.history", "collaboration.message.create",
         "collaboration.message.edit", "collaboration.message.read", "collaboration.messages", "collaboration.suggestions", "collaboration.trip.edit",
         "document", "document.read", "document.write", "edit", "feedback.availability", "feedback.submit", "freshness.list", "freshness.read",
-        "freshness.update", "identity.link", "identity.list", "identity.oidc.availability", "identity.oidc.callback", "identity.oidc.link",
+        "freshness.update", "identity.link", "identity.list", "identity.oidc.availability", "identity.oidc.callback", "identity.oidc.complete", "identity.oidc.link",
         "identity.oidc.signin", "identity.unlink", "import", "integration.fallback", "integration.fetch", "integration.loyalty.plan",
         "integration.revoke", "integration.state", "integration.suggest", "invite", "mcp.authorization", "mcp.authorization.binding",
         "mcp.authorization.revoke", "mcp.discovery", "mcp.protocol", "mcp.role", "mcp.scope", "mcp.transport", "mcp.unknown",
@@ -190,6 +191,7 @@ public static class Observability
         "reminder.read", "reminder.retry", "reminder.schedule", "revoke", "source", "template.clone", "template.create", "template.delete",
         "template.list", "template.read", "template.update", "trip.archive", "trip.create", "trip.dashboard", "trip.document.metadata",
         "trip.documents", "trip.edit", "trip.import", "trip.itinerary", "trip.list", "trip.read", "trip.readiness", "trip.reservations",
+        "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete",
         "trip.restore", "trip.settings", "trip.source.delete", "trip.source.read", "trip.source.update", "trip.sources", "trip.template_entries",
         "origin", "session", "schedule", "retry", "read", "update", "entry.create", "memories", "lessons", "export", "restore", "message.create", "message.edit",
         "delivery", "failure", "unknown", "cosmos.operation"
@@ -200,7 +202,7 @@ public static class Observability
         "ok", "failure", "failed", "invalid", "unauthorized", "forbidden", "not_found", "conflict", "limited", "unavailable", "cancelled",
         "out_of_order", "duplicate", "imported", "explicit", "accepted", "attempted", "rejected", "interrupted", "provider_failure",
         "invalid_request", "invalid_signature", "revoked", "credential_unavailable", "provider_unavailable", "rate_limited", "timeout",
-        "server_error", "invalid_response", "sourced", "unverified"
+        "server_error", "invalid_response", "sourced", "unverified", "superseded"
     };
 
     internal static bool AllowedTag(string key, object? value) => key switch

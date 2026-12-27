@@ -245,6 +245,7 @@ public sealed class ObservabilityTests
         span = spans.Last();
         Assert.AreEqual("unavailable", span.GetTagItem("outcome"));
         Assert.AreEqual(503, span.GetTagItem("http.response.status_code"));
+        Assert.AreEqual(ActivityStatusCode.Error, span.Status);
     }
 
     private static void Activity_and_log_sanitizers_allow_only_fixed_values_and_clear_status_descriptions()
