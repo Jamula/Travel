@@ -15,14 +15,15 @@ public sealed class TripItCleanupService(IWorkerGateway data, IOptions<TravelOpt
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                await Drain(data, logger, stoppingToken);
                 if (scopes is not null)
                 {
                     try
                     {
                         await using var scope = scopes.CreateAsyncScope();
+                        var gateway = scope.ServiceProvider.GetService<IWorkerGateway>() ?? data;
+                        await Drain(gateway, logger, stoppingToken);
                         var client = scope.ServiceProvider.GetRequiredService<TripItClient>();
-                        await TripItService.RetryRevocationsWithBackoff(data, client, options, stoppingToken, true);
+                        await TripItService.RetryRevocationsWithBackoff(gateway, client, options, stoppingToken, true);
                     }
                     catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
                     catch (DataUnavailableException)
@@ -34,6 +35,7 @@ public sealed class TripItCleanupService(IWorkerGateway data, IOptions<TravelOpt
                         logger.LogError("TripIt revocation retry {Operation} {Outcome}", "tripit.revocation.retry", "failed");
                     }
                 }
+                else await Drain(data, logger, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

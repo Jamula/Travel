@@ -13,6 +13,17 @@ namespace Travel.Api.Tests;
 [TestClass]
 public sealed class TripItMappingReviewTests
 {
+    [TestMethod]
+    public void Complementary_airline_and_location_fields_merge_without_cross_field_conflicts()
+    {
+        var first = RootWith("""{"id":"111","marketing_airline_code":"UA","start_airport_code":"SFO","end_airport_code":"SEA"}""");
+        var second = RootWith("""{"id":"111","marketing_airline":"United Airlines","start_city_name":"San Francisco","end_city_name":"Seattle"}""");
+        var draft = Map(TripItDrafts.Merge(first, [second]));
+        var flight = draft.Items.Single(item => item.Kind == "Flight");
+        Assert.AreEqual("Synthetic flight (UA)", flight.Title.Value);
+        Assert.AreEqual("SFO -> SEA", flight.Location.Value);
+    }
+
     private const string Trip = "11111111-1111-1111-1111-111111111111";
     private const string User = "22222222-2222-2222-2222-222222222222";
     private const string Key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -77,7 +88,6 @@ public sealed class TripItMappingReviewTests
         [
             ("""{"id":"111","start_airport_code":"A"}""", """{"id":"111","start_airport_code":"B"}"""),
             ("""{"id":"111","end_airport_code":"A"}""", """{"id":"111","end_airport_code":"B"}"""),
-            ("""{"id":"111","marketing_airline_code":"UA"}""", """{"id":"111","marketing_airline":"AA"}"""),
             ("""{"id":"111","marketing_flight_number":"24"}""", """{"id":"111","marketing_flight_number":"25"}"""),
             ("""{"id":"111","is_cancelled":true}""", """{"id":"111","is_canceled":false}"""),
             ("""{"id":"111","Status":{"flight_status":"400"}}""", """{"id":"111","is_cancelled":false}"""),

@@ -21,8 +21,8 @@ internal static class TripItSql
         RETURNING id
         """;
     internal const string Complete = """
-        INSERT INTO tripit_callback_commands(id,access_id,trip_id,owner_id,generation,token,secret,expires_at,created_at)
-        SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM tripit_state WHERE id=? AND kind='request' AND trip_id=? AND owner_id=? AND generation=? AND expires_at>?)
+        INSERT INTO tripit_callback_commands(id,access_id,trip_id,owner_id,generation,token,secret,expires_at,created_at,credential_id)
+        SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM tripit_state WHERE id=? AND kind='request' AND trip_id=? AND owner_id=? AND generation=? AND expires_at>?)
         AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
         AND COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=? AND owner_id=?),0)=?
         AND EXISTS(SELECT 1 FROM sessions WHERE id=(SELECT session_id FROM tripit_state WHERE id=?) AND user_id=? AND revoked_at IS NULL AND expires_at>?)
@@ -55,7 +55,8 @@ internal static class TripItSql
         SELECT id,credential_id,token,secret,created_at FROM command WHERE created_at NOT IN ('retry','defer')
         UNION ALL SELECT r.id,r.credential_id,r.token,r.secret,c.created_at FROM tripit_revocations r JOIN command c ON r.id=c.id
           WHERE c.created_at IN ('retry','defer')
-        ON CONFLICT(id) DO UPDATE SET attempts=attempts+(excluded.created_at='retry'),retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+30 seconds'),
+        ON CONFLICT(id) DO UPDATE SET attempts=attempts+(excluded.created_at='retry'),
+          retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+' || min(900,30 * (1 << min(attempts,5))) || ' seconds'),
           deferred=CASE WHEN excluded.created_at='defer' THEN 1 ELSE deferred END
         WHERE excluded.created_at IN ('retry','defer') RETURNING id
         """;

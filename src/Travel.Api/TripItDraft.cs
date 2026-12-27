@@ -370,10 +370,6 @@ public static class TripItDrafts
             "start_station_name", "end_station_name", "start_location", "end_location", "marketing_airline_code", "marketing_airline",
             "marketing_flight_number", "carrier", "number" })
             CheckText(Text(left, name), Text(right, name));
-        CheckText(Text(left, "marketing_airline_code") ?? Text(left, "marketing_airline"),
-            Text(right, "marketing_airline_code") ?? Text(right, "marketing_airline"));
-        CheckText(SegmentLocation(left, true), SegmentLocation(right, true));
-        CheckText(SegmentLocation(left, false), SegmentLocation(right, false));
         if (type is not null)
         {
             var (start, end) = DateFields(type);

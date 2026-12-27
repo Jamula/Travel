@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS tripit_state (
   id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id), owner_id TEXT NOT NULL REFERENCES users(id),
   kind TEXT NOT NULL CHECK(kind IN ('request','access')), token TEXT NOT NULL, secret TEXT NOT NULL,
-  expires_at TEXT NOT NULL, created_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0, binding TEXT, session_id TEXT
+  expires_at TEXT NOT NULL, created_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0, binding TEXT, session_id TEXT, credential_id TEXT
 );
 CREATE INDEX IF NOT EXISTS tripit_state_owner ON tripit_state(trip_id,owner_id,kind);
 CREATE TABLE IF NOT EXISTS tripit_generation (trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, owner_id TEXT NOT NULL REFERENCES users(id),
@@ -40,14 +40,14 @@ END;
 CREATE TRIGGER IF NOT EXISTS tripit_callback AFTER INSERT ON tripit_callback_commands
 BEGIN
   INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at)
-    SELECT 'tripit:credential:' || hex(s.token || ':' || s.secret),s.id,s.token,s.secret,NEW.created_at FROM tripit_state s
+    SELECT COALESCE(s.credential_id,'tripit:credential:' || s.id || ':' || s.created_at || ':' || NEW.id),s.id,s.token,s.secret,NEW.created_at FROM tripit_state s
     WHERE s.id=NEW.access_id AND s.kind='access' AND s.trip_id=NEW.trip_id AND s.owner_id=NEW.owner_id
       AND (s.token<>NEW.token OR s.secret<>NEW.secret) ON CONFLICT(id) DO NOTHING;
   DELETE FROM tripit_state WHERE id=NEW.id;
-  INSERT INTO tripit_state(id,trip_id,owner_id,kind,token,secret,expires_at,created_at,generation)
-    VALUES(NEW.access_id,NEW.trip_id,NEW.owner_id,'access',NEW.token,NEW.secret,NEW.expires_at,NEW.created_at,NEW.generation)
-    ON CONFLICT(id) DO UPDATE SET token=excluded.token,secret=excluded.secret,expires_at=excluded.expires_at,created_at=excluded.created_at,generation=excluded.generation;
-  UPDATE tripit_callback_commands SET credential_id='tripit:credential:' || hex(NEW.token || ':' || NEW.secret),token='',secret='' WHERE id=NEW.id;
+  INSERT INTO tripit_state(id,trip_id,owner_id,kind,token,secret,expires_at,created_at,generation,credential_id)
+    VALUES(NEW.access_id,NEW.trip_id,NEW.owner_id,'access',NEW.token,NEW.secret,NEW.expires_at,NEW.created_at,NEW.generation,NEW.credential_id)
+    ON CONFLICT(id) DO UPDATE SET token=excluded.token,secret=excluded.secret,expires_at=excluded.expires_at,created_at=excluded.created_at,generation=excluded.generation,credential_id=excluded.credential_id;
+  UPDATE tripit_callback_commands SET token='',secret='' WHERE id=NEW.id;
 END;
 CREATE TRIGGER IF NOT EXISTS tripit_revoke AFTER INSERT ON tripit_revoke_commands
 BEGIN
@@ -89,7 +89,7 @@ BEGIN
   INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES(NEW.trip_id,NEW.user_id,1)
     ON CONFLICT(trip_id,owner_id) DO UPDATE SET generation=generation+1;
   INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at)
-    SELECT 'tripit:credential:' || hex(token || ':' || secret),id,token,secret,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    SELECT COALESCE(credential_id,'tripit:credential:' || id || ':' || created_at || ':ownership'),id,token,secret,strftime('%Y-%m-%dT%H:%M:%fZ','now')
     FROM tripit_state WHERE trip_id=NEW.trip_id AND owner_id=NEW.user_id AND kind='access' ON CONFLICT(id) DO NOTHING;
   DELETE FROM tripit_state WHERE trip_id=NEW.trip_id AND owner_id=NEW.user_id AND kind='access';
   DELETE FROM tripit_state WHERE id IN (SELECT id FROM tripit_state WHERE trip_id=NEW.trip_id AND owner_id=NEW.user_id
@@ -107,7 +107,7 @@ BEGIN
   INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES(OLD.trip_id,OLD.user_id,1)
     ON CONFLICT(trip_id,owner_id) DO UPDATE SET generation=generation+1;
   INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at)
-    SELECT 'tripit:credential:' || hex(token || ':' || secret),id,token,secret,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    SELECT COALESCE(credential_id,'tripit:credential:' || id || ':' || created_at || ':ownership'),id,token,secret,strftime('%Y-%m-%dT%H:%M:%fZ','now')
     FROM tripit_state WHERE trip_id=OLD.trip_id AND owner_id=OLD.user_id AND kind='access' ON CONFLICT(id) DO NOTHING;
   DELETE FROM tripit_state WHERE trip_id=OLD.trip_id AND owner_id=OLD.user_id AND kind='access';
   DELETE FROM tripit_state WHERE id IN (SELECT id FROM tripit_state WHERE trip_id=OLD.trip_id AND owner_id=OLD.user_id

@@ -55,6 +55,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     private const int MaxDraftBytes = 2_000_000;
     private const int MaxDraftItems = 2_500;
     private const int MaxObjectPages = 100;
+    private const int MaxRevocationAttempts = 5;
     private static readonly string[] SegmentFields = ["Segment", "AirSegment", "RailSegment", "CarSegment", "CruiseSegment", "TransportSegment"];
 
     internal static async Task CleanupOwnership(IWorkerGateway data, string trip, string user, CancellationToken token, ILogger? logger = null, long? generation = null)
@@ -145,7 +146,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var encryptedSecret = TripItProtection.Encrypt(key, access.Secret, accessId + ":secret");
         var credentialId = TripItSql.CredentialId(encryptedToken, encryptedSecret);
         var completeArgs = new object?[] { id, accessId, trip, user, generation, encryptedToken, encryptedSecret,
-            Http.Stamp(now.AddYears(10)), Http.Stamp(now), id, trip, user, generation, Http.Stamp(now), trip, user, trip, user, generation,
+            Http.Stamp(now.AddYears(10)), Http.Stamp(now), credentialId, id, trip, user, generation, Http.Stamp(now), trip, user, trip, user, generation,
             id, user, Http.Stamp(now) };
         bool? committed;
         try { committed = (await data.Query(TripItSql.Complete, completeArgs, token)).First is not null ? true : null; }
@@ -300,12 +301,15 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var localOnly = options.Value.TripIt.RevocationUrl is null;
         for (var batch = 0; batch < 10; batch++)
         {
-            var pending = await data.Query(localOnly ? TripItSql.PendingOwnerRevocations : TripItSql.PendingRevocations, localOnly ? ["*"] : [], token);
+            var all = localOnly || !honorBackoff;
+            var pending = await data.Query(all ? TripItSql.PendingOwnerRevocations : TripItSql.PendingRevocations, all ? ["*"] : [], token);
             if (pending.Rows.Count == 0) break;
             var removed = false;
             foreach (var row in pending.Rows)
             {
                 if (honorBackoff && !localOnly && DateTimeOffset.TryParse(row.OptionalText("retry_at"), out var retry) && retry > DateTimeOffset.UtcNow) continue;
+                if (!localOnly && row.TryGetProperty("attempts", out var attempts) && attempts.TryGetInt64(out var count) && count >= MaxRevocationAttempts)
+                { await FinishRevocation(data, row.Text("id"), token); removed = true; continue; }
                 if (localOnly || Unprotect(row, row.Text("credential_id"), options.Value.TripIt.TokenProtectionKey) is not { } credential)
                 {
                     await FinishRevocation(data, row.Text("id"), token);
@@ -325,8 +329,11 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
                 }
                 catch (DataUnavailableException) { continue; }
                 try { await client.Revoke(credential, token); }
-                catch (TripItException)
+                catch (TripItException exception)
                 {
+                    if (exception.Code is "tripit_authorization_denied" or "tripit_access_denied" or "tripit_not_found" or
+                        "tripit_invalid_response" or "tripit_provider_error")
+                    { await FinishRevocation(data, row.Text("id"), token); removed = true; continue; }
                     try { await data.Query(TripItSql.SaveRevocation, [row.Text("id"), row.Text("credential_id"), row.Text("token"), row.Text("secret"), "retry"], token); }
                     catch (DataUnavailableException) { }
                     continue;
@@ -491,16 +498,19 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
 
     private static int ItemCount(JsonElement value, int remaining)
     {
+        var count = 0;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var field in SegmentFields)
             if (value.TryGetProperty(field, out var segments))
             {
-                var count = segments.ValueKind == JsonValueKind.Object ? 1 : 0;
+                if (segments.ValueKind == JsonValueKind.Object && Add(segments)) count++;
                 if (segments.ValueKind == JsonValueKind.Array)
                     foreach (var item in segments.EnumerateArray())
-                        if (item.ValueKind == JsonValueKind.Object && ++count > remaining) return count;
-                if (count > 0) return count;
+                        if (item.ValueKind == JsonValueKind.Object && Add(item) && ++count > remaining) return count;
             }
-        return 1;
+        return count > 0 ? count : 1;
+
+        bool Add(JsonElement segment) => ProviderId(segment) is not { } id || ids.Add(id);
     }
 
     private static string? ProviderId(JsonElement value)

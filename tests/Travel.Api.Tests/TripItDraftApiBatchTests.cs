@@ -118,6 +118,20 @@ public sealed class TripItDraftApiBatchTests
     }
 
     [TestMethod]
+    public async Task Segment_aliases_contribute_to_the_item_limit_without_counting_duplicate_ids_twice()
+    {
+        var first = Enumerable.Range(1, 1250).Select(index => new { id = index.ToString() }).ToArray();
+        var second = Enumerable.Range(1251, 1251).Select(index => new { id = index.ToString() }).ToArray();
+        using var overflow = new Fixture(_ => JsonSerializer.Serialize(new { AirObject = new { id = "101", Segment = first, AirSegment = second }, max_page = 1 }));
+        var result = await overflow.Invoke(service => service.Preview(Trip, User, "100", default));
+        Assert.AreEqual(502, result.Status);
+        Assert.AreEqual("tripit_draft_too_large", result.Body.GetProperty("error").Get("code"));
+        using var duplicate = new Fixture(_ => JsonSerializer.Serialize(new { AirObject = new { id = "101", Segment = first, AirSegment = first }, max_page = 1 }));
+        var allowed = await duplicate.Invoke(service => service.Preview(Trip, User, "100", default));
+        Assert.AreEqual(200, allowed.Status, allowed.Raw);
+    }
+
+    [TestMethod]
     public async Task Exactly_the_item_limit_is_allowed_and_later_invalid_pagination_is_immediate()
     {
         var objects = Enumerable.Range(10000, 2500).Select(index => new { id = index.ToString() }).ToArray();

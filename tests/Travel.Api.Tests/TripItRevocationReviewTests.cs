@@ -211,6 +211,24 @@ public sealed class TripItRevocationReviewTests
         Assert.AreEqual("old", pending[0].Text("id"));
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Revocation_retries_are_bounded_and_terminal_failures_are_purged(bool cosmos)
+    {
+        await using var fixture = new Fixture(cosmos);
+        await fixture.Queue("bounded", "bounded-token", "bounded-secret", Old);
+        fixture.Handler.Fail = true;
+        for (var attempt = 0; attempt < 6; attempt++) await fixture.Retry();
+        Assert.HasCount(5, fixture.Handler.Revocations);
+        Assert.HasCount(0, (await fixture.Query(Sql("PendingOwnerRevocations"), ["*"])).Rows);
+        await fixture.Queue("terminal", "terminal-token", "terminal-secret", Old);
+        fixture.Handler.Terminal = true;
+        await fixture.Retry();
+        Assert.HasCount(6, fixture.Handler.Revocations);
+        Assert.HasCount(0, (await fixture.Query(Sql("PendingOwnerRevocations"), ["*"])).Rows);
+    }
+
     private static string Sql(string name) => (string)typeof(TripItClient).Assembly.GetType("Travel.Api.Data.TripItSql")!
         .GetField(name, BindingFlags.Static | BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
@@ -237,8 +255,8 @@ public sealed class TripItRevocationReviewTests
             if (cosmos) store = new();
             else sqlite = new();
             Gateway = new(cosmos ? new CosmosGateway(store!) : sqlite!);
-            Client = new(new HttpClient(Handler), Options, TimeProvider.System);
-            service = new(Gateway, Client, Options, TimeProvider.System);
+            Client = new(new HttpClient(Handler), Options, new TestClock());
+            service = new(Gateway, Client, Options, new TestClock());
             if (cosmos)
             {
                 store!.Seed("user", [Owner], new { id = Owner }, null);
@@ -355,6 +373,7 @@ public sealed class TripItRevocationReviewTests
     {
         public string Access { get; set; } = "access-token";
         public bool Fail { get; set; }
+        public bool Terminal { get; set; }
         public List<string> Revocations { get; } = [];
         public List<CancellationToken> RevocationTokens { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -366,7 +385,7 @@ public sealed class TripItRevocationReviewTests
             {
                 Revocations.Add(request.Headers.Authorization!.ToString());
                 RevocationTokens.Add(token);
-                return Task.FromResult(new HttpResponseMessage(Fail ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK) { Content = new StringContent("") });
+                return Task.FromResult(new HttpResponseMessage(Terminal ? HttpStatusCode.Forbidden : Fail ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK) { Content = new StringContent("") });
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }

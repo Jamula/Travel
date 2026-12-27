@@ -68,7 +68,7 @@ internal static class CosmosCommands
         (M07Sql.Reservations, new("archive-reservations", true, 1)),
         (TripItSql.State, new("tripit-state", true, 1)), (TripItSql.Generation, new("tripit-generation", true, 2)),
         (TripItSql.SessionActive, new("tripit-session-active", true, 3)),
-        (TripItSql.SaveState, new("tripit-save-state", false, 16)), (TripItSql.Complete, new("tripit-complete", false, 22)),
+        (TripItSql.SaveState, new("tripit-save-state", false, 16)), (TripItSql.Complete, new("tripit-complete", false, 23)),
         (TripItSql.Revoke, new("tripit-revoke", false, 7)),
         (TripItSql.PendingRevocations, new("tripit-revocations-pending", true, 0)),
         (TripItSql.PendingOwnerRevocations, new("tripit-owner-revocations-pending", true, 1)),
