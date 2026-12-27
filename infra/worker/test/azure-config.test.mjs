@@ -238,6 +238,24 @@ test("service principal deploys only the selected container and site for each en
   }
 });
 
+test("service principal acquires the shared lease before registering a certificate", () => {
+  const uri = "https://synthetic.blob.core.windows.net/locks/site";
+  const failed = run("configure-service-principal", { SettingsLockUri: uri }, {}, { AZURE_CONFIG_TEST_FAIL: "storage/blob/lease" });
+  assert.match(failed.failure, /app-settings lock could not be acquired/);
+  assert.equal(matching(failed.calls, "ad/app/credential").length, 0);
+  assert.equal(failed.http.length, 0);
+  const success = run("configure-service-principal", { SettingsLockUri: uri }, app("travel-web"));
+  assert.equal(success.failure, undefined);
+  const calls = success.calls.map(call => call.slice(0, 3).join("/"));
+  const acquire = calls.indexOf("storage/blob/lease");
+  const registration = calls.indexOf("ad/app/credential");
+  assert.ok(acquire >= 0 && registration > acquire);
+  assert.equal(success.calls[acquire][success.calls[acquire].indexOf("--account-name") + 1], "synthetic");
+  assert.equal(success.calls[acquire][success.calls[acquire].indexOf("--container-name") + 1], "locks");
+  assert.equal(success.calls[acquire][success.calls[acquire].indexOf("--blob-name") + 1], "site");
+  assert.ok(success.calls.filter(call => call[3] === "release").length === 1);
+});
+
 test("Azure template defaults to both environments and guards unselected sites, containers and roles", async () => {
   const bicep = await readFile(new URL("../../azure/main.bicep", import.meta.url), "utf8");
   assert.match(bicep, /param siteName string = 'travel-web'/);

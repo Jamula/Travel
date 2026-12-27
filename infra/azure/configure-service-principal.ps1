@@ -35,6 +35,7 @@ if ($principals.Count -eq 0) {
 } else {
     $principalId = $principals[0]
 }
+Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $SiteName -LockUri $SettingsLockUri -Action {
 $rsa = [System.Security.Cryptography.RSA]::Create(2048)
 try {
     $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$PrincipalName", $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
@@ -56,7 +57,6 @@ $accessToken = az account get-access-token --resource-type arm --query accessTok
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accessToken)) { throw 'Azure Resource Manager access token could not be resolved.' }
 $siteUrl = "$($resourceManager.TrimEnd('/'))$siteId"
 $headers = @{ Authorization = "Bearer $accessToken" }
-Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $SiteName -LockUri $SettingsLockUri -Action {
 try {
     $currentSettings = Invoke-RestMethod -Method Post -Uri "$siteUrl/listAppSettings?api-version=2024-11-01" -Headers $headers -ErrorAction Stop -Verbose:$false -Debug:$false
     if ($null -eq $currentSettings) { throw 'Missing app settings.' }
