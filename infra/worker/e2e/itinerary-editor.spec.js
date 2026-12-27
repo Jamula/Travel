@@ -9,7 +9,7 @@ const initial = { id: "entry", key: "entry", title: "Synthetic existing walk", k
 const failure = (code, message) => ({ error: { code, message } });
 
 async function setup(page, role = "editor") {
-  const state = { role, entries: [initial], requests: [], itineraryReads: 0, conflict: false, itineraryUnavailable: false, itineraryAccessStatus: 200, loseCreateResponse: false, creates: [] };
+  const state = { role, entries: [initial], requests: [], itineraryReads: 0, conflict: false, itineraryUnavailable: false, itineraryAccessStatus: 200, loseCreateResponse: false, creates: [], pauseCreate: null };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: new URL(route.request().url()).origin + "/" } } }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
@@ -34,6 +34,7 @@ async function setup(page, role = "editor") {
       state.creates.push({ key: body.idempotencyKey, entry });
       if (state.loseCreateResponse === true) { state.loseCreateResponse = false; return route.abort("internetdisconnected"); }
       if (state.loseCreateResponse === "server") { state.loseCreateResponse = false; return json(failure("unavailable", "The data service is unavailable."), 503); }
+      if (state.pauseCreate) await state.pauseCreate;
       return json(entry, 201);
     }
     if (path === `/api/v1/trips/${trip}/itinerary/entry` && method === "PATCH") {
@@ -47,6 +48,8 @@ async function setup(page, role = "editor") {
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
+    if (path.endsWith("/readiness")) return json({ tripId: trip, entryStatus: "unverified", entryEligibility: "unverified", suitableOptions: [], transferBuffers: [] });
+    if (path.endsWith("/documents")) return json({ documents: [] });
     return json(failure("not_found", "Not found"), 404);
   });
   await page.goto(`/trips/${trip}`, { waitUntil: "domcontentloaded" });
@@ -57,7 +60,7 @@ async function setup(page, role = "editor") {
 test("editor can add and edit safe itinerary fields and explicitly recover from revision conflicts", async ({ page }) => {
   const state = await setup(page);
   await expect(page.getByText("Source: suggested")).toBeVisible();
-  await expect(page.getByLabel("Kind")).toHaveCount(1);
+  await expect(page.getByLabel("Kind", { exact: true })).toHaveCount(1);
   await page.getByLabel("Itinerary title").fill("Synthetic added walk");
   await page.getByLabel("Itinerary type").fill("walk");
   await page.getByLabel("Local date").fill("2027-04-03");
@@ -248,6 +251,50 @@ test("a 503 after a committed create retains the key and retries without a dupli
   expect(state.requests).toHaveLength(2);
   expect(state.requests[0].body).toEqual(state.requests[1].body);
   expect(state.creates).toHaveLength(1);
+});
+
+test("a retry after reconnect applies the saved create only once", async ({ page }) => {
+  const state = await setup(page);
+  state.loseCreateResponse = true;
+  await page.getByLabel("Itinerary title").fill("Synthetic replayed");
+  await page.getByLabel("Local date").fill("2027-04-03");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByRole("alert")).toContainText("The change may already have been saved");
+  await Promise.all([page.waitForResponse(response => response.url().endsWith("/itinerary") && response.request().method() === "GET"),
+    page.evaluate(() => window.dispatchEvent(new Event("online")))]);
+  await expect(page.getByText("Synthetic replayed", { exact: false })).toHaveCount(1);
+  await expect(page.getByLabel("Itinerary title")).toHaveValue("Synthetic replayed");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+  await expect(page.getByText("Synthetic replayed", { exact: false })).toHaveCount(1);
+  expect(state.requests[0].body).toEqual(state.requests[1].body);
+});
+
+test("date-only conversion sends the displayed date even when it matches the timed entry local date", async ({ page }) => {
+  const state = await setup(page);
+  state.entries = [{ ...initial, dateOnly: false, localDate: "2027-04-02", startsAtUtc: "2027-04-02T09:30:00Z", timeZone: "UTC" }];
+  await page.getByRole("button", { name: "Refresh itinerary" }).click();
+  await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
+  await page.getByLabel("Itinerary timing").selectOption("date");
+  await page.getByRole("button", { name: "Save itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry saved.")).toBeVisible();
+  expect(state.requests[0].body).toMatchObject({ dateOnly: true, localDate: "2027-04-02" });
+});
+
+test("draft controls and entry selection are disabled during a pending save", async ({ page }) => {
+  const state = await setup(page);
+  let release;
+  state.pauseCreate = new Promise(resolve => { release = resolve; });
+  await page.getByLabel("Itinerary title").fill("Synthetic slow");
+  await page.getByLabel("Local date").fill("2027-04-03");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByLabel("Itinerary title")).toBeDisabled();
+  await expect(page.getByLabel("Itinerary type")).toBeDisabled();
+  await expect(page.getByLabel("Itinerary timing")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" })).toBeDisabled();
+  release();
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+  await expect(page.getByLabel("Itinerary title")).toBeEnabled();
 });
 
 test("viewers can read but cannot see itinerary mutation controls", async ({ page }) => {

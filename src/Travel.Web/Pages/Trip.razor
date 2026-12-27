@@ -55,29 +55,29 @@ else if (trip is not null)
             <p>Use safe itinerary details only. Do not enter booking references, confirmation codes or other private information. Manual entries are unverified.</p>
             <button type="button" class="secondary" @onclick="RefreshItinerary" disabled="@busy">Refresh itinerary</button>
             <form @onsubmit="SaveItinerary" @onsubmit:preventDefault>
-                <label for="itinerary-title">Itinerary title</label><input id="itinerary-title" @bind="itineraryTitle" maxlength="160" required />
-                <label for="itinerary-kind">Itinerary type</label><input id="itinerary-kind" @bind="itineraryKind" maxlength="40" required />
+                <label for="itinerary-title">Itinerary title</label><input id="itinerary-title" @bind="itineraryTitle" maxlength="160" required disabled="@busy" />
+                <label for="itinerary-kind">Itinerary type</label><input id="itinerary-kind" @bind="itineraryKind" maxlength="40" required disabled="@busy" />
                 <label for="itinerary-status">Itinerary status</label>
-                <select id="itinerary-status" @bind="itineraryStatus">
+                <select id="itinerary-status" @bind="itineraryStatus" disabled="@busy">
                     <option value="unverified">Unverified</option><option value="optional">Optional</option><option value="conflicted">Conflicted</option>
                     @if (selectedItinerary?.SourceStatus == "confirmed" || selectedItinerary?.Status == "confirmed") { <option value="confirmed">Confirmed</option> }
                 </select>
-                <label for="itinerary-timing">Itinerary timing</label><select id="itinerary-timing" value="@(itineraryDateOnly ? "date" : "timed")" @onchange="SetItineraryTiming"><option value="date">Date only</option><option value="timed">Timed (explicit offset)</option></select>
+                <label for="itinerary-timing">Itinerary timing</label><select id="itinerary-timing" value="@(itineraryDateOnly ? "date" : "timed")" @onchange="SetItineraryTiming" disabled="@busy"><option value="date">Date only</option><option value="timed">Timed (explicit offset)</option></select>
                 @if (itineraryDateOnly)
                 {
-                    <label for="itinerary-date">Local date</label><input id="itinerary-date" type="date" @bind="itineraryDate" required />
+                    <label for="itinerary-date">Local date</label><input id="itinerary-date" type="date" @bind="itineraryDate" required disabled="@busy" />
                 }
                 else
                 {
-                    <label for="itinerary-start">Starts at (with offset)</label><input id="itinerary-start" @bind="itineraryStart" placeholder="2027-04-02T09:30:00+08:00" required />
-                    <label for="itinerary-end">Ends at (with offset, optional)</label><input id="itinerary-end" @bind="itineraryEnd" placeholder="2027-04-02T10:30:00+08:00" />
+                    <label for="itinerary-start">Starts at (with offset)</label><input id="itinerary-start" @bind="itineraryStart" placeholder="2027-04-02T09:30:00+08:00" required disabled="@busy" />
+                    <label for="itinerary-end">Ends at (with offset, optional)</label><input id="itinerary-end" @bind="itineraryEnd" placeholder="2027-04-02T10:30:00+08:00" disabled="@busy" />
                 }
-                <label for="itinerary-zone">IANA time zone</label><input id="itinerary-zone" @bind="itineraryZone" placeholder="Asia/Singapore" maxlength="100" required="@(!itineraryDateOnly)" />
-                <label for="itinerary-position">Itinerary position</label><input id="itinerary-position" type="number" min="0" max="2147483647" @bind="itineraryPosition" />
+                <label for="itinerary-zone">IANA time zone</label><input id="itinerary-zone" @bind="itineraryZone" placeholder="Asia/Singapore" maxlength="100" required="@(!itineraryDateOnly)" disabled="@busy" />
+                <label for="itinerary-position">Itinerary position</label><input id="itinerary-position" type="number" min="0" max="2147483647" @bind="itineraryPosition" disabled="@busy" />
                 @if (selectedItinerary is not null) { <p>Editing revision @selectedItinerary.Revision. Source: @selectedItinerary.SourceStatus.</p> }
                 @if (itineraryError is not null) { <p role="alert">@itineraryError</p> }
                 <button type="submit" disabled="@busy">@(selectedItinerary is null ? "Add itinerary entry" : "Save itinerary entry")</button>
-                @if (selectedItinerary is not null) { <button type="button" class="secondary" @onclick="CancelItinerary">Cancel itinerary edit</button> }
+                @if (selectedItinerary is not null) { <button type="button" class="secondary" @onclick="CancelItinerary" disabled="@busy">Cancel itinerary edit</button> }
             </form>
         </section>
     }
@@ -163,7 +163,7 @@ else if (trip is not null)
             else { <ul>@foreach (var entry in itineraryDetails) { <li>@entry.Day — @entry.Title (@entry.Status)
                 @if (entry.SourceStatus is not null) { <span> — Source: @entry.SourceStatus</span> }
                 @if (entry.TimeZone is not null) { <span> — @entry.TimeZone</span> }
-                @if (trip?.Role is "owner" or "editor") { <button type="button" class="secondary" aria-label="@($"Edit itinerary entry: {entry.Title}")" @onclick="() => SelectItinerary(entry)">Edit</button> }
+                @if (trip?.Role is "owner" or "editor") { <button type="button" class="secondary" aria-label="@($"Edit itinerary entry: {entry.Title}")" @onclick="() => SelectItinerary(entry)" disabled="@busy">Edit</button> }
             </li> }</ul> }
         }
         else if (itinerary is not null)
@@ -230,11 +230,11 @@ else if (trip is not null)
     [JSInvokable] public async Task Reconnect()
     {
         if (Id.Length == 0) return;
+        if (user is not null) await Replay();
         readinessUnavailable = false;
         readinessGeneration++;
         var session = await Api.SessionAsync();
         user = session.Value?.UserId;
-        if (user is not null) await Replay();
         var outcome = notice;
         await OnParametersSetAsync();
         if (outcome is not null) notice = outcome;
@@ -337,6 +337,7 @@ else if (trip is not null)
     }
     private void SelectItinerary(ItineraryEntry entry)
     {
+        if (busy) return;
         selectedItinerary = entry; itineraryTitle = entry.Title; itineraryKind = entry.Kind; itineraryStatus = entry.Status;
         itineraryDateOnly = entry.DateOnly; itineraryLocalDate = entry.LocalDate; itineraryStart = entry.StartsAtUtc; itineraryEnd = entry.EndsAtUtc;
         itineraryZone = entry.TimeZone; itineraryPosition = entry.Position; itineraryError = null;
@@ -347,13 +348,14 @@ else if (trip is not null)
         itineraryDateOnly = true; itineraryLocalDate = null; itineraryStart = null; itineraryEnd = null; itineraryZone = null; itineraryPosition = null; itineraryError = null;
         pendingItineraryKey = null; pendingItineraryFingerprint = null;
     }
-    private void CancelItinerary() => ResetItinerary();
-    private void SetItineraryTiming(ChangeEventArgs args) => itineraryDateOnly = args.Value as string != "timed";
+    private void CancelItinerary() { if (!busy) ResetItinerary(); }
+    private void SetItineraryTiming(ChangeEventArgs args) { if (!busy) itineraryDateOnly = args.Value as string != "timed"; }
     private void ApplyItinerary(ItineraryEntry? entry, ItineraryEntry? previous)
     {
         itinerary = null;
         if (entry is null) { itineraryDetails = []; return; }
-        if (previous is null) itineraryDetails = [.. itineraryDetails ?? [], entry];
+        if (previous is null) itineraryDetails = (itineraryDetails ?? []).Any(item => item.Id == entry.Id) ?
+            (itineraryDetails ?? []).Select(item => item.Id == entry.Id ? entry : item).ToArray() : [.. itineraryDetails ?? [], entry];
         else itineraryDetails = (itineraryDetails ?? []).Select(item => item.Id == previous.Id ? entry : item).ToArray();
     }
     private async Task RefreshItinerary()
@@ -364,14 +366,14 @@ else if (trip is not null)
     }
     private async Task SaveItinerary()
     {
-        if (trip?.Role is not ("owner" or "editor") || string.IsNullOrWhiteSpace(itineraryTitle)) return;
+        if (busy || trip?.Role is not ("owner" or "editor") || string.IsNullOrWhiteSpace(itineraryTitle)) return;
         var fields = new Dictionary<string, object?> { ["title"] = itineraryTitle, ["kind"] = itineraryKind };
         var current = selectedItinerary;
         if (current is null || current.Status != itineraryStatus) fields["status"] = itineraryStatus;
         if (current is null || current.DateOnly != itineraryDateOnly) fields["dateOnly"] = itineraryDateOnly;
         if (itineraryDateOnly)
         {
-            if (current is null || current.LocalDate != itineraryLocalDate) fields["localDate"] = itineraryLocalDate;
+            if (current is null || current.DateOnly != itineraryDateOnly || current.LocalDate != itineraryLocalDate) fields["localDate"] = itineraryLocalDate;
         }
         else
         {
