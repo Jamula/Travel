@@ -1517,6 +1517,33 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_page_cursor_excludes_lower_and_equal_keys_and_includes_later_positions(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2027-04-04", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip,
+            [new("A", 0, 1), new("B", 1, 2), new("C", 1, 2), new("D", 1, 2), new("E", 2, 3)], default);
+        var initial = (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "template", null], default)).Rows;
+        CollectionAssert.AreEqual(new[] { "A", "B", "C", "D", "E" }, initial.Select(row => row.Text("title")).ToArray());
+        Assert.AreEqual("template-3", initial[2].Text("key"));
+        var page = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", null, 2, "template-3"], default)).Rows;
+        CollectionAssert.AreEqual(new[] { "D", "E" }, page.Select(row => row.Text("title")).ToArray());
+        CollectionAssert.AreEqual(new[] { "template-4", "template-5" }, page.Select(row => row.Text("key")).ToArray());
+        var empty = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", null, 3, "template-5"], default)).Rows;
+        Assert.AreEqual(0, empty.Count);
+        if (cosmos)
+        {
+            var filtered = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", "d", 2, "template-2"], default)).Rows;
+            CollectionAssert.AreEqual(new[] { "D" }, filtered.Select(row => row.Text("title")).ToArray());
+        }
+    }
+
+    [TestMethod]
     [DataRow(false, "")]
     [DataRow(true, "")]
     [DataRow(false, "\t\u00a0")]
