@@ -784,7 +784,7 @@ else if (trip is not null)
             };
             if (draft.State == "committed")
             {
-                var itineraryTask = Api.ItineraryAsync(tripId, useOffline: false);
+                var itineraryTask = Api.ItineraryDetailsAsync(tripId);
                 var historyTask = Api.HistoryAsync(tripId);
                 await Task.WhenAll(itineraryTask, historyTask);
                 if (!CurrentImport(tripId, owner, generation)) return;
@@ -807,7 +807,11 @@ else if (trip is not null)
                     importError = "Import commit completed. The itinerary or history refresh failed. Reload the page to see the latest trip data; do not commit again.";
                     importNotice = null;
                 }
-                if (itineraryResult.IsSuccess && itineraryResult.Value is not null) itinerary = itineraryResult.Value;
+                if (itineraryResult.IsSuccess && itineraryResult.Value is not null)
+                {
+                    itineraryDetails = itineraryResult.Value.Itinerary;
+                    itinerary = TravelApi.SafeItinerary(tripId, itineraryResult.Value);
+                }
                 if (historyResult.IsSuccess && historyResult.Value is not null) history = historyResult.Value;
             }
         }
