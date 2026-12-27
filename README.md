@@ -52,6 +52,8 @@ Travel replaces one-off itinerary websites and scattered booking information wit
 6. Monitor relevant updates and highlight uncertainties before and during travel.
 7. Archive the trip and carry reusable preferences and lessons forward.
 
+<a id="proposed-architecture"></a>
+
 ## Architecture overview
 
 ```mermaid
@@ -186,9 +188,9 @@ gantt
     M07 scheduling, freshness and archive :active, m07, 2026-12-26, 3d
     M08 calendar, PDF and owner review :active, m08, 2026-12-26, 3d
     section External gates
-    Singapore owner approval and protected import :milestone, sg, after m02, 0d
-    Live providers, devices and ChatGPT :milestone, live, after m04 m05, 0d
-    Reminder delivery and live TripIt :milestone, notify, after m07 m08, 0d
+    Singapore owner approval and protected import :milestone, sg, after m01 m02 ops, 0d
+    Live providers, devices and ChatGPT :milestone, live, after m01 m04 m05, 0d
+    Reminder delivery and live TripIt :milestone, notify, after m01 m07 m08, 0d
     End-to-end live acceptance :crit, qa, after m01 m03 sg live notify, 1d
 ```
 <!-- roadmap:gantt:end -->

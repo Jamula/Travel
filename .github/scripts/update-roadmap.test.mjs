@@ -76,6 +76,7 @@ test("Gantt distinguishes completed and active work and preserves external gates
     ...fixture,
     milestones: [{ number: 1, title: "M01: Foundation", state: "open" }],
   });
+  assert.match(ganttBlock(openM01), /M01 protected release credentials and recovery :crit, active, m01/);
   assert.match(ganttBlock(openM01), /M01 ASF, coverage and OTel evidence :active, ops/);
   assert.match(chart, /:active, m02/);
   assert.match(chart, /:done, m03/);
@@ -85,9 +86,9 @@ test("Gantt distinguishes completed and active work and preserves external gates
   assert.match(chart, /:active, m07, 2026-12-26/);
   assert.match(chart, /:active, m08, 2026-12-26/);
   assert.match(chart, /Public routing and DNS verified :done, dns, 2026-12-22/);
-  assert.match(chart, /:milestone, sg, after m02, 0d/);
-  assert.match(chart, /:milestone, live, after m04 m05, 0d/);
-  assert.match(chart, /:milestone, notify, after m07 m08, 0d/);
+  assert.match(chart, /:milestone, sg, after m01 m02 ops, 0d/);
+  assert.match(chart, /:milestone, live, after m01 m04 m05, 0d/);
+  assert.match(chart, /:milestone, notify, after m01 m07 m08, 0d/);
   assert.match(chart, /after m01 m03 sg live notify/);
   assert.match(chart, /dates and bar lengths are illustrative/);
 });

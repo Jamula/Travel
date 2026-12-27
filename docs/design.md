@@ -327,9 +327,9 @@ gantt
     M07 scheduling, freshness and archive :active, m07, 2026-12-26, 3d
     M08 calendar, PDF and owner review :active, m08, 2026-12-26, 3d
     section External gates
-    Singapore owner approval and protected import :milestone, sg, after m02, 0d
-    Live providers, devices and ChatGPT :milestone, live, after m04 m05, 0d
-    Reminder delivery and live TripIt :milestone, notify, after m07 m08, 0d
+    Singapore owner approval and protected import :milestone, sg, after m01 m02 ops, 0d
+    Live providers, devices and ChatGPT :milestone, live, after m01 m04 m05, 0d
+    Reminder delivery and live TripIt :milestone, notify, after m01 m07 m08, 0d
     End-to-end live acceptance :crit, qa, after m01 m03 sg live notify, 1d
 ```
 <!-- roadmap:gantt:end -->
