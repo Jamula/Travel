@@ -27,7 +27,7 @@ public sealed class CosmosEmulatorIndexingTests
             await CosmosIndexing.EnsureContainerAsync(client, name, desired, token.Token);
             await CosmosIndexing.EnsureContainerAsync(client, name, desired, token.Token);
             var current = await database.GetContainer("data").ReadContainerAsync(cancellationToken: token.Token);
-            Assert.HasCount(4, current.Resource.IndexingPolicy.CompositeIndexes);
+            Assert.HasCount(5, current.Resource.IndexingPolicy.CompositeIndexes);
 
             var store = new CosmosStore(current.Container);
             var due = "2026-12-21T12:00:00Z";

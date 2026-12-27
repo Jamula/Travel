@@ -26,6 +26,9 @@ public static class TripImport
     // The parent composes this inside the authenticated /api/v1 group; no service registration is required.
     public static RouteGroupBuilder MapTripImport(this RouteGroupBuilder api)
     {
+        api.MapGet("/trips/{tripId}/imports/capability", (string tripId, HttpContext context, IWorkerGateway data,
+            EndpointDataSource endpoints, CancellationToken token) => ImportCapability(tripId, context, data, endpoints, token))
+            .WithMetadata(new OperationName("trip.import.capability"));
         api.MapPost("/trips/{tripId}/import", (string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
             TimeProvider clock, CancellationToken token) => Import(tripId, body, context, data, clock, token))
             .WithMetadata(new OperationName("trip.import"));
@@ -34,6 +37,18 @@ public static class TripImport
             .WithMetadata(new OperationName("trip.import"));
         api.MapGet("/trips/{tripId}/itinerary", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
             Read(tripId, context, data, token, "itinerary")).WithMetadata(new OperationName("trip.itinerary"));
+        api.MapPost("/trips/{tripId}/itinerary", (string tripId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Create(tripId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.create"));
+        api.MapPost("/trips/{tripId}/itinerary/entries", (string tripId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Create(tripId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.create"));
+        api.MapGet("/trips/{tripId}/itinerary/{entryId}", (string tripId, string entryId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Read(tripId, entryId, context, data, token)).WithMetadata(new OperationName("trip.itinerary.read"));
+        api.MapPatch("/trips/{tripId}/itinerary/{entryId}", (string tripId, string entryId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Edit(tripId, entryId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.edit"));
+        api.MapPut("/trips/{tripId}/itinerary/{entryId}", (string tripId, string entryId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Edit(tripId, entryId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.edit"));
+        api.MapPatch("/trips/{tripId}/itinerary/entries/{entryId}", (string tripId, string entryId, ItineraryRequest body, HttpContext context, IWorkerGateway data, CancellationToken token) =>
+            ItineraryEditor.Edit(tripId, entryId, body, context, data, token)).WithMetadata(new OperationName("trip.itinerary.edit"));
         api.MapGet("/trips/{tripId}/reservations", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
             Read(tripId, context, data, token, "reservations")).WithMetadata(new OperationName("trip.reservations"));
         api.MapGet("/trips/{tripId}/sources", (string tripId, HttpContext context, IWorkerGateway data, CancellationToken token) =>
@@ -84,6 +99,30 @@ public static class TripImport
 
     public static string UtcText(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
+    private static async Task<IResult> ImportCapability(string tripId, HttpContext context, IWorkerGateway data,
+        EndpointDataSource endpoints, CancellationToken token)
+    {
+        var access = await Access(tripId, context, data, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (access != "owner") return Denied("import");
+        var staged = endpoints.Endpoints.OfType<RouteEndpoint>()
+            .Where(endpoint => endpoint.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods.Contains("POST") == true)
+            .Select(endpoint => endpoint.RoutePattern.RawText).ToArray();
+        var available = staged.Any(path => StagedRoute(path, "preview")) && staged.Any(path => StagedRoute(path, "confirm")) &&
+            staged.Any(path => StagedRoute(path, "commit"));
+        return Http.Json(new { available });
+    }
+
+    private static bool StagedRoute(string? path, string action)
+    {
+        if (path is null) return false;
+        var imports = path.IndexOf("/imports/", StringComparison.OrdinalIgnoreCase);
+        if (imports < 0 || !path[..imports].Contains("/trips/{", StringComparison.OrdinalIgnoreCase) || !path[..imports].EndsWith('}')) return false;
+        var suffix = path[(imports + "/imports/".Length)..].TrimEnd('/');
+        return action == "preview" ? suffix.Equals(action, StringComparison.OrdinalIgnoreCase) :
+            suffix.StartsWith('{') && suffix.EndsWith("}/" + action, StringComparison.OrdinalIgnoreCase) && suffix.Count(character => character == '/') == 1;
+    }
+
     private static async Task<IResult> Import(string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
         TimeProvider clock, CancellationToken token)
     {
@@ -105,11 +144,13 @@ public static class TripImport
         if (body.Scenario == "missing-trip")
             return Invalid("missing_reference", "Missing synthetic trip reference: a target trip is required.");
         if (!Validate(payload, out var error)) return Invalid(error!.Value.Code, error.Value.Message);
+        if (await ItineraryCollision(tripId, payload, data, token))
+            return ItineraryCollisionError();
         using var activity = Observability.Activities.StartActivity("import.reconcile");
         activity?.SetTag("operation", "trip.import");
         var row = (await data.Query(ImportSql.Import, [TokenService.NewId(), tripId, Fixture, Http.Principal(context).UserId,
             Http.Stamp(clock.GetUtcNow()), JsonSerializer.Serialize(payload, JsonOptions)], token)).First;
-        if (row is null) return Http.Error(Http.Conflict);
+        if (row is null) return await ItineraryCollision(tripId, payload, data, token, true) ? ItineraryCollisionError() : Http.Error(Http.Conflict);
         var runs = row.Value.Number("runs");
         var conflicts = payload.Conflicts.Length;
         Imports.Add(1, new KeyValuePair<string, object?>("outcome", runs == 1 ? "imported" : "duplicate"));
@@ -217,6 +258,17 @@ public static class TripImport
         return Http.Error(new ApiError(400, code, message));
     }
 
+    private static async Task<bool> ItineraryCollision(string trip, FixtureData payload, IWorkerGateway data, CancellationToken token, bool includeExact = false)
+    {
+        var itinerary = (await data.Query(ImportSql.Itinerary, [trip], token)).Rows;
+        return itinerary.Any(row => payload.Itinerary.Any(item =>
+            (item.Key == row.Text("key") || item.Id == row.Text("id") || item.Key == row.Text("id") || item.Id == row.Text("key")) &&
+            (includeExact || item.Id != row.Text("id") || item.Key != row.Text("key"))));
+    }
+
+    private static IResult ItineraryCollisionError() =>
+        Http.Error(new ApiError(409, "itinerary_collision", "An existing itinerary key conflicts with the synthetic fixture; no entries were overwritten."));
+
     private static TimeProvider Clock(HttpContext context) => context.RequestServices.GetRequiredService<TimeProvider>();
 
     private static object SourceView(JsonElement row, TimeProvider clock)
@@ -224,9 +276,11 @@ public static class TripImport
         var status = row.Text("status");
         var verified = row.OptionalText("checked_at");
         var freshness = ReliabilityService.SourceState(status, verified, row, "freshness_stale", "freshness_max_age_seconds", clock);
+        var url = ReliabilityService.SafeUrl(row.OptionalText("url"));
         return new { id = row.Text("id"), key = row.Text("key"), reference = row.Text("reference"), type = row.Text("type"),
-            status = freshness.Status, checkedAt = verified, url = row.OptionalText("url"), freshness = freshness.Status,
-            confirmed = freshness.Status == "confirmed", stale = freshness.Stale, lastVerifiedAt = verified };
+            status = freshness.Status, checkedAt = verified, url, freshness = freshness.Status,
+            confirmed = freshness.Status == "confirmed", stale = freshness.Stale, lastVerifiedAt = verified,
+            officialLink = ReliabilityService.OfficialLinkFor(url, freshness.Status) };
     }
 
     private static string NestedSource(JsonElement row, TimeProvider clock) =>
@@ -240,7 +294,7 @@ public static class TripImport
         timeZone = row.OptionalText("time_zone")
     };
 
-    private static ItineraryViewData ItineraryView(JsonElement row, TimeProvider clock)
+    internal static ItineraryViewData ItineraryView(JsonElement row, TimeProvider clock)
     {
         var dateOnly = row.Boolean("date_only");
         var starts = row.OptionalText("starts_at_utc");
@@ -248,20 +302,26 @@ public static class TripImport
         var day = dateOnly ? row.Text("local_date") : LocalDate(ToUtc(starts!), zone!);
         return new(row.Text("id"), row.Text("key"), row.Text("title"), row.Text("kind"), row.Text("status"), row.Text("source_id"),
             row.Text("source_reference"), row.OptionalText("reservation_id"), NestedSource(row, clock), dateOnly, day, starts,
-            row.OptionalText("ends_at_utc"), zone, row.Number("position"), day);
+            row.OptionalText("ends_at_utc"), zone, row.Number("position"), day, row.Number("revision") == 0 ? 1 : row.Number("revision"));
     }
 
-    private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token) => new
+    private static async Task<object> DocumentView(JsonElement row, TimeProvider clock, IWorkerGateway data, CancellationToken token)
     {
-        id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
-        sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus = NestedSource(row, clock),
-        sourceUrl = row.OptionalText("source_url"), sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
-        sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
-        contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
-    };
+        var sourceStatus = NestedSource(row, clock);
+        var sourceUrl = ReliabilityService.SafeUrl(row.OptionalText("source_url"));
+        return new
+        {
+            id = row.Text("id"), key = row.Text("key"), title = row.Text("title"), mediaType = row.Text("media_type"), status = row.Text("status"),
+            sourceId = row.OptionalText("source_id"), sourceReference = row.OptionalText("source_reference"), sourceStatus,
+            sourceUrl, sourceType = row.OptionalText("source_type"), sourceCheckedAt = row.OptionalText("source_checked_at"),
+            sourceExpiresAt = SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds"),
+            officialLink = ReliabilityService.OfficialLinkFor(sourceUrl, sourceStatus),
+            contentAvailable = await data.DocumentExists(row.Text("object_key"), token)
+        };
+    }
 
     private static string? SourceExpiresAt(JsonElement row, string checkedField, string ageField) =>
-        row.OptionalText(checkedField) is { } verified && row.TryGetProperty(ageField, out var age) && age.ValueKind != JsonValueKind.Null
+        row.OptionalText(checkedField) is { } verified && Timestamp(verified) && row.TryGetProperty(ageField, out var age) && age.ValueKind != JsonValueKind.Null
             ? ExpiryText(ToUtc(verified).AddSeconds(age.GetInt64())) : null;
 
     private static string ExpiryText(DateTimeOffset expiry) => expiry.Ticks % TimeSpan.TicksPerSecond == 0 ? UtcText(expiry) :
@@ -271,10 +331,19 @@ public static class TripImport
     {
         string? Field(string field) => readiness?.OptionalText(field);
         var status = Field("entry_status") ?? "unverified";
-        var source = Field("source_id") is not null && Field("source_status") is { } sourceStatus
-            ? ReliabilityService.SourceState(sourceStatus, Field("source_checked_at"), readiness!.Value, "source_stale", "source_max_age_seconds", clock).Status
-            : "unverified";
+        var sourceEvidence = Field("source_id") is not null && Field("source_status") is { } sourceStatus
+            ? ReliabilityService.SourceState(sourceStatus, Field("source_checked_at"), readiness!.Value, "source_stale", "source_max_age_seconds", clock)
+            : ("unverified", false);
+        var source = sourceEvidence.Item1;
         var checkedAt = Field("source_id") is not null ? Field("source_checked_at") : Field("checked_at");
+        var sourceKey = Field("source_key");
+        var url = ReliabilityService.SafeUrl(Field("source_id") is not null ? Field("linked_source_url") : Field("source_url"));
+        var sourceCheckedAt = Field("source_id") is not null ? Field("source_checked_at") : null;
+        var freshness = new SourceFreshness(sourceKey, source, source == "confirmed",
+            sourceEvidence.Item2, sourceCheckedAt, sourceCheckedAt,
+            readiness is { } ageRow && ageRow.TryGetProperty("source_max_age_seconds", out var age) && age.ValueKind != JsonValueKind.Null ? age.GetInt32() : null,
+            ReliabilityService.OfficialLinkFor(url, source));
+        var entryStatus = status == "confirmed" && source != "confirmed" ? "unverified" : status;
         var options = Field("suitable_options") is { } encoded ? (JsonSerializer.Deserialize<string[]>(encoded, JsonOptions) ?? [])
             .Where(option => !string.IsNullOrWhiteSpace(option)).ToArray() : [];
         var dietaryEvidence = Evidence(dietary, "status", "checked_at", "freshness_stale", "freshness_max_age_seconds", clock);
@@ -288,10 +357,10 @@ public static class TripImport
             dietaryStale = dietaryEvidence.Stale, serverTime = UtcText(clock.GetUtcNow()),
             dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
             dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"), dietaryExpiresAt = dietaryEvidence.ExpiresAt,
-            entryRequirement = Field("entry_requirement"), entryStatus = status,
-            entryEligibility = status == "confirmed" && source == "confirmed" ? "confirmed" : "unverified",
+            entryRequirement = Field("entry_requirement"), entryStatus,
+            entryEligibility = entryStatus == "confirmed" && source == "confirmed" ? "confirmed" : "unverified",
             sourceId = Field("source_id"), sourceReference = Field("source_reference"),
-            sourceUrl = Field("source_url") ?? Field("linked_source_url"), sourceStatus = source, sourceType = Field("source_type"), checkedAt,
+            sourceUrl = url, sourceStatus = source, sourceType = Field("source_type"), checkedAt, sourceFreshness = freshness, officialLink = freshness.OfficialLink,
             sourceExpiresAt = readiness is { } row ? SourceExpiresAt(row, "source_checked_at", "source_max_age_seconds") : null,
             transferStatus = transfers.Length == 0 || transfers.Any(transfer => transfer.VerificationStatus == "unverified") ? "unverified" :
                 transfers.Any(transfer => transfer.VerificationStatus == "suggested") ? "suggested" : "confirmed",
@@ -339,16 +408,11 @@ public static class TripImport
         var valid = !string.IsNullOrWhiteSpace(verified) && Timestamp(verified);
         var maxAge = value.TryGetProperty(age, out var maximum) && maximum.ValueKind == JsonValueKind.Number ? maximum.GetInt64() : (long?)null;
         var expiry = valid && maxAge is >= 0 && maxAge <= 31536000 ? ToUtc(verified!).AddSeconds(maxAge.Value) : (DateTimeOffset?)null;
-        var explicitStale = value.TryGetProperty(stale, out var flag) && flag.ValueKind != JsonValueKind.Null && flag.GetInt64() == 1;
-        var isStale = explicitStale || expiry is { } end && clock.GetUtcNow() >= end;
-        if (raw == "conflicted") return ("conflicted", isStale, expiry is { } conflictExpiry ? ExpiryText(conflictExpiry) : null);
-        if (!valid) return ("unverified", isStale, null);
-        var label = isStale ? "stale" : ReliabilityService.SourceState(raw ?? "unverified", verified, value, stale, age, clock).Status;
-        return (label, isStale, expiry is { } sourceExpiry ? ExpiryText(sourceExpiry) : null);
+        var evidence = ReliabilityService.SourceState(raw ?? "unverified", verified, value, stale, age, clock);
+        return (evidence.Status, evidence.Stale, expiry is { } sourceExpiry ? ExpiryText(sourceExpiry) : null);
     }
 
-    private static string? SafeUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
-        uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
+    private static string? SafeUrl(string? value) => ReliabilityService.SafeUrl(value);
 
     private static bool Timestamp(string value)
     {
@@ -468,11 +532,11 @@ public static class TripImport
         string EntryStatus, string? SourceId, string? SourceReference, string? SourceUrl, string? CheckedAt);
     private sealed record FixtureData(SourceData[] Sources, ReservationData[] Reservations, EntryData[] Itinerary, DocumentData[] Documents,
         ConflictData[] Conflicts, LegData[] Transportation, ReadinessData Readiness);
-    private sealed record ItineraryViewData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
-        string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate);
     private sealed record LegViewData(string Id, string Key, string Title, string? SourceId, string? SourceReference, string? ReservationId,
         string? Origin, string? Destination, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long? BufferMinutes, long? RequiredBufferMinutes,
         string BufferStatus, string Status, string EvidenceStatus, string VerificationStatus, bool Stale, string? CheckedAt, string? SourceUrl, bool BookingConfirmed, string? ExpiresAt);
+    internal sealed record ItineraryViewData(string Id, string Key, string Title, string Kind, string Status, string SourceId, string SourceReference,
+        string? ReservationId, string SourceStatus, bool DateOnly, string Day, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone, long Position, string LocalDate, long Revision);
 }
 
 public sealed record ImportRequest(string? Fixture, string? Scenario = null, string? FixtureId = null)

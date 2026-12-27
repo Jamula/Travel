@@ -12,6 +12,7 @@ internal static class CosmosCommands
         (Sql.Recovery, new("recovery", false, 10)), (Sql.RotateRecovery, new("rotate", false, 6)),
         (Sql.RevokeSession, new("revoke-session", false, 4)), (Sql.RevokeMemberSession, new("revoke-member-session", false, 6)),
         (Sql.Trips, new("trips", true, 1)), (Sql.Trip, new("trip", true, 2)), (Sql.Member, new("member", true, 2)),
+        (Sql.Memberships, new("memberships", true, 1)),
         (Sql.EditTrip, new("edit-trip", false, 7)), (Sql.Members, new("members", true, 1)),
         (Sql.ChangeMember, new("change-member", false, 14)), (Sql.RemoveMember, new("remove-member", false, 12)),
         (Sql.Document, new("document", true, 2)), (Sql.SaveDocument, new("save-document", false, 5)),
@@ -28,6 +29,8 @@ internal static class CosmosCommands
         (TemplateItinerarySql.Copy, new("template-copy", false, 3)), (TemplateItinerarySql.CleanupEntries, new("template-cleanup-entries", false, 2)),
         (TemplateItinerarySql.CleanupSource, new("template-cleanup-source", false, 2)),
         (ImportSql.Import, new("import", false, 6)), (ImportSql.Itinerary, new("itinerary", true, 1)),
+        (ImportSql.ItineraryEntry, new("itinerary-entry", true, 4)), (ImportSql.ItineraryCommand, new("itinerary-command", true, 3)),
+        (ImportSql.ItineraryCreate, new("itinerary-create", false, 20)), (ImportSql.ItineraryEdit, new("itinerary-edit", false, 18)),
         (ImportSql.Reservations, new("reservations", true, 1)), (ImportSql.Sources, new("sources", true, 1)),
         (ImportSql.Source, new("source", true, 2)), (ImportSql.UpdateSource, new("update-source", false, 6)),
         (ImportSql.Documents, new("import-documents", true, 1)), (ImportSql.Document, new("import-document", true, 2)),
@@ -56,13 +59,28 @@ internal static class CosmosCommands
         (M07Sql.Access, new("m07-access", true, 2)), (M07Sql.Trip, new("m07-trip", true, 2)),
         (M07Sql.Reminder, new("reminder", true, 2)), (M07Sql.ReminderByKey, new("reminder-key", true, 2)),
         (M07Sql.Reminders, new("reminders", true, 1)), (M07Sql.Schedule, new("schedule", false, 13)),
+        (M07Sql.ScheduleWithSource, new("schedule-source", false, 14)),
+        (M07Sql.ReminderSource, new("reminder-source", true, 2)),
+        (M07Sql.ReminderSources, new("reminder-sources", true, 2)),
         (M07Sql.Retry, new("retry", false, 10)), (M07Sql.Due, new("due", true, 4)),
         (M07Sql.ClaimDue, new("claim", false, 6)), (M07Sql.Finish, new("finish", false, 6)),
         (M07Sql.Interrupted, new("interrupted", false, 4)), (M07Sql.Sources, new("freshness-sources", true, 1)),
         (M07Sql.Source, new("freshness-source", true, 2)), (M07Sql.Freshness, new("freshness", false, 8)),
         (M07Sql.Entries, new("entries", true, 3)), (M07Sql.Entry, new("entry", true, 2)),
         (M07Sql.AddEntry, new("add-entry", false, 9)), (M07Sql.Itinerary, new("archive-itinerary", true, 1)),
-        (M07Sql.Reservations, new("archive-reservations", true, 1))
+        (M07Sql.Reservations, new("archive-reservations", true, 1)),
+        (TripItSql.State, new("tripit-state", true, 1)), (TripItSql.Generation, new("tripit-generation", true, 2)),
+        (TripItSql.SessionActive, new("tripit-session-active", true, 3)),
+        (TripItSql.SaveState, new("tripit-save-state", false, 16)), (TripItSql.Complete, new("tripit-complete", false, 24)),
+        (TripItSql.Revoke, new("tripit-revoke", false, 7)),
+        (TripItSql.PendingRevocations, new("tripit-revocations-pending", true, 0)),
+        (TripItSql.PendingOwnerRevocations, new("tripit-owner-revocations-pending", true, 1)),
+        (TripItSql.SaveRevocation, new("tripit-save-revocation", false, 5)), (TripItSql.FinishRevocation, new("tripit-finish-revocation", false, 1)),
+        (TripItSql.DeleteState, new("tripit-delete-state", false, 1)), (TripItSql.DeleteRequests, new("tripit-delete-requests", false, 4)),
+        (TripItSql.DeleteOwnerState, new("tripit-delete-owner-state", false, 3)), (TripItSql.DeleteOwnerDrafts, new("tripit-delete-owner-drafts", false, 3)),
+        (TripItSql.PendingCleanup, new("tripit-cleanup-pending", true, 0)), (TripItSql.CleanupOwner, new("tripit-cleanup-owner", false, 3)),
+        (TripItSql.Draft, new("tripit-draft", true, 3)),
+        (TripItSql.SaveDraft, new("tripit-save-draft", false, 13)), (TripItSql.DeleteDraft, new("tripit-delete-draft", false, 9))
     ];
 
     public static bool IsSupported(string sql) => Commands.Any(command => command.Sql == sql);
@@ -107,7 +125,7 @@ internal static class CosmosCommands
             case "invite-target":
                 var invite = await c.Invite(S(a[0]));
                 return invite is not null && invite.Text("consumed_at") is null && Active(invite.Text("expires_at"), S(a[1])) ?
-                    [CosmosRow.Map(("target_user_id", invite.Text("target_user_id")))] : [];
+                    [CosmosRow.Map(("target_user_id", invite.Text("target_user_id")), ("trip_id", invite.Text("trip_id")), ("role", invite.Text("role")))] : [];
             case "trips" or "m03-trips":
                 var trips = new List<object?>();
                 foreach (var member in await c.List("member"))
@@ -116,6 +134,10 @@ internal static class CosmosCommands
                 return trips.OrderBy(row => n == "m03-trips" && Field(row, "archived_at") is not null ? 1 : 0)
                     .ThenBy(row => n == "m03-trips" ? Field(row, "start_date") ?? "9999-12-31" : Field(row, "slug"), StringComparer.Ordinal)
                     .ThenBy(row => Field(row, "slug"), StringComparer.Ordinal).ToArray();
+            case "memberships":
+                return (await c.Memberships(S(a[0])!))
+                    .OrderBy(member => member.Text("trip_id"), StringComparer.Ordinal)
+                    .Select(member => (object?)CosmosRow.Map(("id", member.Text("trip_id")), ("role", member.Text("role")))).ToArray();
             case "trip" or "m03-trip":
                 var membership = await c.Member(S(a[1]), S(a[0]));
                 return membership is not null && await c.Trip(S(a[1])) is { } current ? [Trip(current, membership, n == "m03-trip")] : [];
@@ -171,6 +193,8 @@ internal static class CosmosCommands
                     c.New("user", [userId], CosmosRow.Map(("id", userId), ("display_name", a[5]), ("is_owner", 0), ("created_at", a[6])));
                 redeem.Values["consumed_at"] = a[6]; redeem.Values["consumed_by"] = userId; c.Put(redeem);
                 var oldMember = await c.Member(redeem.Text("trip_id"), userId);
+                if (oldMember?.Text("role") == "owner" && redeem.Text("role") != "owner")
+                    await CosmosTripIt.LoseOwnership(c, redeem.Text("trip_id")!, userId);
                 if (oldMember is not null) { oldMember.Values["role"] = redeem.Text("role"); c.Put(oldMember); }
                 else c.New("member", [redeem.Text("trip_id")!, userId], CosmosRow.Map(("trip_id", redeem.Text("trip_id")),
                     ("user_id", userId), ("role", redeem.Text("role")), ("created_at", a[6])), redeem.Text("trip_id"));
@@ -214,7 +238,8 @@ internal static class CosmosCommands
                 if (edit is null || edit.Number("revision") != N(a[4]) || !await c.Editor(S(a[5]), S(a[6]))) return [];
                 if (edit.Text("title") != S(a[0])) c.Audit(S(a[2])!, S(a[3]), "trip.edit", S(a[1])!, edit.Number("revision") + 1);
                 edit.Values["title"] = a[0]; edit.Values["revision"] = edit.Number("revision") + 1; edit.Values["updated_at"] = a[1]; edit.Values["updated_by"] = a[2]; c.Put(edit);
-                return [CosmosRow.Map(("id", edit.Text("id")), ("slug", edit.Text("slug")), ("title", edit.Text("title")), ("revision", edit.Number("revision")))];
+                return [CosmosRow.Map(("id", edit.Text("id")), ("slug", edit.Text("slug")), ("title", edit.Text("title")), ("revision", edit.Number("revision")),
+                    ("archived_at", edit.Text("archived_at")))];
             case "change-member" or "remove-member":
                 var targetMember = await c.Member(S(a[2]), S(a[3]));
                 if (!await c.Owner(S(n == "change-member" ? a[6] : a[5]), S(n == "change-member" ? a[7] : a[6])) || targetMember is null ||
@@ -222,6 +247,8 @@ internal static class CosmosCommands
                     n == "change-member" && S(a[10]) != "owner" && targetMember.Text("role") == "owner" && await c.Owners(S(a[13])!) <= 1 ||
                     n == "remove-member" && targetMember.Text("role") == "owner" && await c.Owners(S(a[11])!) <= 1 ||
                     !await c.Command(S(a[0])!)) return [];
+                if (targetMember.Text("role") == "owner" && (n == "remove-member" || S(a[4]) != "owner"))
+                    await CosmosTripIt.LoseOwnership(c, S(a[2])!, S(a[3])!);
                 if (n == "change-member") { targetMember.Values["role"] = a[4]; c.Put(targetMember); }
                 else c.Delete(targetMember);
                 c.Audit(S(a[1])!, S(a[2]), n == "change-member" ? "member.role" : "member.remove", S(a[n == "change-member" ? 5 : 4])!);
@@ -251,9 +278,9 @@ internal static class CosmosCommands
     internal static Dictionary<string, object?> Trip(CosmosRow trip, CosmosRow member, bool extended)
     {
         var result = CosmosRow.Map(("id", trip.Text("id")), ("slug", trip.Text("slug")), ("title", trip.Text("title")),
-            ("revision", trip.Number("revision")), ("role", member.Text("role")));
+            ("revision", trip.Number("revision")), ("role", member.Text("role")), ("archived_at", trip.Text("archived_at")));
         if (extended)
-            foreach (var key in new[] { "start_date", "end_date", "archived_at", "budget", "currency", "time_zone", "preferences" })
+            foreach (var key in new[] { "start_date", "end_date", "budget", "currency", "time_zone", "preferences" })
                 result[key] = trip.Values.GetValueOrDefault(key);
         return result;
     }

@@ -121,6 +121,7 @@ jobs:
           REPORT_JSON: ${{ runner.temp }}/monitoring-report.json
           CHECKS_OUTCOME: ${{ steps.checks.outcome }}
           TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          PUBLISH_REPORT_SUMMARY: 'false'
         run: node .github/scripts/monitoring.mjs report
       - name: Retain sanitized dashboard artifact
         id: artifact

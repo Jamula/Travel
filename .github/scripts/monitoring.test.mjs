@@ -321,10 +321,12 @@ test("release baseline requires a real production verification and saved recover
 
 test("release baseline selects job completion order and rejects absent, expired, wrong-attempt and expired-date artifacts", async () => {
   const artifactRequests = [];
+  const recent = Date.now();
+  const date = offset => new Date(recent - offset * 86400000).toISOString();
   const github = githubMock(async path => {
     if (path.endsWith("/runs")) return response(200, { workflow_runs: [
-      { id: 90, run_attempt: 1, head_branch: "main", head_sha: revision, created_at: "2026-12-22T22:00:00Z" },
-      { id: 10, run_attempt: 3, head_branch: "main", head_sha: otherRevision, created_at: "2026-12-20T22:00:00Z" },
+      { id: 90, run_attempt: 1, head_branch: "main", head_sha: revision, created_at: date(1) },
+      { id: 10, run_attempt: 3, head_branch: "main", head_sha: otherRevision, created_at: date(3) },
       { id: 80, run_attempt: 1, head_branch: "main", head_sha: revision },
       { id: 70, run_attempt: 2, head_branch: "main", head_sha: revision },
       { id: 60, run_attempt: 1, head_branch: "main", head_sha: revision },
@@ -354,6 +356,21 @@ test("release baseline selects job completion order and rejects absent, expired,
   assert.equal(baseline.attempt, 3);
   assert.equal(baseline.revision, otherRevision);
   assert.deepEqual(artifactRequests.sort((a, b) => a - b), [10, 50, 60, 70, 80, 90]);
+});
+
+test("release baseline skips historical runs outside artifact retention", async () => {
+  const calls = [];
+  const github = githubMock(async path => {
+    calls.push(path);
+    if (path.endsWith("/runs")) return response(200, { workflow_runs: [
+      { id: 1, run_attempt: 1, head_branch: "main", head_sha: revision, updated_at: "2020-01-01T00:00:00Z" },
+      { id: 2, run_attempt: 1, head_branch: "main", head_sha: revision, updated_at: new Date().toISOString() },
+    ] });
+    if (path.endsWith("/2/jobs")) return response(200, { jobs: [] });
+    throw new Error("Unexpected GitHub path");
+  });
+  assert.equal(await releaseBaseline(github), null);
+  assert.equal(calls.some(path => path.includes("/1/jobs") || path.includes("/1/artifacts")), false);
 });
 
 test("a discovered production baseline mismatch fails the workflow, and an invalid explicit override is not ignored", async () => {
@@ -542,6 +559,102 @@ test("current rerun tracking is reconciled from trusted comments even when incid
   assert.deepEqual(await notifyTrackingIssue(github, data, "cyrusjamula", issue), { action: "recovery-commented", number: 109 });
 });
 
+test("synthetic recovery and backfill require the matching incident run", async () => {
+  let issue = null;
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const data = JSON.parse(init.body);
+    if (path.endsWith("/issues") && init.method === "POST") {
+      issue = { number: 333, state: "open", title: data.title, body: data.body, user: bot };
+      return response(201, issue);
+    }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const failed = await collectEvidence({ ...options, runId: 123, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, failed);
+  assert.match(issue.body, /travel-monitoring-synthetic-run-id:123/);
+  const ordinary = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, ordinary);
+  assert.match(issue.body, /travel-monitoring-synthetic-run-id:123/);
+  const older = await collectEvidence({ ...options, runId: 122, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, older), { action: "pending", number: 333, remaining: ["synthetic"] });
+  assert.equal(issue.state, "open");
+  const matching = await collectEvidence({ ...options, runId: 123, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  matching.checks["notification-tracking"] = { status: "passed" };
+  assert.deepEqual(await notify(github, matching), { action: "closed", number: 333 });
+});
+
+test("synthetic requirements persist across failed reruns and multiple failed runs", async () => {
+  let issue = null;
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const data = JSON.parse(init.body);
+    if (path.endsWith("/issues") && init.method === "POST") {
+      issue = { number: 333, state: "open", title: data.title, body: data.body, user: bot };
+      return response(201, issue);
+    }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const failed = await collectEvidence({ ...options, runId: 123, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, failed);
+  const failedRerun = await collectEvidence({ ...options, runId: 123, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, failedRerun);
+  assert.match(issue.body, /travel-monitoring-required:synthetic/);
+  const second = await collectEvidence({ ...options, runId: 124, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, second);
+  assert.match(issue.body, /travel-monitoring-synthetic-runs:123,124/);
+  const scheduled = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, scheduled), { action: "pending", number: 333, remaining: ["synthetic"] });
+  const recovered123 = await collectEvidence({ ...options, runId: 123, runAttempt: 3, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  recovered123.checks["notification-tracking"] = { status: "passed" };
+  assert.deepEqual(await notify(github, recovered123), { action: "pending", number: 333, remaining: ["synthetic"] });
+  assert.match(issue.body, /travel-monitoring-synthetic-runs:124/);
+  const recovered124 = await collectEvidence({ ...options, runId: 124, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  recovered124.checks["notification-tracking"] = { status: "passed" };
+  assert.deepEqual(await notify(github, recovered124), { action: "closed", number: 333 });
+});
+
+test("legacy incident checks parse spaces and closed incidents do not leak synthetic runs", async () => {
+  let issue = { number: 333, state: "open", title: "Travel operational monitoring alert",
+    body: "<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic, authenticated.", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [issue]);
+    const data = JSON.parse(init.body);
+    if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const scheduled = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, scheduled), { action: "pending", number: 333, remaining: ["synthetic", "authenticated"] });
+  issue.state = "closed";
+  issue.body += "\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run-id:123 -->";
+  const ordinary = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, ordinary);
+  assert.doesNotMatch(issue.body, /travel-monitoring-synthetic-runs/);
+});
+
+test("an explicit empty synthetic list is authoritative and survives unrelated pending checks", async () => {
+  let issue = { number: 333, state: "open", title: "Travel operational monitoring alert",
+    body: "<!-- travel-monitoring-alert:v1 -->\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run-id:123 -->\n<!-- travel-monitoring-synthetic-runs: -->\n<!-- travel-monitoring-required:authenticated -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [issue]);
+    const data = JSON.parse(init.body);
+    if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const scheduled = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, scheduled), { action: "pending", number: 333, remaining: ["authenticated"] });
+  assert.match(issue.body, /travel-monitoring-synthetic-runs: -->/);
+});
+
+test("tracking never backfills failure from a different trusted incident", async () => {
+  const github = githubMock(async () => response(200, []));
+  const recovered = await collectEvidence({ ...options, runId: 124, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  const incident = { body: "<!-- travel-monitoring-alert:v1 -->\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run-id:123 -->", user: bot };
+  assert.deepEqual(await notifyTrackingIssue(github, recovered, "cyrusjamula", incident), { action: "missing-failure", number: 109 });
+});
+
 test("lookup failures add a named check and revocation failures preserve primary probe errors", async () => {
   const { fetchImpl } = fixture({ revoke: 503 });
   const calls = [];
@@ -591,7 +704,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const cli = (checks, tests, baseline, lookup = "false", outputFailure = "false") => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidenceFile, REPORT_FILE: reportFile, REPORT_JSON: reportJson,
-      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline, MOCK_LOOKUP_FAILURE: lookup, MOCK_OUTPUT_FAILURE: outputFailure },
+      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline, MOCK_LOOKUP_FAILURE: lookup, MOCK_OUTPUT_FAILURE: outputFailure, PUBLISH_REPORT_SUMMARY: "false" },
     encoding: "utf8",
   });
   const run = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });

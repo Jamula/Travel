@@ -18,6 +18,7 @@ const alertMarker = "<!-- travel-monitoring-alert:v1 -->";
 const syntheticMarker = "<!-- travel-monitoring-synthetic -->";
 const syntheticRunMarker = "travel-monitoring-synthetic-run:";
 const trackingRequiredMarker = "travel-monitoring-tracking:";
+const syntheticRunsMarker = "travel-monitoring-synthetic-runs:";
 const requiredMarker = "travel-monitoring-required:";
 const trackingIssue = 109;
 const failedConclusions = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
@@ -399,7 +400,9 @@ export async function releaseRollout(github) {
 
 export async function releaseBaseline(github) {
   const runs = await github.pages("/actions/workflows/azure-deploy.yml/runs?event=workflow_dispatch&status=success", "workflow_runs", 3);
+  const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
   const candidates = uniqueRuns(runs.map(workflowRun)).filter(run => run.id && run.attempt && run.revision &&
+    (!run.at || Date.parse(run.at) >= cutoff) &&
     (run.conclusion === "success" || !run.conclusion) && (run.branch === "main" || /^v[0-9A-Za-z._-]+$/.test(run.branch ?? "")));
   const qualifying = [];
   for (let index = 0; index < candidates.length; index += 8) {
@@ -508,8 +511,10 @@ function alertBody(evidence, repository, owner) {
     `Observed: ${evidence.observedAt}`, `Failed checks: ${failures.join(", ") || "workflow evidence unavailable"}.`,
     "", "The synthetic failure, when requested, occurs only on attempt 1. Rerun the same workflow run to clear it if public and owner-approved checks pass.",
     "", "No credentials or trip data are published. [Monitoring dashboard](https://github.com/" + repository + "/actions/workflows/monitoring.yml)."];
-  if (evidence.syntheticFailureTriggered === true) lines.push("", syntheticMarker, `<!-- ${syntheticRunMarker}${evidence.runId} -->`);
+  if (evidence.syntheticFailureTriggered === true) lines.push("", syntheticMarker, `<!-- ${syntheticRunMarker}${evidence.runId} -->`,
+    `<!-- travel-monitoring-synthetic-run-id:${evidence.runId} -->`);
   for (const run of evidence.trackingRuns ?? []) lines.push("", `<!-- ${trackingRequiredMarker}${run} -->`);
+  if (evidence.syntheticRuns) lines.push("", `<!-- ${syntheticRunsMarker}${evidence.syntheticRuns.join(",")} -->`);
   if (evidence.requiredChecks?.length) lines.push("", `<!-- ${requiredMarker}${evidence.requiredChecks.join(",")} -->`);
   return lines.join("\n");
 }
@@ -519,8 +524,8 @@ const currentFailures = evidence => Object.entries(evidence?.checks ?? {}).filte
   .map(([key]) => key === "synthetic" && evidence.syntheticFailureRequested && evidence.syntheticFailureTriggered !== true ? "synthetic-denied" : key);
 const previousRequirements = issue => {
   const marker = issue?.body?.match(/<!-- travel-monitoring-required:([a-z0-9,-]+) -->/)?.[1];
-  const legacy = issue?.body?.match(/Failed checks: ([a-z0-9,-]+)\./)?.[1];
-  return [...new Set((marker ?? legacy ?? "").split(",").filter(key => checkKey.test(key)))];
+  const legacy = issue?.body?.match(/Failed checks: ([a-z0-9, -]+)\./)?.[1];
+  return [...new Set((marker ?? legacy ?? "").split(",").map(key => key.trim()).filter(key => checkKey.test(key)))];
 };
 const satisfied = (key, evidence) => key === "public" ? publicGate(evidence.checks) === "observed" :
   evidence.checks?.[key]?.status === "passed";
@@ -528,11 +533,16 @@ const outstanding = (issue, evidence) => issue?.state === "open" ?
   previousRequirements(issue).filter(key => !satisfied(key, evidence)) : [];
 const trackingRuns = issue => {
   if (issue?.state !== "open" || !marked(issue, alertMarker)) return [];
-  return [...new Set([...issue.body.matchAll(/<!-- travel-monitoring-tracking:(\d+) -->/g)].map(match => positive(match[1])).filter(Boolean))];
+  const explicit = issue.body.match(/<!-- travel-monitoring-synthetic-runs:([\d,]*) -->/);
+  const own = [...issue.body.matchAll(/<!-- travel-monitoring-tracking:(\d+) -->/g)].map(match => positive(match[1]));
+  if (explicit) return [...new Set(explicit[1].split(",").map(positive).filter(Boolean))];
+  return [...new Set(own.filter(Boolean))];
 };
 const originRuns = issue => {
-  if (issue?.state !== "open" || !marked(issue, syntheticMarker)) return [];
-  return [...new Set([...issue.body.matchAll(/<!-- travel-monitoring-synthetic-run:(\d+) -->/g)].map(match => positive(match[1])).filter(Boolean))];
+  if (issue?.state === "closed" || !marked(issue, syntheticMarker)) return [];
+  const ours = [...issue.body.matchAll(/<!-- travel-monitoring-synthetic-run:(\d+) -->/g)].map(match => positive(match[1]));
+  const main = positive(issue.body.match(/<!-- travel-monitoring-synthetic-run-id:(\d+) -->/)?.[1]);
+  return [...new Set([...ours, main].filter(Boolean))];
 };
 
 function setRequirements(body, requirements) {
@@ -541,23 +551,43 @@ function setRequirements(body, requirements) {
     body.replace(/<!-- travel-monitoring-required:[a-z0-9,-]+ -->/, marker) : `${body}\n\n${marker}`;
 }
 
+function setSyntheticRuns(body, runs) {
+  const marker = `<!-- ${syntheticRunsMarker}${runs.join(",")} -->`;
+  const normalized = body.replace(/<!-- travel-monitoring-tracking:\d+ -->\n?/g, "");
+  const withList = /<!-- travel-monitoring-synthetic-runs:[\d,]* -->/.test(normalized) ?
+    normalized.replace(/<!-- travel-monitoring-synthetic-runs:[\d,]* -->/, marker) : `${normalized}\n${marker}`;
+  return withList + runs.map(run => `\n<!-- ${trackingRequiredMarker}${run} -->`).join("");
+}
+
 export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
   const issue = await findAlert(github);
-  const required = [...new Set([...outstanding(issue, evidence), ...currentFailures(evidence)])];
+  const previous = issue?.state === "open" ? previousRequirements(issue) : [];
+  const required = [...new Set([...(evidence.status === "failed" ? previous : outstanding(issue, evidence)), ...currentFailures(evidence)])];
   evidence.requiredChecks = required;
   const priorTracking = trackingRuns(issue);
   const priorOrigins = originRuns(issue);
-  const tracking = [...new Set([...priorTracking, ...(evidence.syntheticFailureTriggered === true ? [evidence.runId] : []),
+  let tracking = [...new Set([...priorTracking, ...(evidence.syntheticFailureTriggered === true ? [evidence.runId] : []),
     ...(Array.isArray(evidence.trackingRuns) ? evidence.trackingRuns.filter(positive) : [])])];
+  const delivered = [...(evidence.trackingDeliveredRuns ?? []), ...(evidence.checks?.["notification-tracking"]?.status === "passed" ? [evidence.runId] : [])];
+  if (evidence.status === "passed" && evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed")
+    tracking = tracking.filter(run => !delivered.includes(run));
+  if (tracking.length && !required.includes("synthetic")) required.push("synthetic");
+  else if (!tracking.length && required.includes("synthetic") && previous.includes("synthetic") && evidence.status === "passed" &&
+    evidence.attempt > 1 && evidence.checks?.synthetic?.status === "passed" && delivered.includes(evidence.runId))
+    required.splice(required.indexOf("synthetic"), 1);
+  if (evidence.status === "failed" && previous.includes("synthetic") && !required.includes("synthetic")) required.push("synthetic");
   evidence.trackingRuns = tracking;
+  if (tracking.length || /travel-monitoring-synthetic-runs:/.test(issue?.body ?? "")) evidence.syntheticRuns = tracking;
   if (evidence.status === "passed") {
     if (issue?.state === "open") {
-      const remaining = required.filter(key => !satisfied(key, evidence));
-      if (tracking.some(run => !evidence.trackingDeliveredRuns?.includes(run))) remaining.push("notification-tracking");
+      const remaining = required.filter(key => key === "synthetic" && tracking.length ? true : !satisfied(key, evidence));
+      if (tracking.length && Array.isArray(evidence.trackingDeliveredRuns) && !remaining.includes("notification-tracking"))
+        remaining.push("notification-tracking");
       if (remaining.length) {
-        const body = setRequirements(issue.body, remaining.filter(key => key !== "notification-tracking"));
+        let body = setRequirements(issue.body, remaining.filter(key => key !== "notification-tracking"));
+        if (tracking.length || /travel-monitoring-synthetic-runs:/.test(body)) body = setSyntheticRuns(body, tracking);
         if (issue.title !== alertTitle || body !== issue.body) await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body } });
         return { action: "pending", number: issue.number, remaining };
       }
@@ -574,8 +604,12 @@ export async function notify(github, evidence, { owner = defaultOwner } = {}) {
   if (historicalSynthetic && !body.includes(syntheticMarker)) {
     body += `\n\n${syntheticMarker}`;
   }
-  for (const run of priorOrigins) if (!body.includes(`<!-- ${syntheticRunMarker}${run} -->`)) body += `\n<!-- ${syntheticRunMarker}${run} -->`;
+  for (const run of priorOrigins) {
+    if (!body.includes(`<!-- ${syntheticRunMarker}${run} -->`)) body += `\n<!-- ${syntheticRunMarker}${run} -->`;
+    if (!body.includes(`<!-- travel-monitoring-synthetic-run-id:${run} -->`)) body += `\n<!-- travel-monitoring-synthetic-run-id:${run} -->`;
+  }
   for (const run of tracking) if (!body.includes(`<!-- ${trackingRequiredMarker}${run} -->`)) body += `\n<!-- ${trackingRequiredMarker}${run} -->`;
+  if (tracking.length || /travel-monitoring-synthetic-runs:/.test(issue?.body ?? "")) body = setSyntheticRuns(body, tracking);
   if (issue?.state === "open") {
     const changedSynthetic = issue.body.includes(syntheticMarker) !== (evidence.syntheticFailureTriggered === true || historicalSynthetic);
     if (changedSynthetic || !issue.body.includes(actionUrl(github.repository, evidence.runId, evidence.attempt))) {
@@ -626,7 +660,7 @@ export async function notifyTrackingIssue(github, evidence, owner = defaultOwner
 async function load(path) {
   if (!path) return null;
   try { return JSON.parse(await readFile(path, "utf8")); }
-  catch (error) { if (error.code === "ENOENT") return null; throw new Error("Monitoring evidence is invalid"); }
+  catch (error) { if (error.code === "ENOENT" || error instanceof SyntaxError) return null; throw new Error("Monitoring evidence is invalid"); }
 }
 
 async function main() {
@@ -684,6 +718,7 @@ async function main() {
     if (!paths.REPORT_FILE || !paths.REPORT_JSON) throw new Error("REPORT_FILE and REPORT_JSON are required");
     await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
+    if (paths.GITHUB_STEP_SUMMARY && env.PUBLISH_REPORT_SUMMARY !== "false") await appendFile(paths.GITHUB_STEP_SUMMARY, content);
     if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence && paths.EVIDENCE_FILE) {
       evidence.finalized = true;
