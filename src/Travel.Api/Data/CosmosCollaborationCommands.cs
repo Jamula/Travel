@@ -163,8 +163,8 @@ internal static class CosmosCollaborationCommands
                 var commands = (await c.Collaboration(CosmosCollaborationQuery.Commands, S(a[1]), S(a[3]), null, 40))
                     .Where(row => hashes.ContainsKey(row.Text("id")!) && hashes[row.Text("id")!] == CollaborationService.ReplayHash(S(a[1])!, S(a[3])!, row.Text("key")!)).ToArray();
                 if (commands.Length == 0) return [CosmosRow.Map(("purged", 0))];
-                var commandIds = commands.Select(row => row.Text("id")!).ToArray();
-                var dependents = await c.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, commandIds, 40);
+                var commandIds = commands.Where(row => row.Text("status") == "conflicted").Select(row => row.Text("id")!).ToArray();
+                var dependents = commandIds.Length == 0 ? [] : await c.Collaboration(CosmosCollaborationQuery.Conflicts, S(a[1]), null, commandIds, 40);
                 foreach (var dependent in dependents) c.Delete(dependent);
                 foreach (var derived in commands) c.Tombstone(derived, hashes[derived.Text("id")!]);
                 c.Audit(S(a[2])!, S(a[1]), "collaboration.purge", S(a[4])!);

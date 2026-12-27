@@ -28,6 +28,7 @@ function mock(fault) {
   const b = trip(tripB, "m03-synthetic-b", "M03 synthetic B");
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
   const trips = new Map([[tripA, a], [tripB, b]]); const templates = new Map();
+  const invitations = new Map();
   let archiveFailed = false;
   const role = (item, user) => item?.members.get(user);
   const view = (item, user) => ({ id: item.id, slug: item.slug, title: item.title, revision: item.revision, role: role(item, user),
@@ -53,6 +54,15 @@ function mock(fault) {
     if (path === "/api/live") result = ok({ status: "alive", buildId: fault === "wrong-build" ? "b".repeat(64) : sha.toUpperCase() });
     else if (path === "/api/v1/health") result = fault === "health" ? { status: 503, body: { error: "private-diagnostic" } } : ok({ status: "ok" });
     else if (path === "/api/v1/auth/session") result = ok(session && fault === "global-owner" && user === userA ? { ...session, isOwner: true } : session);
+    else if (path === "/api/v1/auth/accept-invite" && method === "POST") {
+      const invitation = invitations.get(data.token);
+      if (!invitation || user !== invitation.user || options.headers["X-Travel-CSRF"] !== accountB.csrf || data.consent !== true) result = forbidden();
+      else {
+        invitations.delete(data.token);
+        invitation.trip.members.set(invitation.user, invitation.role);
+        result = ok({ userId: invitation.user, tripId: invitation.trip.id });
+      }
+    }
     else if (path === "/api/v1/trips" && method === "GET") {
       const visible = [...trips.values()].filter(item => role(item, user));
       if (fault === "cross-dashboard" && user === userA) visible.push(b);
@@ -91,7 +101,11 @@ function mock(fault) {
       } else if (pathParts[4] === "members" && !pathParts[5] && method === "POST") {
         if (access !== "owner") result = forbidden();
         else if (target.members.has(data.userId)) result = conflict();
-        else { target.members.set(data.userId, data.role); result = ok({ userId: data.userId, role: data.role }); }
+        else {
+          const token = "i".repeat(43);
+          invitations.set(token, { trip: target, user: data.userId, role: data.role });
+          result = ok({ token, tripId: target.id, role: data.role }, 202);
+        }
       } else if (pathParts[4] === "members" && pathParts[5]) {
         const member = pathParts[5];
         if (access !== "owner") result = forbidden();
@@ -136,7 +150,7 @@ function mock(fault) {
     }
     return new Response(JSON.stringify((result ?? notFound()).body), { status: (result ?? notFound()).status });
   };
-  return { fetchImpl, calls, trips, templates };
+  return { fetchImpl, calls, trips, templates, userB };
 }
 
 test("M03 read-only verifies deployed revision, Cosmos readiness and distinct synthetic dashboards without mutations", async () => {
@@ -169,6 +183,15 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.ok(fixture.calls.filter(call => call.method !== "GET").every(call =>
     call.headers.Origin === origin && (call.headers["X-Travel-CSRF"] === accountA.csrf || call.headers["X-Travel-CSRF"] === accountB.csrf)));
   assert.ok(fixture.calls.every(call => !("Authorization" in call.headers)));
+  const add = fixture.calls.find(call => call.path === `/api/v1/trips/${tripA}/members` && call.method === "POST");
+  const accept = fixture.calls.find(call => call.path === "/api/v1/auth/accept-invite");
+  assert.deepEqual(add.data, { userId: fixture.userB, role: "viewer" });
+  assert.equal(add.headers["X-Travel-CSRF"], accountA.csrf);
+  assert.deepEqual(accept.data, { token: "i".repeat(43), consent: true });
+  assert.equal(accept.headers["X-Travel-CSRF"], accountB.csrf);
+  assert.ok(accept.headers.Cookie.includes(accountB.session));
+  assert.ok(fixture.calls.indexOf(add) < fixture.calls.indexOf(accept));
+  assert.doesNotMatch(JSON.stringify(result), /i{43}/);
   const template = fixture.calls.find(call => call.path === "/api/v1/templates" && call.method === "POST");
   assert.deepEqual([template.data.entries[0].bookingReference, template.data.entries[0].privateDocument, template.data.travelerName], privateValues);
   assert.doesNotMatch(JSON.stringify(result), new RegExp(privateValues.join("|")));
@@ -282,7 +305,7 @@ test("M03 recovers only its own synthetic writes when a mutation result is ambig
   for (const [fault, label] of [
     ["template-ambiguous", /Create template: expected HTTP 201, got 503/],
     ["clone-ambiguous", /Clone template: expected HTTP 201, got 503/],
-    ["member-ambiguous", /Add B as viewer: expected HTTP 200, got 503/],
+    ["member-ambiguous", /Add B as viewer: expected HTTP 202, got 503/],
   ]) {
     const fixture = mock(fault);
     await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl, sleep: noDelay }), label);

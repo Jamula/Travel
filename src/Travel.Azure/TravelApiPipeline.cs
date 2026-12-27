@@ -18,6 +18,7 @@ public static class TravelAzureHosting
     {
         services.TryAddSingleton<TravelApiPipeline>();
         services.AddHostedService<TravelReminderScheduler>();
+        services.AddHostedService<TravelCollaborationIndex>();
         return services;
     }
 
@@ -25,6 +26,12 @@ public static class TravelAzureHosting
     {
         public Task StartAsync(CancellationToken token) => pipeline.StartSchedulerAsync(token);
         public Task StopAsync(CancellationToken token) => pipeline.StopSchedulerAsync(token);
+    }
+
+    private sealed class TravelCollaborationIndex(TravelApiPipeline pipeline) : IHostedService
+    {
+        public Task StartAsync(CancellationToken token) => pipeline.StartCollaborationIndexAsync(token);
+        public Task StopAsync(CancellationToken token) => pipeline.StopCollaborationIndexAsync(token);
     }
 }
 
@@ -34,6 +41,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     private readonly WebApplication app;
     private readonly RequestDelegate pipeline;
     private bool schedulerStarted;
+    private bool collaborationIndexStarted;
 
     public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
 
@@ -82,6 +90,23 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
 
+    internal async Task StartCollaborationIndexAsync(CancellationToken token)
+    {
+        if (collaborationIndexStarted) return;
+        var service = app.Services.GetServices<IHostedService>().OfType<CosmosCollaborationIndexService>().SingleOrDefault();
+        if (service is null) return;
+        await service.StartAsync(token);
+        collaborationIndexStarted = true;
+    }
+
+    internal async Task StopCollaborationIndexAsync(CancellationToken token)
+    {
+        if (!collaborationIndexStarted) return;
+        var service = app.Services.GetServices<IHostedService>().OfType<CosmosCollaborationIndexService>().Single();
+        await service.StopAsync(token);
+        collaborationIndexStarted = false;
+    }
+
     public async Task Invoke(HttpContext outer)
     {
         await using var scope = app.Services.CreateAsyncScope();
@@ -101,6 +126,12 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         {
             await pipeline(context);
         }
+        catch (CollaborationScanPendingException) when (!context.Response.HasStarted)
+        {
+            context.Response.Headers.Remove("Set-Cookie");
+            context.Response.Headers.RetryAfter = "1";
+            await Http.Error(Http.Unavailable).ExecuteAsync(context);
+        }
         catch (DataUnavailableException) when (!context.Response.HasStarted)
         {
             context.Response.Headers.Remove("Set-Cookie");
@@ -108,7 +139,11 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync() => app.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        try { await StopCollaborationIndexAsync(CancellationToken.None); }
+        finally { await app.DisposeAsync(); }
+    }
 
     private sealed class EndpointFeature : IEndpointFeature
     {

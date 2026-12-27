@@ -151,7 +151,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.Invite, [id, body.TripId, principal.UserId, body.TargetUserId, body.Role,
             TokenService.Hash(invite), Http.Stamp(expires), Now, body.TripId, principal.UserId, body.TargetUserId, body.TargetUserId,
-            body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId], token);
+            body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, Now], token);
         if (result.First is null) return Http.Error(Http.Conflict);
         return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, status);
     }
@@ -309,7 +309,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.RemoveMember, [TokenService.NewId(), principal.UserId, tripId, userId, Now,
             tripId, principal.UserId, tripId, userId, tripId, userId, tripId], token);
-        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, removed = true });
+        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = (string?)null, removed = true });
     }
 
     public async Task<IResult> Document(string tripId, string key, HttpContext context, CancellationToken token)

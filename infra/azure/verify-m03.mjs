@@ -269,8 +269,17 @@ export async function verifyM03({
     const role = async (value, label) => check(memberRole(await memberList(), sessionB.userId, label) === value, `${label}: unexpected role`);
     const currentA = await trip(accountA, tripA, "A before membership");
     try {
-      await request(accountA, `${tripPath(tripA)}/members`, 200, "Add B as viewer", "POST", { userId: sessionB.userId, role: "viewer" });
+      const pending = await request(accountA, `${tripPath(tripA)}/members`, 202, "Add B as viewer", "POST", { userId: sessionB.userId, role: "viewer" });
       memberAdded = true;
+      check(typeof pending?.token === "string" && token.test(pending.token) && pending.tripId?.toLowerCase() === tripA.toLowerCase() &&
+        pending.role === "viewer", "Add B as viewer: invalid targeted invitation");
+      denial(await call(accountB, tripPath(tripA)), "B cannot read A before invitation acceptance");
+      check(!roles(await memberList(), "A member list before acceptance").some(row => row.userId?.toLowerCase() === sessionB.userId.toLowerCase()),
+        "Add B as viewer: membership granted before acceptance");
+      const accepted = await request(accountB, "/api/v1/auth/accept-invite", 200, "B accepts viewer invitation", "POST",
+        { token: pending.token, consent: true });
+      sameId(accepted?.userId, sessionB.userId, "B accepts viewer invitation");
+      sameId(accepted?.tripId, tripA, "B accepts viewer invitation");
     } catch (error) {
       if (!error.status || error.status >= 500) memberAdded = true;
       throw error;

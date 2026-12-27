@@ -198,10 +198,12 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
             var accessService = context.RequestServices.GetRequiredService<AccessService>();
             return await accessService.Invite(new(tripId, role!, userId), context, token, 202);
         }
-        var result = await data.Query(M03Sql.Member, [TokenService.NewId(), operation == "add" ? "member_add" : operation == "change" ? "member_change" : "member_remove",
+        if (operation == "remove")
+            return await context.RequestServices.GetRequiredService<AccessService>().RemoveMember(tripId, userId!, context, token);
+        var result = await data.Query(M03Sql.Member, [TokenService.NewId(), operation == "change" ? "member_change" : "member_remove",
             Actor(context), tripId, userId, role, Now, tripId, Actor(context), userId, operation, tripId, userId, operation, tripId, userId,
             operation, role, tripId, userId, tripId], token);
-        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role, removed = operation == "remove" });
+        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role, removed = false });
     }
 
     public async Task<IResult> Templates(HttpContext context, CancellationToken token)

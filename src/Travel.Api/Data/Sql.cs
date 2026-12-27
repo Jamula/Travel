@@ -24,6 +24,7 @@ public static class Sql
           AND (? IS NULL OR ?='owner' OR NOT EXISTS (
             SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner'
             AND (SELECT COUNT(*) FROM trip_members WHERE trip_id=? AND role='owner')=1))
+          AND (? IS NULL OR (SELECT COUNT(*) FROM invites WHERE trip_id=? AND target_user_id=? AND consumed_at IS NULL AND expires_at>?)<32)
         RETURNING id
         """;
     public const string InviteTarget = "SELECT target_user_id FROM invites WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?";

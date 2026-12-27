@@ -269,6 +269,95 @@ public sealed class CollaborationTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task Member_add_and_existing_account_role_updates_wait_for_target_acceptance(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = await host.Create(owner, "acceptance-trip");
+        var target = await host.User("Target", "viewer", owner, owner.Trip);
+        var wrong = await host.User("Wrong", "viewer", owner, owner.Trip);
+        var pending = await host.Send("POST", $"/api/v1/trips/{trip}/members", owner, new { userId = target.UserId, role = "editor" });
+        Assert.AreEqual(HttpStatusCode.Accepted, pending.StatusCode);
+        var invitation = await Host.Body(pending);
+        var token = invitation.GetProperty("token").GetString()!;
+        Assert.AreEqual(trip, invitation.GetProperty("tripId").GetString());
+        Assert.AreEqual("editor", invitation.GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{trip}", target)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(token, null, true, wrong)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(token, null, true, target)).StatusCode);
+        var update = await host.Invite(owner, trip, "owner", target.UserId);
+        var updateToken = update.GetProperty("token").GetString()!;
+        Assert.AreEqual("editor", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{trip}", target))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(updateToken, null, true, owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(updateToken, null, true, target)).StatusCode);
+        Assert.AreEqual("owner", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{trip}", target))).GetProperty("role").GetString());
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}", target))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{trip}/members", owner, new { userId = target.UserId, role = "viewer" })).StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Removal_invalidates_all_outstanding_targeted_trip_invites_without_affecting_other_invites(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var other = await host.Create(owner, "other-invites");
+        var target = await host.User("Target", "viewer", owner, owner.Trip);
+        var otherUser = await host.User("Other", "viewer", owner, owner.Trip);
+        var beforeRemoval = await host.Invite(owner, owner.Trip, "editor", target.UserId);
+        var duplicate = await host.Invite(owner, owner.Trip, "owner", target.UserId);
+        var otherTrip = await host.Invite(owner, other, "owner", target.UserId);
+        var otherTarget = await host.Invite(owner, owner.Trip, "owner", otherUser.UserId);
+        var untargeted = await host.Invite(owner, owner.Trip, "viewer");
+        var acceptedToken = beforeRemoval.GetProperty("token").GetString()!;
+        var staleToken = duplicate.GetProperty("token").GetString()!;
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(acceptedToken, null, true, target)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{target.UserId}", owner)).StatusCode);
+        var stale = await host.Redeem(staleToken, null, true, target);
+        Assert.AreEqual(HttpStatusCode.Forbidden, stale.StatusCode);
+        Assert.IsFalse(stale.Headers.Contains("Set-Cookie"));
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(acceptedToken, null, true, target)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}", target)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(otherTrip.GetProperty("token").GetString()!, null, true, target)).StatusCode);
+        Assert.AreEqual("owner", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{other}", target))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(otherTarget.GetProperty("token").GetString()!, null, true, otherUser)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(untargeted.GetProperty("token").GetString()!, "Fresh", true)).StatusCode);
+        await host.Add(target, owner, owner.Trip, "viewer");
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}", target))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Redeem(staleToken, null, true, target)).StatusCode);
+        Assert.AreEqual("owner", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{other}", target))).GetProperty("role").GetString());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Pending_targeted_invites_are_bounded_per_trip_and_user_before_atomic_removal(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var target = await host.User("Target", "viewer", owner, owner.Trip);
+        var otherUser = await host.User("Other", "viewer", owner, owner.Trip);
+        var otherTrip = await host.Create(owner, "cap-other");
+        string? first = null;
+        for (var index = 0; index < 32; index++)
+        {
+            var invitation = await host.Invite(owner, owner.Trip, "viewer", target.UserId);
+            first ??= invitation.GetProperty("token").GetString();
+        }
+        var extra = await host.Send("POST", "/api/v1/auth/invites", owner, new { tripId = owner.Trip, role = "viewer", targetUserId = target.UserId });
+        Assert.AreEqual(HttpStatusCode.Conflict, extra.StatusCode);
+        await host.Invite(owner, owner.Trip, "viewer", otherUser.UserId);
+        await host.Invite(owner, otherTrip, "viewer", target.UserId);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Redeem(first!, null, true, target)).StatusCode);
+        await host.Invite(owner, owner.Trip, "viewer", target.UserId);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{target.UserId}", owner)).StatusCode);
+        await host.Invite(owner, owner.Trip, "viewer", target.UserId);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Revocation_blocks_next_protected_request_but_member_removal_keeps_session_and_other_trips(bool cosmos)
     {
         await using var host = await Host.Start(cosmos);

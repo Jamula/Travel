@@ -876,7 +876,7 @@ public sealed class CosmosGatewayTests
     }
 
     private static async Task Invite(CosmosGateway gateway, string id, string trip, string owner, string? target, string role, string hash, string now, string expiry) =>
-        Assert.AreEqual(1, (await gateway.Query(Sql.Invite, [id, trip, owner, target, role, hash, expiry, now, trip, owner, target, target, target, role, trip, target, trip], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(Sql.Invite, [id, trip, owner, target, role, hash, expiry, now, trip, owner, target, target, target, role, trip, target, trip, target, trip, target, now], default)).Rows.Count);
 
     internal sealed class FakeCosmosStore : ICosmosStore
     {

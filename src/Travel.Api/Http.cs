@@ -136,6 +136,14 @@ public static class Http
                 429 => "limited", _ => "failure"
             };
         }
+        catch (CollaborationScanPendingException)
+        {
+            if (context.Response.HasStarted) throw;
+            context.Response.Headers.Remove("Set-Cookie");
+            context.Response.Headers.RetryAfter = "1";
+            outcome = "failure";
+            await Error(Unavailable).ExecuteAsync(context);
+        }
         catch (DataUnavailableException)
         {
             if (context.Response.HasStarted) throw;

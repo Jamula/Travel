@@ -143,4 +143,208 @@ public sealed class CosmosIndexingTests
         Assert.IsFalse(encodedMarker.ContainsKey("collaborationActor"));
         Assert.IsFalse(encodedMarker.ContainsKey("key"));
     }
+
+    [TestMethod]
+    public async Task Collaboration_query_boundaries_reject_empty_ids_and_invalid_limits_without_a_container()
+    {
+        var store = new CosmosStore(null!);
+        foreach (var query in new[] { CosmosCollaborationQuery.Commands, CosmosCollaborationQuery.Remaining, CosmosCollaborationQuery.Conflicts })
+        foreach (var limit in new[] { -1, 0, 41 })
+        {
+            var failure = await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+                store.Collaboration(query, "trip", "actor", ["cmd"], limit, default));
+            Assert.AreEqual("limit", failure.ParamName);
+        }
+        foreach (var query in new[] { CosmosCollaborationQuery.Commands, CosmosCollaborationQuery.Remaining })
+        foreach (var (trip, actor) in new (string?, string?)[] { (null, "actor"), ("", "actor"), ("trip", null), ("trip", ""), ("", "") })
+        {
+            await Assert.ThrowsExactlyAsync<ArgumentException>(() => store.Collaboration(query, trip, actor, null, 1, default));
+            var failure = Assert.ThrowsExactly<TargetInvocationException>(() => Collaboration("Query", query, trip, actor, null, 1));
+            Assert.IsInstanceOfType<ArgumentException>(failure.InnerException);
+        }
+        foreach (var ids in new IReadOnlyList<string>?[] { null, [""], ["valid", ""], new[] { "valid", null! }, Enumerable.Range(0, 41).Select(index => "cmd-" + index).ToArray() })
+        {
+            await Assert.ThrowsExactlyAsync<ArgumentException>(() => store.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, ids, 40, default));
+            var failure = Assert.ThrowsExactly<TargetInvocationException>(() => Collaboration("Query", CosmosCollaborationQuery.Conflicts, null, null, ids, 40));
+            Assert.IsInstanceOfType<ArgumentException>(failure.InnerException);
+        }
+        Assert.HasCount(0, await store.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, [], 1, default));
+        Assert.HasCount(0, await store.Collaboration(CosmosCollaborationQuery.Conflicts, null, null, [], 40, default));
+        foreach (var limit in new[] { -1, 0, 101 })
+        {
+            var failure = await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => store.BackfillCollaboration(limit, default));
+            Assert.AreEqual("limit", failure.ParamName);
+        }
+    }
+
+    [TestMethod]
+    public void Collaboration_queries_keep_legacy_scopes_and_server_limits_separate_from_client_sorting()
+    {
+        var commands = Query("Query", CosmosCollaborationQuery.Commands, "trip", "actor", null, 1);
+        var max = Query("Query", CosmosCollaborationQuery.Commands, "trip", "actor", null, 40);
+        var remaining = Query("Query", CosmosCollaborationQuery.Remaining, "trip", "actor", null, 40);
+        var ids = Enumerable.Range(0, 40).Select(index => "cmd-" + index).ToArray();
+        var conflicts = Query("Query", CosmosCollaborationQuery.Conflicts, null, null, ids, 40);
+        StringAssert.Contains(commands.QueryText, "SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c");
+        StringAssert.Contains(commands.QueryText, "c.type = @type AND c.tripId = @trip AND c.collaborationActor = @actor");
+        Assert.AreEqual(1, commands.GetQueryParameters().Single(item => item.Name == "@limit").Value);
+        Assert.AreEqual(40, max.GetQueryParameters().Single(item => item.Name == "@limit").Value);
+        CollectionAssert.AreEqual(new[] { ("@limit", (object)1), ("@type", (object)"collaboration"), ("@trip", (object)"trip"), ("@actor", (object)"actor") },
+            remaining.GetQueryParameters().ToArray());
+        StringAssert.Contains(remaining.QueryText, "c.tripId = @trip AND c.collaborationActor = @actor");
+        Assert.IsFalse(remaining.QueryText.Contains("ORDER BY", StringComparison.Ordinal));
+        Assert.IsFalse(conflicts.QueryText.Contains("c.tripId = @trip", StringComparison.Ordinal));
+        Assert.IsFalse(conflicts.QueryText.Contains("c.collaborationActor", StringComparison.Ordinal));
+        Assert.IsFalse(conflicts.QueryText.Contains("ORDER BY", StringComparison.Ordinal));
+        CollectionAssert.AreEqual(new[] { "@limit", "@type", "@ids" }, conflicts.GetQueryParameters().Select(item => item.Name).ToArray());
+        Assert.AreEqual(40, conflicts.GetQueryParameters().Single(item => item.Name == "@limit").Value);
+        Assert.AreEqual("conflict", conflicts.GetQueryParameters().Single(item => item.Name == "@type").Value);
+        CollectionAssert.AreEqual(ids, (string[])conflicts.GetQueryParameters().Single(item => item.Name == "@ids").Value);
+
+        foreach (var query in new[] { CosmosCollaborationQuery.Commands, CosmosCollaborationQuery.Remaining })
+        {
+            var legacy = Query("LegacyQuery", query, "trip");
+            CollectionAssert.AreEqual(new[] { ("@type", (object)"collaboration"), ("@trip", (object)"trip") }, legacy.GetQueryParameters().ToArray());
+            StringAssert.Contains(legacy.QueryText, "c.tripId = @trip");
+            StringAssert.Contains(legacy.QueryText, "NOT IS_DEFINED(c.collaborationActor) OR NOT IS_DEFINED(c.collaborationCreatedAt) OR NOT IS_DEFINED(c.collaborationId)");
+            Assert.IsFalse(legacy.QueryText.Contains("TOP", StringComparison.Ordinal));
+            Assert.IsFalse(legacy.QueryText.Contains("@actor", StringComparison.Ordinal));
+        }
+        var legacyConflicts = Query("LegacyQuery", CosmosCollaborationQuery.Conflicts, "ignored");
+        CollectionAssert.AreEqual(new[] { ("@type", (object)"conflict") }, legacyConflicts.GetQueryParameters().ToArray());
+        StringAssert.Contains(legacyConflicts.QueryText, "c.type = @type AND NOT IS_DEFINED(c.collaborationCommandId)");
+        Assert.IsFalse(legacyConflicts.QueryText.Contains("c.tripId = @trip", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void Collaboration_legacy_match_and_merge_handle_boundaries_and_fail_on_malformed_fields()
+    {
+        var command = Item("physical", "collaboration", "trip", new { id = "cmd", actor_id = "actor", created_at = "same" });
+        var missingActor = Item("missing", "collaboration", "trip", new { id = "missing", created_at = "same" });
+        var malformedActor = Item("invalid", "collaboration", "trip", new { id = "invalid", actor_id = 7, created_at = "same" });
+        var conflict = Item("conflict", "conflict", "different-trip", new { command_id = "cmd", actor_id = "different-actor" });
+        var nullCommand = Item("null", "conflict", "trip", new { command_id = (string?)null });
+        var missingCommand = Item("missing", "conflict", "trip", new { id = "missing" });
+        Assert.IsTrue((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Commands, command, "actor", null])!);
+        Assert.IsTrue((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Remaining, command, "actor", null])!);
+        Assert.IsFalse((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Commands, missingActor, "actor", null])!);
+        Assert.IsFalse((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Remaining, command, "other", null])!);
+        var invalidActor = Assert.ThrowsExactly<TargetInvocationException>(() =>
+            Collaboration("LegacyMatch", [CosmosCollaborationQuery.Commands, malformedActor, "actor", null]));
+        Assert.IsInstanceOfType<InvalidOperationException>(invalidActor.InnerException);
+        Assert.IsTrue((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Conflicts, conflict, "another-actor", new[] { "cmd" }])!);
+        Assert.IsFalse((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Conflicts, conflict, null, Array.Empty<string>()])!);
+        Assert.IsFalse((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Conflicts, conflict, null, null])!);
+        Assert.IsFalse((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Conflicts, conflict, null, new[] { "CMD" }])!);
+        Assert.IsFalse((bool)Collaboration("LegacyMatch", [CosmosCollaborationQuery.Conflicts, nullCommand, null, new[] { "cmd" }])!);
+        Assert.IsFalse(missingCommand.Data.TryGetProperty("command_id", out _));
+        var invalidCommand = Assert.ThrowsExactly<TargetInvocationException>(() =>
+            Collaboration("LegacyMatch", [CosmosCollaborationQuery.Conflicts, missingCommand, null, new[] { "cmd" }]));
+        Assert.IsInstanceOfType<KeyNotFoundException>(invalidCommand.InnerException);
+
+        var older = Item("older-physical", "collaboration", "trip", new { id = "z", created_at = "earlier" });
+        var tie = Item("tie-physical", "collaboration", "trip", new { id = "b", created_at = "same" });
+        var duplicate = command with { Data = JsonSerializer.SerializeToElement(new { id = "a", created_at = "earlier" }) };
+        var merged = (CosmosItem[])Collaboration("Merge", new[] { command, older }, new[] { duplicate, tie }, 40)!;
+        CollectionAssert.AreEqual(new[] { "older-physical", "tie-physical", "physical" }, merged.Select(item => item.Id).ToArray());
+        Assert.AreEqual("same", merged[2].Data.Text("created_at"));
+        CollectionAssert.AreEqual(new[] { "older-physical" }, ((CosmosItem[])Collaboration("Merge", new[] { command, older }, new[] { tie }, 1)!).Select(item => item.Id).ToArray());
+        Assert.HasCount(0, (CosmosItem[])Collaboration("Merge", Array.Empty<CosmosItem>(), Array.Empty<CosmosItem>(), 40)!);
+    }
+
+    [TestMethod]
+    public void Collaboration_backfill_only_repairs_string_fields_and_fails_closed_on_malformed_payloads()
+    {
+        var raw = new Dictionary<string, string>
+        {
+            ["id"] = "physical", ["type"] = "collaboration", ["tripId"] = "trip", ["private"] = "keep",
+            ["collaborationActor"] = "stale", ["collaborationCreatedAt"] = "stale", ["collaborationId"] = "stale",
+            ["data"] = JsonSerializer.Serialize(new { id = "id", actor_id = "actor", created_at = "now", key = "private-key" })
+        };
+        Assert.IsTrue((bool)Collaboration("Backfill", raw)!);
+        Assert.AreEqual("actor", raw["collaborationActor"]);
+        Assert.AreEqual("now", raw["collaborationCreatedAt"]);
+        Assert.AreEqual("id", raw["collaborationId"]);
+        Assert.AreEqual("keep", raw["private"]);
+        Assert.AreEqual("trip", raw["tripId"]);
+        Assert.IsFalse(raw.ContainsKey("key"));
+        var before = raw.ToArray();
+        Assert.IsFalse((bool)Collaboration("Backfill", raw)!);
+        CollectionAssert.AreEqual(before, raw.ToArray());
+        raw["data"] = JsonSerializer.Serialize(new { id = (string?)null, actor_id = 7, created_at = new[] { "invalid" }, key = "private-key" });
+        raw.Remove("collaborationActor");
+        raw.Remove("collaborationCreatedAt");
+        raw.Remove("collaborationId");
+        using var malformedData = JsonDocument.Parse(raw["data"]);
+        var encoded = (Dictionary<string, string>)typeof(CosmosStore).GetMethod("Encode", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [new CosmosItem("physical", "collaboration", "trip", malformedData.RootElement)])!;
+        Assert.IsFalse(encoded.Keys.Any(key => key.StartsWith("collaboration", StringComparison.Ordinal)));
+        Assert.IsFalse((bool)Collaboration("Backfill", raw)!);
+        Assert.IsFalse(raw.Keys.Any(key => key.StartsWith("collaboration", StringComparison.Ordinal)));
+
+        var conflict = new Dictionary<string, string>
+        {
+            ["type"] = "conflict", ["data"] = JsonSerializer.Serialize(new { command_id = "cmd", actor_id = "private" }),
+            ["private"] = "keep", ["collaborationCommandId"] = "stale"
+        };
+        Assert.IsTrue((bool)Collaboration("Backfill", conflict)!);
+        Assert.AreEqual("cmd", conflict["collaborationCommandId"]);
+        Assert.AreEqual("keep", conflict["private"]);
+        Assert.IsFalse(conflict.ContainsKey("collaborationActor"));
+        Assert.IsFalse((bool)Collaboration("Backfill", conflict)!);
+        foreach (var type in new[] { "collaboration", "conflict" })
+        {
+            var malformed = new Dictionary<string, string> { ["type"] = type, ["data"] = "{", ["private"] = "keep" };
+            var failure = Assert.ThrowsExactly<TargetInvocationException>(() => Collaboration("Backfill", malformed));
+            Assert.IsInstanceOfType<JsonException>(failure.InnerException);
+            CollectionAssert.AreEqual(new[] { "type", "data", "private" }, malformed.Keys.ToArray());
+            Assert.AreEqual("keep", malformed["private"]);
+            malformed["data"] = "[]";
+            failure = Assert.ThrowsExactly<TargetInvocationException>(() => Collaboration("Backfill", malformed));
+            Assert.IsInstanceOfType<InvalidOperationException>(failure.InnerException);
+            malformed.Remove("data");
+            failure = Assert.ThrowsExactly<TargetInvocationException>(() => Collaboration("Backfill", malformed));
+            Assert.IsInstanceOfType<KeyNotFoundException>(failure.InnerException);
+        }
+        var unrelated = new Dictionary<string, string> { ["type"] = "collaboration-marker", ["data"] = "{", ["private"] = "keep" };
+        Assert.IsFalse((bool)Collaboration("Backfill", unrelated)!);
+        Assert.IsFalse((bool)Collaboration("Backfill", new Dictionary<string, string> { ["data"] = "{" })!);
+    }
+
+    [TestMethod]
+    public void Collaboration_tombstone_encoding_keeps_only_the_replay_marker_and_etag()
+    {
+        var contextType = typeof(CosmosGateway).Assembly.GetType("Travel.Api.Data.CosmosContext")!;
+        var rowType = typeof(CosmosGateway).Assembly.GetType("Travel.Api.Data.CosmosRow")!;
+        var context = Activator.CreateInstance(contextType, new CosmosGatewayTests.FakeCosmosStore(), default(CancellationToken))!;
+        var row = Activator.CreateInstance(rowType, "physical", "collaboration", "trip",
+            new Dictionary<string, object?> { ["id"] = "command", ["actor_id"] = "actor", ["key"] = "private-key", ["body"] = "private-body" }, "etag")!;
+        contextType.GetMethod("Tombstone")!.Invoke(context, [row, "hash"]);
+        var writes = (IReadOnlyList<CosmosWrite>)contextType.GetProperty("Writes")!.GetValue(context)!;
+        Assert.HasCount(1, writes);
+        var write = writes[0];
+        Assert.IsFalse(write.Delete);
+        Assert.AreEqual("etag", write.Item.ETag);
+        Assert.AreEqual("physical", write.Item.Id);
+        Assert.AreEqual("collaboration-marker", write.Item.Type);
+        Assert.IsNull(write.Item.TripId);
+        CollectionAssert.AreEqual(new[] { "marker" }, write.Item.Data.EnumerateObject().Select(field => field.Name).ToArray());
+        Assert.AreEqual("hash", write.Item.Data.Text("marker"));
+        var encoded = (Dictionary<string, string>)typeof(CosmosStore).GetMethod("Encode", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [write.Item])!;
+        CollectionAssert.AreEqual(new[] { "id", "partitionKey", "type", "data" }, encoded.Keys.ToArray());
+        Assert.AreEqual("physical", encoded["id"]);
+        Assert.AreEqual(CosmosStore.Partition, encoded["partitionKey"]);
+        Assert.AreEqual("collaboration-marker", encoded["type"]);
+        Assert.IsFalse(encoded["data"].Contains("private", StringComparison.Ordinal));
+        Assert.IsFalse((bool)Collaboration("Backfill", encoded)!);
+    }
+
+    private static CosmosItem Item(string id, string type, string trip, object data) =>
+        new(id, type, trip, JsonSerializer.SerializeToElement(data));
+
+    private static QueryDefinition Query(string name, params object?[] args) => (QueryDefinition)Collaboration(name, args)!;
+
+    private static object? Collaboration(string name, params object?[] args) =>
+        typeof(CosmosStore).GetNestedType("CollaborationIndex", BindingFlags.NonPublic)!
+            .GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, args);
 }

@@ -7,7 +7,7 @@ internal static class CosmosCommands
     private static readonly (string Sql, CosmosCommand Command)[] Commands =
     [
         (Sql.Health, new("health", true, 0)), (Sql.Session, new("session", true, 2)),
-        (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 17)),
+        (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 21)),
         (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.Redeem, new("redeem", false, 11)),
         (Sql.Recovery, new("recovery", false, 10)), (Sql.RotateRecovery, new("rotate", false, 6)),
         (Sql.RevokeSession, new("revoke-session", false, 4)), (Sql.RevokeMemberSession, new("revoke-member-session", false, 6)),
@@ -167,6 +167,8 @@ internal static class CosmosCommands
             case "invite":
                 if (!await c.Owner(S(a[8]), S(a[9])) || a[3] is not null && await c.User(S(a[3])) is null ||
                     a[3] is not null && S(a[13]) != "owner" && (await c.Member(S(a[14]), S(a[15])))?.Text("role") == "owner" && await c.Owners(S(a[16])!) == 1 ||
+                    a[3] is not null && (await c.List("invite", S(a[18]))).Count(invitation => invitation.Text("target_user_id") == S(a[19]) &&
+                        invitation.Text("consumed_at") is null && Active(invitation.Text("expires_at"), S(a[20]))) >= 32 ||
                     await c.Invite(S(a[5])) is not null || await c.Read("invite-id", S(a[0])!) is not null) return [];
                 c.New("invite", [S(a[5])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("created_by", a[2]), ("target_user_id", a[3]),
                     ("role", a[4]), ("token_hash", a[5]), ("expires_at", a[6]), ("created_at", a[7]), ("consumed_at", null), ("consumed_by", null)), S(a[1]));
@@ -237,7 +239,16 @@ internal static class CosmosCommands
                     n == "remove-member" && targetMember.Text("role") == "owner" && await c.Owners(S(a[11])!) <= 1 ||
                     !await c.Command(S(a[0])!)) return [];
                 if (n == "change-member") { targetMember.Values["role"] = a[4]; c.Put(targetMember); }
-                else c.Delete(targetMember);
+                else
+                {
+                    c.Delete(targetMember);
+                    foreach (var invitation in await c.List("invite", S(a[2])))
+                        if (invitation.Text("target_user_id") == S(a[3]) && invitation.Text("consumed_at") is null &&
+                            Active(invitation.Text("expires_at"), S(a[4])))
+                        {
+                            invitation.Values["consumed_at"] = a[4]; c.Put(invitation);
+                        }
+                }
                 c.Audit(S(a[1])!, S(a[2]), n == "change-member" ? "member.role" : "member.remove", S(a[n == "change-member" ? 5 : 4])!);
                 return [n == "change-member" ? CosmosRow.Map(("user_id", a[3]), ("role", a[4])) : CosmosRow.Map(("user_id", a[3]))];
             case "save-document":

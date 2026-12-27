@@ -67,6 +67,81 @@ test("signed-in travelers can accept a targeted invitation without losing the to
   expect(requests).toHaveLength(2);
 });
 
+test("signed-in untargeted invitation explains sign-out and keeps its token for anonymous account creation", async ({ page }) => {
+  const origin = new URL(test.info().project.use.baseURL).origin;
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: origin + "/" } } }));
+  let signedIn = true;
+  const requests = [];
+  await page.route("**/api/v1/auth/session", route => signedIn ?
+    route.fulfill({ json: { userId: "synthetic", csrfToken: "synthetic-csrf", isOwner: false } }) :
+    route.fulfill({ status: 401, json: { error: { code: "unauthorized" } } }));
+  await page.route("**/api/v1/auth/oidc", route => route.fulfill({ json: { enabled: false } }));
+  await page.route("**/api/v1/auth/logout", route => {
+    signedIn = false;
+    return route.fulfill({ json: { revoked: true } });
+  });
+  await page.route("**/api/v1/auth/accept-invite", route => {
+    requests.push(route.request().postDataJSON());
+    return signedIn ? route.fulfill({ status: 400, json: { error: { code: "invalid_request", message: "The request is invalid." } } }) :
+      route.fulfill({ json: { userId: "synthetic-new", tripId: "trip" } });
+  });
+  await page.goto("/login#token=synthetic-token");
+  await expect(page.getByText("If this invitation creates a new account, sign out and enter a display name.", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await expect(page.getByRole("alert")).toContainText("sign out and enter a display name");
+  await expect(page.getByLabel("Invitation token")).toHaveValue("synthetic-token");
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByLabel("Invitation token")).toHaveValue("synthetic-token");
+  await expect(page.getByText("Enter a display name for a new account.", { exact: false })).toBeVisible();
+  await page.getByLabel("Display name", { exact: true }).fill("Synthetic traveler");
+  const accepted = page.waitForResponse(response => response.url().endsWith("/api/v1/auth/accept-invite") && response.status() === 200);
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await accepted;
+  expect(requests).toEqual([{ token: "synthetic-token", displayName: null, consent: true },
+    { token: "synthetic-token", displayName: "Synthetic traveler", consent: true }]);
+});
+
+test("trip member invitations are cleared for another trip and a failed new attempt", async ({ page }) => {
+  const origin = new URL(test.info().project.use.baseURL).origin;
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: origin + "/" } } }));
+  await page.route("**/api/v1/auth/session", route => route.fulfill({ json: { userId: "synthetic", csrfToken: "synthetic-csrf", isOwner: false } }));
+  const trip = (id, title) => ({ id, slug: id, title, revision: 1, role: "owner", state: "unscheduled" });
+  const a = trip("trip-a", "Trip A"); const b = trip("trip-b", "Trip B");
+  let fail = false;
+  const requests = [];
+  await page.route("**/api/v1/trips/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/members") && route.request().method() === "POST") {
+      requests.push({ path, body: route.request().postDataJSON() });
+      return fail ? route.fulfill({ status: 409, json: { error: { code: "conflict", message: "Already a member." } } }) :
+        route.fulfill({ status: 202, json: { token: "synthetic-invitation", tripId: "trip-a", role: "editor" } });
+    }
+    if (path.endsWith("/members")) return route.fulfill({ json: { members: [] } });
+    if (path === "/api/v1/trips/dashboard") return route.fulfill({ json: { trips: [a, b], upcoming: [], active: [], archived: [], unscheduled: [a, b], past: [] } });
+    return route.fulfill({ json: path === "/api/v1/trips/trip-a" ? a : b });
+  });
+  await page.goto("/trips");
+  await page.getByRole("button", { name: "Manage" }).nth(0).click();
+  await expect(page.getByRole("heading", { name: "Manage Trip A" })).toBeVisible();
+  await page.getByLabel("Existing user ID").fill("target-a");
+  await page.getByRole("button", { name: "Invite member" }).click();
+  await expect(page.getByText("synthetic-invitation", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Invitation link" })).toHaveAttribute("href", "/login#token=synthetic-invitation");
+  await page.getByLabel("Existing user ID").fill("target-b");
+  fail = true;
+  await page.getByRole("button", { name: "Invite member" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Already a member.");
+  await expect(page.getByText("synthetic-invitation", { exact: true })).toHaveCount(0);
+  fail = false;
+  await page.getByRole("button", { name: "Invite member" }).click();
+  await expect(page.getByText("synthetic-invitation", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Manage" }).nth(1).click();
+  await expect(page.getByRole("heading", { name: "Manage Trip B" })).toBeVisible();
+  await expect(page.getByText("synthetic-invitation", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Invitation link" })).toHaveCount(0);
+  expect(requests.map(item => item.path)).toEqual(Array(3).fill("/api/v1/trips/trip-a/members"));
+});
+
 test("multiple external providers are selectable without exposing provider secrets", async ({ page }) => {
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5180/" } } }));
   await page.route("**/api/v1/auth/session", route => route.fulfill({ status: 200, json: { userId: "synthetic", csrfToken: "synthetic-csrf", isOwner: false } }));
