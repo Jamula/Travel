@@ -70,6 +70,7 @@ public sealed class ObservabilityTests
         Worker_exporter_uses_http_protobuf_and_signal_paths();
         New_fixed_operations_and_outcomes_are_preserved();
         await Trace_exporter_serializes_only_event_free_spans();
+        Endpoint_validation_matches_runtime_rules();
     }
 
     private static async Task Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels()
@@ -252,6 +253,39 @@ public sealed class ObservabilityTests
         Assert.AreEqual("unavailable", span.GetTagItem("outcome"));
         Assert.AreEqual(503, span.GetTagItem("http.response.status_code"));
         Assert.AreEqual(ActivityStatusCode.Error, span.Status);
+        Assert.IsNull(span.StatusDescription);
+
+        context.Response.StatusCode = 500;
+        await Observability.AzureRequest(context, () => Task.CompletedTask);
+        span = spans.Last();
+        Assert.AreEqual("failure", span.GetTagItem("outcome"));
+        Assert.AreEqual(ActivityStatusCode.Error, span.Status);
+        Assert.IsNull(span.StatusDescription);
+
+        context.Response.StatusCode = 404;
+        await Observability.AzureRequest(context, () => Task.CompletedTask);
+        span = spans.Last();
+        Assert.AreEqual("not_found", span.GetTagItem("outcome"));
+        Assert.AreEqual(ActivityStatusCode.Unset, span.Status);
+    }
+
+    private static void Endpoint_validation_matches_runtime_rules()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        var validator = new TravelOptionsValidator(builder.Environment, builder.Configuration);
+        var valid = new[] { "https://approved.test/otel", "http://localhost:4318/", Observability.WorkerOtelEndpoint };
+        var invalid = new[] { "http://remote.test:4318/", "http://travel-otel.internal:4318/", "http://travel-otel.internal/path",
+            "https://approved.test/?private=sentinel", "https://approved.test/#private", "https://user:private@approved.test/" };
+        foreach (var endpoint in valid)
+        {
+            Assert.IsTrue(Observability.ValidEndpoint(endpoint), endpoint);
+            Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only", OtelEndpoint = endpoint }).Succeeded, endpoint);
+        }
+        foreach (var endpoint in invalid)
+        {
+            Assert.IsFalse(Observability.ValidEndpoint(endpoint), endpoint);
+            Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only", OtelEndpoint = endpoint }).Failed, endpoint);
+        }
     }
 
     private static void Activity_and_log_sanitizers_allow_only_fixed_values_and_clear_status_descriptions()
@@ -382,7 +416,8 @@ public sealed class ObservabilityTests
 
     private static void New_fixed_operations_and_outcomes_are_preserved()
     {
-        foreach (var operation in new[] { "document_exists", "identity.oidc.complete", "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import" })
+        foreach (var operation in new[] { "document_exists", "identity.oidc.complete", "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import",
+                     "auth.session.trips", "trip.import.capability", "trip.itinerary.create", "trip.itinerary.read", "trip.itinerary.edit" })
             Assert.IsTrue(Observability.AllowedTag("operation", operation), operation);
         Assert.IsTrue(Observability.AllowedTag("outcome", "superseded"));
         var activity = new Activity("data.gateway");

@@ -182,9 +182,8 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment) || uri.UserInfo.Length != 0 ||
             (uri.Scheme != "https" && !(environment.IsDevelopment() && uri.Scheme == "http" && uri.IsLoopback))))
             errors.Add("Travel:AllowedOrigins must contain explicit origins (HTTPS, except development localhost).");
-        if (options.OtelEndpoint is not null && (!Uri.TryCreate(options.OtelEndpoint, UriKind.Absolute, out var otel) ||
-            (otel.Scheme != "http" && otel.Scheme != "https") || otel.UserInfo.Length != 0))
-            errors.Add("Travel:OtelEndpoint must be an HTTP(S) endpoint without embedded credentials.");
+        if (options.OtelEndpoint is not null && !Observability.ValidEndpoint(options.OtelEndpoint))
+            errors.Add("Travel:OtelEndpoint must be HTTPS, a loopback HTTP endpoint, or the fixed Worker collector without credentials, query or fragment.");
         if (options.FeedbackGatewayUrl is not null && (!Uri.TryCreate(options.FeedbackGatewayUrl, UriKind.Absolute, out var feedback) ||
             feedback.Scheme != "http" || feedback.Host.Length == 0 || feedback.UserInfo.Length != 0 ||
             (environment.IsProduction() ? options.FeedbackGatewayUrl != "http://travel-feedback.internal" : !feedback.IsLoopback && feedback.Host != "travel-feedback.internal")))

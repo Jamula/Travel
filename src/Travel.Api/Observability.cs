@@ -173,6 +173,8 @@ public static class Observability
     private static bool IsWorkerEndpoint(Uri uri) => uri.Scheme == "http" && uri.Host == "travel-otel.internal" &&
         uri.Port == 80 && uri.AbsolutePath == "/" && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0;
 
+    public static bool ValidEndpoint(string? value) => TryEndpoint(value, out _);
+
     private static bool TryEndpoint(string? value, out Uri? uri)
     {
         uri = null;
@@ -214,8 +216,8 @@ public static class Observability
         "member.add", "member.change", "member.list", "member.remove", "membership", "recovery", "reminder.dispatch", "reminder.list",
         "reminder.read", "reminder.retry", "reminder.schedule", "revoke", "source", "template.clone", "template.create", "template.delete",
         "template.list", "template.read", "template.update", "trip.archive", "trip.create", "trip.dashboard", "trip.document.metadata",
-        "trip.documents", "trip.edit", "trip.import", "trip.itinerary", "trip.itinerary.create", "trip.itinerary.read", "trip.itinerary.edit",
-        "trip.list", "trip.read", "trip.readiness", "trip.reservations",
+        "trip.documents", "trip.edit", "trip.import", "trip.import.capability", "trip.itinerary", "trip.itinerary.create", "trip.itinerary.read",
+        "trip.itinerary.edit", "trip.list", "trip.read", "trip.readiness", "trip.reservations",
         "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import",
         "trip.restore", "trip.settings", "trip.source.delete", "trip.source.read", "trip.source.update", "trip.sources", "trip.template_entries",
         "origin", "session", "schedule", "retry", "read", "update", "entry.create", "memories", "lessons", "export", "restore", "message.create", "message.edit",
