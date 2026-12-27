@@ -691,6 +691,11 @@ test("discovery and JWKS reject invalid UTF-8, BOM and malformed JSON without le
     const discoveryMock = fixture({ [oidc]: { raw: bytes } });
     await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: discoveryMock.fetchImpl }), error);
   }
+  const empty = responseFixture(jwks, new Response(null));
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: empty.fetchImpl }), /Issuer JWKS: expected JSON\.$/);
+  const broken = new Response(new ReadableStream({ start(controller) { controller.error(new Error("private response data")); } }));
+  const brokenMock = responseFixture(jwks, broken);
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: brokenMock.fetchImpl }), /Issuer JWKS: expected JSON\.$/);
 });
 
 test("ES256 matching requires a unique structurally eligible key with a valid public P-256 point", async () => {
