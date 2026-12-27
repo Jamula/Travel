@@ -321,10 +321,12 @@ test("release baseline requires a real production verification and saved recover
 
 test("release baseline selects job completion order and rejects absent, expired, wrong-attempt and expired-date artifacts", async () => {
   const artifactRequests = [];
+  const recent = Date.now();
+  const date = offset => new Date(recent - offset * 86400000).toISOString();
   const github = githubMock(async path => {
     if (path.endsWith("/runs")) return response(200, { workflow_runs: [
-      { id: 90, run_attempt: 1, head_branch: "main", head_sha: revision, created_at: "2026-12-22T22:00:00Z" },
-      { id: 10, run_attempt: 3, head_branch: "main", head_sha: otherRevision, created_at: "2026-12-20T22:00:00Z" },
+      { id: 90, run_attempt: 1, head_branch: "main", head_sha: revision, created_at: date(1) },
+      { id: 10, run_attempt: 3, head_branch: "main", head_sha: otherRevision, created_at: date(3) },
       { id: 80, run_attempt: 1, head_branch: "main", head_sha: revision },
       { id: 70, run_attempt: 2, head_branch: "main", head_sha: revision },
       { id: 60, run_attempt: 1, head_branch: "main", head_sha: revision },
