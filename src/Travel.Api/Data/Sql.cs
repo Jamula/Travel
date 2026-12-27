@@ -28,6 +28,11 @@ public static class Sql
         RETURNING id
         """;
     public const string InviteTarget = "SELECT target_user_id FROM invites WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?";
+    public const string CancelInvite = """
+        UPDATE invites SET consumed_at=COALESCE(consumed_at,?)
+        WHERE id=? AND trip_id=? AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
+        RETURNING id
+        """;
     public const string Redeem = """
         INSERT INTO auth_commands(id,kind,user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,created_at,session_expires_at)
         SELECT ?, 'redeem', COALESCE(i.target_user_id,?), i.trip_id, i.token_hash, ?, ?, ?, ?, ?, ?

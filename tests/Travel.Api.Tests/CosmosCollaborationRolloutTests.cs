@@ -253,8 +253,196 @@ public sealed class CosmosCollaborationRolloutTests
         Assert.IsTrue(logger.Entries.IsEmpty);
     }
 
+    [TestMethod]
+    public async Task Waiting_scan_reacquires_current_cache_after_completed_state_is_removed()
+    {
+        var store = new CosmosStore(null!);
+        var old = await Acquire(store);
+        var key = (string)old.GetType().GetProperty("Key", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(old)!;
+        var waiting = Acquire(store);
+        Assert.IsFalse(waiting.IsCompleted);
+        var scans = typeof(CosmosStore).GetField("collaborationScans", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(store)!;
+        var remove = scans.GetType().GetMethods().Single(method => method.Name == "TryRemove" && method.GetParameters().Length == 2 &&
+            method.GetParameters()[0].ParameterType == typeof(string));
+        object?[] removed = [key, null];
+        Assert.IsTrue((bool)remove.Invoke(scans, removed)!);
+        var replacement = State(key);
+        var add = scans.GetType().GetMethods().Single(method => method.Name == "TryAdd");
+        Assert.IsTrue((bool)add.Invoke(scans, [key, replacement])!);
+        Gate(old).Release();
+        var acquired = await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreSame(replacement, acquired);
+        Gate(acquired).Release();
+    }
+
+    [TestMethod]
+    public async Task Failed_index_refresh_discards_completed_scan_and_next_call_starts_fresh()
+    {
+        var state = State();
+        var reads = 0;
+        var legacy = 0;
+        var cached = Conflict("cached", "cmd");
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => Discover(CosmosCollaborationQuery.Conflicts, null, null, ["cmd"], 1, state,
+            _ =>
+            {
+                reads++;
+                return reads == 2 ? Task.FromException<IReadOnlyList<CosmosItem>>(new InvalidOperationException("private-sentinel")) :
+                    Task.FromResult<IReadOnlyList<CosmosItem>>([]);
+            }, (_, _, _) =>
+            {
+                legacy++;
+                return Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([cached], null));
+            }));
+        Assert.AreEqual(2, reads);
+        Assert.IsNull(Property<string?>(state, "Cursor"));
+        Assert.IsFalse(Property<bool>(state, "Started"));
+        var rows = await Discover(CosmosCollaborationQuery.Conflicts, null, null, ["cmd"], 1, state,
+            _ => Task.FromResult<IReadOnlyList<CosmosItem>>([]), (_, cursor, _) =>
+        {
+            Assert.IsNull(cursor);
+            return Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([], null));
+        });
+        Assert.HasCount(0, rows);
+        Assert.AreEqual(1, legacy);
+    }
+
+    [TestMethod]
+    public async Task Malformed_conflict_does_not_advance_cursor_or_skip_later_dependents()
+    {
+        var state = State();
+        var malformed = new CosmosItem("bad", "conflict", "trip", JsonSerializer.SerializeToElement(new { id = "bad" }));
+        var attempts = 0;
+        var cursors = new List<string?>();
+        Task<(IReadOnlyList<CosmosItem>, string?)> Legacy(bool global, string? cursor, CancellationToken token)
+        {
+            Assert.IsTrue(global);
+            attempts++;
+            cursors.Add(cursor);
+            return Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(attempts switch
+            {
+                1 => ([Conflict("a", "cmd-a")], "one"),
+                2 => ([], "two"),
+                3 => ([], "three"),
+                4 => ([], "four"),
+                5 => ([Conflict("b", "cmd-b"), malformed, Conflict("c", "cmd-c")], "five"),
+                _ => ([Conflict("b", "cmd-b"), Conflict("c", "cmd-c")], null)
+            });
+        }
+        await Assert.ThrowsExactlyAsync<CollaborationScanPendingException>(() => Discover(CosmosCollaborationQuery.Conflicts, null, null,
+            ["cmd-a", "cmd-b", "cmd-c"], 40, state, _ => Task.FromResult<IReadOnlyList<CosmosItem>>([]), Legacy));
+        await Assert.ThrowsExactlyAsync<KeyNotFoundException>(() => Discover(CosmosCollaborationQuery.Conflicts, null, null,
+            ["cmd-a", "cmd-b", "cmd-c"], 40, state, _ => Task.FromResult<IReadOnlyList<CosmosItem>>([]), Legacy));
+        Assert.AreEqual("four", Property<string?>(state, "Cursor"));
+        var rows = await Discover(CosmosCollaborationQuery.Conflicts, null, null, ["cmd-a", "cmd-b", "cmd-c"], 40, state,
+            _ => Task.FromResult<IReadOnlyList<CosmosItem>>([]), Legacy);
+        CollectionAssert.AreEqual(new[] { "a", "b", "c" }, rows.Select(item => item.Id).ToArray());
+        Assert.AreEqual("four", cursors[4]);
+        Assert.AreEqual("four", cursors[5]);
+    }
+
+    [TestMethod]
+    public async Task Backfill_uses_bounded_continuation_past_failed_records_with_safe_diagnostics()
+    {
+        var state = BackfillState();
+        var cursors = new List<string?>();
+        var repaired = new List<string>();
+        var failures = new List<(string Outcome, int Count)>();
+        var pages = 0;
+        Task<(IReadOnlyList<string>, string?)> Page(string? cursor, CancellationToken token)
+        {
+            cursors.Add(cursor);
+            pages++;
+            return Task.FromResult<(IReadOnlyList<string>, string?)>(pages switch
+            {
+                1 => (["bad", "good-a"], "next"),
+                _ => (["good-b", "good-c"], null)
+            });
+        }
+        Task Repair(string id, CancellationToken token)
+        {
+            repaired.Add(id);
+            if (id == "bad") throw new JsonException("private-sentinel");
+            return Task.CompletedTask;
+        }
+        Assert.AreEqual(2, await Backfill(2, state, Page, Repair, (outcome, count) => failures.Add((outcome, count))));
+        Assert.AreEqual("next", Property<string?>(state, "Cursor"));
+        Assert.AreEqual(2, await Backfill(2, state, Page, Repair, (outcome, count) => failures.Add((outcome, count))));
+        CollectionAssert.AreEqual(new[] { "bad", "good-a", "good-b", "good-c" }, repaired);
+        CollectionAssert.AreEqual(new[] { (string?)null, "next" }, cursors);
+        CollectionAssert.AreEqual(new[] { ("invalid", 1) }, failures);
+        var query = (QueryDefinition)typeof(CosmosStore).GetNestedType("CollaborationIndex", BindingFlags.NonPublic)!
+            .GetMethod("BackfillQuery", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+        Assert.IsFalse(query.QueryText.Contains("TOP", StringComparison.Ordinal));
+        Assert.IsFalse(query.GetQueryParameters().Any(item => item.Name == "@limit"));
+    }
+
+    [TestMethod]
+    public async Task Backfill_page_failure_keeps_cursor_and_overflow_is_not_discarded()
+    {
+        var state = BackfillState();
+        var pages = 0;
+        var repaired = new List<string>();
+        Task<(IReadOnlyList<string>, string?)> Page(string? cursor, CancellationToken token)
+        {
+            pages++;
+            if (pages == 1) return Task.FromResult<(IReadOnlyList<string>, string?)>((["a", "b"], "next"));
+            if (pages == 2) { Assert.AreEqual("next", cursor); throw new HttpRequestException("private-sentinel"); }
+            return Task.FromResult<(IReadOnlyList<string>, string?)>((["c"], null));
+        }
+        Task Repair(string id, CancellationToken token) { repaired.Add(id); return Task.CompletedTask; }
+        Assert.AreEqual(1, await Backfill(1, state, Page, Repair, (_, _) => Assert.Fail("Unexpected diagnostic")));
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(() => Backfill(2, state, Page, Repair, (_, _) => Assert.Fail("Unexpected diagnostic")));
+        Assert.AreEqual("next", Property<string?>(state, "Cursor"));
+        Assert.AreEqual(1, await Backfill(1, state, Page, Repair, (_, _) => Assert.Fail("Unexpected diagnostic")));
+        CollectionAssert.AreEqual(new[] { "a", "b", "c" }, repaired);
+    }
+
+    [TestMethod]
+    public async Task Backfill_reports_prior_failed_records_even_when_next_page_is_unavailable()
+    {
+        var state = BackfillState();
+        var diagnostics = new List<(string Outcome, int Count)>();
+        var pages = 0;
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(() => Backfill(40, state, (cursor, _) =>
+        {
+            pages++;
+            if (pages == 1) return Task.FromResult<(IReadOnlyList<string>, string?)>((["bad"], "next"));
+            Assert.AreEqual("next", cursor);
+            throw new HttpRequestException("private-sentinel");
+        }, (_, _) => throw new JsonException("private-sentinel"), (outcome, count) => diagnostics.Add((outcome, count))));
+        Assert.AreEqual("next", Property<string?>(state, "Cursor"));
+        CollectionAssert.AreEqual(new[] { ("invalid", 1) }, diagnostics);
+        var index = typeof(CosmosStore).GetNestedType("CollaborationIndex", BindingFlags.NonPublic)!;
+        var indexed = index.GetMethod("Indexed", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.IsFalse((bool)indexed.Invoke(null, [new Dictionary<string, string> { ["type"] = "conflict" }])!);
+        Assert.IsTrue((bool)indexed.Invoke(null, [new Dictionary<string, string> { ["type"] = "conflict", ["collaborationCommandId"] = "cmd" }])!);
+    }
+
     private static object State() => Activator.CreateInstance(typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.CollaborationScanState", true)!,
         BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, ["test"], null)!;
+
+    private static object State(string key) => Activator.CreateInstance(typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.CollaborationScanState", true)!,
+        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, [key], null)!;
+
+    private static object BackfillState() => Activator.CreateInstance(typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.CollaborationBackfillState", true)!,
+        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, null, null)!;
+
+    private static T Property<T>(object target, string name) => (T)target.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
+
+    private static SemaphoreSlim Gate(object target) => Property<SemaphoreSlim>(target, "Gate");
+
+    private static async Task<object> Acquire(CosmosStore store)
+    {
+        var task = (Task)typeof(CosmosStore).GetMethod("AcquireCollaborationScan", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(store, [CosmosCollaborationQuery.Commands, "trip", "actor", null, CancellationToken.None])!;
+        await task;
+        return task.GetType().GetProperty("Result")!.GetValue(task)!;
+    }
+
+    private static Task<int> Backfill(int limit, object state, Func<string?, CancellationToken, Task<(IReadOnlyList<string>, string?)>> page,
+        Func<string, CancellationToken, Task> repair, Action<string, int> failed) =>
+        (Task<int>)typeof(CosmosStore).GetNestedType("CollaborationIndex", BindingFlags.NonPublic)!.GetMethod("BackfillPages", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [limit, state, page, repair, failed, CancellationToken.None])!;
 
     private static Task<IReadOnlyList<CosmosItem>> Discover(CosmosCollaborationQuery query, string? trip, string? actor, IReadOnlyList<string>? ids,
         int limit, object state, Func<CancellationToken, Task<IReadOnlyList<CosmosItem>>> indexed,

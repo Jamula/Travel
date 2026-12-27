@@ -154,7 +154,7 @@ else
     private async Task Select(string id)
     {
         var current = ++selection;
-        if (selected?.Id != id) { memberInvite = null; memberId = null; }
+        if (selected?.Id != id) { selected = null; members = null; memberInvite = null; memberId = null; }
         var trip = await Client.TripAsync(id);
         if (current != selection) return;
         selected = trip.Value;
@@ -214,11 +214,12 @@ else
     {
         if (selected is null) return;
         var id = selected.Id;
+        var current = selection;
         memberInvite = null;
         if (string.IsNullOrWhiteSpace(memberId)) return;
         busy = true;
         var result = await Client.AddMemberAsync(id, memberId, memberRole);
-        if (selected?.Id != id) { busy = false; return; }
+        if (current != selection || selected?.Id != id) { busy = false; return; }
         message = result.Error;
         if (result.IsSuccess)
         {

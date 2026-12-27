@@ -154,7 +154,7 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
         if (target.Value.Boolean("member")) return Http.Error(Http.Conflict);
         var actor = Actor(context);
         var candidates = (await data.Query(M04Sql.PurgeCandidates, [tripId, userId], token)).Rows;
-        var selections = JsonSerializer.Serialize(candidates.Select(row => new { id = row.Text("id"), hash = ReplayHash(tripId, userId, row.Text("key")) }));
+        var selections = JsonSerializer.Serialize(candidates.Select(row => new { id = row.Text("id"), key = row.Text("key"), hash = ReplayHash(tripId, userId, row.Text("key")) }));
         var purge = (await data.Query(M04Sql.Purge, [TokenService.NewId(), tripId, actor, userId, Now, selections, selections, tripId, userId, tripId, actor, userId, tripId, userId], token)).First;
         if (purge is null) return Http.Error(Http.Conflict);
         var purged = purge.Value.Number("purged");

@@ -40,6 +40,9 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public Task<ApiResult<AccessResult>> BootstrapAsync(string displayName, string secret) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/bootstrap", new { displayName }, secret);
     public Task<ApiResult<InviteResult>> InviteAsync(string tripId, string role) => SendAsync<InviteResult>(HttpMethod.Post, "api/v1/auth/invites", new { tripId, role });
     public Task<ApiResult<AccessResult>> AcceptInviteAsync(string token, string? displayName) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/accept-invite", new { token, displayName, consent = true });
+    public Task<string?> InvitationTokenAsync() => PrivateAsync<string?>("invitationToken");
+    public Task RememberInvitationAsync(string token) => PrivateAsync<object?>("rememberInvitation", token);
+    public Task ForgetInvitationAsync() => PrivateAsync<object?>("forgetInvitation");
     public Task<ApiResult<AccessResult>> RecoverAsync(string token) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/recovery", new { token });
     public async Task<ApiResult<AccessResult>> LogoutAsync()
     {
@@ -297,7 +300,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             ErrorEnvelope? error = null;
             try { error = await response.Content.ReadFromJsonAsync<ErrorEnvelope>(new JsonSerializerOptions(JsonSerializerDefaults.Web), token); }
             catch (JsonException) { }
-            return Complete<T>(path, (int)response.StatusCode, default, error?.Error?.Message ?? error?.Message ?? "The request could not be completed.", start);
+            return Complete<T>(path, (int)response.StatusCode, default, error?.Error?.Message ?? error?.Message ?? "The request could not be completed.", start, error?.Error?.Code);
         }
         catch (HttpRequestException)
         {
@@ -310,7 +313,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return new(0, default, null); }
     }
 
-    private ApiResult<T> Complete<T>(string path, int status, T? value, string? error, long start)
+    private ApiResult<T> Complete<T>(string path, int status, T? value, string? error, long start, string? code = null)
     {
         if (js is not null)
         {
@@ -320,11 +323,11 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             var outcome = status is >= 200 and < 300 ? "success" : status == 401 ? "unauthorized" : status == 404 ? "not_found" : status == 409 ? "conflict" : "failure";
             _ = js.InvokeVoidAsync("Travel.measure", operation, outcome, Stopwatch.GetElapsedTime(start).TotalMilliseconds).AsTask().ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
         }
-        return new(status, value, error);
+        return new(status, value, error, Code: code);
     }
 }
 
-public sealed record ApiResult<T>(int Status, T? Value, string? Error, int? AccessStatus = null)
+public sealed record ApiResult<T>(int Status, T? Value, string? Error, int? AccessStatus = null, string? Code = null)
 {
     public bool IsSuccess => Status >= 200 && Status <= 299;
 }

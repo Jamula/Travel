@@ -205,6 +205,8 @@ export async function verifyM03({
   const templates = new Map();
   const clones = new Map();
   let memberAdded = false;
+  let pendingInvitation;
+  let invitationResponseLost = false;
   let failure;
   const cleanupFailures = [];
   const clean = async (label, action) => { try { await action(); } catch { cleanupFailures.push(label); } };
@@ -271,8 +273,9 @@ export async function verifyM03({
     try {
       const pending = await request(accountA, `${tripPath(tripA)}/members`, 202, "Add B as viewer", "POST", { userId: sessionB.userId, role: "viewer" });
       memberAdded = true;
+      if (validId(pending?.id)) pendingInvitation = pending.id;
       check(typeof pending?.token === "string" && token.test(pending.token) && pending.tripId?.toLowerCase() === tripA.toLowerCase() &&
-        pending.role === "viewer", "Add B as viewer: invalid targeted invitation");
+        pending.role === "viewer" && pendingInvitation, "Add B as viewer: invalid targeted invitation");
       denial(await call(accountB, tripPath(tripA)), "B cannot read A before invitation acceptance");
       check(!roles(await memberList(), "A member list before acceptance").some(row => row.userId?.toLowerCase() === sessionB.userId.toLowerCase()),
         "Add B as viewer: membership granted before acceptance");
@@ -280,8 +283,12 @@ export async function verifyM03({
         { token: pending.token, consent: true });
       sameId(accepted?.userId, sessionB.userId, "B accepts viewer invitation");
       sameId(accepted?.tripId, tripA, "B accepts viewer invitation");
+      pendingInvitation = undefined;
     } catch (error) {
-      if (!error.status || error.status >= 500) memberAdded = true;
+      if (!error.status || error.status >= 500) {
+        memberAdded = true;
+        if (!pendingInvitation) invitationResponseLost = true;
+      }
       throw error;
     }
     await role("viewer", "Viewer membership");
@@ -336,6 +343,9 @@ export async function verifyM03({
   } catch (error) {
     failure = error;
   } finally {
+    if (pendingInvitation) await clean("cancel pending B invitation", () =>
+      request(accountA, `${tripPath(tripA)}/invites/${pendingInvitation}`, 200, "Cancel pending B invitation", "DELETE"));
+    if (invitationResponseLost) cleanupFailures.push("unresolved pending B invitation: add response lost; expires automatically");
     if (memberAdded) await clean("remove temporary A membership", async () => {
       const current = await request(accountA, `${tripPath(tripA)}/members`, 200, "Cleanup member list");
       if (roles(current, "Cleanup member list").some(row => row.userId?.toLowerCase() === sessionB.userId.toLowerCase()))

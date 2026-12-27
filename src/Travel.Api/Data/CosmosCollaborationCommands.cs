@@ -157,18 +157,24 @@ internal static class CosmosCollaborationCommands
             {
                 if (!await c.Owner(S(a[9]), S(a[10])) || await c.User(S(a[11])) is null || await c.Member(S(a[12]), S(a[13])) is not null) return [];
                 using var selections = JsonDocument.Parse(S(a[5])!);
-                var hashes = selections.RootElement.EnumerateArray().ToDictionary(row => row.GetProperty("id").GetString()!,
-                    row => row.GetProperty("hash").GetString()!, StringComparer.Ordinal);
-                if (hashes.Count > 40) throw new DataUnavailableException();
-                var commands = (await c.Collaboration(CosmosCollaborationQuery.Commands, S(a[1]), S(a[3]), null, 40))
-                    .Where(row => hashes.ContainsKey(row.Text("id")!) && hashes[row.Text("id")!] == CollaborationService.ReplayHash(S(a[1])!, S(a[3])!, row.Text("key")!)).ToArray();
-                if (commands.Length == 0) return [CosmosRow.Map(("purged", 0))];
+                var candidates = selections.RootElement.EnumerateArray().ToDictionary(row => row.GetProperty("id").GetString()!,
+                    row => (Key: row.GetProperty("key").GetString()!, Hash: row.GetProperty("hash").GetString()!), StringComparer.Ordinal);
+                if (candidates.Count > 40) throw new DataUnavailableException();
+                var commands = new List<CosmosRow>();
+                foreach (var selection in candidates)
+                {
+                    var command = await c.Read("collaboration", S(a[1])!, S(a[3])!, selection.Value.Key);
+                    if (command?.Type == "collaboration" && command.Text("id") == selection.Key &&
+                        selection.Value.Hash == CollaborationService.ReplayHash(S(a[1])!, S(a[3])!, selection.Value.Key))
+                        commands.Add(command);
+                }
+                if (commands.Count == 0) return [CosmosRow.Map(("purged", 0))];
                 var commandIds = commands.Where(row => row.Text("status") == "conflicted").Select(row => row.Text("id")!).ToArray();
                 var dependents = commandIds.Length == 0 ? [] : await c.Collaboration(CosmosCollaborationQuery.Conflicts, S(a[1]), null, commandIds, 40);
                 foreach (var dependent in dependents) c.Delete(dependent);
-                foreach (var derived in commands) c.Tombstone(derived, hashes[derived.Text("id")!]);
+                foreach (var derived in commands) c.Tombstone(derived, candidates[derived.Text("id")!].Hash);
                 c.Audit(S(a[2])!, S(a[1]), "collaboration.purge", S(a[4])!);
-                return [CosmosRow.Map(("purged", commands.Length))];
+                return [CosmosRow.Map(("purged", commands.Count))];
             }
             case "grant" or "grant-bound":
                 var session = await c.Session(S(a[3]));

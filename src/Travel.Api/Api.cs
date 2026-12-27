@@ -75,6 +75,8 @@ public static class Api
             service.Bootstrap(body, context, token)).WithMetadata(new OperationName("auth.bootstrap")).RequireRateLimiting("public-auth");
         api.MapPost("/auth/invites", (InviteRequest body, HttpContext context, AccessService service, CancellationToken token) =>
             service.Invite(body, context, token)).WithMetadata(new OperationName("auth.invite"));
+        api.MapDelete("/trips/{tripId}/invites/{inviteId}", (string tripId, string inviteId, HttpContext context, AccessService service, CancellationToken token) =>
+            service.CancelInvite(tripId, inviteId, context, token)).WithMetadata(new OperationName("auth.invite.cancel"));
         api.MapPost("/auth/accept-invite", (RedeemRequest body, HttpContext context, AccessService service, CancellationToken token) =>
             service.Redeem(body, context, token)).WithMetadata(new OperationName("auth.redeem")).RequireRateLimiting("public-auth");
         api.MapPost("/auth/invites/redeem", (RedeemRequest body, HttpContext context, AccessService service, CancellationToken token) =>
@@ -115,6 +117,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly string[] Roles = ["owner", "editor", "viewer"];
     private static readonly ApiError ConsentRequired = new(400, "consent_required", "Explicit consent is required to accept the invitation.");
+    private static readonly ApiError InviteUnavailable = new(403, "invite_unavailable", "This invitation is unavailable, expired, already accepted or revoked.");
+    private static readonly ApiError InviteWrongAccount = new(403, "invite_wrong_account", "This invitation belongs to another Travel account.");
     private string Now => Http.Stamp(clock.GetUtcNow());
 
     public async Task<IResult> Bootstrap(BootstrapRequest body, HttpContext context, CancellationToken token)
@@ -156,17 +160,28 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, status);
     }
 
+    public async Task<IResult> CancelInvite(string tripId, string inviteId, HttpContext context, CancellationToken token)
+    {
+        if (!Id(tripId) || !Id(inviteId)) return Http.Error(Http.NotFound);
+        var access = await TripAccess(tripId, context, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (access != "owner") return Denied("invite.cancel");
+        var principal = Http.Principal(context);
+        var result = await data.Query(Sql.CancelInvite, [Now, inviteId, tripId, tripId, principal.UserId], token);
+        return result.First is null ? Http.Error(Http.NotFound) : Http.Json(new { id = inviteId, revoked = true });
+    }
+
     public async Task<IResult> Redeem(RedeemRequest body, HttpContext context, CancellationToken token)
     {
         if (!TokenService.IsToken(body.Token) || body.DisplayName is not null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
         var hash = TokenService.Hash(body.Token);
         var now = clock.GetUtcNow();
         var invite = (await data.Query(Sql.InviteTarget, [hash, Http.Stamp(now)], token)).First;
-        if (invite is null) return Http.Error(Http.Forbidden);
+        if (invite is null) return Http.Error(InviteUnavailable);
         var target = invite.Value.OptionalText("target_user_id");
         var principal = context.Items[typeof(Principal)] as Principal;
         if (target is not null && principal is null) return Http.Error(Http.Unauthorized);
-        if (target is not null && principal!.UserId != target) return Denied("invite.redeem");
+        if (target is not null && principal!.UserId != target) return Denied("invite.redeem", InviteWrongAccount);
         if (body.Consent is false) return Http.Error(ConsentRequired);
         if (target is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
         var id = TokenService.NewId();
@@ -176,7 +191,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var expires = now.AddDays(options.Value.SessionDays);
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
             TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now), principal?.UserId], token);
-        if (result.First is not { } row) return Http.Error(Http.Forbidden);
+        if (result.First is not { } row) return Http.Error(InviteUnavailable);
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }
 
@@ -364,10 +379,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = row.Text("role")
     };
 
-    private static IResult Denied(string operation)
+    private static IResult Denied(string operation, ApiError? error = null)
     {
         Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", operation));
-        return Http.Error(Http.Forbidden);
+        return Http.Error(error ?? Http.Forbidden);
     }
 
     private static bool Name(string? value) => value is not null && value.Trim().Length is >= 1 and <= 80;

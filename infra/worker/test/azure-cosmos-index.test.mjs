@@ -69,6 +69,20 @@ test("Azure Cosmos gate checks each environment's ARM policy and the exact non-m
   ]);
 });
 
+test("Azure Cosmos gate accepts account names starting with a digit and rejects invalid leading characters", async () => {
+  for (const account of ["1travel-prod", "123"]) {
+    const { options, calls, requests } = fixture();
+    await verifyCosmosIndex({ ...options, account });
+    assert.equal(calls[0][calls[0].indexOf("--account-name") + 1], account);
+    assert.equal(requests[0].url, `https://${account}.documents.azure.com/dbs/travel/colls/preview-data`);
+  }
+  for (const account of ["2", "-travel", "_travel", "Travel-prod", "https://untrusted.test"]) {
+    const { options, calls } = fixture();
+    await assert.rejects(verifyCosmosIndex({ ...options, account }), /public-cloud Cosmos account name/);
+    assert.equal(calls.length, 0);
+  }
+});
+
 test("Azure Cosmos gate rejects missing, reversed, unordered or disabled indexing before data access", async () => {
   for (const indexing of [
     { ...policy, compositeIndexes: [] }, { ...policy, automatic: false }, { ...policy, indexingMode: "lazy" },

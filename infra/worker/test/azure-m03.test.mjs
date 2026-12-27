@@ -96,15 +96,21 @@ function mock(fault) {
       const target = trips.get(pathParts[3]); const access = role(target, user);
       if (!access) result = fault === "cross-trip" && target === b && user === userA ? ok({ secret: privateValues[0] }) : notFound();
       else if (!pathParts[4] && method === "GET") result = ok(view(target, user));
+      else if (pathParts[4] === "invites" && pathParts[5] && method === "DELETE") {
+        const invitation = [...invitations.values()].find(item => item.id === pathParts[5] && item.trip === target);
+        if (access !== "owner") result = forbidden();
+        else if (!invitation) result = notFound();
+        else { invitations.delete(invitation.token); result = ok({ id: invitation.id, revoked: true }); }
+      }
       else if (pathParts[4] === "members" && !pathParts[5] && method === "GET") {
         result = access === "owner" ? ok({ members: [...target.members].map(([userId, role]) => ({ userId, role })) }) : forbidden();
       } else if (pathParts[4] === "members" && !pathParts[5] && method === "POST") {
         if (access !== "owner") result = forbidden();
         else if (target.members.has(data.userId)) result = conflict();
         else {
-          const token = "i".repeat(43);
-          invitations.set(token, { trip: target, user: data.userId, role: data.role });
-          result = ok({ token, tripId: target.id, role: data.role }, 202);
+          const token = "i".repeat(43); const id = randomUUID();
+          invitations.set(token, { id, token, trip: target, user: data.userId, role: data.role });
+          result = ok({ id, token, tripId: target.id, role: data.role }, 202);
         }
       } else if (pathParts[4] === "members" && pathParts[5]) {
         const member = pathParts[5];
@@ -143,6 +149,8 @@ function mock(fault) {
     if (fault === "invalid-itinerary" && pathParts[4] === "itinerary" && method === "GET") {
       result.body.itinerary[0].reservationId = "unexpected";
     }
+    if (fault === "accept-fails" && path === "/api/v1/auth/accept-invite" && method === "POST")
+      result = { status: 403, body: { error: privateValues[0] } };
     if (fault === "template-ambiguous" && path === "/api/v1/templates" && method === "POST" ||
       fault === "clone-ambiguous" && pathParts[2] === "templates" && pathParts[4] === "trips" && method === "POST" ||
       fault === "member-ambiguous" && path === `/api/v1/trips/${tripA}/members` && method === "POST") {
@@ -150,7 +158,7 @@ function mock(fault) {
     }
     return new Response(JSON.stringify((result ?? notFound()).body), { status: (result ?? notFound()).status });
   };
-  return { fetchImpl, calls, trips, templates, userB };
+  return { fetchImpl, calls, trips, templates, invitations, userB };
 }
 
 test("M03 read-only verifies deployed revision, Cosmos readiness and distinct synthetic dashboards without mutations", async () => {
@@ -308,12 +316,32 @@ test("M03 recovers only its own synthetic writes when a mutation result is ambig
     ["member-ambiguous", /Add B as viewer: expected HTTP 202, got 503/],
   ]) {
     const fixture = mock(fault);
-    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl, sleep: noDelay }), label);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl, sleep: noDelay }), error => {
+      assert.match(error.message, label);
+      if (fault === "member-ambiguous") assert.match(error.message, /unresolved pending B invitation/);
+      return true;
+    });
     assert.equal(fixture.templates.size, 0);
     assert.equal(fixture.trips.get(tripA).members.size, 1);
     if (fault === "clone-ambiguous" || fault === "member-ambiguous")
       assert.equal([...fixture.trips.values()].filter(row => row.state === "archived").length, fault === "clone-ambiguous" ? 1 : 2);
     if (fault === "template-ambiguous") assert.ok(fixture.calls.some(call => call.path === "/api/v1/templates" && call.method === "GET"));
-    if (fault === "member-ambiguous") assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}/members` && call.method === "GET"));
+    if (fault === "member-ambiguous") {
+      assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripA}/members` && call.method === "GET"));
+    }
   }
+});
+
+test("M03 cancels a known pending invitation when B acceptance fails without exposing tokens", async () => {
+  const fixture = mock("accept-fails");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+    assert.match(error.message, /B accepts viewer invitation/);
+    assert.doesNotMatch(error.message, /i{43}/);
+    return true;
+  });
+  const cancel = fixture.calls.find(call => call.path.includes("/invites/") && call.method === "DELETE");
+  assert.ok(cancel);
+  assert.equal(cancel.headers["X-Travel-CSRF"], accountA.csrf);
+  assert.equal(fixture.invitations.size, 0);
+  assert.equal(fixture.trips.get(tripA).members.size, 1);
 });

@@ -36,7 +36,7 @@ export async function verifyCosmosIndex({
   account = required(account, "AZURE_COSMOS_ACCOUNT");
   database = required(database, "AZURE_COSMOS_DATABASE");
   container = required(container, "AZURE_COSMOS_CONTAINER");
-  if (!/^[a-z][a-z0-9-]{2,43}$/.test(account)) throw new Error("AZURE_COSMOS_ACCOUNT must be an Azure public-cloud Cosmos account name");
+  if (!/^[a-z0-9][a-z0-9-]{2,43}$/.test(account)) throw new Error("AZURE_COSMOS_ACCOUNT must be an Azure public-cloud Cosmos account name");
   if (!Number.isInteger(attempts) || attempts < 1) throw new Error("At least one readiness attempt is required");
   const policy = JSON.parse(az(["cosmosdb", "sql", "container", "show", "--resource-group", resourceGroup,
     "--account-name", account, "--database-name", database, "--name", container, "--query", "resource.indexingPolicy", "--output", "json"]));
