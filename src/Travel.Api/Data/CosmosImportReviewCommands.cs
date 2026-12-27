@@ -337,7 +337,8 @@ internal static class CosmosCalendar
             var available = latest is null ? 0 : Math.Max(0, PageRecordsLimit - PageRecords(latest).Count);
             if (available > 0) writes.Add(latest!.Key);
             var remaining = Math.Max(0, pair.Value - available);
-            for (var index = 0; index < (remaining + PageRecordsLimit - 1) / PageRecordsLimit; index++) writes.Add(pair.Key + ":" + index);
+            var next = latest is null ? 0 : latest.Number("page") + 1;
+            for (var index = 0; index < (remaining + PageRecordsLimit - 1) / PageRecordsLimit; index++) writes.Add(pair.Key + ":" + (next + index));
         }
         return writes.Count;
     }
