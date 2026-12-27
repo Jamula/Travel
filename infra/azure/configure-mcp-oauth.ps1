@@ -33,32 +33,38 @@ function Test-Scope([string]$Value) {
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
-function Set-Settings([string]$Site, [string]$Group, [System.Collections.Generic.Dictionary[string,object]]$Values) {
+function Get-Settings([string]$Site, [string]$Group) {
     $id = az staticwebapp show --name $Site --resource-group $Group --query id --output tsv --only-show-errors
     if ($LASTEXITCODE -ne 0 -or -not $id) { throw "Azure static site could not be identified for $Site." }
-    $directory = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
-    $null = [IO.Directory]::CreateDirectory($directory)
+    $manager = az cloud show --query endpoints.resourceManager -o tsv --only-show-errors
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($manager)) { throw "Azure Resource Manager could not be resolved." }
+    $token = az account get-access-token --resource-type arm --query accessToken -o tsv --only-show-errors
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($token)) { throw "Azure Resource Manager access token could not be resolved." }
+    $url = "$($manager.TrimEnd('/'))$id"
+    $headers = @{ Authorization = "Bearer $token" }
     try {
-        if ($IsWindows) {
-            $acl = Get-Acl -LiteralPath $directory
-            $acl.SetAccessRuleProtection($true, $false)
-            $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
-            $rule = [Security.AccessControl.FileSystemAccessRule]::new($identity, [Security.AccessControl.FileSystemRights]::FullControl,
-                'ContainerInherit,ObjectInherit', 'None', 'Allow')
-            $acl.AddAccessRule($rule)
-            Set-Acl -LiteralPath $directory -AclObject $acl -Confirm:$false
-        } else {
-            & chmod 700 $directory
-            if ($LASTEXITCODE -ne 0) { throw "Temporary Azure settings permissions could not be secured." }
-        }
-        $file = Join-Path $directory 'settings.json'
-        $body = @{ properties = $Values } | ConvertTo-Json -Depth 5 -Compress
-        [IO.File]::WriteAllText($file, $body, [Text.UTF8Encoding]::new($false))
-        az rest --method put --uri "$id/config/appsettings?api-version=2024-11-01" --body "@$file" --output none --only-show-errors
-        if ($LASTEXITCODE -ne 0) { throw "MCP OAuth settings could not be updated for $Site." }
-    } finally {
-        if ([IO.Directory]::Exists($directory)) { [IO.Directory]::Delete($directory, $true) }
+        $response = Invoke-WebRequest -Method Post -Uri "$url/listAppSettings?api-version=2024-11-01" -Headers $headers -ErrorAction Stop -Verbose:$false -Debug:$false
+        $content = $response.Content | ConvertFrom-Json
+        if ($null -ne $content.PSObject.Properties['properties']) { $content = $content.properties }
+        if ($null -eq $content -or $content -isnot [pscustomobject]) { throw 'Invalid app settings.' }
+        $etag = $response.Headers['ETag']
+        if ($etag -is [array]) { $etag = $etag[0] }
+        if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot.' }
+        return [pscustomobject]@{ Url = $url; Headers = $headers; Settings = $content; ETag = [string]$etag }
+    } catch {
+        if ($_.Exception.Message -like '*ETag*') { throw }
+        throw "Azure app settings could not be read for $Site."
     }
+}
+function Set-Settings($Snapshot, [System.Collections.Generic.Dictionary[string,object]]$Values) {
+    $body = @{ properties = $Values } | ConvertTo-Json -Depth 5 -Compress
+    $headers = @{} + $Snapshot.Headers
+    $headers['If-Match'] = $Snapshot.ETag
+    try {
+        $null = Invoke-RestMethod -Method Put -Uri "$($Snapshot.Url)/config/appsettings?api-version=2024-11-01" -Headers $headers -ContentType 'application/json' -Body $body -ErrorAction Stop -Verbose:$false -Debug:$false
+    } catch {
+        throw 'MCP OAuth settings could not be updated; Azure rejected the write or the settings changed. Read the latest settings and retry.'
+    } finally { $body = $null; $headers.Clear() }
 }
 
 if ($ConfigurationFile) {
@@ -138,17 +144,14 @@ if ($WhatIfPreference) {
     Write-Output "Would configure $($settings.Count) public MCP OAuth settings for $SiteName; Azure was not contacted."
     return
 }
-$currentJson = az staticwebapp appsettings list --name $SiteName --resource-group $ResourceGroup --output json
-if ($LASTEXITCODE -ne 0 -or -not $currentJson) { throw "Azure app settings could not be read for $SiteName." }
-$current = ConvertFrom-Json -InputObject ($currentJson -join "`n")
-if ($null -ne $current.PSObject.Properties['properties']) { $current = $current.properties }
-if ($null -eq $current -or $current -isnot [pscustomobject]) { throw "Azure app settings could not be read for $SiteName." }
 $desired = @($settings | ForEach-Object { $_.Split('=', 2)[0] })
-$obsolete = @($current.PSObject.Properties.Name | Where-Object {
-    ($_ -imatch '^Travel__Mcp(OAuthScopes__[0-9]+|OAuthIssuers__0__ScopeMappings__[0-9]+__(Scope|Grant)|OAuthIssuers__0__Algorithms__[0-9]+)$' -or
-        $_ -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience')) -and $desired -inotcontains $_
-})
 if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and remove obsolete settings')) {
+    $snapshot = Get-Settings $SiteName $ResourceGroup
+    $current = $snapshot.Settings
+    $obsolete = @($current.PSObject.Properties.Name | Where-Object {
+        ($_ -imatch '^Travel__McpOAuthScopes__' -or $_ -imatch '^Travel__McpOAuthIssuers__0__(ScopeMappings__|ScopeGrants__|Algorithms__)' -or
+            $_ -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience')) -and $desired -inotcontains $_
+    })
     $values = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($property in $current.PSObject.Properties) {
         if ($property.Name -in $obsolete) { continue }
@@ -159,6 +162,6 @@ if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and re
         $values.Remove($key) | Out-Null
         $values.Add($key, $value)
     }
-    Set-Settings $SiteName $ResourceGroup $values
+    Set-Settings $snapshot $values
     Write-Output "Configured public MCP OAuth settings for $SiteName; existing unrelated settings and secrets were preserved."
 }

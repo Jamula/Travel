@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,27 +30,36 @@ $global:calls = @()
 $global:deleted = @()
 $global:written = @()
 function az {
-  if ($args[0] -eq 'rest') {
-    $global:calls += 'rest'
-    $global:bodyPath = ($args[$args.IndexOf('--body') + 1]).Substring(1)
-    $global:bodyUri = $args[$args.IndexOf('--uri') + 1]
-    $global:payload = Get-Content -LiteralPath $global:bodyPath -Raw | ConvertFrom-Json -AsHashtable
-    $global:written = @($global:payload.properties.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
-    if (${quote(failure)} -eq 'rest') { $global:LASTEXITCODE = 1 }
-    return
-  }
+  if ($args[0] -eq 'cloud') { $global:calls += 'cloud'; return 'https://management.azure.com' }
+  if ($args[0] -eq 'account') { $global:calls += 'token'; return 'synthetic-access-token' }
   $global:calls += $args[2]
   if ($args[1] -eq 'show') { $global:calls[-1] = 'show'; return '/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web' }
-  if ($args -contains 'list') { return ${quote(JSON.stringify({ properties: current }))} }
-  if ($args -contains 'delete') { $global:deleted = @($args | Where-Object { $_ -like 'Travel__*' }) }
-  if ($args -contains 'set') { $global:written = @($args | Where-Object { $_ -like 'Travel__*' }) }
+}
+function Invoke-WebRequest {
+  param($Method,$Uri,$Headers,$ErrorAction,$Verbose,$Debug)
+  $global:calls += 'list'
+  $global:listUri=$Uri
+  $global:listHeaders=$Headers
+  $responseHeaders=@{}
+  if (${quote(failure)} -ne 'etag') { $responseHeaders.ETag='synthetic-etag' }
+  return [pscustomobject]@{ Content=${quote(JSON.stringify({ properties: current }))}; Headers=$responseHeaders }
+}
+function Invoke-RestMethod {
+  param($Method,$Uri,$Headers,$ContentType,$Body,$ErrorAction,$Verbose,$Debug)
+  $global:calls += 'rest'
+  $global:bodyUri=$Uri
+  $global:bodyHeaders=@{}; foreach ($entry in $Headers.GetEnumerator()) { $global:bodyHeaders[$entry.Key]=$entry.Value }
+  $global:payload=$Body | ConvertFrom-Json -AsHashtable
+  $global:written=@($global:payload.properties.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
+  if (${quote(failure)} -eq 'rest') { throw 'synthetic private failure' }
 }
 try {
   & ${quote(script)} ${supplied ? `-PublicOrigin 'https://travel.test' -Audience 'https://travel.test/api/mcp' -Issuer 'https://issuer.test/tenant' -JwksUri 'https://keys.test/' -TokenAudience '49b3e142-2061-4918-8928-4ca4d638957e' -Scopes @('api://49b3e142-2061-4918-8928-4ca4d638957e/read') -ScopeGrants @{'api://49b3e142-2061-4918-8928-4ca4d638957e/read'='read'}` : ""} ${args}
 } finally {
   $summary = @{calls=$global:calls;deleted=$global:deleted;written=$global:written}
   if (${quote(failure)} -eq 'rest') { $summary.written=@() }
-  if ($global:payload) { if (${quote(failure)} -ne 'rest') { $summary.payload=$global:payload }; $summary.bodyPath=$global:bodyPath; $summary.bodyUri=$global:bodyUri }
+  if ($global:payload) { if (${quote(failure)} -ne 'rest') { $summary.payload=$global:payload }; $summary.bodyUri=$global:bodyUri; $summary.bodyHeaders=$global:bodyHeaders }
+  if ($global:listHeaders) { $summary.listHeaders=$global:listHeaders; $summary.listUri=$global:listUri }
   $summary | ConvertTo-Json -Depth 5 -Compress
 }
 `;
@@ -70,8 +79,10 @@ test("Azure MCP configuration preserves unrelated secrets and replaces only stal
   assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthScopes__9"), false);
   assert.equal(result.payload.properties.Travel__BootstrapSecret, "keep-secret");
   assert.equal(result.payload.properties.Unrelated, "keep");
-  assert.equal(existsSync(result.bodyPath), false);
-  assert.equal(result.bodyUri, "/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web/config/appsettings?api-version=2024-11-01");
+  assert.equal(Object.hasOwn(result, "bodyPath"), false);
+  assert.equal(result.bodyUri, "https://management.azure.com/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web/config/appsettings?api-version=2024-11-01");
+  assert.equal(result.bodyHeaders["If-Match"], "synthetic-etag");
+  assert.equal(result.bodyHeaders.Authorization, "Bearer synthetic-access-token");
   assert.ok(result.written.includes("Travel__McpPublicOrigin=https://travel.test"));
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__TokenAudience=49b3e142-2061-4918-8928-4ca4d638957e"));
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__0__Scope=api://49b3e142-2061-4918-8928-4ca4d638957e/read"));
@@ -87,7 +98,9 @@ test("Azure MCP configuration clears omitted optional values and stale indexes w
     Travel__McpOAuthIssuers__0__ScopeMappings__8__Scope: "stale",
     Travel__McpOAuthIssuers__0__ScopeMappings__8__Grant: "read",
     Travel__McpOAuthIssuers__1__JwksUri: "https://other.test/keys",
-    Travel__McpOAuthIssuers__0__ScopeMappings__other: "unrelated",
+    Travel__McpOAuthIssuers__0__ScopeMappings__other__Scope: "stale",
+    Travel__McpOAuthIssuers__0__ScopeMappings__other__Grant: "write",
+    "Travel__McpOAuthIssuers__0__ScopeGrants__legacy.write": "write",
     Travel__BootstrapSecret: "keep-secret",
   }, false);
   assert.deepEqual(result.deleted, []);
@@ -95,12 +108,14 @@ test("Azure MCP configuration clears omitted optional values and stale indexes w
     "Travel__McpOAuthIssuers__0__Algorithms__8", "Travel__McpOAuthIssuers__0__ScopeMappings__8__Scope", "Travel__McpOAuthIssuers__0__ScopeMappings__8__Grant"])
     assert.equal(Object.hasOwn(result.payload.properties, name), false);
   assert.equal(result.payload.properties.Travel__McpOAuthIssuers__1__JwksUri, "https://other.test/keys");
-  assert.equal(result.payload.properties.Travel__McpOAuthIssuers__0__ScopeMappings__other, "unrelated");
+  assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthIssuers__0__ScopeMappings__other__Scope"), false);
+  assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthIssuers__0__ScopeMappings__other__Grant"), false);
+  assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthIssuers__0__ScopeGrants__legacy.write"), false);
   assert.equal(result.payload.properties.Travel__BootstrapSecret, "keep-secret");
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__Algorithms__0=RS256"));
   assert.equal(result.written.some(value => value.startsWith("Travel__McpOAuthIssuers__0__JwksUri=") ||
     value.startsWith("Travel__McpOAuthIssuers__0__TokenAudience=")), false);
-  assert.deepEqual(result.calls, ["list", "show", "rest"]);
+  assert.deepEqual(result.calls, ["show", "cloud", "token", "list", "rest"]);
 });
 
 test("Azure MCP manifest is public, reproducible and WhatIf never contacts Azure", () => {
@@ -112,7 +127,7 @@ test("Azure MCP manifest is public, reproducible and WhatIf never contacts Azure
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__TokenAudience=49b3e142-2061-4918-8928-4ca4d638957e"));
   assert.ok(settings.written.includes("Travel__McpOAuthScopes__1=api://49b3e142-2061-4918-8928-4ca4d638957e/write"));
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__1__Grant=write"));
-  assert.deepEqual(settings.calls, ["list", "show", "rest"]);
+  assert.deepEqual(settings.calls, ["show", "cloud", "token", "list", "rest"]);
   const dryRun = invoke(`-ConfigurationFile ${quote(manifest)} -WhatIf`, {}, false);
   assert.ifError(dryRun.error);
   assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
@@ -157,13 +172,13 @@ test("Azure MCP confirms cleanup and set together and declining skips both write
   const declined = invoke(`${base} -Confirm`, current, false, "n\n");
   assert.ifError(declined.error);
   assert.equal(declined.status, 0, declined.stdout + declined.stderr);
-  assert.deepEqual(JSON.parse(declined.stdout.trim().split("\n").at(-1)), { calls: ["list"], deleted: [], written: [] });
+  assert.deepEqual(JSON.parse(declined.stdout.trim().split("\n").at(-1)), { calls: [], deleted: [], written: [] });
   assert.equal(declined.stdout.includes("Configured public"), false);
   const accepted = invoke(`${base} -Confirm`, current, false, "y\n");
   assert.ifError(accepted.error);
   assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
   const result = JSON.parse(accepted.stdout.trim().split("\n").at(-1));
-  assert.deepEqual(result.calls, ["list", "show", "rest"]);
+  assert.deepEqual(result.calls, ["show", "cloud", "token", "list", "rest"]);
   assert.deepEqual(result.deleted, []);
   assert.equal(Object.hasOwn(result.payload.properties, "Travel__McpOAuthScopes__9"), false);
 });
@@ -174,7 +189,7 @@ test("Azure MCP replaces case variants atomically and leaves old settings intact
     travel__mcpoauthscopes__9: "old-scope", "TRAVEL__MCPOAUTHISSUERS__0__ALGORITHMS__8": "ES256",
     "TRAVEL__MCPOAUTHISSUERS__0__SCOPEMAPPINGS__8__SCOPE": "old", Travel__BootstrapSecret: "synthetic-secret" };
   const result = run(base, current, false);
-  assert.deepEqual(result.calls, ["list", "show", "rest"]);
+  assert.deepEqual(result.calls, ["show", "cloud", "token", "list", "rest"]);
   assert.equal(Object.keys(result.payload.properties).some(key => key.toLowerCase().includes("tokenaudience") || key.toLowerCase().includes("jwksuri") ||
     key.toLowerCase().includes("scopes__9") || key.toLowerCase().includes("algorithms__8") || key.toLowerCase().includes("scopemappings__8")), false);
   assert.equal(result.payload.properties.Travel__BootstrapSecret, "synthetic-secret");
@@ -184,8 +199,12 @@ test("Azure MCP replaces case variants atomically and leaves old settings intact
   assert.equal(failed.stderr.includes("synthetic-secret"), false);
   assert.equal(failed.stdout.includes("synthetic-secret"), false);
   const summary = JSON.parse(failed.stdout.trim().split("\n").at(-1));
-  assert.deepEqual(summary.calls, ["list", "show", "rest"]);
-  assert.equal(existsSync(summary.bodyPath), false);
+  assert.deepEqual(summary.calls, ["show", "cloud", "token", "list", "rest"]);
+  assert.equal(Object.hasOwn(summary, "bodyPath"), false);
+  const noVersion = invoke(base, current, false, undefined, "etag");
+  assert.equal(noVersion.status, 1);
+  assert.match(noVersion.stderr, /ETag/);
+  assert.deepEqual(JSON.parse(noVersion.stdout.trim()).calls, ["show", "cloud", "token", "list"]);
 });
 
 test("Azure MCP rejects malformed manifest fields without writing settings", t => {
@@ -395,6 +414,7 @@ test("issuer documents reject duplicate properties and enforce the API byte and 
 test("verifier defaults to RS256 and accounts for unique expanded RSA and EC algorithm pairs", async () => {
   const rsa = { ...publicKey, alg: undefined };
   const ec = { ...ecPublic, kid: "ec" };
+  const invalidEc = { ...ec, x: Buffer.alloc(32, 1).toString("base64url"), y: Buffer.alloc(32, 2).toString("base64url") };
   const cases = [
     [[rsa, publicKey], undefined, false],
     [[rsa, { ...publicKey, kid: "another" }], undefined, true],
@@ -407,7 +427,10 @@ test("verifier defaults to RS256 and accounts for unique expanded RSA and EC alg
     [[{ ...publicKey, alg: "PS256" }], undefined, false],
     [[{ ...publicKey, alg: "PS256" }], ["PS256"], true],
     [[ec], undefined, false],
-    [[{ ...ec, x: Buffer.alloc(32, 1).toString("base64url"), y: Buffer.alloc(32, 2).toString("base64url") }], ["ES256"], false],
+    [[invalidEc], ["ES256"], false],
+    [[ec, invalidEc], ["ES256"], false],
+    [[invalidEc, ec], ["ES256"], false],
+    [[ec, { ...invalidEc, kid: "other" }], ["ES256"], true],
     [[ec, { ...ec, alg: "ES256" }], ["ES256"], false],
     [[ec, { ...ec, kid: "another" }], ["ES256"], true],
     [[{ ...publicKey, kid: "same" }, { ...ec, kid: "same" }], ["RS256", "ES256"], true],

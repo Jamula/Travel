@@ -57,12 +57,16 @@ function signingKey(key, allowed) {
   if (key.kty === "EC") {
     if (key.crv !== "P-256" || base64url(key.x)?.length !== 32 || base64url(key.y)?.length !== 32 ||
       (key.alg !== undefined && key.alg !== "ES256") || !allowed.includes("ES256")) return [];
-    try {
-      createPublicKey({ key: { kty: "EC", crv: key.crv, x: key.x, y: key.y }, format: "jwk" });
-      return ["ES256"];
-    } catch { return []; }
+    return ["ES256"];
   }
   return [];
+}
+function importable(key) {
+  try {
+    const material = key.kty === "EC" ? { kty: key.kty, crv: key.crv, x: key.x, y: key.y } : { kty: key.kty, n: key.n, e: key.e };
+    createPublicKey({ key: material, format: "jwk" });
+    return true;
+  } catch { return false; }
 }
 
 export function validateMcpOAuthConfiguration(value) {
@@ -250,11 +254,13 @@ export async function verifyMcpOAuth(configuration, { fetchImpl = fetch } = {}) 
     for (const key of document.keys) {
       for (const algorithm of signingKey(key, allowed)) {
         const id = JSON.stringify([key.kid, algorithm]);
-        matching.set(id, (matching.get(id) ?? 0) + 1);
+        const match = matching.get(id) ?? { count: 0, usable: false };
+        match.count++; match.usable = importable(key);
+        matching.set(id, match);
       }
     }
   }
-  if (![...matching.values()].includes(1))
+  if (![...matching.values()].some(match => match.count === 1 && match.usable))
     throw new Error("Issuer JWKS: expected at least one usable approved signing key with a unique key ID and algorithm pair.");
   return { resource: config.audience, issuer: config.issuer, jwksUri: jwks, tokenAudience: config.tokenAudience ?? null };
 }
