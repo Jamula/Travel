@@ -189,9 +189,14 @@ function fixture(overrides = {}) {
 
 test("owner manifest and read-only public verification agree on exact issuer, JWKS, audience and scopes", async () => {
   const approved = JSON.parse(await readFile(manifest, "utf8"));
+  const isPublicSetting = key => key === "tokenAudience" || !/secret|credential|token/i.test(key);
   assert.equal(approved.audience, "https://travel.jamula.net/api/mcp");
   assert.equal(validateMcpOAuthConfiguration(approved), approved);
-  assert.ok(Object.keys(approved).every(key => !/secret|credential|token$/i.test(key) || key === "tokenAudience"));
+  assert.ok(Object.keys(approved).every(isPublicSetting));
+  for (const key of ["secret", "clientSecret", "secretHint", "credential", "clientCredential", "credentialHint", "token", "accessToken", "tokenHint"])
+    assert.equal(isPublicSetting(key), false, key);
+  for (const key of ["publicOrigin", "audience", "issuer", "jwksUri", "algorithms", "scopes", "scopeGrants", "tokenAudience"])
+    assert.equal(isPublicSetting(key), true, key);
   const { requests, fetchImpl } = fixture();
   assert.deepEqual(await verifyMcpOAuth(configuration, { fetchImpl }), { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience });
   assert.deepEqual(requests.map(([url]) => url), [audience, `${audience}/.well-known/oauth-protected-resource`,
@@ -438,4 +443,17 @@ test("public verification supports direct canonical metadata and an origin-level
   });
   assert.equal((await verifyMcpOAuth({ ...configuration, audience: directResource }, { fetchImpl: local.fetchImpl })).resource, directResource);
   assert.equal(local.requests.filter(([url]) => url === directMetadata).length, 2);
+});
+
+test("importing the verifier never runs the CLI even when argv names the verifier", () => {
+  const module = new URL("../../azure/verify-mcp-oauth.mjs", import.meta.url).href;
+  for (const argument of ["--help", "--unknown"]) {
+    const code = `process.argv[1] = ${JSON.stringify(verifier)}; process.argv[2] = ${JSON.stringify(argument)};
+      await import(${JSON.stringify(module)}); process.stdout.write("imported");`;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8" });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, "imported");
+    assert.equal(child.stderr, "");
+  }
 });
