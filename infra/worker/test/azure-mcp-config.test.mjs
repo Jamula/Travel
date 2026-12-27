@@ -30,10 +30,10 @@ $global:calls = @()
 $global:deleted = @()
 $global:written = @()
 function az {
-  if ($args[0] -eq 'cloud') { $global:calls += 'cloud'; return 'https://management.azure.com' }
-  if ($args[0] -eq 'account') { $global:calls += 'token'; return 'synthetic-access-token' }
+  if ($args[0] -eq 'cloud') { $global:calls += 'cloud'; if (${quote(failure)} -eq 'cloud-fail') { $global:LASTEXITCODE=1; return 'synthetic-sensitive-value' }; if (${quote(failure)} -eq 'cloud-empty') { return '' }; return 'https://management.azure.com' }
+  if ($args[0] -eq 'account') { $global:calls += 'token'; if (${quote(failure)} -eq 'token-fail') { $global:LASTEXITCODE=1; return 'synthetic-sensitive-value' }; if (${quote(failure)} -eq 'token-empty') { return '' }; return 'synthetic-access-token' }
   $global:calls += $args[2]
-  if ($args[1] -eq 'show') { $global:calls[-1] = 'show'; return '/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web' }
+  if ($args[1] -eq 'show') { $global:calls[-1] = 'show'; if (${quote(failure)} -eq 'show-fail') { $global:LASTEXITCODE=1; return 'synthetic-sensitive-value' }; if (${quote(failure)} -eq 'show-empty') { return '' }; return '/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web' }
 }
 function Invoke-WebRequest {
   param($Method,$Uri,$Headers,$ErrorAction,$Verbose,$Debug)
@@ -42,7 +42,14 @@ function Invoke-WebRequest {
   $global:listHeaders=$Headers
   $responseHeaders=@{}
   if (${quote(failure)} -ne 'etag') { $responseHeaders.ETag='synthetic-etag' }
-  return [pscustomobject]@{ Content=${quote(JSON.stringify({ properties: current }))}; Headers=$responseHeaders }
+  if (${quote(failure)} -eq 'list-fail') { throw 'synthetic-sensitive-value' }
+  $responseContent=${quote(JSON.stringify({ properties: current }))}
+  if (${quote(failure)} -eq 'json') { $responseContent='{' }
+  if (${quote(failure)} -eq 'array') { $responseContent='[]' }
+  if (${quote(failure)} -eq 'properties') { $responseContent='{"properties":[]}' }
+  if (${quote(failure)} -eq 'value') { $responseContent='{"properties":{"Secret":123}}' }
+  if (${quote(failure)} -eq 'unwrapped') { $responseContent=${quote(JSON.stringify(current))} }
+  return [pscustomobject]@{ Content=$responseContent; Headers=$responseHeaders }
 }
 function Invoke-RestMethod {
   param($Method,$Uri,$Headers,$ContentType,$Body,$ErrorAction,$Verbose,$Debug)
@@ -50,7 +57,7 @@ function Invoke-RestMethod {
   $global:bodyUri=$Uri
   $global:bodyHeaders=@{}; foreach ($entry in $Headers.GetEnumerator()) { $global:bodyHeaders[$entry.Key]=$entry.Value }
   $global:rawBody=$Body
-  $global:payload=$Body | ConvertFrom-Json -AsHashtable
+  $global:payload=$Body | ConvertFrom-Json -AsHashtable -DateKind String
   $global:written=@($global:payload.properties.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
   if (${quote(failure)} -eq 'rest') { throw 'synthetic private failure' }
 }
@@ -208,6 +215,38 @@ test("Azure MCP replaces case variants atomically and leaves old settings intact
   assert.equal(noVersion.status, 1);
   assert.match(noVersion.stderr, /ETag/);
   assert.deepEqual(JSON.parse(noVersion.stdout.trim()).calls, ["show", "cloud", "token", "list"]);
+});
+
+test("Azure MCP lookup and payload failures never PUT or expose setting values", () => {
+  const base = "-PublicOrigin https://travel.test -Audience https://travel.test/api/mcp -Issuer https://issuer.test/tenant";
+  const current = { Unrelated: "synthetic-sensitive-value" };
+  for (const [failure, expected, calls] of [
+    ["show-fail", /static site could not be identified/, ["show"]],
+    ["show-empty", /static site could not be identified/, ["show"]],
+    ["cloud-fail", /Resource Manager could not be resolved/, ["show", "cloud"]],
+    ["cloud-empty", /Resource Manager could not be resolved/, ["show", "cloud"]],
+    ["token-fail", /access token could not be resolved/, ["show", "cloud", "token"]],
+    ["token-empty", /access token could not be resolved/, ["show", "cloud", "token"]],
+    ["list-fail", /app settings could not be read/, ["show", "cloud", "token", "list"]],
+    ["json", /app settings could not be read/, ["show", "cloud", "token", "list"]],
+    ["array", /app settings could not be read/, ["show", "cloud", "token", "list"]],
+    ["properties", /app settings could not be read/, ["show", "cloud", "token", "list"]],
+    ["value", /app settings could not be read/, ["show", "cloud", "token", "list"]],
+  ]) {
+    const result = invoke(base, current, false, undefined, failure);
+    assert.equal(result.status, 1, failure);
+    assert.match(result.stderr, expected, failure);
+    assert.equal(result.stderr.includes("synthetic-sensitive-value"), false, failure);
+    assert.equal(result.stdout.includes("synthetic-sensitive-value"), false, failure);
+    const summary = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.deepEqual(summary.calls, calls, failure);
+    assert.deepEqual(summary.written, [], failure);
+  }
+  const unwrapped = invoke(base, current, false, undefined, "unwrapped");
+  assert.equal(unwrapped.status, 0, unwrapped.stderr);
+  const summary = JSON.parse(unwrapped.stdout.trim().split("\n").at(-1));
+  assert.deepEqual(summary.calls, ["show", "cloud", "token", "list", "rest"]);
+  assert.equal(JSON.parse(summary.rawBody).properties.Unrelated, "synthetic-sensitive-value");
 });
 
 test("Azure MCP rejects malformed manifest fields without writing settings", t => {
