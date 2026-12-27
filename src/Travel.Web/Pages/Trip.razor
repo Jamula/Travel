@@ -124,6 +124,7 @@ else if (trip is not null)
                                     @(conflict.Detail ?? "Review the existing target and imported source.")
                                     @if (conflict.SourceId is not null) { <span> · Source: @conflict.SourceId</span> }
                                     @if (conflict.OtherSourceId is not null) { <span> · Other source: @conflict.OtherSourceId</span> }
+                                    @if (conflict.Candidates.Length == 1) { <span> · Candidate: @CandidateLabel(conflict.Candidates[0])</span> }
                                 </p>
                                 <select id="@($"import-conflict-{item.index}")" aria-describedby="@($"import-conflict-detail-{item.index}")"
                                         value="@ImportChoice(conflict.Id)" @onchange="args => ChooseConflict(conflict.Id, args.Value?.ToString())"
@@ -417,6 +418,7 @@ else if (trip is not null)
     private async Task ReadinessAccessDenied(string id, int access)
     {
         if (id != Id) return;
+        ResetImport();
         status = access;
         trip = null;
         itinerary = null;
@@ -657,24 +659,21 @@ else if (trip is not null)
         if (candidate is not null && item.Candidates.Any(value => value.Id == candidate)) importCandidates[conflict] = candidate;
         else importCandidates.Remove(conflict);
     }
-    private void ResetImport(bool clearContext = true)
+    private void ResetImport()
     {
         importGeneration++;
         importBusy = false;
         importDraft = null;
         importSelections.Clear();
         importCandidates.Clear();
+        importCalendar = null;
+        importSource = null;
         importError = null;
         importNotice = null;
         importErrorStatus = 0;
-        if (clearContext)
-        {
-            importCalendar = null;
-            importSource = null;
-            importCapability = null;
-            importCapabilityError = null;
-            importCapabilityBusy = false;
-        }
+        importCapability = null;
+        importCapabilityError = null;
+        importCapabilityBusy = false;
     }
     private bool CurrentImport(string tripId, string? owner, int generation) =>
         generation == importGeneration && Id == tripId && importTripId == tripId && user == owner && importUserId == owner;
@@ -707,15 +706,14 @@ else if (trip is not null)
     private async Task PreviewImport()
     {
         if (trip?.Role != "owner" || importBusy || importCapability != true || importErrorStatus is 401 or 403) return;
-        ResetImport(clearContext: false);
         var tripId = Id;
         var owner = user;
-        var generation = importGeneration;
+        var generation = ++importGeneration;
         importBusy = true;
         try
         {
             var result = await Api.PreviewImportAsync(tripId);
-            if (CurrentImport(tripId, owner, generation)) await ApplyImport(result, tripId, owner, generation);
+            if (CurrentImport(tripId, owner, generation)) await ApplyImport(result, tripId, owner, generation, preview: true);
         }
         finally { if (CurrentImport(tripId, owner, generation)) importBusy = false; }
     }
@@ -749,23 +747,31 @@ else if (trip is not null)
         }
         finally { if (CurrentImport(tripId, owner, generation)) importBusy = false; }
     }
-    private async Task ApplyImport(ApiResult<ImportDraft> result, string tripId, string? owner, int generation)
+    private async Task ApplyImport(ApiResult<ImportDraft> result, string tripId, string? owner, int generation, bool preview = false)
     {
         if (result.Status is 401 or 403)
         {
             await HandleImportAuthorization(result.Status, tripId);
             return;
         }
-        importErrorStatus = result.Status;
+        var stale = importErrorStatus is 404 or 409;
+        var draft = result.IsSuccess ? result.Value : null;
+        if (!preview || !stale || draft is not null) importErrorStatus = result.Status;
         importError = result.Status switch
         {
             409 => "The import draft changed. Start a new preview before confirming or committing; no changes were applied by this request.",
             404 => "The import draft is no longer available. Start a new preview.",
             _ => result.Error
         };
-        importNotice = null;
-        if (result.IsSuccess && result.Value is { } draft)
+        if (draft is not null)
         {
+            if (preview)
+            {
+                importSelections.Clear();
+                importCandidates.Clear();
+                importCalendar = null;
+                importSource = null;
+            }
             importDraft = draft;
             if (ImportValue(draft.Calendar, "") is { Length: > 0 } calendar) importCalendar = calendar;
             if (ImportValue(draft.Source, "") is { Length: > 0 } source) importSource = source;
@@ -778,12 +784,14 @@ else if (trip is not null)
             };
             if (draft.State == "committed")
             {
-                var itineraryTask = Api.ItineraryAsync(tripId);
+                var itineraryTask = Api.ItineraryAsync(tripId, useOffline: false);
                 var historyTask = Api.HistoryAsync(tripId);
                 await Task.WhenAll(itineraryTask, historyTask);
                 if (!CurrentImport(tripId, owner, generation)) return;
-                var itineraryStatus = itineraryTask.Result.Status;
-                var historyStatus = historyTask.Result.Status;
+                var itineraryResult = itineraryTask.Result;
+                var historyResult = historyTask.Result;
+                var itineraryStatus = itineraryResult.Status;
+                var historyStatus = historyResult.Status;
                 if (itineraryStatus == 401 || historyStatus == 401)
                 {
                     await HandleImportAuthorization(401, tripId);
@@ -794,11 +802,20 @@ else if (trip is not null)
                     await HandleImportAuthorization(403, tripId);
                     return;
                 }
-                if (itineraryTask.Result.IsSuccess) itinerary = itineraryTask.Result.Value;
-                if (historyTask.Result.IsSuccess) history = historyTask.Result.Value;
+                if (!itineraryResult.IsSuccess || itineraryResult.Value is null || !historyResult.IsSuccess || historyResult.Value is null)
+                {
+                    importError = "Import commit completed. The itinerary or history refresh failed. Reload the page to see the latest trip data; do not commit again.";
+                    importNotice = null;
+                }
+                if (itineraryResult.IsSuccess && itineraryResult.Value is not null) itinerary = itineraryResult.Value;
+                if (historyResult.IsSuccess && historyResult.Value is not null) history = historyResult.Value;
             }
         }
-        else if (result.IsSuccess) importError = "The import service did not return a draft. Please try again.";
+        else
+        {
+            if (result.IsSuccess) importError = "The import service did not return a draft. Please try again.";
+            if (!preview) importNotice = null;
+        }
     }
     private async Task HandleImportAuthorization(int status, string tripId)
     {

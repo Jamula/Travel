@@ -157,11 +157,12 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
     public Task<ApiResult<McpRevocation>> RevokeMcpAsync(string id) =>
         SendAsync<McpRevocation>(HttpMethod.Delete, $"api/v1/mcp/authorizations/{Uri.EscapeDataString(id)}");
 
-    public async Task<ApiResult<OfflineItinerary>> ItineraryAsync(string trip)
+    public async Task<ApiResult<OfflineItinerary>> ItineraryAsync(string trip, bool useOffline = true)
     {
         var result = await ItineraryDetailsAsync(trip);
         if (result.Status == 0)
         {
+            if (!useOffline) return new(result.Status, null, result.Error);
             var cached = await PrivateAsync<OfflineItinerary?>("itinerary", trip);
             return cached is null ? new(result.Status, null, result.Error) : new(200, cached, null);
         }
