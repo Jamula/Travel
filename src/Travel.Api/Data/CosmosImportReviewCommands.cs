@@ -92,6 +92,11 @@ internal static class CosmosImportReviewCommands
                     (CosmosRow.OptionalNumber(entry.GetValueOrDefault("revision")) ?? 1) != CosmosRow.OptionalNumber(item.GetValueOrDefault("revision")))) return [];
                 var selected = current.Text("selections") is { } text ? JsonSerializer.Deserialize<ImportSelection[]>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [] : [];
                 var candidates = fields.GetValueOrDefault("candidates") is object?[] supplied ? supplied.Cast<Dictionary<string, object?>>().ToArray() : [];
+                var manual = await c.Read("manual-itinerary", trip);
+                var template = await c.Read("template-itinerary", trip);
+                var manualKeys = CosmosTemplateItinerary.Items(manual, "entries").Concat(CosmosTemplateItinerary.Items(template, "entries"))
+                    .Select(item => (string)item["key"]!).ToHashSet(StringComparer.Ordinal);
+                if (items.Any(item => !records.ContainsKey((string)item["key"]!) && manualKeys.Contains((string)item["key"]!))) return [];
                 var added = false;
                 var rollback = new Dictionary<string, object?>(StringComparer.Ordinal);
                 var entrySnapshots = new Dictionary<string, object?>(StringComparer.Ordinal);

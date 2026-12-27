@@ -29,7 +29,6 @@ public static class TripImport
         api.MapGet("/trips/{tripId}/imports/capability", (string tripId, HttpContext context, IWorkerGateway data,
             EndpointDataSource endpoints, CancellationToken token) => ImportCapability(tripId, context, data, endpoints, token))
             .WithMetadata(new OperationName("trip.import.capability"));
-        api.MapTripImportReview();
         api.MapPost("/trips/{tripId}/import", (string tripId, ImportRequest body, HttpContext context, IWorkerGateway data,
             TimeProvider clock, CancellationToken token) => Import(tripId, body, context, data, clock, token))
             .WithMetadata(new OperationName("trip.import"));
