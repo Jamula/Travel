@@ -418,10 +418,10 @@ public static class TripImportReview
             else if (candidate.GetValueOrDefault("reviewOnly") is not true) items.Add(projected);
         }
         root["itinerary"] = items.Cast<object?>().ToArray();
-        var projected = items.Select(item => (string)item["key"]!).ToHashSet(StringComparer.Ordinal);
-        root["knownOwners"] = projected
+        var projectedKeys = items.Select(item => (string)item["key"]!).ToHashSet(StringComparer.Ordinal);
+        root["knownOwners"] = projectedKeys
             .Select(key => new { key, draftId = view.Conflicts.FirstOrDefault(conflict => conflict.Id == "duplicate:" + key)?.ExistingDraftId }).ToArray();
-        if (revisions is not null) root["knownRevisions"] = revisions.Where(item => projected.Contains(item.Key))
+        if (revisions is not null) root["knownRevisions"] = revisions.Where(item => projectedKeys.Contains(item.Key))
             .Select(item => new { key = item.Key, revision = item.Revision }).ToArray();
         root["conflicts"] = view.Conflicts.Select(conflict => new { id = conflict.Id, key = conflict.Id.StartsWith("duplicate:", StringComparison.Ordinal) ? conflict.Id["duplicate:".Length..] : null,
             targetType = conflict.TargetType, targetId = conflict.TargetId, sourceId = conflict.SourceId, otherSourceId = conflict.OtherSourceId, detail = conflict.Detail }).ToArray();
