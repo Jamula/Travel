@@ -11,7 +11,7 @@ public static class TripImportReview
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private const int MaxContent = 256 * 1024;
-    private const int MaxRequestBytes = 2 * 1024 * 1024;
+    private const int MaxRequestBytes = MaxContent + 8192;
     private const int MaxItems = 200;
     private static readonly Counter<long> Operations = Observability.Meter.CreateCounter<long>("travel.import.review.count");
     private static readonly Counter<long> Duplicates = Observability.Meter.CreateCounter<long>("travel.import.review.duplicates");
@@ -349,6 +349,7 @@ public static class TripImportReview
         if (starts is not null && zone is not null && !TimeZoneInfo.TryFindSystemTimeZoneById(zone, out _))
         {
             if (item.Time?.LocalStart is { } wall && wall.Length >= 10) date = wall[..10];
+            zone = "UTC";
         }
         if (starts is not null && item.Time?.LocalStart is { } sourceWall && sourceWall.Length >= 10) date = sourceWall[..10];
         if (starts is not null && zone is null) zone = "UTC";
