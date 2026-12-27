@@ -158,7 +158,7 @@ public sealed class ApiTests
         var trip = owner.Get("tripId");
         var session = Session(factory, owner);
         var count = (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM schema_migrations", [], default)).First!.Value.Number("count");
-        long[] baseline = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        long[] baseline = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
         var migrations = Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "migrations"), "*.sql")
             .Select(file => long.Parse(Path.GetFileName(file).Split('_')[0], System.Globalization.CultureInfo.InvariantCulture)).Order().ToArray();
         Assert.AreEqual(migrations.Length, migrations.Distinct().Count());

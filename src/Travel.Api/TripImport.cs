@@ -331,16 +331,16 @@ public static class TripImport
     {
         string? Field(string field) => readiness?.OptionalText(field);
         var status = Field("entry_status") ?? "unverified";
-        var source = Field("source_id") is not null && Field("source_status") is { } sourceStatus
-            ? ReliabilityService.SourceState(sourceStatus, Field("source_checked_at"), readiness!.Value, "source_stale", "source_max_age_seconds", clock).Status
-            : "unverified";
+        var sourceEvidence = Field("source_id") is not null && Field("source_status") is { } sourceStatus
+            ? ReliabilityService.SourceState(sourceStatus, Field("source_checked_at"), readiness!.Value, "source_stale", "source_max_age_seconds", clock)
+            : ("unverified", false);
+        var source = sourceEvidence.Item1;
         var checkedAt = Field("source_id") is not null ? Field("source_checked_at") : Field("checked_at");
         var sourceKey = Field("source_key");
         var url = ReliabilityService.SafeUrl(Field("source_id") is not null ? Field("linked_source_url") : Field("source_url"));
         var sourceCheckedAt = Field("source_id") is not null ? Field("source_checked_at") : null;
         var freshness = new SourceFreshness(sourceKey, source, source == "confirmed",
-            readiness is { } staleRow && staleRow.TryGetProperty("source_stale", out var stale) && stale.ValueKind != JsonValueKind.Null && stale.GetInt64() == 1 ||
-                source == "stale", sourceCheckedAt, sourceCheckedAt,
+            sourceEvidence.Item2, sourceCheckedAt, sourceCheckedAt,
             readiness is { } ageRow && ageRow.TryGetProperty("source_max_age_seconds", out var age) && age.ValueKind != JsonValueKind.Null ? age.GetInt32() : null,
             ReliabilityService.OfficialLinkFor(url, source));
         var entryStatus = status == "confirmed" && source != "confirmed" ? "unverified" : status;

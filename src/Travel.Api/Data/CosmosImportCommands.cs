@@ -109,7 +109,7 @@ internal static class CosmosImportCommands
                 var matched = sources.FirstOrDefault(value => Text(value, "id") == Text(item, "source_id"));
                 var current = matched is null ? null : freshness?.GetValueOrDefault(Text(matched, "id")!) as Dictionary<string, object?>;
                 values["source_status"] = matched is null ? null : Text(matched, "status");
-                if (section == "documents") values["source_type"] = matched is null ? null : Text(matched, "type");
+                if (section is "documents" or "itinerary" or "reservations") values["source_type"] = matched is null ? null : Text(matched, "type");
                 values["source_checked_at"] = matched is null ? null : Text(matched, "checked_at");
                 if (section == "documents") values["source_url"] = matched is null ? null : Text(matched, "url");
                 values["source_stale"] = current?.GetValueOrDefault("stale");
@@ -149,9 +149,9 @@ internal static class CosmosImportCommands
         var names = n switch
         {
             "itinerary" or "itinerary-entry" => new[] { "id", "key", "title", "kind", "status", "source_id", "source_reference", "reservation_id", "local_date",
-                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
+                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
             "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone",
-                "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
+                "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference",
                 "source_status", "source_type", "source_checked_at", "source_url", "source_stale", "source_max_age_seconds"],
             "import-conflicts" => ["id", "target_type", "target_id", "source_id", "other_source_id", "detail"],

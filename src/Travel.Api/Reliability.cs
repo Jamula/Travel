@@ -135,7 +135,8 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             !Text(body.Message, 500) || !Timestamp(body.DueAt, out var due) || body.SourceKey is not null && !Key.IsMatch(body.SourceKey)) return Http.Error(Http.Invalid);
         var existing = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
         if (existing is { } prior) return await Match(prior, body, due, token) ? Http.Json(await ReminderView(prior, token, preserveCommitted: true)) : Http.Error(Http.Conflict);
-        if (body.SourceKey is not null && (await data.Query(M07Sql.Source, [tripId, body.SourceKey], token)).First is null) return Http.Error(Http.NotFound);
+        var source = body.SourceKey is null ? null : (await data.Query(M07Sql.Source, [tripId, body.SourceKey], token)).First;
+        if (body.SourceKey is not null && source is null) return Http.Error(Http.NotFound);
         var id = TokenService.NewId();
         var now = Now;
         var args = new object?[] { id, tripId, body.Key, body.Kind, body.Message!.Trim(), Stamp(due), DeliveryKey(id), now, now,
@@ -146,7 +147,7 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         {
             Record(RemindersCount, "schedule", "ok");
             return Http.Json(body.SourceKey is null ? ReminderView(created, null, Freshness(null, null, clock)) :
-                await ReminderView(created, token, preserveCommitted: true), 201);
+                ReminderView(created, body.SourceKey, Freshness(source, body.SourceKey, clock)), 201);
         }
         var winner = (await data.Query(M07Sql.ReminderByKey, [tripId, body.Key], token)).First;
         if (winner is { } raced) return await Match(raced, body, due, token) ? Http.Json(await ReminderView(raced, token, preserveCommitted: true)) : Http.Error(Http.Conflict);
@@ -417,7 +418,9 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
         }
         if (status == "conflicted") return ("conflicted", stale);
         if (stale) return ("stale", true);
-        if (!valid) return ("unverified", false);
+        if (!valid) return (status == "suggested" && (row.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String &&
+            type.GetString() == "template" || row.TryGetProperty("source_type", out var sourceType) && sourceType.ValueKind == JsonValueKind.String &&
+            sourceType.GetString() == "template") ? "suggested" : "unverified", false);
         return (status is "confirmed" or "suggested" ? status : "unverified", false);
     }
 

@@ -388,12 +388,13 @@ public sealed class FreshnessVerificationTests
         var owner = await host.Bootstrap();
         var trip = owner.Trip;
         await host.Import(owner);
-        host.FailQueryAfter(Sql("Source"), 1);
+        host.Reset();
         var scheduled = await host.Schedule(owner, "linked", "official");
         Assert.AreEqual("pending", scheduled.GetProperty("state").GetString());
         Assert.AreEqual("official", scheduled.GetProperty("sourceKey").GetString());
-        Assert.AreEqual("unverified", scheduled.GetProperty("sourceStatus").GetString());
-        AssertLink(scheduled, "unverified", "unverified", null);
+        Assert.AreEqual("suggested", scheduled.GetProperty("sourceStatus").GetString());
+        Assert.AreEqual(1, host.Queries(Sql("Source")));
+        AssertLink(scheduled, "unverified", "official-domain", OfficialUrl);
         host.FailQuery(Sql("Source"));
         var replay = await host.Schedule(owner, "linked", "official");
         Assert.AreEqual(scheduled.GetProperty("id").GetString(), replay.GetProperty("id").GetString());
@@ -519,6 +520,27 @@ public sealed class FreshnessVerificationTests
         Assert.AreEqual("conflicted", readiness.GetProperty("dietaryEvidenceStatus").GetString());
         Assert.AreEqual("conflicted", linked.GetProperty("sourceStatus").GetString());
         Assert.IsTrue(readiness.GetProperty("dietaryStale").GetBoolean());
+        Assert.IsTrue(linked.GetProperty("sourceFreshness").GetProperty("stale").GetBoolean());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Age_expired_conflicted_entry_source_retains_staleness_in_readiness_and_reminders(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        var reminder = await host.Schedule(owner, "official", "official");
+        await host.SetOfficial(trip, "conflicted", OfficialUrl, "2026-12-21T11:59:00Z");
+        var patch = await host.Send("PATCH", $"/api/v1/trips/{trip}/freshness/official", owner, new { maxAgeSeconds = 60 });
+        Assert.AreEqual(HttpStatusCode.OK, patch.StatusCode, await patch.Content.ReadAsStringAsync());
+        var readiness = await host.Get(trip, "readiness", owner);
+        var linked = await host.Get(trip, $"reminders/{reminder.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual("conflicted", readiness.GetProperty("sourceStatus").GetString());
+        Assert.IsTrue(readiness.GetProperty("sourceFreshness").GetProperty("stale").GetBoolean());
+        Assert.AreEqual("conflicted", linked.GetProperty("sourceStatus").GetString());
         Assert.IsTrue(linked.GetProperty("sourceFreshness").GetProperty("stale").GetBoolean());
     }
 
