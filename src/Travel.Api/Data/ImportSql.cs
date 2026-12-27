@@ -32,9 +32,11 @@ internal static class ImportSql
             EXISTS(SELECT 1 FROM json_each(d.payload,'$.knownOwners') o
               LEFT JOIN m08_import_records r ON r.trip_id=d.trip_id AND r.record_key=json_extract(o.value,'$.key')
               WHERE r.draft_id IS NOT json_extract(o.value,'$.draftId')))
-          AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.source='synthetic' AND d.state='committed' AND
-            EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
-              WHERE v.trip_id=d.trip_id AND v.revision>1))
+          AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.state='committed' AND
+            ((d.source='synthetic' AND EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
+              WHERE v.trip_id=d.trip_id AND v.revision>1)) OR
+             (d.source='icalendar' AND EXISTS(SELECT 1 FROM m08_import_versions v LEFT JOIN m08_import_records r ON r.trip_id=v.trip_id AND r.record_key=v.record_key
+              WHERE v.trip_id=d.trip_id AND v.draft_id=d.id AND (r.draft_id IS NULL OR r.draft_id<>d.id)))))
           AND NOT EXISTS(SELECT 1 FROM (SELECT o.trip_id,o.draft_id,o.snapshot,json_object('title',e.title,'kind',e.kind,'status',e.status,'source',e.source_id,'reference',e.source_reference,
               'reservation',e.reservation_id,'date',e.local_date,'start',e.starts_at_utc,'end',e.ends_at_utc,'zone',e.time_zone,'dateOnly',e.date_only,'position',e.position) AS current
               FROM m08_itinerary_owners o JOIN itinerary_entries e ON e.trip_id=o.trip_id AND e.id=o.entry_id
