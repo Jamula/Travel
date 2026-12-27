@@ -23,4 +23,4 @@ BEGIN
     FROM collaboration_purge_commands WHERE id=NEW.id AND purged>0;
   UPDATE collaboration_purge_commands SET commands=NULL,target_user_id=NULL WHERE id=NEW.id;
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(11,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(16,strftime('%Y-%m-%dT%H:%M:%fZ','now'));

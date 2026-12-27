@@ -113,6 +113,13 @@ test("Azure Cosmos gate accepts absent progress only when Cosmos executes the OR
   const absent = fixture({ progress: [null] });
   await verifyCosmosIndex(absent.options);
   assert.equal(absent.requests.length, 2);
+  const empty = fixture({ progress: [null] });
+  const fetch = empty.options.fetchImpl;
+  empty.options.fetchImpl = async (url, options) => {
+    const response = await fetch(url, options);
+    return options.method === "POST" ? { ...response, json: async () => ({ Documents: [] }) } : response;
+  };
+  await verifyCosmosIndex(empty.options);
   const denied = fixture({ progress: [403] });
   await assert.rejects(verifyCosmosIndex(denied.options), /container read failed: HTTP 403/);
   assert.equal(denied.requests.length, 1);

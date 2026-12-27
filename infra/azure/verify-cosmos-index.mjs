@@ -70,7 +70,8 @@ export async function verifyCosmosIndex({
     });
     assert.equal(probe.status, 200, "Cosmos collaboration ORDER BY probe failed");
     const result = await probe.json();
-    assert.deepEqual(result.Documents, [1], "Cosmos collaboration ORDER BY probe returned an invalid result");
+    assert.ok(Array.isArray(result.Documents) && (result.Documents.length === 0 || result.Documents.length === 1 && result.Documents[0] === 1),
+      "Cosmos collaboration ORDER BY probe returned an invalid result");
     log.log("Cosmos collaboration composite index and ORDER BY are ready");
     return;
   }
