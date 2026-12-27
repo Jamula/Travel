@@ -35,6 +35,28 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public async Task Reservation_mutations_reject_successful_but_unreadable_payloads()
+    {
+        foreach (var body in new[] { "null", "{}", """{"id":"id","key":"key","title":"Synthetic"}""", "invalid" })
+        {
+            var handler = new Handler((request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(request.RequestUri!.AbsolutePath == "/api/v1/auth/session"
+                    ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" : body, Encoding.UTF8, "application/json")
+            }));
+            var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+            var add = await api.AddReservationAsync("trip", new("Synthetic", "hotel"));
+            var edit = await api.EditReservationAsync("trip", "key", new("Synthetic edit", "hotel", Revision: 1));
+            foreach (var result in new[] { add, edit })
+            {
+                Assert.AreEqual(200, result.Status);
+                Assert.IsNull(result.Value);
+                Assert.AreEqual("The service returned an unreadable response.", result.Error);
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task Reservation_routes_preserve_revisions_safe_payload_and_source_status()
     {
         var requests = new List<(string Path, string Method, string? Body, string? Csrf)>();
@@ -45,7 +67,8 @@ public sealed class ManualReservationClientTests
             var csrf = request.Headers.TryGetValues("X-Travel-CSRF", out var values) ? values.Single() : null;
             requests.Add((path, request.Method.Method, body, csrf));
             var output = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" :
-                request.Method == HttpMethod.Get ? """{"reservations":[{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","sourceCheckedAt":null,"sourceStale":false,"revision":2,"editableStatus":true,"confirmed":false}],"conflicts":[]}""" : "{}";
+                request.Method == HttpMethod.Get ? """{"reservations":[{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","sourceCheckedAt":null,"sourceStale":false,"revision":2,"editableStatus":true,"confirmed":false}],"conflicts":[]}""" :
+                """{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","revision":2}""";
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(output, Encoding.UTF8, "application/json") };
         });
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });

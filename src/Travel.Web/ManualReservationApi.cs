@@ -12,10 +12,16 @@ public sealed partial class TravelApi
             return new(result.Status, null, "The service returned an unreadable response.");
         return result;
     }
-    public Task<ApiResult<ManualReservation>> AddReservationAsync(string trip, ManualReservationEdit value) =>
-        SendAsync<ManualReservation>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/reservations", value);
-    public Task<ApiResult<ManualReservation>> EditReservationAsync(string trip, string key, ManualReservationEdit value) =>
-        SendAsync<ManualReservation>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/reservations/{Uri.EscapeDataString(key)}", value);
+    public async Task<ApiResult<ManualReservation>> AddReservationAsync(string trip, ManualReservationEdit value) =>
+        Readable(await SendAsync<ManualReservation>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/reservations", value));
+    public async Task<ApiResult<ManualReservation>> EditReservationAsync(string trip, string key, ManualReservationEdit value) =>
+        Readable(await SendAsync<ManualReservation>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/reservations/{Uri.EscapeDataString(key)}", value));
+
+    private static ApiResult<ManualReservation> Readable(ApiResult<ManualReservation> result) =>
+        result.IsSuccess && (result.Value is not { } value || string.IsNullOrWhiteSpace(value.Id) || string.IsNullOrWhiteSpace(value.Key) ||
+            string.IsNullOrWhiteSpace(value.Title) || string.IsNullOrWhiteSpace(value.Category))
+            ? new(result.Status, null, "The service returned an unreadable response.")
+            : result;
 }
 
 public sealed record ManualReservationList(ManualReservation[] Reservations, ManualReservationConflict[] Conflicts);

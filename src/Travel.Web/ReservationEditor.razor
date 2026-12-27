@@ -27,7 +27,7 @@
                                 @if (original.StartsAtUtc is not null) { <p>@original.StartsAtUtc @(original.EndsAtUtc is null ? "" : "to " + original.EndsAtUtc) (@original.TimeZone)</p> }
                             </details>
                         }
-                        @if (CanEdit) { <button type="button" @onclick="() => Select(item)">Edit @item.Title</button> }
+                        @if (CanEdit) { <button type="button" @onclick="() => Select(item)" disabled="@busy">Edit @item.Title</button> }
                     </li>
                 }
             </ul>
@@ -43,6 +43,7 @@
         <details open="@(selected is not null)">
             <summary>Add a reservation</summary>
             <form @onsubmit="Save" @onsubmit:preventDefault>
+                <fieldset class="reservation-fields" disabled="@busy">
                 @if (selected is not null) { <p>Editing @selected.Title (revision @selected.Revision).</p> }
                 <label for="reservation-title">Title</label><input id="reservation-title" @bind="title" maxlength="120" required />
                 <label for="reservation-category">Category</label><input id="reservation-category" @bind="category" maxlength="40" list="reservation-categories" required />
@@ -56,7 +57,8 @@
                 <label for="reservation-zone">IANA time zone (required for timed entries)</label><input id="reservation-zone" @bind="zone" placeholder="Asia/Singapore" />
                 <p class="muted">Do not enter booking references, confirmation codes, passport details or private documents.</p>
                 <button type="submit" disabled="@busy">@(selected is null ? "Add reservation" : "Save reservation")</button>
-                @if (selected is not null) { <button type="button" @onclick="Clear">Cancel edit</button> }
+                @if (selected is not null) { <button type="button" @onclick="Cancel">Cancel edit</button> }
+                </fieldset>
             </form>
         </details>
     }
@@ -86,32 +88,35 @@
     {
         loading = true; error = null; notice = null; Clear();
         var result = await Api.ReservationsAsync(Trip);
-        data = result.Value; error = result.IsSuccess ? null : result.Error; loading = false;
+        data = result.Value; error = result.Error ?? (result.IsSuccess && data is not null ? null : "Reservations could not be loaded. Refresh to retry."); loading = false;
     }
 
     private void Select(ManualReservation item)
     {
+        if (busy) return;
         selected = item; title = item.Title; category = item.Category; start = item.StartsAtUtc; end = item.EndsAtUtc;
         zone = item.TimeZone; status = item.EditableStatus ? item.Status : "unverified"; notice = null;
     }
 
     private void Clear() { selected = null; title = null; category = null; start = null; end = null; zone = null; status = "unverified"; }
+    private void Cancel() { if (!busy) Clear(); }
 
     private async Task Save()
     {
-        if (!CanEdit || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(category)) return;
+        if (busy || !CanEdit || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(category)) return;
         busy = true; notice = null;
-        var request = new ManualReservationEdit(title, category, Status: selected is null || selected.EditableStatus ? status : null,
-            StartsAtUtc: Blank(start), EndsAtUtc: Blank(end), TimeZone: Blank(zone), Revision: selected?.Revision);
-        var result = selected is null ? await Api.AddReservationAsync(Trip, request) : await Api.EditReservationAsync(Trip, selected.Key, request);
-        if (result.IsSuccess)
+        var current = selected;
+        var request = new ManualReservationEdit(title, category, Status: current is null || current.EditableStatus ? status : null,
+            StartsAtUtc: Blank(start), EndsAtUtc: Blank(end), TimeZone: Blank(zone), Revision: current?.Revision);
+        var result = current is null ? await Api.AddReservationAsync(Trip, request) : await Api.EditReservationAsync(Trip, current.Key, request);
+        if (result.IsSuccess && result.Error is null && result.Value is not null)
         {
-            var created = selected is null;
+            var created = current is null;
             Clear(); await Refresh();
             notice = created ? "Reservation metadata added; it is not a booking." : "Reservation metadata saved; the external booking was not changed.";
         }
         else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision before editing again. No change was overwritten.";
-        else notice = result.Error;
+        else notice = result.Error ?? "The service returned an unreadable response.";
         busy = false;
     }
 

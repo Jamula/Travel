@@ -37,7 +37,9 @@ public sealed class ManualReservationTests
         Assert.IsFalse((await denied.Content.ReadAsStringAsync()).Contains("private sentinel", StringComparison.Ordinal));
         var invalid = await factory.Send("POST", path, editor, new { title = "Synthetic passport", category = "hotel" });
         Assert.AreEqual(HttpStatusCode.BadRequest, invalid.StatusCode);
-        foreach (var sensitive in new[] { "password=synthetic-value", "Bearer synthetic-token", "confirmation: TEST12" })
+        foreach (var sensitive in new[] { "password=synthetic-value", "Bearer synthetic-token", "confirmation: TEST12",
+            "confirmation_code=TEST12", "confirmation-code: TEST12", "record_locator: TEST12", "record-locator: TEST12",
+            "Passenger name: Synthetic Person", "passenger_name=Synthetic Person", "Traveler data: synthetic" })
             Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("POST", path, editor, new { title = sensitive, category = "hotel" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("POST", path, editor, new { key = "flight", title = "Synthetic", category = "hotel" })).StatusCode);
         var created = await factory.Send("POST", path, editor, new { title = "Synthetic hotel", category = "hotel",
@@ -65,6 +67,13 @@ public sealed class ManualReservationTests
         Assert.AreEqual("", legacy.Get("reference"));
         Assert.IsFalse(legacy.TryGetProperty("revision", out _));
         Assert.AreEqual(HttpStatusCode.Conflict, (await factory.Send("PATCH", path + "/" + key, owner, new { title = "Wrong revision", category = "hotel", revision = 2 })).StatusCode);
+        foreach (var sensitive in new[] { "confirmation_code=TEST12", "record-locator: TEST12", "Passenger name: Synthetic Person" })
+        {
+            Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + key, owner,
+                new { title = sensitive, category = "hotel", revision = 1 })).StatusCode);
+            Assert.AreEqual(HttpStatusCode.BadRequest, (await factory.Send("PATCH", path + "/" + key, owner,
+                new { title = "Synthetic", category = sensitive, revision = 1 })).StatusCode);
+        }
         var edited = await factory.Send("PATCH", path + "/" + key, owner, new { title = "Synthetic changed", category = "activity", status = "optional", revision = 1 });
         Assert.AreEqual(HttpStatusCode.OK, edited.StatusCode, await edited.Content.ReadAsStringAsync());
         var updated = await Body(edited);
@@ -207,12 +216,18 @@ public sealed class ManualReservationTests
         await gateway.Query(SqlText("M07Sql", "Freshness"), [TokenService.NewId(), 1, 60, null, now, trip, "manual-reservation", owner], default);
         row = (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, key], default)).First!.Value;
         Assert.AreEqual(1L, row.Number("source_stale"));
+        legacyManual = (await gateway.Query(SqlText("ImportSql", "Reservations"), [trip], default)).Rows.Single(item => item.Text("key") == key);
+        Assert.AreEqual(1L, legacyManual.Number("source_stale"));
+        Assert.AreEqual(60L, legacyManual.Number("source_max_age_seconds"));
         var verified = "2026-12-21T01:00:00Z";
         await gateway.Query(SqlText("ImportSql", "UpdateSource"), [verified, verified, trip, "manual-reservation", trip, owner], default);
         row = (await gateway.Query(SqlText("ManualReservationSql", "Read"), [trip, key], default)).First!.Value;
         Assert.AreEqual(0L, row.Number("source_stale"));
         Assert.AreEqual(verified, row.Text("source_checked_at"));
         Assert.AreEqual("unverified", row.Text("source_status"));
+        legacyManual = (await gateway.Query(SqlText("ImportSql", "Reservations"), [trip], default)).Rows.Single(item => item.Text("key") == key);
+        Assert.AreEqual(0L, legacyManual.Number("source_stale"));
+        Assert.AreEqual(verified, legacyManual.Text("source_checked_at"));
         Assert.AreEqual(0, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, editor, key, id, 2), default)).Rows.Count);
         Assert.AreEqual(1, (await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("edit", trip, editor, key, id, 1,
             title: "Synthetic changed", category: "activity", status: "optional"), default)).Rows.Count);

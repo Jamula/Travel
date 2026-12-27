@@ -13,7 +13,7 @@ public static class ManualReservations
     internal const string SourceKey = "manual-reservation";
     internal const string SourceReference = "manual:reservation";
     private static readonly Regex KeyPattern = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
-    private static readonly Regex Private = new(@"\b(?:passport|booking\s*(?:reference|number|code)|confirmation\s*(?:number|code)|record\s*locator|private\s*document)\b|\bconfirmation\s*[:=]\s*\S+|\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|session[_ -]?token|private[_ -]?token|bearer|authorization|booking[_ -]?(?:reference|number|code)|private[_ -]?document)\s*[:=]\s*\S+|\bBearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
+    private static readonly Regex Private = new(@"\b(?:passport|booking[_ -]*(?:reference|number|code)|confirmation[_ -]*(?:number|code)|record[_ -]*locator|private[_ -]*document)\b|\bconfirmation\s*[:=]\s*\S+|\b(?:passenger|traveler|traveller)[_ -]+(?:name|data|information|details|first[_ -]+name|last[_ -]+name|full[_ -]+name|dob|date[_ -]+of[_ -]+birth|passport)\b|\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|session[_ -]?token|private[_ -]?token|bearer|authorization|booking[_ -]?(?:reference|number|code)|private[_ -]?document)\s*[:=]\s*\S+|\bBearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static RouteGroupBuilder MapManualReservations(this RouteGroupBuilder api)

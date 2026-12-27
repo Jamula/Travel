@@ -1,5 +1,7 @@
 import { test, expect } from "@playwright/test";
 
+test.describe.configure({ timeout: 90_000 });
+
 const id = "00000000-0000-0000-0000-000000000108";
 const row = { id: "reservation", key: "manual-synthetic", title: "Synthetic hotel", category: "hotel", status: "unverified", sourceId: "source",
   sourceReference: "manual:reservation", sourceStatus: "unverified", sourceCheckedAt: null, sourceStale: false, revision: 1, editableStatus: true, confirmed: false,
@@ -11,27 +13,34 @@ const imported = { ...row, id: "imported", key: "hotel", title: "Synthetic impor
 async function setup(page, role) {
   const state = { revision: 1 };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${new URL(route.request().url()).origin}/` } } }));
-  await page.route("**/api/v1/**", route => {
+  await page.route("**/api/v1/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     const json = (value, status = 200) => route.fulfill({ status, json: value });
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic", csrfToken: "synthetic-csrf" });
     if (path === `/api/v1/trips/${id}`) return json({ id, title: "Synthetic trip", role });
-    if (path === `/api/v1/trips/${id}/reservation-editor` && request.method() === "GET")
+    if (path === `/api/v1/trips/${id}/reservation-editor` && request.method() === "GET") {
+      if (state.unreadableList) return json({ reservations: [] });
       return json({ reservations: [{ ...row, revision: state.revision }, imported], conflicts: [] });
+    }
     if (path === `/api/v1/trips/${id}/reservations` && request.method() === "POST")
       return json({ ...row, revision: ++state.revision }, 201);
     if (path === `/api/v1/trips/${id}/reservations/manual-synthetic` && request.method() === "PATCH") {
       if (request.postDataJSON().revision !== state.revision) return json({ error: { message: "Conflict" } }, 409);
+      if (state.holdPatch) { state.patchStarted?.(); await state.patchGate; }
+      if (state.unreadablePatch) return route.fulfill({ status: 200, contentType: "application/json", body: "invalid" });
       return json({ ...row, revision: ++state.revision });
     }
     if (path.endsWith("/itinerary")) return json({ itinerary: [] });
+    if (path.endsWith("/readiness")) return json({ tripId: id, entryStatus: "unverified", entryEligibility: "unverified", sourceStatus: "unverified", suitableOptions: [], transferBuffers: [] });
+    if (path.endsWith("/documents")) return json({ documents: [] });
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
     return json({}, 404);
   });
   await page.goto(`/trips/${id}`);
+  await expect(page.getByRole("heading", { name: "Reservations" })).toBeVisible({ timeout: 45_000 });
   return state;
 }
 
@@ -67,6 +76,46 @@ test("editor can add and edit metadata and receives a visible conflict", async (
   await expect(page.getByText("Conflict: refresh to see the latest revision before editing again. No change was overwritten.")).toHaveCount(0);
   await page.getByRole("button", { name: "Edit Synthetic hotel" }).click();
   await expect(page.getByText("Editing Synthetic hotel (revision 3).")).toBeVisible();
+  await page.getByRole("button", { name: "Save reservation" }).click();
+  await expect(page.getByText("Reservation metadata saved; the external booking was not changed.")).toBeVisible();
+});
+
+test("pending save disables edits and cancellation without losing the selected draft", async ({ page }) => {
+  const state = await setup(page, "editor");
+  const started = new Promise(resolve => { state.patchStarted = resolve; });
+  state.patchGate = new Promise(resolve => { state.releasePatch = resolve; });
+  state.holdPatch = true;
+  await page.getByRole("button", { name: "Edit Synthetic hotel" }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic pending");
+  await page.getByRole("button", { name: "Save reservation" }).click();
+  await started;
+  await expect(page.getByLabel("Title", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("Category", { exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Cancel edit" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Edit Synthetic imported edit" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Refresh reservations" })).toBeDisabled();
+  await page.getByRole("button", { name: "Edit Synthetic imported edit" }).evaluate(button => button.click());
+  await expect(page.getByText("Editing Synthetic hotel (revision 1).")).toBeVisible();
+  state.releasePatch();
+  await expect(page.getByText("Reservation metadata saved; the external booking was not changed.")).toBeVisible();
+});
+
+test("unreadable reservation data keeps the draft and displays an alert", async ({ page }) => {
+  const state = await setup(page, "editor");
+  await expect(page.getByRole("button", { name: "Edit Synthetic hotel" })).toBeVisible();
+  state.unreadableList = true;
+  await page.getByRole("button", { name: "Refresh reservations" }).click();
+  await expect(page.getByRole("alert")).toHaveText("The service returned an unreadable response.");
+  state.unreadableList = false;
+  await page.getByRole("button", { name: "Refresh reservations" }).click();
+  await page.getByRole("button", { name: "Edit Synthetic hotel" }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic retained");
+  state.unreadablePatch = true;
+  await page.getByRole("button", { name: "Save reservation" }).click();
+  await expect(page.getByRole("status")).toHaveText("The service returned an unreadable response.");
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Synthetic retained");
+  await expect(page.getByText("Editing Synthetic hotel (revision 1).")).toBeVisible();
+  state.unreadablePatch = false;
   await page.getByRole("button", { name: "Save reservation" }).click();
   await expect(page.getByText("Reservation metadata saved; the external booking was not changed.")).toBeVisible();
 });

@@ -84,8 +84,8 @@ internal static class CosmosImportCommands
         if (section is "sources" or "itinerary")
             list = list.Concat(section == "sources" ? CosmosTemplateItinerary.Sources(state).Concat(ManualSources(manual)) :
                 CosmosTemplateItinerary.Items(state, "entries").Concat(CosmosTemplateItinerary.Items(manual, "entries"))).ToArray();
-        var manualSource = section == "sources" ? await c.Read("manual-reservation-source", trip) : null;
-        if (manualSource is not null) list = list.Append(manualSource.Values).ToArray();
+        var manualSource = section == "sources" || n == "reservations" ? await c.Read("manual-reservation-source", trip) : null;
+        if (section == "sources" && manualSource is not null) list = list.Append(manualSource.Values).ToArray();
         var freshness = import?.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>;
         if (state?.Values.GetValueOrDefault("freshness") is Dictionary<string, object?> templateFreshness)
         {
@@ -137,8 +137,8 @@ internal static class CosmosImportCommands
         if (n is "itinerary" or "itinerary-entry" or "reservations" or "suggestions" or "suggestions-snapshot" or "import-documents" or "import-document")
         {
             var sources = Items(import, "sources").Concat(Items(calendar, "sources")).Concat(CosmosTemplateItinerary.Sources(state)).Concat(ManualSources(manual)).ToArray();
-            if (n == "reservations" && await c.Read("manual-reservation-source", trip) is { } manualSourceRecord)
-                sources = sources.Append(manualSourceRecord.Values).ToArray();
+            if (n == "reservations" && manualSource is not null)
+                sources = sources.Append(manualSource.Values).ToArray();
             if (n is "suggestions" or "suggestions-snapshot")
                 list = list.Where(item => Text(item, "reservation_id") is null && !string.IsNullOrWhiteSpace(Text(item, "source_id")) &&
                     !string.IsNullOrWhiteSpace(Text(item, "source_reference")) &&
