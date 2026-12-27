@@ -115,6 +115,8 @@ public sealed class TripItOAuthBatchTests
         Assert.AreEqual("failed", result.Body.GetProperty("providerRevocation").GetString());
         Assert.AreEqual(1, fixture.Handler.Revocations.Count);
         var pending = (await fixture.Gateway.Query(Statement("PendingRevocations"), [], default)).Rows;
+        var all = (await fixture.Gateway.Query("SELECT id,credential_id,deferred,retry_at FROM tripit_revocations", [], default)).Rows;
+        Assert.HasCount(1, all, string.Join(";", all.Select(row => row.GetRawText())));
         Assert.HasCount(1, pending);
         Assert.AreNotEqual("access-token", pending[0].Text("token"));
         Assert.AreNotEqual("access-secret", pending[0].Text("secret"));
@@ -158,7 +160,7 @@ public sealed class TripItOAuthBatchTests
         var revoked = (await gateway.Query(Statement("Revoke"), ["generation", "access", trip, owner, now, trip, owner], default)).First!.Value;
         Assert.AreEqual("fresh-token", revoked.Text("token"));
         Assert.AreEqual("fresh-secret", revoked.Text("secret"));
-        Assert.AreEqual("generation:1", revoked.Text("revocation_id"));
+        Assert.IsTrue(revoked.Text("revocation_id").StartsWith("tripit:credential:", StringComparison.Ordinal));
         Assert.AreEqual(0, (await gateway.Query(Statement("State"), ["access"], default)).Rows.Count);
         var pending = (await gateway.Query(Statement("PendingOwnerRevocations"), ["access"], default)).Rows;
         Assert.HasCount(1, pending);

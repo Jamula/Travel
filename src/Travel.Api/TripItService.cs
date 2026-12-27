@@ -144,10 +144,10 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var accessId = AccessId(trip, user);
         var encryptedToken = TripItProtection.Encrypt(key, access.Token, accessId + ":token");
         var encryptedSecret = TripItProtection.Encrypt(key, access.Secret, accessId + ":secret");
-        var credentialId = TripItSql.CredentialId(encryptedToken, encryptedSecret);
+        var credentialId = TripItSql.CredentialId(access.Token, access.Secret);
         var completeArgs = new object?[] { id, accessId, trip, user, generation, encryptedToken, encryptedSecret,
             Http.Stamp(now.AddYears(10)), Http.Stamp(now), credentialId, id, trip, user, generation, Http.Stamp(now), trip, user, trip, user, generation,
-            id, user, Http.Stamp(now) };
+            id, user, Http.Stamp(now), credentialId };
         bool? committed;
         try { committed = (await data.Query(TripItSql.Complete, completeArgs, token)).First is not null ? true : null; }
         catch (Exception exception) when (exception is DataUnavailableException or OperationCanceledException)
@@ -278,7 +278,8 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
             try
             {
                 var pending = await data.Query(TripItSql.PendingOwnerRevocations, [accessId], token);
-                foreach (var row in pending.Rows.Where(row => row.Text("id")?.StartsWith("tripit:credential:", StringComparison.Ordinal) == true))
+                foreach (var row in pending.Rows.Where(row => row.Text("id")?.StartsWith("tripit:credential:", StringComparison.Ordinal) == true &&
+                    row.Text("id") != revoked.Value.Text("revocation_id")))
                     await data.Query(TripItSql.SaveRevocation, [row.Text("id"), row.Text("credential_id"), row.Text("token"), row.Text("secret"), "defer"], token);
             }
             catch (DataUnavailableException) { }

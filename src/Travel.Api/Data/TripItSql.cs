@@ -26,17 +26,18 @@ internal static class TripItSql
         AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
         AND COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=? AND owner_id=?),0)=?
         AND EXISTS(SELECT 1 FROM sessions WHERE id=(SELECT session_id FROM tripit_state WHERE id=?) AND user_id=? AND revoked_at IS NULL AND expires_at>?)
+        AND NOT EXISTS(SELECT 1 FROM tripit_revocations WHERE id=?)
         ON CONFLICT(id) DO NOTHING RETURNING id
         """;
     internal const string Revoke = """
         WITH command AS (SELECT ? AS id,? AS access_id,? AS trip_id,? AS owner_id,? AS created_at)
-        INSERT INTO tripit_revoke_commands(id,access_id,trip_id,owner_id,created_at,token,secret,generation)
+        INSERT INTO tripit_revoke_commands(id,access_id,trip_id,owner_id,created_at,token,secret,generation,credential_id)
         SELECT c.id,c.access_id,c.trip_id,c.owner_id,c.created_at,s.token,s.secret,
-          COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=c.trip_id AND owner_id=c.owner_id),0)+1
+          COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=c.trip_id AND owner_id=c.owner_id),0)+1,s.credential_id
         FROM command c LEFT JOIN tripit_state s ON s.id=c.access_id AND s.kind='access' AND s.trip_id=c.trip_id AND s.owner_id=c.owner_id
         WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
-        ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,token=excluded.token,secret=excluded.secret,generation=excluded.generation
-        RETURNING id,token,secret,generation,id || ':' || generation AS revocation_id
+        ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,token=excluded.token,secret=excluded.secret,generation=excluded.generation,credential_id=excluded.credential_id
+        RETURNING id,token,secret,generation,COALESCE(credential_id,id || ':' || generation) AS revocation_id
         """;
     internal const string PendingRevocations = """
         SELECT id,credential_id,token,secret,attempts,retry_at FROM tripit_revocations

@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS tripit_cleanup_commands (
 CREATE TABLE IF NOT EXISTS tripit_callback_commands (id TEXT PRIMARY KEY, access_id TEXT NOT NULL, trip_id TEXT NOT NULL, owner_id TEXT NOT NULL,
   generation INTEGER NOT NULL, token TEXT NOT NULL, secret TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, credential_id TEXT);
 CREATE TABLE IF NOT EXISTS tripit_revoke_commands (id TEXT PRIMARY KEY, access_id TEXT NOT NULL, trip_id TEXT NOT NULL, owner_id TEXT NOT NULL,
-  created_at TEXT NOT NULL, token TEXT, secret TEXT, generation INTEGER NOT NULL);
+  created_at TEXT NOT NULL, token TEXT, secret TEXT, generation INTEGER NOT NULL, credential_id TEXT);
 CREATE TABLE IF NOT EXISTS tripit_revocations (
   id TEXT PRIMARY KEY, credential_id TEXT NOT NULL, token TEXT NOT NULL, secret TEXT NOT NULL, created_at TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT, deferred INTEGER NOT NULL DEFAULT 0
@@ -54,7 +54,7 @@ BEGIN
   INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES(NEW.trip_id,NEW.owner_id,1)
     ON CONFLICT(trip_id,owner_id) DO UPDATE SET generation=generation+1;
   INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at)
-    SELECT NEW.id || ':' || NEW.generation,NEW.access_id,NEW.token,NEW.secret,NEW.created_at WHERE NEW.token IS NOT NULL AND NEW.secret IS NOT NULL
+    SELECT COALESCE(NEW.credential_id,NEW.id || ':' || NEW.generation),NEW.access_id,NEW.token,NEW.secret,NEW.created_at WHERE NEW.token IS NOT NULL AND NEW.secret IS NOT NULL
     ON CONFLICT(id) DO NOTHING;
   DELETE FROM tripit_state WHERE id=NEW.access_id AND kind='access' AND trip_id=NEW.trip_id AND owner_id=NEW.owner_id;
   DELETE FROM tripit_state WHERE id IN (SELECT id FROM tripit_state WHERE trip_id=NEW.trip_id AND owner_id=NEW.owner_id
@@ -71,7 +71,7 @@ CREATE TRIGGER IF NOT EXISTS tripit_revoke_again AFTER UPDATE OF created_at ON t
 BEGIN
   UPDATE tripit_generation SET generation=generation+1 WHERE trip_id=NEW.trip_id AND owner_id=NEW.owner_id;
   INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at)
-    SELECT NEW.id || ':' || NEW.generation,NEW.access_id,NEW.token,NEW.secret,NEW.created_at WHERE NEW.token IS NOT NULL AND NEW.secret IS NOT NULL
+    SELECT COALESCE(NEW.credential_id,NEW.id || ':' || NEW.generation),NEW.access_id,NEW.token,NEW.secret,NEW.created_at WHERE NEW.token IS NOT NULL AND NEW.secret IS NOT NULL
     ON CONFLICT(id) DO NOTHING;
   DELETE FROM tripit_state WHERE id=NEW.access_id AND kind='access' AND trip_id=NEW.trip_id AND owner_id=NEW.owner_id;
   DELETE FROM tripit_state WHERE id IN (SELECT id FROM tripit_state WHERE trip_id=NEW.trip_id AND owner_id=NEW.owner_id

@@ -95,11 +95,11 @@ public sealed class CosmosGatewayTests
         var revoke = await gateway.Query(TripItStatement("Revoke"), ["generation", "access", trip, owner, now, trip, owner], default);
         Assert.AreEqual(1, revoke.Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("Complete"), ["pending-0", "access", trip, owner, 0, "token", "secret", future, now, "synthetic-fingerprint",
-            "pending-0", trip, owner, 0, now, trip, owner, trip, owner, 0, "pending-0", owner, now], default)).Rows.Count);
+            "pending-0", trip, owner, 0, now, trip, owner, trip, owner, 0, "pending-0", owner, now, "synthetic-fingerprint"], default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), ["access"], default)).Rows.Count);
         await gateway.Query(TripItStatement("SaveState"), ["fresh", trip, owner, "request", "token", "secret", future, now, 1, "binding", session, trip, owner, trip, owner, 1], default);
         Assert.AreEqual(1, (await gateway.Query(TripItStatement("Complete"), ["fresh", "access", trip, owner, 1, "token", "secret", future, now, "synthetic-fingerprint",
-            "fresh", trip, owner, 1, now, trip, owner, trip, owner, 1, "fresh", owner, now], default)).Rows.Count);
+            "fresh", trip, owner, 1, now, trip, owner, trip, owner, 1, "fresh", owner, now, "synthetic-fingerprint"], default)).Rows.Count);
         Assert.AreEqual("access", (await gateway.Query(TripItStatement("State"), ["access"], default)).First!.Value.Text("kind"));
     }
 

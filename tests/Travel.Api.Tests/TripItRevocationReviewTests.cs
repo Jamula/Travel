@@ -229,6 +229,24 @@ public sealed class TripItRevocationReviewTests
         Assert.HasCount(0, (await fixture.Query(Sql("PendingOwnerRevocations"), ["*"])).Rows);
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Pending_revocation_claim_blocks_reissuing_the_same_credential(bool cosmos)
+    {
+        await using var fixture = new Fixture(cosmos);
+        var initial = await fixture.Start();
+        Assert.AreEqual(200, (await fixture.Callback(initial)).Status);
+        fixture.Handler.Fail = true;
+        await fixture.Revoke();
+        Assert.HasCount(1, (await fixture.Query(Sql("PendingOwnerRevocations"), [fixture.AccessId])).Rows);
+        fixture.Handler.Fail = false;
+        var binding = await fixture.Start();
+        var result = await fixture.Callback(binding);
+        Assert.AreEqual(409, result.Status);
+        Assert.HasCount(0, (await fixture.Query(Sql("PendingOwnerRevocations"), [fixture.AccessId])).Rows);
+    }
+
     private static string Sql(string name) => (string)typeof(TripItClient).Assembly.GetType("Travel.Api.Data.TripItSql")!
         .GetField(name, BindingFlags.Static | BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
