@@ -742,7 +742,7 @@ public static class TripItCalendarParser
                     }
                     var found = values.Where(date => date < cutoff).DefaultIfEmpty().Max();
                     if (found != default && found > latest) latest = found;
-                    if (latest.Year >= index) break;
+                    if (latest.Year >= index + (rule.ContainsKey("BYWEEKNO") && latest.Month == 1 && latest.Day <= 7 ? 1 : 0)) break;
                 }
             }
             if (history.Count >= 3) history.Clear();

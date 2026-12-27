@@ -807,6 +807,36 @@ public sealed class TripItCalendarParserTests
     }
 
     [TestMethod]
+    public void Vtimezone_explicit_january_rdate_does_not_hide_later_week_spillover()
+    {
+        var zone = """
+            BEGIN:VTIMEZONE
+            TZID:Synthetic/Zone
+            BEGIN:DAYLIGHT
+            DTSTART:20251228T020000
+            TZOFFSETFROM:+0100
+            TZOFFSETTO:+0200
+            RRULE:FREQ=YEARLY;BYMONTH=1,12;BYMONTHDAY=1,2,28;BYWEEKNO=-1;BYDAY=SU
+            RDATE:20280101T020000
+            END:DAYLIGHT
+            BEGIN:STANDARD
+            DTSTART:20280101T030000
+            TZOFFSETFROM:+0200
+            TZOFFSETTO:+0100
+            END:STANDARD
+            END:VTIMEZONE
+            """;
+        var draft = TripItCalendarParser.Parse(Calendar(zone + """
+
+            BEGIN:VEVENT
+            UID:spillover
+            DTSTART;TZID=Synthetic/Zone:20280301T120000
+            END:VEVENT
+            """), Checked);
+        Assert.AreEqual("2028-03-01T10:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
     public void Vtimezone_unsupported_count_and_unaligned_years_are_bounded()
     {
         var zone = Zone("Synthetic/Zone", "FREQ=MONTHLY;COUNT=1001");
