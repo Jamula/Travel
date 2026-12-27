@@ -55,6 +55,17 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   if (fault === "currency-unknown" || fault === "currency-foreign") a.currency = "EUR";
   if (fault?.startsWith("multi-")) b.title = "Rome";
   if (fault === "property-schema") b.title = "Archived";
+  if (fault?.startsWith("enum-")) b.title = fault === "enum-role" ? "Owner" : "Archived";
+  if (fault?.startsWith("preference-")) b.title = "Dietary";
+  if (["preference-own", "preference-value", "preference-metadata", "preference-deeper"].includes(fault))
+    a.preferences = { dietary: "vegetarian" };
+  if (["preference-alias", "preference-alias-value"].includes(fault)) a.preferences = { Dietary: "vegetarian" };
+  if (fault?.startsWith("date-")) b.title = ["date-year", "date-archive", "date-archive-nested"].includes(fault) ? "2099" :
+    fault === "date-end" ? "2099-06-12" : fault === "date-archive-full" ? "2099-06-10T10:00:00Z" : "2099-06-10";
+  if (["date-archive", "date-archive-nested", "date-archive-full"].includes(fault)) {
+    a.state = "archived"; a.archivedAt = "2099-06-10T10:00:00Z";
+  }
+  if (fault === "date-unknown") a.startDate = "2099-06-11";
   if (fault === "multi-own" || fault === "multi-nested" || fault === "multi-unknown" || fault === "multi-foreign" ||
     fault === "multi-denied" || fault === "multi-key" || fault === "multi-foreign-title" || fault === "multi-schema") a.timeZone = "UTC";
   if (fault === "cross-dashboard-short-title-own" || fault === "cross-dashboard-short-title-own-leak") a.title = "M03 Rome itinerary";
@@ -70,8 +81,9 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   let archiveFailed = false;
   const role = (item, user) => item?.members.get(user);
   const view = (item, user) => ({ id: item.id, slug: item.slug, title: item.title, revision: item.revision, role: role(item, user),
-    state: item.state, status: item.state, startDate: item.startDate, endDate: item.endDate, budget: item.budget, currency: item.currency,
-    timeZone: item.timeZone, preferences: item.preferences });
+    state: item.state, status: item.state, startDate: item.startDate, endDate: item.endDate, archivedAt: item.archivedAt,
+    budget: item.budget, currency: item.currency,
+    timeZone: item.timeZone, preferences: item.preferences, travelerPreferences: item.preferences });
   const entries = values => values.map(row => ({ id: randomUUID(), title: row.title, dayOffset: row.dayOffset ?? 0, sortOrder: row.sortOrder ?? 0 }));
   const itinerary = values => values.map(row => ({ id: randomUUID(), title: row.title,
     day: row.dayOffset === 1 ? "2099-06-11" : "2099-06-10", sourceId: undefined, position: row.sortOrder,
@@ -136,6 +148,15 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "currency-foreign" && user === userA) dashboard.upcoming[0].currency = b.slug;
       if (fault === "property-dashboard" && user === userA) dashboard.upcoming[0].metadata = { [b.title]: true };
       if (fault === "property-dashboard-root" && user === userA) dashboard[b.title] = true;
+      if (fault === "enum-state" && user === userA) dashboard.upcoming[0].state = b.title;
+      if (fault === "enum-status" && user === userA) dashboard.upcoming[0].status = b.title;
+      if (fault === "enum-role" && user === userA) dashboard.upcoming[0].role = b.title;
+      if (fault === "preference-metadata" && user === userA) dashboard.upcoming[0].metadata = { dietary: true };
+      if (fault === "preference-deeper" && user === userA) dashboard.upcoming[0].preferences = { dietary: { dietary: true } };
+      if (fault === "date-nested" && user === userA) dashboard.upcoming[0].metadata = { startDate: a.startDate };
+      if (fault === "date-free-text" && user === userA) dashboard.upcoming[0].reference = a.startDate;
+      if (fault === "date-unknown" && user === userA) dashboard.upcoming[0].startDate = "2099-06-10";
+      if (fault === "date-archive-nested" && user === userA) dashboard[a.state][0].metadata = { archivedAt: a.archivedAt };
       if (fault?.startsWith("multi-") && user === userA) {
         const row = dashboard.upcoming.find(item => item.id === tripC);
         if (fault === "multi-nested") row.metadata = { timeZone: c.timeZone };
@@ -196,6 +217,10 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
         if (fault === "property-summary" && target === a && user === userA) summary.metadata = { [b.title]: true };
         if (fault === "property-summary-details" && target === a && user === userA && pathParts[4] === "details")
           summary.metadata = { [b.title]: true };
+        if (fault === "preference-value" && target === a && user === userA) summary.preferences = { dietary: b.title };
+        if (fault === "preference-alias-value" && target === a && user === userA) summary.travelerPreferences = { Dietary: b.title };
+        if (fault === "date-details-free-text" && target === a && user === userA && pathParts[4] === "details")
+          summary.reference = a.startDate;
         if (fault === "summary-private" && target === b && user === userB) summary.preferences = { bookingReference: privateValues[0] };
         result = ok(summary);
       }
@@ -514,6 +539,26 @@ test("M03 authorizes and applies per-trip summary exemptions without hiding leak
       assert.equal(error.message, label);
       return true;
     });
+  }
+});
+
+test("M03 preserves exact enum casing, preference schema keys and trusted trip dates without hiding disclosures", async () => {
+  for (const fault of ["preference-own", "preference-alias", "date-start", "date-year", "date-end", "date-archive", "date-archive-full"]) {
+    const fixture = mock(fault);
+    await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
+  }
+  for (const [fault, label] of [
+    ["enum-state", "A dashboard"], ["enum-status", "A dashboard"], ["enum-role", "A dashboard"],
+    ["preference-value", "Synthetic trip A"], ["preference-alias-value", "Synthetic trip A"],
+    ["preference-metadata", "A dashboard"], ["preference-deeper", "A dashboard"],
+    ["date-nested", "A dashboard"], ["date-free-text", "A dashboard"], ["date-unknown", "A dashboard"],
+    ["date-archive-nested", "A dashboard"], ["date-details-free-text", "Synthetic trip A details"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
+      assert.equal(error.message, `${label}: inaccessible trip disclosed`);
+      return true;
+    }, fault);
   }
 });
 

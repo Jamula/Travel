@@ -15,6 +15,8 @@ const dashboardPaths = ["/api/v1/trips", "/api/v1/trips/dashboard", "/api/v1/das
 const dashboardKeys = new Set(["trips", ...dashboardGroups]);
 const summaryKeys = new Set(["id", "slug", "title", "revision", "role", "startDate", "endDate", "archivedAt", "state", "status",
   "budget", "currency", "timeZone", "preferences", "travelerPreferences"]);
+const preferenceKeys = new Set(["dietary", "dietarypreferences", "accessibility", "pace", "interests", "transport",
+  "transportation", "seating", "activity", "activities", "language", "notes"]);
 const configuration = [
   ["M03_PUBLIC_ORIGIN", "origin"], ["M03_BUILD_ID", "buildId"], ["M03_A_TRIP_ID", "tripA"], ["M03_B_TRIP_ID", "tripB"],
   ["M03_A_SESSION", "accountA", "session"], ["M03_A_CSRF", "accountA", "csrf"],
@@ -138,11 +140,16 @@ export async function verifyM03({
     const ownFor = path => dashboard && summary(path) && validId(data[path[0]]?.[path[1]]?.id) ?
       trusted.get(data[path[0]][path[1]].id.toLowerCase()) ?? {} : own;
     const schemaKey = (key, path) => dashboard && path.length === 1 && dashboardKeys.has(key) ||
-      summary(path.slice(0, -1)) && summaryKeys.has(key);
-    const enumValue = (key, value) => (key === "state" || key === "status") && dashboardGroups.includes(value.toLowerCase()) ||
-      key === "role" && ["owner", "editor", "viewer"].includes(value.toLowerCase());
-    const authorizedSummaryValue = (key, value, owner) => ["slug", "timeZone", "currency"].includes(key) &&
-      typeof owner?.[key] === "string" && value === owner[key].toLowerCase();
+      summary(path.slice(0, -1)) && summaryKeys.has(key) ||
+      ["preferences", "travelerPreferences"].includes(path.at(-2)) && summary(path.slice(0, -2)) &&
+      preferenceKeys.has(key.toLowerCase());
+    const enumValue = (key, value) => (key === "state" || key === "status") && dashboardGroups.includes(value) ||
+      key === "role" && ["owner", "editor", "viewer"].includes(value);
+    const authorizedSummaryValue = (key, value, owner) => {
+      if (typeof owner?.[key] !== "string") return false;
+      if (["slug", "timeZone"].includes(key)) return value.toLowerCase() === owner[key].toLowerCase();
+      return ["currency", "startDate", "endDate", "archivedAt"].includes(key) && value === owner[key];
+    };
     const matches = (value, key, path) => {
       if (typeof value !== "string") return false;
       const text = value.toLowerCase();
@@ -152,7 +159,7 @@ export async function verifyM03({
       const owner = ownFor(parent);
       const ownTitle = typeof owner?.title === "string" ? owner.title.trim().toLowerCase() : null;
       return titleMarker !== ownTitle && (key || text.trim() !== ownTitle) &&
-        (key || !summary(parent) || !enumValue(path.at(-1), value) && !authorizedSummaryValue(path.at(-1), text, owner)) &&
+        (key || !summary(parent) || !enumValue(path.at(-1), value) && !authorizedSummaryValue(path.at(-1), value, owner)) &&
         titlePattern.test(text);
     };
     const unsafe = (value, path = []) => {
