@@ -389,4 +389,31 @@ public sealed class TripItCalendarParserTests
     }
 
     private static string Calendar(string content) => "BEGIN:VCALENDAR\nVERSION:2.0\n" + content + "\nEND:VCALENDAR\n";
+
+    [TestMethod]
+    public void Custom_timezone_until_and_interval_keep_the_last_historical_transition()
+    {
+        var daylight = "BEGIN:DAYLIGHT\nDTSTART:20270314T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU;UNTIL=20270314T020000\nEND:DAYLIGHT";
+        var standard = "BEGIN:STANDARD\nDTSTART:20261101T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU;UNTIL=20261101T020000\nEND:STANDARD";
+        var zone = "BEGIN:VTIMEZONE\nTZID:Synthetic/Until\n" + daylight + "\n" + standard + "\nEND:VTIMEZONE";
+        var eventText = "BEGIN:VEVENT\nUID:future\nDTSTART;TZID=Synthetic/Until:20300701T090000\nEND:VEVENT";
+        var draft = TripItCalendarParser.Parse(Calendar(zone + "\n" + eventText), Checked);
+        Assert.AreEqual("2030-07-01T13:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+        var interval = zone.Replace("UNTIL=20270314T020000", "INTERVAL=2").Replace("UNTIL=20261101T020000", "INTERVAL=2");
+        var intervalDraft = TripItCalendarParser.Parse(Calendar(interval + "\n" + eventText), Checked);
+        Assert.AreEqual("2030-07-01T13:00:00Z", TripImport.UtcText(intervalDraft.Items[0].Time!.StartsAtUtc!.Value));
+    }
+
+    [TestMethod]
+    public void Custom_timezone_offsets_reject_signed_hour_or_minute_slices()
+    {
+        var zone = "BEGIN:VTIMEZONE\nTZID:Synthetic/Offset\nBEGIN:STANDARD\nDTSTART:20270101T000000\nTZOFFSETFROM:+0000\nTZOFFSETTO:+0000\nEND:STANDARD\nEND:VTIMEZONE";
+        var eventText = "BEGIN:VEVENT\nUID:offset\nDTSTART;TZID=Synthetic/Offset:20270402T090000\nEND:VEVENT";
+        foreach (var offset in new[] { "+00-1", "+-100", "-0+00", "+0-00" })
+        {
+            var error = Assert.ThrowsExactly<TripItCalendarParseException>(() =>
+                TripItCalendarParser.Parse(Calendar(zone.Replace("+0000", offset) + "\n" + eventText), Checked));
+            Assert.AreEqual("invalid_event_time", error.Code);
+        }
+    }
 }

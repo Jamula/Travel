@@ -620,15 +620,19 @@ public static class TripItCalendarParser
         {
             if (Rule is null || !Supported) return Occurrences(year);
             var values = Rule.Split(';').Select(p => p.Split('=', 2)).ToDictionary(p => p[0].ToUpperInvariant(), p => p[1], StringComparer.OrdinalIgnoreCase);
-            if (!values.TryGetValue("COUNT", out var count) || !int.TryParse(count, out var maximum)) return Occurrences(year);
+            var limit = values.TryGetValue("UNTIL", out var until) && System.DateTime.TryParseExact(until.TrimEnd('Z', 'z'), ["yyyyMMdd'T'HHmmss", "yyyyMMdd"],
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var boundary) ? boundary.Year : year;
+            var maximum = values.TryGetValue("COUNT", out var count) && int.TryParse(count, out var parsed) ? parsed : int.MaxValue;
+            if (!values.ContainsKey("COUNT") && !values.ContainsKey("UNTIL") && !values.ContainsKey("INTERVAL")) return Occurrences(year);
             var current = Start.Year;
             var occurrences = new List<System.DateTime>();
-            while (current <= year && occurrences.Count < maximum)
+            while (current <= Math.Min(year, limit) && occurrences.Count < maximum)
             {
                 occurrences.AddRange(Occurrences(current).Distinct().Order().Where(value => value.Year == current && !occurrences.Contains(value)));
                 current++;
             }
-            return occurrences.Distinct().Order().Take(maximum);
+            var result = occurrences.Distinct().Order().Take(maximum).ToArray();
+            return result.Length == 0 ? Occurrences(year) : result;
         }
     }
 
@@ -685,9 +689,11 @@ public static class TripItCalendarParser
 
         private static TimeSpan? Offset(string value)
         {
-            if (value.Length is not (5 or 7) || value[0] is not ('+' or '-') || !int.TryParse(value.AsSpan(1, 2), out var hours) ||
-                !int.TryParse(value.AsSpan(3, 2), out var minutes) || hours > 14 || hours == 14 && minutes > 0 || minutes > 59) return null;
-            if (value.Length == 7 && value[5..] != "00") return null;
+            if (value.Length is not (5 or 7) || value[0] is not ('+' or '-') ||
+                !value.AsSpan(1, 2).ToString().All(char.IsAsciiDigit) || !value.AsSpan(3, 2).ToString().All(char.IsAsciiDigit) ||
+                !int.TryParse(value.AsSpan(1, 2), out var hours) || !int.TryParse(value.AsSpan(3, 2), out var minutes) ||
+                hours > 14 || hours == 14 && minutes > 0 || minutes > 59) return null;
+            if (value.Length == 7 && (value[5] != '0' || value[6] != '0')) return null;
             var offset = new TimeSpan(hours, minutes, 0);
             return value[0] == '-' ? -offset : offset;
         }

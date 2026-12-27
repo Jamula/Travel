@@ -160,11 +160,8 @@ public sealed class StackedImportReviewRegressionTests
             var entry = itinerary.EnumerateArray().Single(item => Has(item, "Custom timezone activity"));
             Assert.AreEqual("2027-04-02", entry.GetProperty("day").GetString());
             Assert.AreEqual("2027-04-01T20:00:00Z", entry.GetProperty("startsAtUtc").GetString());
-            Assert.AreEqual("Synthetic/Zone", entry.GetProperty("timeZone").GetString());
-            var edit = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
-                new { title = "Edited custom timezone", revision = entry.GetProperty("revision").GetInt64() });
-            Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
-            Assert.AreEqual("Synthetic/Zone", (await host.Itinerary(owner))[0].GetProperty("timeZone").GetString());
+            Assert.AreEqual("UTC", entry.GetProperty("timeZone").GetString());
+            Assert.AreEqual("Synthetic/Zone", entry.GetProperty("sourceTimeZone").GetString());
             Assert.AreEqual("2027-04-02", entry.GetProperty("localDate").GetString());
             if (cosmos)
             {
@@ -177,6 +174,36 @@ public sealed class StackedImportReviewRegressionTests
                 var stored = await host.Gateway.Query("SELECT time_zone FROM itinerary_entries WHERE trip_id=?", [owner.Trip], CancellationToken.None);
                 Assert.AreEqual("UTC", stored.First!.Value.GetProperty("time_zone").GetString());
             }
+            var edit = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { title = "Edited custom timezone activity", timeZone = entry.GetProperty("timeZone").GetString(), revision = entry.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
+            var edited = (await host.Itinerary(owner))[0];
+            Assert.AreEqual("UTC", edited.GetProperty("timeZone").GetString());
+            Assert.AreEqual("Synthetic/Zone", edited.GetProperty("sourceTimeZone").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Calendar_timed_end_without_an_instant_is_review_only()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(
+                Event("floating-end", "Floating end", "20270402T093000Z", extra: "DTEND:20270402T113000"),
+                Event("unknown-end", "Unknown end", "20270402T093000Z", extra: "DTEND;TZID=Unknown/Stacked:20270402T113000")));
+            var candidates = Candidates(preview);
+            Assert.AreEqual(2, candidates.Length);
+            foreach (var candidate in candidates)
+            {
+                Assert.IsTrue(candidate.GetProperty("reviewOnly").GetBoolean(), candidate.GetRawText());
+                Assert.AreEqual("2027-04-02T11:30:00", candidate.GetProperty("localEnd").GetString());
+                Assert.IsTrue(Get(candidate, "endsAtUtc") is null || Get(candidate, "endsAtUtc")!.Value.ValueKind == JsonValueKind.Null);
+            }
+            Assert.IsTrue((await host.Confirm(owner, preview)).IsSuccessStatusCode);
+            Assert.AreEqual(HttpStatusCode.Conflict, (await host.Commit(owner, preview)).StatusCode);
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
         }
     }
 

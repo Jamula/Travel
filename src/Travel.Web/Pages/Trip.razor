@@ -358,6 +358,7 @@ else if (trip is not null)
             else { <ul>@foreach (var entry in itineraryDetails) { <li>@entry.Day — @entry.Title (@entry.Status)
                 @if (entry.SourceStatus is not null) { <span> — Source: @entry.SourceStatus</span> }
                 @if (entry.TimeZone is not null) { <span> — @entry.TimeZone</span> }
+                @if (entry.SourceTimeZone is not null && entry.SourceTimeZone != entry.TimeZone) { <span> — Source time zone: @entry.SourceTimeZone</span> }
                 @if (trip?.Role is "owner" or "editor") { <button type="button" class="secondary" aria-label="@($"Edit itinerary entry: {entry.Title}")" @onclick="() => SelectItinerary(entry)" disabled="@busy">Edit</button> }
             </li> }</ul> }
         }
