@@ -160,6 +160,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Finalize recovery after all required artifacts
+        id: final-notify
         if: always() && steps.checkout.outcome == 'success' && steps.notify.outcome != 'skipped'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -183,11 +184,16 @@ jobs:
           CHECKS_OUTCOME: ${{ steps.checks.outcome }}
           REPORT_OUTCOME: ${{ steps.report.outcome }}
           NOTIFY_OUTCOME: ${{ steps.notify.outcome }}
+          FINAL_NOTIFY_OUTCOME: ${{ steps.final-notify.outcome }}
           ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
           FINAL_ARTIFACT_OUTCOME: ${{ steps.final-artifact.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$TESTS_OUTCOME" != "success" || "$CHECKS_OUTCOME" != "success" || "$REPORT_OUTCOME" != "success" || "$NOTIFY_OUTCOME" != "success" || "$ARTIFACT_OUTCOME" != "success" || "$FINAL_ARTIFACT_OUTCOME" == "failure" ]]; then
+          if [[ "$TESTS_OUTCOME" != "success" || "$CHECKS_OUTCOME" != "success" || "$REPORT_OUTCOME" != "success" || "$ARTIFACT_OUTCOME" != "success" || "$FINAL_ARTIFACT_OUTCOME" == "failure" ]]; then
             echo "::error::Monitoring failed; inspect the dashboard and native GitHub alert."
+            exit 1
+          fi
+          if [[ "$FINAL_NOTIFY_OUTCOME" != "success" && ( "$NOTIFY_OUTCOME" == "skipped" || "$FINAL_NOTIFY_OUTCOME" != "skipped" ) ]]; then
+            echo "::error::Monitoring notification failed; inspect the dashboard and native GitHub alert."
             exit 1
           fi
