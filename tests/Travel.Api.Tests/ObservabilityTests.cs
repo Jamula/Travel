@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Diagnostics.Tracing;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -69,8 +70,94 @@ public sealed class ObservabilityTests
         await Cosmos_sdk_emits_sanitized_operation_spans();
         Worker_exporter_uses_http_protobuf_and_signal_paths();
         New_fixed_operations_and_outcomes_are_preserved();
-        await Trace_exporter_serializes_only_event_free_spans();
+        await Trace_exporter_serializes_only_event_and_link_free_spans();
         Endpoint_validation_matches_runtime_rules();
+    }
+
+    [TestMethod]
+    public async Task Otlp_named_clients_do_not_redirect_or_send_cookies()
+    {
+        var services = new ServiceCollection();
+        services.AddHttpClient();
+        services.AddLogging(logging => Observability.Configure(services, logging, new TravelOptions { OtelEndpoint = Observability.WorkerOtelEndpoint }));
+        using var provider = services.BuildServiceProvider();
+        var handlers = provider.GetRequiredService<IHttpMessageHandlerFactory>();
+        var factory = provider.GetRequiredService<IHttpClientFactory>();
+        await using var collector = new LoopbackCollector();
+
+        foreach (var name in new[] { "OtlpTraceExporter", "OtlpMetricExporter", "OtlpLogExporter" })
+        {
+            var handler = handlers.CreateHandler(name);
+            while (handler is DelegatingHandler delegating) handler = delegating.InnerHandler!;
+            if (handler is HttpClientHandler primary)
+            {
+                Assert.IsFalse(primary.AllowAutoRedirect, name);
+                Assert.IsFalse(primary.UseCookies, name);
+            }
+            else if (handler is SocketsHttpHandler sockets)
+            {
+                Assert.IsFalse(sockets.AllowAutoRedirect, name);
+                Assert.IsFalse(sockets.UseCookies, name);
+            }
+            else Assert.Fail($"Unexpected handler for {name}: {handler.GetType()}");
+
+            using var client = factory.CreateClient(name);
+            var address = $"http://127.0.0.1:{collector.Port}";
+            using var cookie = await client.GetAsync(address + "/cookie");
+            Assert.AreEqual(HttpStatusCode.OK, cookie.StatusCode, name);
+            using var check = await client.GetAsync(address + "/check");
+            Assert.AreEqual(HttpStatusCode.OK, check.StatusCode, name);
+            foreach (var status in new[] { HttpStatusCode.TemporaryRedirect, HttpStatusCode.PermanentRedirect })
+            {
+                using var redirect = await client.PostAsync(address + "/redirect-" + (int)status, null);
+                Assert.AreEqual(status, redirect.StatusCode, name);
+                Assert.IsNotNull(redirect.Headers.Location, name);
+            }
+        }
+
+        var requests = collector.Requests.ToArray();
+        Assert.AreEqual(12, requests.Length);
+        Assert.AreEqual(3, requests.Count(request => request.Path == "/cookie"));
+        Assert.AreEqual(3, requests.Count(request => request.Path == "/check"));
+        Assert.AreEqual(3, requests.Count(request => request.Path == "/redirect-307"));
+        Assert.AreEqual(3, requests.Count(request => request.Path == "/redirect-308"));
+        Assert.IsFalse(requests.Any(request => request.Path == "/redirected"));
+        Assert.IsTrue(requests.All(request => request.Cookie is null), string.Join("|", requests.Select(request => $"{request.Path}:{request.Cookie}")));
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void Otlp_trace_factory_client_uses_configured_exporter_timeout()
+    {
+        const string variable = "OTEL_EXPORTER_OTLP_TIMEOUT";
+        var previous = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+            Assert.AreEqual(10000, new OtlpExporterOptions().TimeoutMilliseconds);
+            AssertTraceTimeout(10000);
+
+            Environment.SetEnvironmentVariable(variable, "3456");
+            Assert.AreEqual(3456, new OtlpExporterOptions().TimeoutMilliseconds);
+            AssertTraceTimeout(3456);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+        }
+    }
+
+    private static void AssertTraceTimeout(int milliseconds)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging(logging => Observability.Configure(services, logging, new TravelOptions { OtelEndpoint = Observability.WorkerOtelEndpoint }));
+        using var factory = new RecordingClientFactory();
+        services.AddSingleton<IHttpClientFactory>(factory);
+        using var provider = services.BuildServiceProvider();
+        _ = provider.GetRequiredService<TracerProvider>();
+
+        Assert.IsTrue(factory.Clients.TryGetValue("OtlpTraceExporter", out var client));
+        Assert.AreEqual(TimeSpan.FromMilliseconds(milliseconds), client.Timeout);
     }
 
     private static async Task Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels()
@@ -354,7 +441,7 @@ public sealed class ObservabilityTests
         Assert.IsTrue(eventIds.All(id => id.Id == 0 && id.Name is null));
     }
 
-    private static async Task Trace_exporter_serializes_only_event_free_spans()
+    private static async Task Trace_exporter_serializes_only_event_and_link_free_spans()
     {
         var sent = new ConcurrentQueue<(string Path, byte[] Body)>();
         var diagnostics = new ConcurrentQueue<string>();
@@ -370,32 +457,117 @@ public sealed class ObservabilityTests
         using var listener = new ActivityListener
         {
             ShouldListenTo = candidate => candidate == source,
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
         };
         ActivitySource.AddActivityListener(listener);
         var safe = source.StartActivity("safe-span")!;
         safe.SetTag("operation", "trip.read");
         safe.Stop();
+        var safeChild = source.StartActivity("safe-child-span", ActivityKind.Internal, safe.Context)!;
+        safeChild.Stop();
         var unsafeSpan = source.StartActivity("unsafe-span")!;
         unsafeSpan.AddEvent(new ActivityEvent(Private, tags: new ActivityTagsCollection
         {
             ["booking"] = Private, ["document"] = Private
         }));
         unsafeSpan.Stop();
-        var batch = new Batch<Activity>([safe, unsafeSpan], 2);
+        var linked = source.StartActivity("linked-span")!;
+        linked.AddLink(new ActivityLink(new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded),
+            new ActivityTagsCollection { ["booking"] = Private, ["document"] = Private }));
+        linked.Stop();
+        Assert.IsFalse(linked.Events.Any());
+        Assert.AreEqual(1, linked.Links.Count());
+        var batch = new Batch<Activity>([safe, safeChild, unsafeSpan, linked], 4);
         Assert.AreEqual(ExportResult.Success, exporter.Export(batch), string.Join("\n", diagnostics));
         await Task.Yield();
         Assert.AreEqual(1, sent.Count, string.Join("\n", diagnostics));
         var wire = sent.Single();
         Assert.AreEqual("/v1/traces", wire.Path);
+        var spans = DecodeTraceSpans(wire.Body);
+        CollectionAssert.AreEquivalent(new[] { "safe-span", "safe-child-span" }, spans.Select(span => span.Name).ToArray());
+        var safeWire = spans.Single(span => span.Name == "safe-span");
+        var childWire = spans.Single(span => span.Name == "safe-child-span");
+        CollectionAssert.AreEqual(Convert.FromHexString(safe.TraceId.ToHexString()), safeWire.TraceId);
+        CollectionAssert.AreEqual(Convert.FromHexString(safe.SpanId.ToHexString()), safeWire.SpanId);
+        CollectionAssert.AreEqual(safeWire.TraceId, childWire.TraceId);
+        CollectionAssert.AreEqual(Convert.FromHexString(safeChild.SpanId.ToHexString()), childWire.SpanId);
+        CollectionAssert.AreEqual(safeWire.SpanId, childWire.ParentSpanId);
+        Assert.IsTrue(spans.All(span => !span.HasEvents && !span.HasLinks));
         var payload = Encoding.UTF8.GetString(wire.Body);
         Assert.IsTrue(payload.Contains("safe-span", StringComparison.Ordinal));
         Assert.IsFalse(payload.Contains("unsafe-span", StringComparison.Ordinal));
+        Assert.IsFalse(payload.Contains("linked-span", StringComparison.Ordinal));
         Assert.IsFalse(payload.Contains(Private, StringComparison.Ordinal));
         Assert.IsFalse(payload.Contains("booking", StringComparison.Ordinal));
         Assert.IsFalse(payload.Contains("document", StringComparison.Ordinal));
         Assert.AreEqual(ExportResult.Success, exporter.Export(new Batch<Activity>(unsafeSpan)));
         Assert.AreEqual(1, sent.Count);
+        Assert.AreEqual(ExportResult.Success, exporter.Export(new Batch<Activity>(linked)));
+        Assert.AreEqual(1, sent.Count);
+    }
+
+    private static (string Name, byte[] TraceId, byte[] SpanId, byte[] ParentSpanId, bool HasEvents, bool HasLinks)[] DecodeTraceSpans(byte[] payload)
+    {
+        var spans = new List<(string Name, byte[] TraceId, byte[] SpanId, byte[] ParentSpanId, bool HasEvents, bool HasLinks)>();
+        foreach (var (_, resource) in ProtobufFields(payload).Where(field => field.Number == 1))
+            foreach (var (_, scope) in ProtobufFields(resource).Where(field => field.Number == 2))
+                foreach (var (_, span) in ProtobufFields(scope).Where(field => field.Number == 2))
+                {
+                    var fields = ProtobufFields(span).ToArray();
+                    byte[] Field(int number) => fields.Single(field => field.Number == number).Value;
+                    spans.Add((Encoding.UTF8.GetString(Field(5)), Field(1), Field(2),
+                        fields.FirstOrDefault(field => field.Number == 4).Value ?? [],
+                        fields.Any(field => field.Number == 11), fields.Any(field => field.Number == 13)));
+                }
+        return spans.ToArray();
+    }
+
+    private static IEnumerable<(int Number, byte[] Value)> ProtobufFields(byte[] data)
+    {
+        var position = 0;
+        ulong ReadVarint()
+        {
+            ulong value = 0;
+            for (var shift = 0; shift <= 63; shift += 7)
+            {
+                Assert.IsTrue(position < data.Length, "Truncated protobuf varint.");
+                var current = data[position++];
+                if (shift == 63) Assert.IsTrue(current <= 1, "Invalid protobuf varint.");
+                value |= (ulong)(current & 0x7f) << shift;
+                if ((current & 0x80) == 0) return value;
+            }
+            Assert.Fail("Invalid protobuf varint.");
+            return 0;
+        }
+
+        while (position < data.Length)
+        {
+            var key = ReadVarint();
+            var number = checked((int)(key >> 3));
+            switch (key & 7)
+            {
+                case 0:
+                    _ = ReadVarint();
+                    break;
+                case 1:
+                    Assert.IsTrue(position + 8 <= data.Length, "Truncated protobuf field.");
+                    position += 8;
+                    break;
+                case 2:
+                    var length = checked((int)ReadVarint());
+                    Assert.IsTrue(length <= data.Length - position, "Truncated protobuf field.");
+                    yield return (number, data.AsSpan(position, length).ToArray());
+                    position += length;
+                    break;
+                case 5:
+                    Assert.IsTrue(position + 4 <= data.Length, "Truncated protobuf field.");
+                    position += 4;
+                    break;
+                default:
+                    Assert.Fail($"Unexpected protobuf wire type {key & 7}.");
+                    break;
+            }
+        }
     }
 
     private static void Worker_exporter_uses_http_protobuf_and_signal_paths()
@@ -550,6 +722,76 @@ public sealed class ObservabilityTests
         {
             sent.Enqueue((request.RequestUri!.AbsolutePath, request.Content!.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult()));
             return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    private sealed class RecordingClientFactory : IHttpClientFactory, IDisposable
+    {
+        public ConcurrentDictionary<string, HttpClient> Clients { get; } = new();
+
+        public HttpClient CreateClient(string name) => Clients.GetOrAdd(name, _ => new HttpClient(new TraceHandler(new())));
+
+        public void Dispose()
+        {
+            foreach (var client in Clients.Values) client.Dispose();
+        }
+    }
+
+    private sealed class LoopbackCollector : IAsyncDisposable
+    {
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource cancellation = new();
+        private readonly Task serving;
+
+        public ConcurrentQueue<(string Path, string? Cookie)> Requests { get; } = new();
+        public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        public LoopbackCollector()
+        {
+            listener.Start();
+            serving = Serve();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            cancellation.Cancel();
+            listener.Stop();
+            await serving;
+            cancellation.Dispose();
+        }
+
+        private async Task Serve()
+        {
+            try
+            {
+                while (true)
+                {
+                    using var socket = await listener.AcceptTcpClientAsync(cancellation.Token);
+                    await using var stream = socket.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, leaveOpen: true);
+                    var request = await reader.ReadLineAsync(cancellation.Token);
+                    if (request is null) continue;
+                    var path = request.Split(' ')[1];
+                    string? cookie = null;
+                    string? line;
+                    while (!string.IsNullOrEmpty(line = await reader.ReadLineAsync(cancellation.Token)))
+                        if (line.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)) cookie = line["Cookie:".Length..].Trim();
+                    Requests.Enqueue((path, cookie));
+                    var status = 200;
+                    var headers = "";
+                    if (path == "/cookie") headers = "Set-Cookie: telemetry=synthetic; Path=/\r\n";
+                    if (path.StartsWith("/redirect-", StringComparison.Ordinal))
+                    {
+                        status = int.Parse(path["/redirect-".Length..]);
+                        headers = $"Location: http://127.0.0.1:{Port}/redirected\r\n";
+                    }
+                    var response = $"HTTP/1.1 {status} Test\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(response), cancellation.Token);
+                }
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (ObjectDisposedException) when (cancellation.IsCancellationRequested) { }
+            catch (SocketException) when (cancellation.IsCancellationRequested) { }
         }
     }
 

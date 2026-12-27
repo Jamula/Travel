@@ -102,6 +102,12 @@ public static class Observability
     public static void Configure(IServiceCollection services, ILoggingBuilder logging, TravelOptions options)
     {
         EnableCosmosTracing();
+        foreach (var name in new[] { "OtlpTraceExporter", "OtlpMetricExporter", "OtlpLogExporter" })
+            services.AddHttpClient(name).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false
+            });
         var endpoint = ResolveEndpoint(options.OtelEndpoint, Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT"));
         logging.ClearProviders();
         logging.AddFilter("Microsoft", LogLevel.None);
@@ -119,7 +125,12 @@ public static class Observability
                         var options = new OtlpExporterOptions();
                         ConfigureExporter(options, endpoint, "traces");
                         var factory = provider.GetService<IHttpClientFactory>();
-                        if (factory is not null) options.HttpClientFactory = () => factory.CreateClient("OtlpTraceExporter");
+                        if (factory is not null) options.HttpClientFactory = () =>
+                        {
+                            var client = factory.CreateClient("OtlpTraceExporter");
+                            client.Timeout = TimeSpan.FromMilliseconds(options.TimeoutMilliseconds);
+                            return client;
+                        };
                         var batching = new BatchExportActivityProcessorOptions();
                         return new BatchActivityExportProcessor(new EventFreeTraceExporter(options),
                             batching.MaxQueueSize, batching.ScheduledDelayMilliseconds, batching.ExporterTimeoutMilliseconds, batching.MaxExportBatchSize);
@@ -311,7 +322,7 @@ public sealed class EventFreeTraceExporter(OtlpExporterOptions options) : OtlpTr
     {
         var safe = new List<Activity>();
         foreach (var activity in batch)
-            if (!activity.Events.Any()) safe.Add(activity);
+            if (!activity.Events.Any() && !activity.Links.Any()) safe.Add(activity);
         if (safe.Count == 0) return ExportResult.Success;
         return base.Export(new Batch<Activity>(safe.ToArray(), safe.Count));
     }
