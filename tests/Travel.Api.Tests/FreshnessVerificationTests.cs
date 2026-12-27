@@ -526,6 +526,39 @@ public sealed class FreshnessVerificationTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task Template_freshness_matches_itinerary_detail_edit_and_mcp_suggestions(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var trip = owner.Trip;
+        await host.Import(owner);
+        var template = await host.Send("POST", $"/api/v1/trips/{trip}/template", owner, new { name = "Synthetic template" });
+        Assert.AreEqual(HttpStatusCode.Created, template.StatusCode, await template.Content.ReadAsStringAsync());
+        var templateId = (await Host.Body(template)).GetProperty("id").GetString()!;
+        var clone = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
+            new { title = "Clone", slug = "clone", startDate = "2027-05-10", endDate = "2027-05-12" });
+        Assert.AreEqual(HttpStatusCode.Created, clone.StatusCode, await clone.Content.ReadAsStringAsync());
+        var cloneId = (await Host.Body(clone)).GetProperty("id").GetString()!;
+        var items = (await host.Get(cloneId, "itinerary", owner)).GetProperty("itinerary");
+        var entry = items[0];
+        var id = entry.GetProperty("id").GetString()!;
+        Assert.AreEqual("suggested", entry.GetProperty("sourceStatus").GetString());
+        var detail = await host.Get(cloneId, $"itinerary/{id}", owner);
+        Assert.AreEqual("suggested", detail.GetProperty("sourceStatus").GetString());
+        var edit = await host.Send("PATCH", $"/api/v1/trips/{cloneId}/itinerary/{id}", owner,
+            new { title = "Synthetic changed template entry", revision = 1, idempotencyKey = "template-parity" });
+        Assert.AreEqual(HttpStatusCode.OK, edit.StatusCode, await edit.Content.ReadAsStringAsync());
+        Assert.AreEqual("suggested", (await Host.Body(edit)).GetProperty("sourceStatus").GetString());
+        var grant = await host.Send("POST", "/mcp/authorizations", owner, new { tripId = cloneId, scope = "read" });
+        Assert.AreEqual(HttpStatusCode.Created, grant.StatusCode, await grant.Content.ReadAsStringAsync());
+        var token = (await Host.Body(grant)).GetProperty("token").GetString()!;
+        var suggestions = await host.Suggestions(token, cloneId);
+        Assert.AreEqual("suggested", suggestions.GetProperty("suggestions")[0].GetProperty("sourceStatus").GetString());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Age_expired_conflicted_entry_source_retains_staleness_in_readiness_and_reminders(bool cosmos)
     {
         await using var host = await Host.Start(cosmos);
@@ -602,12 +635,14 @@ public sealed class FreshnessVerificationTests
                 ["Travel:AllowedOrigins:0"] = "https://travel.test", ["Travel:ReminderSchedulingSeconds"] = "0"
             });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+            builder.Services.AddMcp();
             builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(time ?? clock);
             var delivery = new AcceptedDelivery();
             builder.Services.AddSingleton<ITravelNotificationDelivery>(delivery);
             var app = builder.Build();
             app.UseTravelApi();
+            app.MapMcp();
             await app.StartAsync();
             return new Host(app, app.GetTestClient(), gateway, store, tracking, clock, delivery);
         }
@@ -724,6 +759,18 @@ public sealed class FreshnessVerificationTests
             var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
             data["source_key"] = key;
             Assert.IsTrue(await store.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task<JsonElement> Suggestions(string token, string trip)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/mcp");
+            request.Headers.Add("Authorization", $"Bearer {token}");
+            request.Headers.Add("Accept", "application/json, text/event-stream");
+            request.Content = JsonContent.Create(new { jsonrpc = "2.0", id = 1, method = "tools/call",
+                @params = new { name = "travel.suggest_itinerary", arguments = new { tripId = trip } } });
+            using var response = await client.SendAsync(request);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return (await Body(response)).GetProperty("result").GetProperty("structuredContent");
         }
 
         public int Queries(string sql) => Calls(sql).Length;

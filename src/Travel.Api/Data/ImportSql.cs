@@ -27,7 +27,7 @@ internal static class ImportSql
     internal const string ItineraryEntry = """
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
           i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
-          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          s.type AS source_type,s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
           COALESCE(r.revision,1) AS revision
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id

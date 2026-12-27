@@ -158,7 +158,7 @@ internal static class CosmosImportCommands
             "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
                 "time_zone", "buffer_minutes", "required_buffer_minutes", "status", "source_status", "source_matched_reference", "source_checked_at",
                 "source_url", "source_stale", "source_max_age_seconds", "reservation_status", "reservation_conflict"],
-            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
+            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "archive-itinerary" => ["id", "key", "title", "kind", "status", "source_reference", "local_date", "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position"],
             "archive-reservations" => ["id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone"],
             _ => []
