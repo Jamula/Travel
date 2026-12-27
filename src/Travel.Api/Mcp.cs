@@ -432,29 +432,36 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             if (args.TryGetProperty("prompt", out var promptValue) && (promptValue.ValueKind != JsonValueKind.String ||
                 (prompt = promptValue.GetString()) is null || prompt.Length > 500)) return Invalid();
             var matching = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim();
-            var items = new List<JsonElement>();
-            long? position = null;
-            string? cursor = null;
-            while (items.Count < 20)
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                var page = (await data.Query(position is null ? McpSql.Suggestions : McpSql.SuggestionPage,
-                    position is null ? [trip, source, matching] : [trip, source, matching, position, cursor], token)).Rows;
-                foreach (var item in page)
-                    if (MatchesSuggestion(item.Text("title"), matching))
-                    {
-                        items.Add(item);
-                        if (items.Count == 20) break;
-                    }
-                if (page.Count < 20) break;
-                var last = page[^1];
-                position = last.Number("position"); cursor = last.Text("key");
+                var version = (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version");
+                if (version is null) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+                var items = new List<JsonElement>();
+                long? position = null;
+                string? cursor = null;
+                while (items.Count < 20)
+                {
+                    var page = (await data.Query(position is null ? McpSql.Suggestions : McpSql.SuggestionPage,
+                        position is null ? [trip, source, matching] : [trip, source, matching, position, cursor], token)).Rows;
+                    foreach (var item in page)
+                        if (MatchesSuggestion(item.Text("title"), matching))
+                        {
+                            items.Add(item);
+                            if (items.Count == 20) break;
+                        }
+                    if (page.Count < 256) break;
+                    var last = page[^1];
+                    position = last.Number("position"); cursor = last.Text("key");
+                }
+                if ((await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version") != version) continue;
+                var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
+                    sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
+                        item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
+                    sourceCheckedAt = item.OptionalText("source_checked_at"),
+                    status = "suggested", confirmed = false }).ToArray();
+                return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
             }
-            var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
-                sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
-                    item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
-                sourceCheckedAt = item.OptionalText("source_checked_at"),
-                status = "suggested", confirmed = false }).ToArray();
-            return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
+            return new(null, "failure", new(-32000, "The itinerary changed while suggestions were being read; retry.", 503));
         }
         if (!Property(args, "idempotencyKey", out var key) || !Key.IsMatch(key)) return Invalid();
         var actor = Http.Principal(context).UserId;
@@ -845,8 +852,12 @@ internal static class McpSql
               AND action=? AND target=? AND consumed_at IS NULL AND rejected_at IS NULL AND expires_at>?)))
         ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
         """;
+    internal const string SuggestionVersion = """
+        SELECT CAST(COALESCE(v.revision,0) AS TEXT) AS version FROM trips t
+        LEFT JOIN m05_suggestion_versions v ON v.trip_id=t.id WHERE t.id=?
+        """;
     internal const string Suggestions = "WITH filters(trip,source,prompt) AS (VALUES(?,?,?)) " + SuggestionColumns +
-        " ORDER BY i.position,i.key LIMIT 20";
+        " ORDER BY i.position,i.key LIMIT 256";
     internal const string SuggestionPage = "WITH filters(trip,source,prompt,cursor_position,cursor_key) AS (VALUES(?,?,?,?,?)) " + SuggestionColumns +
-        " AND (i.position,i.key)>((SELECT cursor_position FROM filters),(SELECT cursor_key FROM filters)) ORDER BY i.position,i.key LIMIT 20";
+        " AND (i.position,i.key)>((SELECT cursor_position FROM filters),(SELECT cursor_key FROM filters)) ORDER BY i.position,i.key LIMIT 256";
 }

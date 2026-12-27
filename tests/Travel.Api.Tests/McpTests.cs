@@ -1464,14 +1464,17 @@ public sealed class McpTests
         await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 70)
             .Select(index => new TemplateEntry(index is >= 21 and <= 45 ? $"Match {index}" : $"Other {index}", index - 1, index)).ToArray(), default);
         var initial = (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "template", "match"], default)).Rows;
-        Assert.AreEqual(20, initial.Count);
         if (cosmos)
+        {
+            Assert.AreEqual(25, initial.Count);
             Assert.IsTrue(initial.All(row => row.Text("title").StartsWith("Match", StringComparison.Ordinal)));
+        }
         else
         {
-            Assert.IsTrue(initial.All(row => row.Text("title").StartsWith("Other", StringComparison.Ordinal)));
-            var page = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", "match", initial[^1].Number("position"), initial[^1].Text("key")], default)).Rows;
-            Assert.AreEqual(20, page.Count);
+            Assert.AreEqual(70, initial.Count);
+            Assert.IsTrue(initial.Take(20).All(row => row.Text("title").StartsWith("Other", StringComparison.Ordinal)));
+            var page = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", "match", initial[19].Number("position"), initial[19].Text("key")], default)).Rows;
+            Assert.AreEqual(50, page.Count);
             Assert.AreEqual("Match 21", page[0].Text("title"));
         }
         var initialCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions"));
@@ -1484,7 +1487,7 @@ public sealed class McpTests
         if (!cosmos)
         {
             Assert.AreEqual(initialCalls + 1, host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions")));
-            Assert.AreEqual(pageCalls + 1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
+            Assert.AreEqual(pageCalls, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
         }
         var absent = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "absent" });
         Assert.AreEqual("unverified", absent.Structured.GetProperty("status").GetString());
@@ -1512,8 +1515,38 @@ public sealed class McpTests
         if (!cosmos)
         {
             Assert.AreEqual(1, host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions")));
-            Assert.AreEqual(10, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
+            Assert.AreEqual(0, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
         }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_reorders_are_detected_and_retried_without_duplicate_or_missing_results(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2028-04-01", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 300)
+            .Select(index => new TemplateEntry(index > 256 ? $"Match {index}" : $"Other {index}", index - 1, index)).ToArray(), default);
+        var version = (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version");
+        var changes = 0;
+        host.AfterSuggestionPage = async () =>
+        {
+            if (Interlocked.CompareExchange(ref changes, 1, 0) != 0) return;
+            await host.ChangeTemplatePosition(owner.Trip, "template-257", 1);
+        };
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "match" });
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        var suggestions = result.Structured.GetProperty("suggestions").EnumerateArray().ToArray();
+        Assert.AreEqual(20, suggestions.Length);
+        Assert.AreEqual("Match 257", suggestions[0].GetProperty("title").GetString());
+        Assert.AreEqual(20, suggestions.Select(row => row.GetProperty("title").GetString()).Distinct().Count());
+        Assert.AreEqual(1, changes);
+        Assert.AreNotEqual(version, (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version"));
     }
 
     [TestMethod]
@@ -1770,6 +1803,7 @@ public sealed class McpTests
         public CosmosGatewayTests.FakeCosmosStore? Cosmos { get; }
         public string Audience { get; }
         public string TokenAudience { get; }
+        public Func<Task>? AfterSuggestionPage { get; set; }
         private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback, OAuthHandler oauth, CosmosGatewayTests.FakeCosmosStore? cosmos, string audience, string tokenAudience)
         { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; OAuth = oauth; Cosmos = cosmos; Audience = audience; TokenAudience = tokenAudience; }
 
@@ -1811,7 +1845,8 @@ public sealed class McpTests
             var feedbackHandler = new FeedbackHandler();
             var oauthHandler = new OAuthHandler();
             CosmosGatewayTests.FakeCosmosStore? store = cosmos ? new() : null;
-            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(store is null ? gateway : new CosmosGateway(store));
+            var gatewayHook = new SuggestionHookGateway(store is null ? gateway : new CosmosGateway(store));
+            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gatewayHook);
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
             builder.Services.RemoveAll<IMcpExternalAction>(); builder.Services.AddSingleton<IMcpExternalAction>(fake);
             builder.Services.RemoveAll<IHttpClientFactory>(); builder.Services.AddSingleton<IHttpClientFactory>(new FeedbackClientFactory(feedbackHandler) { OAuth = oauthHandler });
@@ -1819,7 +1854,24 @@ public sealed class McpTests
             app.UseTravelApi();
             app.MapMcp();
             await app.StartAsync();
-            return new Host(app, gateway, clock, fake, feedbackHandler, oauthHandler, store, audience ?? "https://travel.test", tokenAudience ?? audience ?? "https://travel.test");
+            var host = new Host(app, gateway, clock, fake, feedbackHandler, oauthHandler, store, audience ?? "https://travel.test", tokenAudience ?? audience ?? "https://travel.test");
+            gatewayHook.AfterPage = () => host.AfterSuggestionPage?.Invoke() ?? Task.CompletedTask;
+            return host;
+        }
+
+        private sealed class SuggestionHookGateway(IWorkerGateway inner) : IWorkerGateway
+        {
+            public Func<Task> AfterPage { get; set; } = () => Task.CompletedTask;
+            public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token)
+            {
+                var result = await inner.Query(sql, parameters, token);
+                if (sql == McpSqlText("Suggestions")) await AfterPage();
+                return result;
+            }
+            public Task<bool> Health(CancellationToken token) => inner.Health(token);
+            public Task<bool> DocumentExists(string key, CancellationToken token) => inner.DocumentExists(key, token);
+            public Task<byte[]?> GetDocument(string key, CancellationToken token) => inner.GetDocument(key, token);
+            public Task PutDocument(string key, byte[] content, CancellationToken token) => inner.PutDocument(key, content, token);
         }
 
         public async Task<int> Count(string kind, string trip, string? tool = null)
@@ -1874,6 +1926,20 @@ public sealed class McpTests
             entry["source_id"] = id;
             var source = data["sources"]!.AsArray().Single(value => value!["id"]!.GetValue<string>() == sourceId)!;
             source["id"] = id; source["key"] = "blank-source";
+            Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task ChangeTemplatePosition(string trip, string key, int position)
+        {
+            if (Cosmos is null)
+            {
+                await Gateway.Query("UPDATE itinerary_entries SET position=? WHERE trip_id=? AND key=?", [position, trip, key], default);
+                return;
+            }
+            var item = Cosmos.Snapshot().Single(value => value.Type == "template-itinerary" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!;
+            var entry = data["entries"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
+            entry["position"] = position;
             Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
         }
 

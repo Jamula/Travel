@@ -9,6 +9,15 @@ internal static class CosmosImportCommands
     internal static async Task<IReadOnlyList<object?>> Read(string n, object?[] a, CosmosContext c)
     {
         var trip = S(a[0])!;
+        if (n == "suggestion-version")
+        {
+            var current = await c.Trip(trip);
+            if (current is null) return [];
+            var snapshotImport = await c.Read("import", trip);
+            var snapshotTemplate = await c.Read("template-itinerary", trip);
+            var snapshotManual = await c.Read("manual-itinerary", trip);
+            return [CosmosRow.Map(("version", string.Join("|", current.ETag, snapshotImport?.ETag, snapshotTemplate?.ETag, snapshotManual?.ETag)))];
+        }
         if (n == "itinerary-command")
         {
             var command = await c.Read("itinerary-command", trip, S(a[1])!, S(a[2])!);
@@ -151,7 +160,7 @@ internal static class CosmosImportCommands
             if (a.Length == 5)
                 list = list.Where(item => Number(item, "position") > CosmosCommands.N(a[3]) ||
                     Number(item, "position") == CosmosCommands.N(a[3]) && string.CompareOrdinal(Text(item, "key"), S(a[4])) > 0).ToArray();
-            list = list.Where(item => McpService.MatchesSuggestion(Text(item, "title") ?? "", S(a[2]))).Take(20).ToArray();
+            list = list.Where(item => McpService.MatchesSuggestion(Text(item, "title") ?? "", S(a[2]))).Take(256).ToArray();
         }
         if (n is "reservations" or "archive-reservations" or "import-documents" or "transportation")
             list = list.OrderBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
