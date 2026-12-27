@@ -214,7 +214,7 @@ function mcpDiscoveryPath(path) {
 export function operation(path) {
   if (path === "/healthz") return "health";
   if (mcpPath(path) || mcpDiscoveryPath(path)) return "mcp";
-  if (path === "/api/v1/auth/session") return "session";
+  if (path === "/api/v1/auth/session" || path === "/api/v1/auth/session/trips") return "session";
   if (path === "/api/v1/auth/bootstrap") return "bootstrap";
   if (path === "/api/v1/auth/invites") return "invite";
   if (path === "/api/v1/auth/accept-invite") return "accept_invite";
