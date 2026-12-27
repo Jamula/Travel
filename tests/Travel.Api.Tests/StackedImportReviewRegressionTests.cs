@@ -165,6 +165,34 @@ public sealed class StackedImportReviewRegressionTests
                 new { title = "Edited custom timezone", revision = entry.GetProperty("revision").GetInt64() });
             Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
             Assert.AreEqual("Synthetic/Zone", (await host.Itinerary(owner))[0].GetProperty("timeZone").GetString());
+            Assert.AreEqual("2027-04-02", entry.GetProperty("localDate").GetString());
+            if (cosmos)
+            {
+                var stored = host.Store!.Snapshot().Where(item => item.Type == "import-calendar-page")
+                    .SelectMany(item => item.Data.GetProperty("records").EnumerateObject()).Single();
+                Assert.AreEqual("UTC", stored.Value.GetProperty("entry").GetProperty("time_zone").GetString());
+            }
+            else
+            {
+                var stored = await host.Gateway.Query("SELECT time_zone FROM itinerary_entries WHERE trip_id=?", [owner.Trip], CancellationToken.None);
+                Assert.AreEqual("UTC", stored.First!.Value.GetProperty("time_zone").GetString());
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task Calendar_unknown_kind_is_preserved_in_review_and_itinerary()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(Event("unknown", "Unclassified activity", "20270402T093000Z")));
+            Assert.AreEqual("unknown", preview.GetProperty("changes")[0].GetProperty("itemKind").GetString());
+            Assert.IsTrue((await host.Confirm(owner, preview)).IsSuccessStatusCode);
+            Assert.IsTrue((await host.Commit(owner, preview)).IsSuccessStatusCode);
+            var entry = (await host.Itinerary(owner)).EnumerateArray().Single();
+            Assert.AreEqual("unknown", entry.GetProperty("kind").GetString());
         }
     }
 
@@ -700,6 +728,10 @@ public sealed class StackedImportReviewRegressionTests
         if (response.StatusCode == HttpStatusCode.BadRequest)
             Assert.IsTrue(body.Contains("bounded", StringComparison.OrdinalIgnoreCase) || body.Contains("limit", StringComparison.OrdinalIgnoreCase) ||
                 body.Contains("large", StringComparison.OrdinalIgnoreCase) || body.Contains("invalid_calendar", StringComparison.OrdinalIgnoreCase), body);
+        var unknown = new ChunkedContent("{\"source\":\"synthetic\",\"fixture\":\"SG-TEST\",\"unknown\":\"" + new string('x', 300_000) + "\"}");
+        unknown.Headers.ContentType = new("application/json");
+        var rejected = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/preview", owner, unknown);
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, rejected.StatusCode, await rejected.Content.ReadAsStringAsync());
     }
 
     [TestMethod]
