@@ -604,6 +604,7 @@ public static class TripItCalendarParser
     {
         private readonly Dictionary<string, string> rule;
         private readonly Dictionary<int, System.DateTime[]> years = [];
+        private readonly Dictionary<int, System.DateTime?> history = [];
         private readonly ZoneBudget budget;
         private readonly int interval;
         private readonly int? count;
@@ -613,6 +614,7 @@ public static class TripItCalendarParser
         private int generated;
         private int through;
         public bool Unsupported { get; }
+        private int LastYear => limit is { } boundary ? Math.Min(9999, boundary.Year + (rule.ContainsKey("BYWEEKNO") ? 1 : 0)) : 9999;
 
         public System.DateTime Start { get; }
         public TimeSpan From { get; }
@@ -656,7 +658,7 @@ public static class TripItCalendarParser
             }
             else
             {
-                if (limit is { } boundary && year > boundary.Year)
+                if (limit is { } && year > LastYear)
                 {
                     if (Last(year) is { } final) yield return final;
                 }
@@ -676,7 +678,7 @@ public static class TripItCalendarParser
         private System.DateTime? Last(int year)
         {
             if (limit is not { } boundary) return null;
-            var finalYear = Math.Min(year, boundary.Year);
+            var finalYear = Math.Min(year, LastYear);
             var latest = years.Where(pair => pair.Key <= finalYear).SelectMany(pair => pair.Value).Where(date => date <= boundary).DefaultIfEmpty().Max();
             if (latest != default) return latest;
             if (finalYear < Start.Year) return null;
@@ -705,7 +707,7 @@ public static class TripItCalendarParser
             if (first > year) { through = year; return; }
             for (var candidate = first; candidate <= year && generated < count; candidate += interval)
             {
-                if (limit is { } boundary && candidate > boundary.Year) break;
+                if (limit is { } && candidate > LastYear) break;
                 var index = (int)candidate;
                 var values = Expand(index).Where(date => date > Start).ToArray();
                 if (values.Length > count - generated) values = values.Take(count.Value - generated).ToArray();
@@ -719,13 +721,14 @@ public static class TripItCalendarParser
         public IEnumerable<System.DateTime> Historical(int year)
         {
             if (rule.Count == 0 || Unsupported || year <= 2) yield break;
+            if (history.TryGetValue(year, out var saved)) { if (saved is { } prior) yield return prior; yield break; }
             if (count is not null && year > through) Generate(year);
             var cutoff = new System.DateTime(year - 1, 1, 1);
-            var latest = years.Where(pair => pair.Key <= year - 2).SelectMany(pair => pair.Value)
+            var latest = years.Where(pair => pair.Key <= year - 1).SelectMany(pair => pair.Value)
                 .Concat(dates).Append(Start).Where(date => date < cutoff).DefaultIfEmpty().Max();
             if (count is null)
             {
-                var end = limit is { } boundary ? Math.Min(year - 2, boundary.Year) : year - 2;
+                var end = Math.Min(year - 2, LastYear);
                 if (end < Start.Year) { if (latest != default) yield return latest; yield break; }
                 var first = (long)end - ((long)end - Start.Year) % interval;
                 for (var candidate = first; candidate >= Start.Year; candidate -= interval)
@@ -741,13 +744,15 @@ public static class TripItCalendarParser
                     if (latest.Year >= index) break;
                 }
             }
+            if (history.Count >= 3) history.Clear();
+            history[year] = latest == default ? null : latest;
             if (latest != default) yield return latest;
         }
 
         private System.DateTime[] Expand(int year)
         {
             if (year < Start.Year || (year - Start.Year) % interval != 0) return [];
-            if (limit is { } boundary && new System.DateTime(year, 1, 1).Date > boundary.Date) return [];
+            if (limit is { } && year > LastYear) return [];
             budget.Year();
             var months = rule.TryGetValue("BYMONTH", out var monthValue) ? Numbers(monthValue) :
                 rule.Keys.Any(key => key is "BYMONTHDAY" or "BYDAY" or "BYYEARDAY" or "BYWEEKNO") ? Enumerable.Range(1, 12).ToArray() : [Start.Month];
@@ -785,7 +790,7 @@ public static class TripItCalendarParser
             }
             if (rule.TryGetValue("BYDAY", out var weekdays))
             {
-                var filters = weekdays.Split(',').Select(token => (Position: token.Length > 2 ? int.Parse(token[..^2], CultureInfo.InvariantCulture) : 0,
+                var filters = weekdays.Split(',').Distinct(StringComparer.Ordinal).Select(token => (Position: token.Length > 2 ? int.Parse(token[..^2], CultureInfo.InvariantCulture) : 0,
                     Day: token[^2..] switch { "SU" => DayOfWeek.Sunday, "MO" => DayOfWeek.Monday, "TU" => DayOfWeek.Tuesday, "WE" => DayOfWeek.Wednesday,
                         "TH" => DayOfWeek.Thursday, "FR" => DayOfWeek.Friday, _ => DayOfWeek.Saturday })).ToArray();
                 days = days.Where(day => filters.Any(filter => day.DayOfWeek == filter.Day && (filter.Position == 0 ||
@@ -828,7 +833,6 @@ public static class TripItCalendarParser
 
         private static int Weeks(int year, string start)
         {
-            if (year == 9999) return 52;
             var date = new System.DateTime(year, 12, 28);
             return Week(date, start, out _);
         }
