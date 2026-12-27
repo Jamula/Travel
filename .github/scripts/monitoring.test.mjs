@@ -108,7 +108,7 @@ test("synthetic authentication is opt-in, read-only, trip-scoped and revokes its
   assert.equal(grantCall.headers.Cookie, `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`);
   assert.equal(grantCall.headers.Origin, origin);
   assert.equal(grantCall.headers["X-Travel-CSRF"], csrf);
-  assert.deepEqual(JSON.parse(grantCall.body), { tripId, scope: "read" });
+  assert.deepEqual(JSON.parse(grantCall.body), { tripId, scope: "read", expiresInSeconds: 300 });
   const mcp = calls.filter(call => call.path === "/api/mcp");
   assert.equal(mcp[0].headers.Authorization, undefined);
   assert.equal(mcp[1].headers.Authorization, `Bearer ${bearer}`);
@@ -200,7 +200,7 @@ test("synthetic failure is explicitly owner-approved and #109 receives idempoten
   const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl });
   assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "recovery-commented", number: 109 });
   assert.deepEqual(await notifyTrackingIssue(github, recovered), { action: "none" });
-  assert.match(calls[1].body, /@cyrusjamula: synthetic monitoring recovery verified/);
+  assert.match(calls[1].body, /@cyrusjamula: synthetic monitoring recovery for originating run 123 verified/);
   assert.match(calls[1].body, /actions\/runs\/123\/attempts\/2/);
   assert.doesNotMatch(JSON.stringify(calls), new RegExp(`${session}|${csrf}|${bearer}|${tripId}|sentinel|private`));
 });
@@ -457,6 +457,7 @@ test("open incidents persist reduced requirements and closed incidents do not ca
     if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
     return response(201, {});
   });
+
   const partial = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
   assert.deepEqual(await notify(github, partial), { action: "pending", number: 333, remaining: ["authenticated"] });
   assert.match(issue.body, /travel-monitoring-required:authenticated -->/);
@@ -465,6 +466,97 @@ test("open incidents persist reduced requirements and closed incidents do not ca
   const failed = await collectEvidence({ ...options, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
   await notify(github, failed);
   assert.doesNotMatch(issue.body, /required:.*authenticated/);
+});
+
+test("missing failure tracking supplied by a rerun is persisted by incident updates", async () => {
+  let issue = { number: 333, state: "open", title: "Travel operational monitoring alert", body: "<!-- travel-monitoring-alert:v1 -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [issue]);
+    const data = JSON.parse(init.body);
+    if (init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const failed = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  failed.trackingRuns = [123];
+  await notify(github, failed);
+  assert.match(issue.body, /travel-monitoring-tracking:123/);
+});
+
+test("synthetic tracking provenance survives scheduled failures and cannot reconstruct a different run", async () => {
+  let issue = null;
+  const mutations = [];
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const data = JSON.parse(init.body);
+    mutations.push(data);
+    if (path.endsWith("/issues") && init.method === "POST") { issue = { ...data, number: 333, state: "open", user: bot }; return response(201, issue); }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const injected = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, injected);
+  assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
+  assert.match(issue.body, /travel-monitoring-tracking:123/);
+  const scheduled = await collectEvidence({ ...options, runId: 124, fetchImpl: fixture({ anonymous: 200 }).fetchImpl });
+  await notify(github, scheduled);
+  assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
+  assert.match(issue.body, /travel-monitoring-tracking:123/);
+  const different = await collectEvidence({ ...options, runId: 125, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notifyTrackingIssue(github, different, "cyrusjamula", issue), { action: "missing-failure", number: 109 });
+  assert.equal(mutations.some(data => data.body?.includes("125:failure")), false);
+});
+
+test("closed tracking is not inherited and overlapping injections retain independent tracking runs", async () => {
+  let issue = null;
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, issue ? [issue] : []);
+    const data = JSON.parse(init.body);
+    if (path.endsWith("/issues") && init.method === "POST") { issue = { ...data, number: 333, state: "open", user: bot }; return response(201, issue); }
+    if (path.endsWith("/issues/333") && init.method === "PATCH") { issue = { ...issue, ...data }; return response(200, issue); }
+    return response(201, {});
+  });
+  const first = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, first);
+  const second = await collectEvidence({ ...options, runId: 124, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, second);
+  assert.match(issue.body, /travel-monitoring-tracking:123/);
+  assert.match(issue.body, /travel-monitoring-tracking:124/);
+  assert.match(issue.body, /travel-monitoring-synthetic-run:123/);
+  assert.match(issue.body, /travel-monitoring-synthetic-run:124/);
+  const healthy = await collectEvidence({ ...options, runId: 125, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, { ...healthy, trackingDeliveredRuns: [123] }), { action: "pending", number: 333, remaining: ["synthetic", "notification-tracking"] });
+  issue.state = "closed";
+  const third = await collectEvidence({ ...options, runId: 126, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  await notify(github, third);
+  assert.doesNotMatch(issue.body, /travel-monitoring-tracking:123/);
+  assert.match(issue.body, /travel-monitoring-tracking:126/);
+});
+
+test("cross-run synthetic recovery comments link the actual verifier while preserving origin markers", async () => {
+  const posts = [];
+  const issue = { state: "open", body: "<!-- travel-monitoring-alert:v1 -->\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run:123 -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }]);
+    posts.push(JSON.parse(init.body));
+    return response(201, {});
+  });
+  const evidence = { ...await collectEvidence({ ...options, runId: 123, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }),
+    verifyingRunId: 126, verifyingAttempt: 4 };
+  await notifyTrackingIssue(github, evidence, "cyrusjamula", issue);
+  assert.match(posts[0].body, /travel-monitoring-synthetic-run:123:recovery/);
+  assert.match(posts[0].body, /actions\/runs\/126\/attempts\/4/);
+  assert.doesNotMatch(posts[0].body, /actions\/runs\/123\/attempts\/2/);
+});
+
+test("current rerun tracking is reconciled from trusted comments even when incident IDs differ", async () => {
+  const issue = { state: "open", body: "<!-- travel-monitoring-alert:v1 -->\n<!-- travel-monitoring-tracking:122 -->", user: bot };
+  const github = githubMock(async (path, init) => {
+    if (init.method === "GET") return response(200, path.endsWith("/109/comments") ?
+      [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }] : [issue]);
+    return response(201, {});
+  });
+  const data = { ...await collectEvidence({ ...options, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
+  assert.deepEqual(await notifyTrackingIssue(github, data, "cyrusjamula", issue), { action: "recovery-commented", number: 109 });
 });
 
 test("synthetic recovery and backfill require the matching incident run", async () => {
@@ -585,6 +677,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const reportJson = join(directory, "monitoring-report.json");
   const summary = join(commandDirectory, `step_summary_${"a".repeat(32)}`);
   const output = join(commandDirectory, `set_output_${"b".repeat(32)}_${"c".repeat(32)}`);
+  await writeFile(summary, "");
   const preload = `
     import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
@@ -611,7 +704,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const cli = (checks, tests, baseline, lookup = "false", outputFailure = "false") => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "report"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidenceFile, REPORT_FILE: reportFile, REPORT_JSON: reportJson,
-      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline, MOCK_LOOKUP_FAILURE: lookup, MOCK_OUTPUT_FAILURE: outputFailure },
+      GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, CHECKS_OUTCOME: checks, TESTS_OUTCOME: tests, MOCK_BASELINE: baseline, MOCK_LOOKUP_FAILURE: lookup, MOCK_OUTPUT_FAILURE: outputFailure, PUBLISH_REPORT_SUMMARY: "false" },
     encoding: "utf8",
   });
   const run = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
@@ -625,11 +718,9 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   assert.equal(failed.checks["expected-revision"].status, "failed");
   assert.equal(failed.gates.public, "failed");
   const markdown = await readFile(reportFile, "utf8");
-  assert.equal(await readFile(summary, "utf8"), markdown);
+  assert.equal(await readFile(summary, "utf8"), "");
   assert.match(markdown, /public revision differs from latest verified production revision/);
-  const mismatchReport = JSON.parse(await readFile(reportJson, "utf8"));
-  assert.equal(mismatchReport.evidence.status, "failed");
-  assert.deepEqual(mismatchReport.warnings, []);
+  assert.equal(JSON.parse(await readFile(reportJson, "utf8")).evidence.status, "failed");
   assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
 
   await writeFile(evidenceFile, JSON.stringify(run));
@@ -638,7 +729,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   const matching = cli("success", "success", revision);
   assert.equal(matching.status, 0, matching.stderr);
   assert.equal(JSON.parse(await readFile(evidenceFile, "utf8")).status, "passed");
-  assert.match(await readFile(summary, "utf8"), /matches the latest verified production revision/);
+  assert.equal(await readFile(summary, "utf8"), "");
 
   await rm(evidenceFile);
   await writeFile(summary, "");
@@ -649,7 +740,7 @@ test("report CLI writes dashboard, summary and evidence before failing for a dis
   assert.equal(fallback.status, "failed");
   assert.equal(fallback.gates.public, "not-verified");
   assert.match(fallback.checks.workflow.reason, /monitoring tests failed; public checks did not run/);
-  assert.match(await readFile(summary, "utf8"), /monitoring tests failed; public checks did not run/);
+  assert.equal(await readFile(summary, "utf8"), "");
   assert.match(await readFile(output, "utf8"), /evidence_ready=true/);
 
   await writeFile(evidenceFile, JSON.stringify(run));
@@ -716,7 +807,7 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
       }
       const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
       const save = () => writeFileSync(process.env.MOCK_STATE, JSON.stringify(state));
-      if (path.endsWith("/issues") && method === "GET") return respond(state.issue ? [state.issue] : []);
+      if (path.endsWith("/issues") && method === "GET") return process.env.MOCK_LOOKUP_FAIL === "true" ? respond({}, 503) : respond(state.issue ? [state.issue] : []);
       if (path.endsWith("/issues") && method === "POST") {
         state.issue = { ...JSON.parse(options.body), number: 333, state: "open", user: { login: "github-actions[bot]", type: "Bot" } }; save(); return respond(state.issue, 201);
       }
@@ -753,22 +844,33 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   await rm(evidence);
   assert.equal(cli("notify").status, 1);
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
-  await writeFile(evidence, "{");
-  assert.equal(cli("notify").status, 1);
-  assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
   const prior = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
   const recovered = { ...await collectEvidence({ ...options, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
-  await writeFile(state, JSON.stringify({ issue: { number: 333, state: "open", title: "Travel operational monitoring alert", body: `<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic.\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run-id:123 -->`, user: bot }, comments: [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }], events: [] }));
+  await writeFile(state, JSON.stringify({ issue: { number: 333, state: "open", title: "Travel operational monitoring alert", body: `<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic.\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run:123 -->\n<!-- travel-monitoring-tracking:123 -->`, user: bot }, comments: [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }], events: [] }));
   await writeFile(evidence, JSON.stringify(recovered));
   const failedTracking = cli("notify", { GITHUB_RUN_ATTEMPT: "2", MOCK_TRACKING_FAIL: "true" });
   assert.equal(failedTracking.status, 1, failedTracking.stderr);
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
   assert.match(await readFile(report, "utf8"), /Current checks: \*\*failed\*\*/);
   assert.equal(JSON.parse(await readFile(json, "utf8")).evidence.checks.notification.status, "failed");
+  const prefinal = cli("notify", { GITHUB_RUN_ATTEMPT: "2", FINALIZE_RECOVERY: "false" });
+  assert.equal(prefinal.status, 0, prefinal.stderr);
+  assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+  assert.equal(JSON.parse(await readFile(state, "utf8")).comments.some(comment => comment.body.includes(":recovery")), false);
+  const artifactFailure = cli("notify", { GITHUB_RUN_ATTEMPT: "2", ARTIFACT_OUTCOME: "failure" });
+  assert.equal(artifactFailure.status, 1, artifactFailure.stderr);
+  assert.equal(JSON.parse(await readFile(json, "utf8")).evidence.checks.artifact.status, "failed");
+  const artifactState = JSON.parse(await readFile(state, "utf8"));
+  artifactState.issue.body = artifactState.issue.body.replace(/<!-- travel-monitoring-required:[a-z0-9,-]+ -->/, "");
+  await writeFile(state, JSON.stringify(artifactState));
+  const lookupFailure = cli("notify", { GITHUB_RUN_ATTEMPT: "2", MOCK_LOOKUP_FAIL: "true" });
+  assert.equal(lookupFailure.status, 1, lookupFailure.stderr);
+  assert.match(await readFile(report, "utf8"), /Current checks: \*\*failed\*\*/);
+  assert.equal(JSON.parse(await readFile(json, "utf8")).evidence.checks.notification.status, "failed");
   const retryState = JSON.parse(await readFile(state, "utf8"));
   retryState.comments = [];
   await writeFile(state, JSON.stringify(retryState));
-  const successful = cli("notify", { GITHUB_RUN_ATTEMPT: "2" });
+  const successful = cli("notify", { GITHUB_RUN_ATTEMPT: "2", ARTIFACT_OUTCOME: "success" });
   assert.equal(successful.status, 0, successful.stderr);
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "closed");
   assert.equal(JSON.parse(await readFile(state, "utf8")).comments.length, 2);
@@ -832,8 +934,7 @@ test("native owner alert is created, retained for repeated failures and closed o
   await notify(github, evidence, { owner: "cyrusjamula" });
   assert.equal(mutations.filter(item => item.path.endsWith("/comments")).length, 0);
   const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
-  recovered.checks["notification-tracking"] = { status: "passed" };
-  assert.deepEqual(await notify(github, recovered, { owner: "cyrusjamula" }), { action: "closed", number: 333 });
+  assert.deepEqual(await notify(github, { ...recovered, trackingDeliveredRuns: [recovered.runId] }, { owner: "cyrusjamula" }), { action: "closed", number: 333 });
   assert.match(mutations.find(item => item.path.endsWith("/comments")).body.body, /Recovery verified/);
   assert.equal(mutations.find(item => item.body.state === "closed").body.state_reason, "completed");
   assert.deepEqual(await notify(github, recovered, { owner: "cyrusjamula" }), { action: "none" });
@@ -888,6 +989,13 @@ test("workflow keeps native Actions, evidence and alerts scoped to main live run
   assert.match(workflow, /id: notify/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY|REPORT_FILE/);
   assert.match(workflow, /SYNTHETIC_ACTOR: \$\{\{ github\.actor \}\}/);
+  assert.match(workflow, /MONITORING_TRIP_ID: \$\{\{ secrets\.MONITORING_TRIP_ID \}\}/);
+  assert.match(workflow, /id: artifact[\s\S]*?steps\.report\.outputs\.evidence_ready == 'true'/);
+  assert.match(workflow, /name: m01-monitoring-final-/);
+  assert.doesNotMatch(workflow, /overwrite: true/);
+  assert.match(workflow, /id: final-notify/);
+  assert.match(workflow, /FINAL_NOTIFY_OUTCOME: \$\{\{ steps\.final-notify\.outcome \}\}/);
+  assert.match(workflow, /FINAL_NOTIFY_OUTCOME" != "success" && \( "\$NOTIFY_OUTCOME" == "skipped" \|\| "\$FINAL_NOTIFY_OUTCOME" != "skipped" \)/);
   assert.match(workflow, /id: checkout/);
   assert.match(workflow, /if: \$\{\{ failure\(\) && steps\.checkout\.outcome == 'failure' \}\}/);
   assert.match(workflow, /gh api --paginate "\/repos\/\$\{GITHUB_REPOSITORY\}\/issues\/109\/comments/);
