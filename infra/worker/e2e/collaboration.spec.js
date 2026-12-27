@@ -26,7 +26,7 @@ async function collaboration(page) {
   const state = {
     network: true, tripUnavailable: false, access: 200, session: 200, sessionUser: user, revision: 1, archiveAccess: 200,
     archived: false, title: "Synthetic collaboration trip", memories: [], lessons: [], archiveRequests: [], tripRequests: 0, sessionRequests: 0,
-    messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0,
+    messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0, sessionAtReplay: 0,
     secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [],
     holdMutation: false, mutationStarted: false, mutationReleased: false, releaseMutation: null, pendingMutationStatus: 200,
     itineraryReads: 0, denyItineraryOn: 0, denyItineraryStatus: 200,
@@ -168,6 +168,7 @@ async function collaboration(page) {
         if (state.pendingMutationStatus !== 200) return denied(state.pendingMutationStatus);
       }
       if (!state.network) return offline();
+      if (body.body === offlineMessage && !state.sessionAtReplay) state.sessionAtReplay = state.sessionRequests;
       if (state.access !== 200) return denied(state.access);
       if (state.mutationAccess !== 200) return denied(state.mutationAccess);
       const prior = state.committed.find(item => item.key === body.idempotencyKey);
@@ -415,9 +416,11 @@ test("opt-in itinerary and queued messages replay on reconnect without duplicate
   expect(JSON.stringify(await privateContents(page))).not.toContain(sharedMessage);
 
   state.network = true;
+  const sessionsBeforeReconnect = state.sessionRequests;
   await context.setOffline(false);
   await expect(page.getByText(offlineMessage, { exact: false })).toHaveCount(1);
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+  expect(state.sessionAtReplay).toBeGreaterThan(sessionsBeforeReconnect);
   expect(state.committed).toHaveLength(1);
   expect(state.committed[0].key).toBe(queued[0].key);
   expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key, queued[0].key]);
