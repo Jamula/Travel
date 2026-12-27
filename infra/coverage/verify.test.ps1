@@ -5,10 +5,13 @@ $ErrorActionPreference = 'Stop'
 $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "travel-coverage-test-$([guid]::NewGuid())")
 $receipt = Join-Path $dir.FullName 'coverage-receipt.json'
 $raw = Join-Path $dir.FullName 'fixture.cobertura.xml'
+$coverlet = Join-Path $dir.FullName 'fixture.json'
 $head = 'a' * 64
 $results = [Collections.Generic.List[object]]::new()
 $fixtureKey = $null
 $fixtureHash = $null
+$fixtureCoverletKey = $null
+$fixtureCoverletHash = $null
 $hosted = [ordered]@{
     GITHUB_ACTIONS = 'true'
     GITHUB_SERVER_URL = 'https://github.com'
@@ -37,6 +40,13 @@ function New-Fixture($lines = 950, $branches = 950, $commit = $head, $total = 10
         $script:fixtureKey = $key
         $script:fixtureHash = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash
     }
+    $coverletHash = if (Test-Path -LiteralPath $coverlet) { (Get-FileHash -LiteralPath $coverlet -Algorithm SHA256).Hash }
+    if ($key -cne $script:fixtureCoverletKey -or $coverletHash -cne $script:fixtureCoverletHash) {
+        $json = New-Coverlet (Get-Cobertura)
+        $json | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath $coverlet
+        $script:fixtureCoverletKey = $key
+        $script:fixtureCoverletHash = (Get-FileHash -LiteralPath $coverlet -Algorithm SHA256).Hash
+    }
     $data = @{
         schemaVersion = 2
         repository = 'Jamula/Travel'
@@ -59,6 +69,9 @@ function New-Fixture($lines = 950, $branches = 950, $commit = $head, $total = 10
         assemblies = @('Travel.Web', 'Travel.Api', 'Travel.Azure')
         cobertura = 'fixture.cobertura.xml'
         coberturaSha256 = $script:fixtureHash.ToLowerInvariant()
+        coverlet = 'fixture.json'
+        coverletSha256 = $script:fixtureCoverletHash.ToLowerInvariant()
+        assemblyBranches = Get-FixtureAssemblyBranches (Get-Coverlet)
         lines = @{ covered = $lines; total = $total }
         branches = @{ covered = $branches; total = $total }
     }
@@ -120,6 +133,76 @@ function Set-Cobertura($data, $xml) {
 function Get-Cobertura {
     [xml] $xml = Get-Content -Raw -LiteralPath $raw
     return $xml
+}
+
+function New-Coverlet($xml) {
+    $modules = @{}
+    foreach ($package in $xml.coverage.packages.package) {
+        $document = @{}
+        foreach ($class in $package.SelectNodes('classes/class')) {
+            $methods = @{}
+            foreach ($method in $class.SelectNodes('methods/method')) {
+                $lines = @{}
+                $branches = [Collections.Generic.List[object]]::new()
+                foreach ($line in $method.SelectNodes('lines/line')) {
+                    $lines[$line.GetAttribute('number')] = [int] $line.GetAttribute('hits')
+                    $condition = $line.GetAttribute('condition-coverage')
+                    if ($condition -cmatch '^\d+(\.\d+)?% \((\d+)/(\d+)\)$') {
+                        $covered = [int] $Matches[2]
+                        $total = [int] $Matches[3]
+                        for ($i = 0; $i -lt $total; $i++) {
+                            $branches.Add(@{ Line = [int] $line.GetAttribute('number'); Hits = if ($i -lt $covered) { 1 } else { 0 } })
+                        }
+                    }
+                }
+                $methods[$method.GetAttribute('name')] = @{ Lines = $lines; Branches = $branches.ToArray() }
+            }
+            $document[$class.GetAttribute('name')] = $methods
+        }
+        $modules["$($package.name).dll"] = @{ "$($package.name)/Fixture.cs" = $document }
+    }
+    return $modules
+}
+
+function Get-Coverlet {
+    Get-Content -Raw -LiteralPath $coverlet | ConvertFrom-Json -AsHashtable
+}
+
+function Set-Coverlet($data, $json) {
+    $json | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath $coverlet
+    $data.coverletSha256 = (Get-FileHash -LiteralPath $coverlet -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-FixtureAssemblyBranches($json) {
+    $counts = @{}
+    foreach ($module in $json.Keys) {
+        $count = @{ covered = 0; total = 0 }
+        foreach ($document in $json[$module].Values) {
+            foreach ($class in $document.Values) {
+                foreach ($method in $class.Values) {
+                    foreach ($branch in $method.Branches) {
+                        $count.total++
+                        if ($branch.Hits -gt 0) { $count.covered++ }
+                    }
+                }
+            }
+        }
+        $counts[$module -replace '\.dll$', ''] = $count
+    }
+    return $counts
+}
+
+function Add-FixtureBranches($data, $assembly, $covered, $total) {
+    $json = Get-Coverlet
+    $document = $json["$assembly.dll"].Values | Select-Object -First 1
+    $class = $document.Values | Select-Object -First 1
+    $method = $class.Values | Select-Object -First 1
+    $branches = [Collections.Generic.List[object]]::new()
+    foreach ($branch in $method.Branches) { $branches.Add($branch) }
+    for ($i = 0; $i -lt $total; $i++) { $branches.Add(@{ Line = 1; Hits = if ($i -lt $covered) { 1 } else { 0 } }) }
+    $method.Branches = $branches.ToArray()
+    Set-Coverlet $data $json
+    $data.assemblyBranches = Get-FixtureAssemblyBranches $json
 }
 
 function Write-Fixture($data) {
@@ -332,6 +415,49 @@ try {
     $data.coberturaSha256 = $null
     Test-Receipt 'missing-cobertura-hash-fails' $data 'Missing or invalid Cobertura coverage report SHA-256.'
     $data = New-Fixture
+    $data.coverlet = $null
+    Test-Receipt 'missing-coverlet-filename-fails' $data 'Missing or invalid Coverlet report filename.'
+    $data = New-Fixture
+    $data.coverlet = '../fixture.json'
+    Test-Receipt 'unsafe-coverlet-path-fails' $data 'Missing or invalid Coverlet report filename.'
+    $data = New-Fixture
+    $data.coverletSha256 = $null
+    Test-Receipt 'missing-coverlet-hash-fails' $data 'Missing or invalid Coverlet coverage report SHA-256.'
+    $data = New-Fixture
+    Remove-Item -LiteralPath $coverlet
+    Test-Receipt 'missing-coverlet-report-fails' $data 'Missing Coverlet coverage report.'
+    $data = New-Fixture
+    Add-Content -LiteralPath $coverlet ' '
+    Test-Receipt 'stale-coverlet-report-fails' $data 'Stale Coverlet coverage report: SHA-256 does not match the receipt.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $json.Remove('Travel.Azure.dll')
+    Set-Coverlet $data $json
+    Test-Receipt 'missing-coverlet-assembly-fails' $data 'Missing or invalid Coverlet JSON assemblies.'
+    $data = New-Fixture
+    $data.assemblyBranches.Remove('Travel.Azure')
+    Test-Receipt 'missing-receipt-assembly-branches-fails' $data 'Missing or invalid receipt assembly branch counts.'
+    $data = New-Fixture
+    $data.assemblyBranches.'Travel.Azure'.covered--
+    Test-Receipt 'receipt-assembly-branches-mismatch-fails' $data 'Stale receipt assembly branch counts for Travel.Azure: does not match Coverlet.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $module = $json['Travel.Azure.dll'].Values | Select-Object -First 1
+    $class = $module.Values | Select-Object -First 1
+    $method = $class.Values | Select-Object -First 1
+    $method.Branches[0].Hits = 0
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-branch-hits-mismatch-fails' $data 'Stale receipt assembly branch counts for Travel.Azure: does not match Coverlet.'
+    $data = New-Fixture
+    $json = Get-Coverlet
+    $module = $json['Travel.Azure.dll'].Values | Select-Object -First 1
+    $class = $module.Values | Select-Object -First 1
+    $method = $class.Values | Select-Object -First 1
+    $method.Branches[0].Hits = 0
+    Set-Coverlet $data $json
+    $data.assemblyBranches.'Travel.Azure'.covered--
+    Test-Receipt 'coverlet-and-receipt-disagree-with-cobertura-fails' $data 'Stale Cobertura assembly branch counts for Travel.Azure: does not match Coverlet.'
+    $data = New-Fixture
     Add-Content -LiteralPath $raw ' '
     Test-Receipt 'stale-cobertura-fails' $data 'Stale Cobertura coverage report: SHA-256 does not match the receipt.'
     $data = New-Fixture
@@ -435,6 +561,7 @@ try {
     $data.branches.covered = 952
     $data.branches.total = 1002
     Set-Cobertura $data $xml
+    Add-FixtureBranches $data 'Travel.Api' 2 2
     Test-Receipt 'cobertura-branch-only-generated-class-reconciles' $data $null
     $data = New-Fixture
     $xml = Get-Cobertura
@@ -447,7 +574,96 @@ try {
     $data.branches.covered = 952
     $data.branches.total = 1002
     Set-Cobertura $data $xml
+    Add-FixtureBranches $data 'Travel.Api' 2 2
     Test-Receipt 'cobertura-method-branches-without-line-detail-reconcile' $data $null
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $package = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Azure"]')
+    $class = $package.SelectSingleNode('classes/class')
+    $method = $class.SelectSingleNode('methods/method')
+    foreach ($element in @($class, $method)) {
+        $null = $element.RemoveAttribute('complexity')
+        $null = $element.RemoveAttribute('branch-rate')
+    }
+    foreach ($line in $class.SelectNodes('.//line[@branch="True"]')) {
+        $null = $line.RemoveAttribute('condition-coverage')
+        $line.SetAttribute('branch', 'False')
+        $conditions = $line.SelectSingleNode('conditions')
+        if ($conditions) { $null = $line.RemoveChild($conditions) }
+    }
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-assembly-branch-detail-and-complexity-omitted-fails' $data 'Stale Cobertura assembly branch counts for Travel.Azure: does not match Coverlet.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $package = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Azure"]')
+    $class = $package.SelectSingleNode('classes/class')
+    $method = $class.SelectSingleNode('methods/method')
+    foreach ($element in @($class, $method)) {
+        $null = $element.RemoveAttribute('complexity')
+        $null = $element.RemoveAttribute('branch-rate')
+    }
+    foreach ($line in $class.SelectNodes('.//line[@branch="True"]')) {
+        $null = $line.RemoveAttribute('condition-coverage')
+        $line.SetAttribute('branch', 'False')
+        $conditions = $line.SelectSingleNode('conditions')
+        if ($conditions) { $null = $line.RemoveChild($conditions) }
+    }
+    $generated = $xml.CreateElement('class')
+    $generated.SetAttribute('name', 'Travel.Azure.Generated')
+    $generated.SetAttribute('complexity', '333')
+    $generated.SetAttribute('branch-rate', '1')
+    $null = $generated.AppendChild($xml.CreateElement('methods'))
+    $null = $generated.AppendChild($xml.CreateElement('lines'))
+    $null = $package.SelectSingleNode('classes').AppendChild($generated)
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-assembly-only-compiler-generated-branches-passes' $data $null
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $class = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class')
+    $method = $class.SelectSingleNode('methods/method')
+    $duplicate = $method.SelectSingleNode('lines/line[@number="334"]').CloneNode($true)
+    $duplicate.SetAttribute('hits', '0')
+    $accessor = $xml.CreateElement('method')
+    $accessor.SetAttribute('name', 'Accessor')
+    $accessor.SetAttribute('complexity', '1')
+    $lines = $xml.CreateElement('lines')
+    $null = $lines.AppendChild($duplicate)
+    $null = $accessor.AppendChild($lines)
+    $null = $class.SelectSingleNode('methods').AppendChild($accessor)
+    $null = $class.SelectSingleNode('lines').AppendChild($duplicate.CloneNode($true))
+    $class.SetAttribute('complexity', '335')
+    foreach ($line in $xml.SelectNodes('/coverage/packages/package[@name="Travel.Web"]/classes/class//line[@number="284"]')) {
+        $line.SetAttribute('hits', '1')
+    }
+    $xml.coverage.SetAttribute('lines-covered', '951')
+    $xml.coverage.SetAttribute('lines-valid', '1001')
+    $data.lines.covered = 951
+    $data.lines.total = 1001
+    Set-Cobertura $data $xml
+    $json = New-Coverlet $xml
+    Set-Coverlet $data $json
+    Test-Receipt 'cobertura-same-line-accessors-with-different-hits-pass' $data $null
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $class = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class')
+    $line = $class.SelectSingleNode('lines/line[@number="334"]').CloneNode($true)
+    $null = $class.SelectSingleNode('lines').AppendChild($line)
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-class-duplicate-without-method-multiplicity-fails' $data 'Missing or invalid Cobertura coverage detail: Inconsistent Cobertura class coverage lines.'
+    foreach ($rate in @('0.5003', '0.4997')) {
+        $data = New-Fixture
+        $xml = Get-Cobertura
+        $classes = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes')
+        $generated = $xml.CreateElement('class')
+        $generated.SetAttribute('name', 'Travel.Api.Generated')
+        $generated.SetAttribute('complexity', '12000')
+        $generated.SetAttribute('branch-rate', $rate)
+        $null = $generated.AppendChild($xml.CreateElement('methods'))
+        $null = $generated.AppendChild($xml.CreateElement('lines'))
+        $null = $classes.AppendChild($generated)
+        Set-Cobertura $data $xml
+        Test-Receipt "cobertura-one-sided-branch-rate-ambiguity-$($rate.Replace('.', '-'))-fails" $data 'Missing or invalid Cobertura coverage detail: Ambiguous Cobertura branch coverage rate.'
+    }
 } finally {
     foreach ($key in $original.Keys) { [Environment]::SetEnvironmentVariable($key, $original[$key], 'Process') }
     if (Test-Path -LiteralPath $expectedRun) { Remove-Item -LiteralPath $expectedRun }
@@ -462,5 +678,6 @@ try {
     }
     if (Test-Path -LiteralPath $receipt) { Remove-Item -LiteralPath $receipt }
     if (Test-Path -LiteralPath $raw) { Remove-Item -LiteralPath $raw }
+    if (Test-Path -LiteralPath $coverlet) { Remove-Item -LiteralPath $coverlet }
     Remove-Item -LiteralPath $dir.FullName
 }

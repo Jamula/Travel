@@ -13,8 +13,10 @@ Cobertura, Coverlet JSON and TRX reports. The receipt has `commitOid`, separate
 covered/total `lines` and `branches` counts, independent 95% `floors`, producer
 tool/version and .NET SDK, and the raw Cobertura filename and SHA-256. It exits
 unsuccessfully if the exact-head receipt is invalid, either metric is below 95%,
-or the raw report is missing, stale or inconsistent, without discarding the
-measured counts. Use synthetic data only; the command refuses to run when
+or either raw report is missing, stale or inconsistent, without discarding the
+measured counts. The receipt also binds the final Coverlet JSON filename and
+SHA-256 plus per-assembly branch counts, which are reconciled with Cobertura.
+Use synthetic data only; the command refuses to run when
 `TRAVEL_TEST_COSMOS` is configured.
 
 The measured production scope is `Travel.Api`, `Travel.Web`, and `Travel.Azure`.
@@ -37,7 +39,8 @@ pwsh -File infra/coverage/verify.test.ps1 -Report path-to-new-coverage-gate-test
 `-Report` is optional; the fixtures also exit nonzero for any mismatch. They
 independently prove below-floor failure for lines and branches, exact floors,
 missing/stale receipts and raw reports, and receipt/raw count integrity. The
-schema-2 receipt requires a raw SHA-256; regenerate older receipts that lack it.
+schema-2 receipt requires raw Cobertura and Coverlet SHA-256 values and assembly
+branch counts; regenerate older receipts that lack them.
 Hosted receipts are validated independently of the verifier's Actions
 environment. To also pin a recheck to a known producer, pass `-ExpectedRun`
 with inline JSON or a JSON file, for example

@@ -135,6 +135,25 @@ try {
     $receipt = Join-Path $out 'coverage-receipt.json'
     $cobertura = "$stem.cobertura.xml"
     $hash = (Get-FileHash -LiteralPath $cobertura -Algorithm SHA256).Hash.ToLowerInvariant()
+    $coverletHash = (Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash.ToLowerInvariant()
+    $modules = Get-Content -Raw -LiteralPath $previous | ConvertFrom-Json -AsHashtable
+    $assemblyBranches = [ordered]@{}
+    foreach ($assembly in $assemblies) {
+        $module = $modules["$assembly.dll"]
+        if ($module -isnot [hashtable]) { throw "Missing Coverlet JSON module for $assembly." }
+        $count = [ordered]@{ covered = 0L; total = 0L }
+        foreach ($document in $module.Values) {
+            foreach ($class in $document.Values) {
+                foreach ($method in $class.Values) {
+                    foreach ($branch in $method.Branches) {
+                        $count.total++
+                        if ($branch.Hits -gt 0) { $count.covered++ }
+                    }
+                }
+            }
+        }
+        $assemblyBranches[$assembly] = $count
+    }
     $lines = [ordered]@{ covered = [long] $report.coverage.'lines-covered'; total = [long] $report.coverage.'lines-valid' }
     $branches = [ordered]@{ covered = [long] $report.coverage.'branches-covered'; total = [long] $report.coverage.'branches-valid' }
     [ordered]@{
@@ -149,6 +168,9 @@ try {
         assemblies = $packages
         cobertura = [IO.Path]::GetFileName($cobertura)
         coberturaSha256 = $hash
+        coverlet = [IO.Path]::GetFileName($previous)
+        coverletSha256 = $coverletHash
+        assemblyBranches = $assemblyBranches
         tests = $testResults
         lines = $lines
         branches = $branches
