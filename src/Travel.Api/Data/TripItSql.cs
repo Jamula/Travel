@@ -2,7 +2,14 @@ namespace Travel.Api.Data;
 
 internal static class TripItSql
 {
-    internal const string State = "SELECT trip_id,owner_id,kind,token,secret,expires_at,generation,binding,session_id FROM tripit_state WHERE id=?";
+    internal const string State = """
+        WITH target AS (SELECT ? AS id)
+        SELECT s.trip_id,s.owner_id,s.kind,s.token,s.secret,s.expires_at,s.generation,s.binding,s.session_id,NULL AS credential_id
+        FROM tripit_state s JOIN target t ON s.id=t.id
+        UNION ALL SELECT c.trip_id,c.owner_id,'callback',NULL,NULL,NULL,c.generation,NULL,NULL,c.credential_id
+        FROM tripit_callback_commands c JOIN target t ON c.id=t.id
+        WHERE NOT EXISTS(SELECT 1 FROM tripit_state s WHERE s.id=t.id)
+        """;
     internal const string Generation = "SELECT generation FROM tripit_generation WHERE trip_id=? AND owner_id=?";
     internal const string SessionActive = "SELECT id FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?";
     internal const string SaveState = """
@@ -19,7 +26,7 @@ internal static class TripItSql
         AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
         AND COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=? AND owner_id=?),0)=?
         AND EXISTS(SELECT 1 FROM sessions WHERE id=(SELECT session_id FROM tripit_state WHERE id=?) AND user_id=? AND revoked_at IS NULL AND expires_at>?)
-        RETURNING id
+        ON CONFLICT(id) DO NOTHING RETURNING id
         """;
     internal const string Revoke = """
         WITH command AS (SELECT ? AS id,? AS access_id,? AS trip_id,? AS owner_id,? AS created_at)
@@ -31,11 +38,26 @@ internal static class TripItSql
         ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,token=excluded.token,secret=excluded.secret,generation=excluded.generation
         RETURNING id,token,secret,generation,id || ':' || generation AS revocation_id
         """;
-    internal const string PendingRevocations = "SELECT id,credential_id,token,secret FROM tripit_revocations ORDER BY created_at,id LIMIT 25";
-    internal const string PendingOwnerRevocations = "SELECT id,credential_id,token,secret FROM tripit_revocations WHERE credential_id=? ORDER BY created_at,id";
+    internal const string PendingRevocations = """
+        SELECT id,credential_id,token,secret,attempts,retry_at FROM tripit_revocations
+        WHERE deferred=0 OR retry_at IS NULL OR retry_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        ORDER BY attempts,COALESCE(retry_at,created_at),id LIMIT 25
+        """;
+    internal const string PendingOwnerRevocations = """
+        WITH target AS (SELECT ? AS credential_id)
+        SELECT r.id,r.credential_id,r.token,r.secret,r.attempts,r.retry_at FROM tripit_revocations r CROSS JOIN target
+        WHERE r.credential_id=target.credential_id OR target.credential_id='*' ORDER BY r.created_at,r.id
+        LIMIT (SELECT CASE WHEN credential_id='*' THEN 25 ELSE -1 END FROM target)
+        """;
     internal const string SaveRevocation = """
-        INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at) VALUES(?,?,?,?,?)
-        ON CONFLICT(id) DO NOTHING RETURNING id
+        WITH command AS (SELECT ? AS id,? AS credential_id,? AS token,? AS secret,? AS created_at)
+        INSERT INTO tripit_revocations(id,credential_id,token,secret,created_at)
+        SELECT id,credential_id,token,secret,created_at FROM command WHERE created_at NOT IN ('retry','defer')
+        UNION ALL SELECT r.id,r.credential_id,r.token,r.secret,c.created_at FROM tripit_revocations r JOIN command c ON r.id=c.id
+          WHERE c.created_at IN ('retry','defer')
+        ON CONFLICT(id) DO UPDATE SET attempts=attempts+(excluded.created_at='retry'),retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+30 seconds'),
+          deferred=CASE WHEN excluded.created_at='defer' THEN 1 ELSE deferred END
+        WHERE excluded.created_at IN ('retry','defer') RETURNING id
         """;
     internal const string FinishRevocation = "DELETE FROM tripit_revocations WHERE id=? RETURNING id";
     internal const string DeleteState = "DELETE FROM tripit_state WHERE id=? RETURNING id";
@@ -73,4 +95,7 @@ internal static class TripItSql
         ON CONFLICT(trip_id,owner_id,provider_trip_id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at,generation=excluded.generation
         RETURNING id
         """;
+
+    internal static string CredentialId(string token, string secret) =>
+        "tripit:credential:" + TokenService.Hash(token + ":" + secret);
 }

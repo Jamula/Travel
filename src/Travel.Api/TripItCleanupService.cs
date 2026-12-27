@@ -16,13 +16,13 @@ public sealed class TripItCleanupService(IWorkerGateway data, IOptions<TravelOpt
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
                 await Drain(data, logger, stoppingToken);
-                if (scopes is not null && options.Value.TripIt.RevocationUrl is not null)
+                if (scopes is not null)
                 {
                     try
                     {
                         await using var scope = scopes.CreateAsyncScope();
                         var client = scope.ServiceProvider.GetRequiredService<TripItClient>();
-                        await TripItService.RetryRevocations(data, client, options, stoppingToken);
+                        await TripItService.RetryRevocationsWithBackoff(data, client, options, stoppingToken, true);
                     }
                     catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
                     catch (DataUnavailableException)

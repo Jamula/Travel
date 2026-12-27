@@ -143,28 +143,79 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var accessId = AccessId(trip, user);
         var encryptedToken = TripItProtection.Encrypt(key, access.Token, accessId + ":token");
         var encryptedSecret = TripItProtection.Encrypt(key, access.Secret, accessId + ":secret");
-        var completed = (await data.Query(TripItSql.Complete, [id, accessId, trip, user, generation,
-            encryptedToken, encryptedSecret,
+        var credentialId = TripItSql.CredentialId(encryptedToken, encryptedSecret);
+        var completeArgs = new object?[] { id, accessId, trip, user, generation, encryptedToken, encryptedSecret,
             Http.Stamp(now.AddYears(10)), Http.Stamp(now), id, trip, user, generation, Http.Stamp(now), trip, user, trip, user, generation,
-            id, user, Http.Stamp(now)], token)).First;
-        if (completed is null)
+            id, user, Http.Stamp(now) };
+        bool? committed;
+        try { committed = (await data.Query(TripItSql.Complete, completeArgs, token)).First is not null ? true : null; }
+        catch (Exception exception) when (exception is DataUnavailableException or OperationCanceledException)
         {
-            if (options.Value.TripIt.RevocationUrl is not null &&
-                (!Active(current.OptionalText("expires_at")) || await Generation(trip, user, token) != generation ||
-                (await data.Query(TripItSql.SessionActive, [session, user, Http.Stamp(clock.GetUtcNow())], token)).First is null))
+            using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            committed = await Committed(id, accessId, trip, user, generation, credentialId, access, recovery.Token);
+            if (committed is null)
             {
-                var revocationId = TokenService.Hash("tripit:discarded:" + access.Token + "\0" + access.Secret);
-                try { await data.Query(TripItSql.SaveRevocation, [revocationId, accessId, encryptedToken, encryptedSecret, Http.Stamp(now)], token); }
-                catch (DataUnavailableException) { }
-                try { await client.Revoke(access, CancellationToken.None); }
-                catch (TripItException) { return Http.Error(new ApiError(502, "tripit_provider_revocation_failed", "TripIt could not revoke the discarded authorization.")); }
-                await FinishRevocation(data, revocationId, token);
+                if (options.Value.TripIt.RevocationUrl is not null)
+                    await SaveDiscarded(credentialId, accessId, encryptedToken, encryptedSecret, now, recovery.Token);
+                if (exception is OperationCanceledException && token.IsCancellationRequested) throw;
+                throw new DataUnavailableException();
             }
-            return Http.Error(Http.Conflict);
+            if (committed == false)
+                return await Discard(credentialId, accessId, encryptedToken, encryptedSecret, access, now, recovery.Token);
+        }
+        if (committed is null)
+        {
+            using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            committed = await Committed(id, accessId, trip, user, generation, credentialId, access, recovery.Token);
+            if (committed is null)
+            {
+                if (options.Value.TripIt.RevocationUrl is not null)
+                    await SaveDiscarded(credentialId, accessId, encryptedToken, encryptedSecret, now, recovery.Token);
+                throw new DataUnavailableException();
+            }
+            if (committed == false) return await Discard(credentialId, accessId, encryptedToken, encryptedSecret, access, now, recovery.Token);
         }
         context.Response.Cookies.Delete(CookieName(state!), CookieOptions(false));
         return Http.Json(new { authorized = true, tripId = trip });
     });
+
+    private async Task<bool?> Committed(string requestId, string accessId, string trip, string user, long generation, string credentialId,
+        TripItToken access, CancellationToken token)
+    {
+        try
+        {
+            var state = (await data.Query(TripItSql.State, [requestId], token)).First;
+            if (state?.Text("kind") == "callback") return state.Value.OptionalText("credential_id") == credentialId;
+            var stored = (await data.Query(TripItSql.State, [accessId], token)).First;
+            if (stored?.Text("kind") == "access" && stored.Value.Text("trip_id") == trip && stored.Value.Text("owner_id") == user &&
+                stored.Value.Number("generation") == generation && Unprotect(stored.Value, accessId) is { } active &&
+                TokenService.Equal(active.Token, access.Token) && TokenService.Equal(active.Secret, access.Secret)) return true;
+            return false;
+        }
+        catch (Exception exception) when (exception is DataUnavailableException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private async Task SaveDiscarded(string id, string accessId, string token, string secret, DateTimeOffset now, CancellationToken cancellation)
+    {
+        try { await data.Query(TripItSql.SaveRevocation, [id, accessId, token, secret, Http.Stamp(now)], cancellation); }
+        catch (Exception exception) when (exception is DataUnavailableException or OperationCanceledException) { }
+    }
+
+    private async Task<IResult> Discard(string id, string accessId, string token, string secret, TripItToken access, DateTimeOffset now, CancellationToken cancellation)
+    {
+        if (options.Value.TripIt.RevocationUrl is not null)
+        {
+            await SaveDiscarded(id, accessId, token, secret, now, cancellation);
+            try { await client.Revoke(access, cancellation); }
+            catch (TripItException) { return Http.Error(new ApiError(502, "tripit_provider_revocation_failed", "TripIt could not revoke the discarded authorization.")); }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return Http.Error(new ApiError(502, "tripit_provider_revocation_failed", "TripIt could not revoke the discarded authorization.")); }
+            await FinishRevocation(data, id, cancellation);
+        }
+        return Http.Error(Http.Conflict);
+    }
 
     public async Task<IResult> Status(string trip, string user, CancellationToken token) => await Run(async () =>
     {
@@ -189,27 +240,48 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
             catch (TripItException) { warning = "provider_revocation_failed"; }
             if (warning is null) await FinishRevocation(data, revoked.Value.Text("revocation_id"), token);
         }
-        else if (options.Value.TripIt.RevocationUrl is not null)
+        else if (options.Value.TripIt.RevocationUrl is not null &&
+            (revoked.Value.OptionalText("token") is not null || revoked.Value.OptionalText("secret") is not null))
+        {
+            warning = "provider_revocation_failed";
+            await FinishRevocation(data, revoked.Value.Text("revocation_id"), token);
+        }
+        if (options.Value.TripIt.RevocationUrl is null || access is null)
         {
             try
             {
                 var pending = await data.Query(TripItSql.PendingOwnerRevocations, [accessId], token);
-                hadCredential = pending.Rows.Count > 0;
+                hadCredential |= pending.Rows.Count > 0;
                 if (pending.Rows.Count > 0)
                 {
                     var key = options.Value.TripIt.TokenProtectionKey;
                     foreach (var row in pending.Rows)
                     {
-                        if (Unprotect(row, row.Text("credential_id"), key) is not { } credential) { warning = "provider_revocation_failed"; continue; }
+                        if (options.Value.TripIt.RevocationUrl is null) { await FinishRevocation(data, row.Text("id"), token); continue; }
+                        if (Unprotect(row, row.Text("credential_id"), key) is not { } credential)
+                        {
+                            warning = "provider_revocation_failed";
+                            await FinishRevocation(data, row.Text("id"), token);
+                            continue;
+                        }
                         try { await client.Revoke(credential, token); }
                         catch (TripItException) { warning = "provider_revocation_failed"; continue; }
                         await FinishRevocation(data, row.Text("id"), token);
                     }
                 }
             }
-            catch (DataUnavailableException) { warning = "provider_revocation_failed"; }
+            catch (DataUnavailableException) { if (options.Value.TripIt.RevocationUrl is not null) warning = "provider_revocation_failed"; }
         }
-        else if (access is not null) await FinishRevocation(data, revoked.Value.Text("revocation_id"), token);
+        else
+        {
+            try
+            {
+                var pending = await data.Query(TripItSql.PendingOwnerRevocations, [accessId], token);
+                foreach (var row in pending.Rows.Where(row => row.Text("id")?.StartsWith("tripit:credential:", StringComparison.Ordinal) == true))
+                    await data.Query(TripItSql.SaveRevocation, [row.Text("id"), row.Text("credential_id"), row.Text("token"), row.Text("secret"), "defer"], token);
+            }
+            catch (DataUnavailableException) { }
+        }
         try
         {
             while ((await data.Query(TripItSql.DeleteRequests, [trip, user, revoked.Value.Number("generation"), Http.Stamp(now)], token)).Rows.Count == 25) { }
@@ -220,16 +292,49 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
             options.Value.TripIt.RevocationUrl is null ? "local_only" : warning is null ? "revoked" : "failed", warning });
     });
 
-    internal static async Task RetryRevocations(IWorkerGateway data, TripItClient client, IOptions<TravelOptions> options, CancellationToken token)
+    internal static Task RetryRevocations(IWorkerGateway data, TripItClient client, IOptions<TravelOptions> options, CancellationToken token) =>
+        RetryRevocationsWithBackoff(data, client, options, token, false);
+
+    internal static async Task RetryRevocationsWithBackoff(IWorkerGateway data, TripItClient client, IOptions<TravelOptions> options, CancellationToken token, bool honorBackoff)
     {
-        if (options.Value.TripIt.RevocationUrl is null) return;
-        var pending = await data.Query(TripItSql.PendingRevocations, [], token);
-        foreach (var row in pending.Rows)
+        var localOnly = options.Value.TripIt.RevocationUrl is null;
+        for (var batch = 0; batch < 10; batch++)
         {
-            if (Unprotect(row, row.Text("credential_id"), options.Value.TripIt.TokenProtectionKey) is not { } credential) continue;
-            try { await client.Revoke(credential, token); }
-            catch (TripItException) { continue; }
-            await FinishRevocation(data, row.Text("id"), token);
+            var pending = await data.Query(localOnly ? TripItSql.PendingOwnerRevocations : TripItSql.PendingRevocations, localOnly ? ["*"] : [], token);
+            if (pending.Rows.Count == 0) break;
+            var removed = false;
+            foreach (var row in pending.Rows)
+            {
+                if (honorBackoff && !localOnly && DateTimeOffset.TryParse(row.OptionalText("retry_at"), out var retry) && retry > DateTimeOffset.UtcNow) continue;
+                if (localOnly || Unprotect(row, row.Text("credential_id"), options.Value.TripIt.TokenProtectionKey) is not { } credential)
+                {
+                    await FinishRevocation(data, row.Text("id"), token);
+                    removed = true;
+                    continue;
+                }
+                try
+                {
+                    var active = (await data.Query(TripItSql.State, [row.Text("credential_id")], token)).First;
+                    if (active?.Text("kind") == "access" && Unprotect(active.Value, row.Text("credential_id"), options.Value.TripIt.TokenProtectionKey) is { } current &&
+                        TokenService.Equal(current.Token, credential.Token) && TokenService.Equal(current.Secret, credential.Secret))
+                    {
+                        await FinishRevocation(data, row.Text("id"), token);
+                        removed = true;
+                        continue;
+                    }
+                }
+                catch (DataUnavailableException) { continue; }
+                try { await client.Revoke(credential, token); }
+                catch (TripItException)
+                {
+                    try { await data.Query(TripItSql.SaveRevocation, [row.Text("id"), row.Text("credential_id"), row.Text("token"), row.Text("secret"), "retry"], token); }
+                    catch (DataUnavailableException) { }
+                    continue;
+                }
+                await FinishRevocation(data, row.Text("id"), token);
+                removed = true;
+            }
+            if (!removed || !localOnly) break;
         }
     }
 
@@ -314,13 +419,20 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         fields["Trip"] = trip.Clone();
         ReadPage(root);
         var page = 1;
+        int? maxPage = null;
         while (true)
         {
             var objects = await client.ListObjects(providerTripId, page, access, token);
             var maximum = TripItDrafts.MaxPage(objects);
             if (maximum > MaxObjectPages) throw new TripItException(HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned too many object pages.");
+            if (maximum is { } current)
+            {
+                if (maxPage is { } previous && previous != current)
+                    throw new TripItException(HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned an invalid response.");
+                maxPage = current;
+            }
             ReadPage(objects);
-            if (maximum is null || page >= maximum) break;
+            if (maxPage is null || page >= maxPage) break;
             page++;
         }
         var result = TripItDrafts.Map(providerTripId, JsonSerializer.SerializeToElement(fields), clock.GetUtcNow());

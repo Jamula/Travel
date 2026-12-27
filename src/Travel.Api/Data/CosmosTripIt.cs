@@ -7,7 +7,9 @@ internal static class CosmosTripIt
         if (n == "tripit-state")
         {
             var row = await c.Read("tripit-state", S(a[0])!);
-            return row is null ? [] : [CosmosFeatureCommands.Project(row, "trip_id", "owner_id", "kind", "token", "secret", "expires_at", "generation", "binding", "session_id")];
+            if (row is not null) return [CosmosFeatureCommands.Project(row, "trip_id", "owner_id", "kind", "token", "secret", "expires_at", "generation", "binding", "session_id")];
+            var callback = await c.Read("tripit-callback", S(a[0])!);
+            return callback is null ? [] : [CosmosFeatureCommands.Project(callback, "trip_id", "owner_id", "kind", "generation", "credential_id")];
         }
         if (n == "tripit-generation") return [CosmosRow.Map(("generation", await Generation(c, S(a[0])!, S(a[1])!)))];
         if (n == "tripit-session-active")
@@ -20,10 +22,13 @@ internal static class CosmosTripIt
             return (await c.List("tripit-cleanup")).Select(row => (object?)CosmosFeatureCommands.Project(row, "trip_id", "owner_id", "generation")).ToArray();
         if (n is "tripit-revocations-pending" or "tripit-owner-revocations-pending")
         {
-            var rows = (await c.List("tripit-revocation")).Where(row => n == "tripit-revocations-pending" || row.Text("credential_id") == S(a[0]))
-                .OrderBy(row => row.Text("created_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal);
-            return (n == "tripit-revocations-pending" ? rows.Take(25) : rows)
-                .Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "credential_id", "token", "secret")).ToArray();
+            var rows = (await c.List("tripit-revocation")).Where(row => n == "tripit-owner-revocations-pending" ? S(a[0]) == "*" || row.Text("credential_id") == S(a[0]) :
+                row.Number("deferred") == 0 || row.Text("retry_at") is not { } retry || !DateTimeOffset.TryParse(retry, out var due) || due <= DateTimeOffset.UtcNow)
+                .OrderBy(row => n == "tripit-revocations-pending" ? row.Number("attempts") : 0)
+                .ThenBy(row => n == "tripit-revocations-pending" ? row.Text("retry_at") ?? row.Text("created_at") : row.Text("created_at"), StringComparer.Ordinal)
+                .ThenBy(row => row.Text("id"), StringComparer.Ordinal);
+            return (n == "tripit-revocations-pending" || S(a[0]) == "*" ? rows.Take(25) : rows)
+                .Select(row => (object?)CosmosFeatureCommands.Project(row, "id", "credential_id", "token", "secret", "attempts", "retry_at")).ToArray();
         }
         var draft = await c.Read("tripit-draft", S(a[0])!, S(a[1])!, S(a[2])!);
         return draft is null ? [] : [CosmosFeatureCommands.Project(draft, "payload", "generation")];
@@ -57,10 +62,16 @@ internal static class CosmosTripIt
                 session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), S(a[8]))) return [];
             c.Delete(request);
             var access = await c.Read("tripit-state", S(a[1])!);
+            if (access?.Text("kind") == "access" && access.Text("trip_id") == S(a[2]) && access.Text("owner_id") == S(a[3]) &&
+                (access.Text("token") != S(a[5]) || access.Text("secret") != S(a[6])) &&
+                access.Text("token") is { } credential && access.Text("secret") is { } secret)
+                await QueueCredential(c, S(a[1])!, credential, secret, S(a[8])!);
             if (access is null) access = c.New("tripit-state", [S(a[1])!], CosmosRow.Map(("id", a[1])), S(a[2]));
             access.Values["trip_id"] = a[2]; access.Values["owner_id"] = a[3]; access.Values["kind"] = "access";
             access.Values["token"] = a[5]; access.Values["secret"] = a[6]; access.Values["expires_at"] = a[7];
             access.Values["created_at"] = a[8]; access.Values["generation"] = a[4]; access.Values["binding"] = null; access.Values["session_id"] = null; c.Put(access);
+            c.New("tripit-callback", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[2]), ("owner_id", a[3]), ("kind", "callback"),
+                ("generation", a[4]), ("credential_id", TripItSql.CredentialId(S(a[5])!, S(a[6])!))), S(a[2]));
             return [CosmosRow.Map(("id", a[0]))];
         }
         if (n == "tripit-revoke")
@@ -87,7 +98,17 @@ internal static class CosmosTripIt
         }
         if (n == "tripit-save-revocation")
         {
-            if (await c.Read("tripit-revocation", S(a[0])!) is not null) return [];
+            var existing = await c.Read("tripit-revocation", S(a[0])!);
+            if (S(a[4]) is "retry" or "defer")
+            {
+                if (existing is null) return [];
+                if (S(a[4]) == "retry") existing.Values["attempts"] = existing.Number("attempts") + 1;
+                else existing.Values["deferred"] = 1;
+                existing.Values["retry_at"] = Http.Stamp(DateTimeOffset.UtcNow.AddSeconds(30));
+                c.Put(existing);
+                return [CosmosRow.Map(("id", a[0]))];
+            }
+            if (existing is not null) return [];
             QueueRevocation(c, S(a[0])!, S(a[1])!, S(a[2])!, S(a[3])!, S(a[4])!);
             return [CosmosRow.Map(("id", a[0]))];
         }
@@ -156,9 +177,14 @@ internal static class CosmosTripIt
         var generation = await Bump(c, trip, user);
         var states = (await c.List("tripit-state", trip)).Where(row => row.Text("owner_id") == user).ToArray();
         var drafts = (await c.List("tripit-draft", trip)).Where(row => row.Text("owner_id") == user).ToArray();
-        var access = states.FirstOrDefault(row => row.Text("kind") == "access" && row.Number("generation") < generation);
-        if (access is not null) c.Delete(access);
-        foreach (var row in states.Where(row => row != access && row.Number("generation") < generation)
+        var access = states.Where(row => row.Text("kind") == "access").ToArray();
+        foreach (var row in access)
+        {
+            if (row.Text("token") is { } credential && row.Text("secret") is { } secret)
+                await QueueCredential(c, row.Text("id")!, credential, secret, Http.Stamp(DateTimeOffset.UtcNow));
+            c.Delete(row);
+        }
+        foreach (var row in states.Where(row => !access.Contains(row) && row.Number("generation") < generation)
             .Concat(drafts.Where(row => row.Number("generation") < generation)).OrderBy(row => row.Key, StringComparer.Ordinal).Take(75)) c.Delete(row);
         await MarkCleanup(c, trip, user, generation);
     }
@@ -177,7 +203,14 @@ internal static class CosmosTripIt
     }
 
     private static void QueueRevocation(CosmosContext c, string id, string credentialId, string token, string secret, string created) =>
-        c.New("tripit-revocation", [id], CosmosRow.Map(("id", id), ("credential_id", credentialId), ("token", token), ("secret", secret), ("created_at", created)));
+        c.New("tripit-revocation", [id], CosmosRow.Map(("id", id), ("credential_id", credentialId), ("token", token), ("secret", secret),
+            ("created_at", created), ("attempts", 0), ("retry_at", null), ("deferred", 0)));
+
+    private static async Task QueueCredential(CosmosContext c, string credentialId, string token, string secret, string created)
+    {
+        var id = TripItSql.CredentialId(token, secret);
+        if (await c.Read("tripit-revocation", id) is null) QueueRevocation(c, id, credentialId, token, secret, created);
+    }
 
     private static string? S(object? value) => CosmosCommands.S(value);
     private static long N(object? value) => CosmosCommands.N(value);

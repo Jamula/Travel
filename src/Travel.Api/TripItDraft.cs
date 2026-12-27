@@ -88,8 +88,7 @@ public static class TripItDrafts
                 continue;
             }
             var providerType = pair.Name[..^"Object".Length].ToLowerInvariant();
-            var values = Values(root, pair.Name);
-            ValidateParents(values, pair.Name);
+            var values = ValidateParents(Values(root, pair.Name), pair.Name, warnings);
             foreach (var value in values)
             {
                 var id = Text(value, "id");
@@ -104,7 +103,7 @@ public static class TripItDrafts
                 var fieldStatus = "Suggested";
                 var location = Text(value, "primary_location") ?? Address(value);
                 var description = kind == "Unknown" ? null : Text(value, "description") ?? Text(value, "text");
-                var segments = Segments(value);
+                var segments = Segments(value, pair.Name, warnings);
                 if (segments.Count == 0)
                 {
                     var time = Time(value, providerType, warnings);
@@ -190,21 +189,36 @@ public static class TripItDrafts
         return JsonSerializer.SerializeToElement(result);
     }
 
-    private static void ValidateParents(IReadOnlyList<JsonElement> values, string type)
+    private static List<JsonElement> ValidateParents(IReadOnlyList<JsonElement> values, string type, List<string> warnings)
     {
-        var parents = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var parents = new Dictionary<string, int>(StringComparer.Ordinal);
+        var result = new List<JsonElement>();
         foreach (var value in values)
         {
             ValidateParent(value, type);
-            if (Text(value, "id") is not { } id) continue;
-            if (parents.TryGetValue(id, out var previous)) parents[id] = MergeObject(previous, value, type);
-            else parents[id] = value.Clone();
+            if (Text(value, "id") is { } id && parents.TryGetValue(id, out var index))
+            {
+                if (JsonElement.DeepEquals(result[index], value)) warnings.Add("duplicate_object_reference");
+                result[index] = MergeObject(result[index], value, type);
+            }
+            else
+            {
+                if (Text(value, "id") is { } key) parents[key] = result.Count;
+                result.Add(value.Clone());
+            }
         }
+        return result;
     }
 
     private static void ValidateParent(JsonElement value, string type)
     {
         ParentCancelled(value);
+        ValidateDates(value, type);
+        Segments(value, type);
+    }
+
+    private static void ValidateDates(JsonElement value, string type)
+    {
         var (start, end) = DateFields(type);
         foreach (var names in new[] { start, end })
         {
@@ -217,6 +231,10 @@ public static class TripItDrafts
                     previous = (previous.Date ?? part.Date, previous.Clock ?? part.Clock, previous.Zone ?? part.Zone, previous.Offset ?? part.Offset);
                 }
         }
+        var day = DateText(value, "date");
+        var startDay = DateText(value, "start_date");
+        CheckText(day, startDay);
+        CheckText(Date(value, start).Date, day ?? startDay);
     }
 
     private static bool? ParentCancelled(JsonElement value)
@@ -257,10 +275,12 @@ public static class TripItDrafts
         (string? Date, string? Clock, string? Zone, string? Offset) right)
     {
         CheckText(left.Date, right.Date);
-        CheckText(left.Clock, right.Clock);
+        CheckText(ComparableClock(left.Clock), ComparableClock(right.Clock));
         CheckText(left.Zone, right.Zone);
         CheckText(left.Offset, right.Offset);
     }
+
+    private static string? ComparableClock(string? clock) => clock is { Length: 8 } && clock.EndsWith(":00", StringComparison.Ordinal) ? clock[..5] : clock;
 
     private static JsonElement MergeObject(JsonElement left, JsonElement right, string? type = null)
     {
@@ -273,10 +293,7 @@ public static class TripItDrafts
             else if (IsSegmentField(pair.Name) && existing.ValueKind is JsonValueKind.Object or JsonValueKind.Array &&
                 pair.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
-                var segments = Values(left, pair.Name);
-                foreach (var segment in Values(right, pair.Name))
-                    if (!segments.Any(item => JsonElement.DeepEquals(item, segment))) segments.Add(segment.Clone());
-                fields[pair.Name] = JsonSerializer.SerializeToElement(segments);
+                fields[pair.Name] = JsonSerializer.SerializeToElement(MergeSegments(Values(left, pair.Name), Values(right, pair.Name), type));
             }
             else if (type is not null && IsDateField(pair.Name, type))
                 fields[pair.Name] = MergeDate(existing, pair.Value);
@@ -296,13 +313,85 @@ public static class TripItDrafts
             else if (type is not null && Types.ContainsKey(type) && (pair.Name is "is_cancelled" or "is_canceled") &&
                 Flag(left, pair.Name) is null && Flag(right, pair.Name) is not null)
                 fields[pair.Name] = pair.Value.Clone();
-        return JsonSerializer.SerializeToElement(fields);
+        var result = JsonSerializer.SerializeToElement(fields);
+        if (type is not null && Types.ContainsKey(type)) Segments(result, type);
+        return result;
     }
 
     private static bool MappedTextField(string name, string type) =>
         type == "Address" ? name is "address" or "city" :
         Types.TryGetValue(type, out var kind) && (name is "trip_id" or "display_name" or "name" or "primary_location" ||
             kind != "Unknown" && name is "description" or "text");
+
+    private static List<JsonElement> MergeSegments(IReadOnlyList<JsonElement> left, IReadOnlyList<JsonElement> right, string? type)
+    {
+        var result = left.Select(value => value.Clone()).ToList();
+        foreach (var segment in right)
+        {
+            var id = Text(segment, "id");
+            var index = id is null ? -1 : result.FindIndex(item => Text(item, "id") == id);
+            if (index >= 0) result[index] = MergeSegment(result[index], segment, type);
+            else if (!result.Any(item => JsonElement.DeepEquals(item, segment))) result.Add(segment.Clone());
+        }
+        return result;
+    }
+
+    private static JsonElement MergeSegment(JsonElement left, JsonElement right, string? type)
+    {
+        CheckSegment(left, right, type);
+        var fields = left.EnumerateObject().ToDictionary(pair => pair.Name, pair => pair.Value.Clone(), StringComparer.Ordinal);
+        foreach (var pair in right.EnumerateObject())
+        {
+            if (!fields.TryGetValue(pair.Name, out var existing) || existing.ValueKind == JsonValueKind.Null ||
+                existing.ValueKind == JsonValueKind.Array && existing.GetArrayLength() == 0)
+                fields[pair.Name] = pair.Value.Clone();
+            else if (type is not null && IsDateField(pair.Name, type))
+                fields[pair.Name] = MergeDate(existing, pair.Value);
+            else if (existing.ValueKind == JsonValueKind.Object && pair.Value.ValueKind == JsonValueKind.Object)
+                fields[pair.Name] = MergeObject(existing, pair.Value);
+            else if (pair.Name is "is_cancelled" or "is_canceled" && Flag(left, pair.Name) is null && Flag(right, pair.Name) is not null)
+                fields[pair.Name] = pair.Value.Clone();
+            else if (pair.Name is "date" or "start_date" && DateText(left, pair.Name) is null && DateText(right, pair.Name) is not null)
+                fields[pair.Name] = pair.Value.Clone();
+            else if (SegmentTextField(pair.Name) && Text(left, pair.Name) is null && Text(right, pair.Name) is not null)
+                fields[pair.Name] = pair.Value.Clone();
+        }
+        return JsonSerializer.SerializeToElement(fields);
+    }
+
+    private static void CheckSegment(JsonElement left, JsonElement right, string? type)
+    {
+        ValidateSegment(left, type);
+        ValidateSegment(right, type);
+        var leftCancellation = SegmentCancellation(left);
+        var rightCancellation = SegmentCancellation(right);
+        if ((leftCancellation ?? false) != (rightCancellation ?? false)) throw InvalidResponse();
+        foreach (var name in new[] { "start_airport_code", "end_airport_code", "start_city_name", "end_city_name",
+            "start_station_name", "end_station_name", "start_location", "end_location", "marketing_airline_code", "marketing_airline",
+            "marketing_flight_number", "carrier", "number" })
+            CheckText(Text(left, name), Text(right, name));
+        CheckText(Text(left, "marketing_airline_code") ?? Text(left, "marketing_airline"),
+            Text(right, "marketing_airline_code") ?? Text(right, "marketing_airline"));
+        CheckText(SegmentLocation(left, true), SegmentLocation(right, true));
+        CheckText(SegmentLocation(left, false), SegmentLocation(right, false));
+        if (type is not null)
+        {
+            var (start, end) = DateFields(type);
+            CheckDate(Date(left, start), Date(right, start));
+            CheckDate(Date(left, end), Date(right, end));
+            CheckText(DateText(left, "date") ?? DateText(left, "start_date"), DateText(right, "date") ?? DateText(right, "start_date"));
+        }
+    }
+
+    private static void ValidateSegment(JsonElement value, string? type)
+    {
+        SegmentCancellation(value);
+        if (type is not null) ValidateDates(value, type);
+    }
+
+    private static bool SegmentTextField(string name) => name is "start_airport_code" or "end_airport_code" or "start_city_name" or "end_city_name" or
+        "start_station_name" or "end_station_name" or "start_location" or "end_location" or "marketing_airline_code" or "marketing_airline" or
+        "marketing_flight_number" or "carrier" or "number";
 
     private static JsonElement MergeDate(JsonElement left, JsonElement right)
     {
@@ -320,8 +409,12 @@ public static class TripItDrafts
                 {
                     if (!fields.TryGetValue(pair.Name, out var existing) || existing.ValueKind == JsonValueKind.Null ||
                         pair.Name == "date" && DateText(left, "date") is null && DateText(right, "date") is not null ||
-                        pair.Name is "time" or "timezone" or "utc_offset" && Text(left, pair.Name) is null && Text(right, pair.Name) is not null)
+                        pair.Name == "time" && DatePart(left).Clock is null && DatePart(right).Clock is not null ||
+                        pair.Name is "timezone" or "utc_offset" && Text(left, pair.Name) is null && Text(right, pair.Name) is not null)
                         fields[pair.Name] = pair.Value.Clone();
+                    else if (pair.Name == "time" && leftPart.Clock is not null && rightPart.Clock is not null &&
+                        leftPart.Clock != rightPart.Clock)
+                        fields[pair.Name] = JsonSerializer.SerializeToElement(ComparableClock(leftPart.Clock));
                 }
             else if (rightPart.Date is not null && (!fields.TryGetValue("date", out var date) || DatePart(date).Date is null))
                 fields["date"] = right.Clone();
@@ -344,30 +437,56 @@ public static class TripItDrafts
         new(System.Net.HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned an invalid response.");
 
     private static bool Conflicting(TripItItem left, TripItItem right) =>
-        left.Kind != right.Kind || left.Title != right.Title || left.Time != right.Time || left.Status != right.Status ||
+        left.Kind != right.Kind || left.Title != right.Title || !EquivalentTime(left.Time, right.Time) || left.Status != right.Status ||
         left.Location != right.Location || left.Description != right.Description || left.Reference != right.Reference ||
         left.RecurrenceId != right.RecurrenceId || left.Cancelled != right.Cancelled || left.ProviderType != right.ProviderType ||
         left.ProviderObjectId != right.ProviderObjectId || left.ProviderSegmentId != right.ProviderSegmentId ||
         !left.UnknownFields.SequenceEqual(right.UnknownFields, StringComparer.Ordinal);
 
-    private static bool SegmentCancelled(JsonElement segment) =>
-        Flag(segment, "is_cancelled") == true || Flag(segment, "is_canceled") == true ||
-        (segment.TryGetProperty("Status", out var flightStatus) && Text(flightStatus, "flight_status") == "400");
+    private static bool EquivalentTime(TripItTime? left, TripItTime? right) =>
+        left == right || left is not null && right is not null &&
+        left with { LocalStart = ComparableLocalTime(left.LocalStart), LocalEnd = ComparableLocalTime(left.LocalEnd) } ==
+        right with { LocalStart = ComparableLocalTime(right.LocalStart), LocalEnd = ComparableLocalTime(right.LocalEnd) };
+
+    private static string? ComparableLocalTime(string? value) =>
+        value is { Length: 19 } && value.EndsWith(":00", StringComparison.Ordinal) ? value[..16] : value;
+
+    private static bool SegmentCancelled(JsonElement segment) => SegmentCancellation(segment) == true;
+
+    private static bool? SegmentCancellation(JsonElement segment)
+    {
+        var flag = ParentCancelled(segment);
+        var flightCancelled = segment.TryGetProperty("Status", out var status) && Text(status, "flight_status") == "400";
+        if (flag == false && flightCancelled) throw InvalidResponse();
+        return flag ?? (flightCancelled ? true : null);
+    }
 
     private static bool IsSegmentField(string name) => SegmentFields.Contains(name, StringComparer.Ordinal);
 
-    private static List<JsonElement> Segments(JsonElement value)
+    private static List<JsonElement> Segments(JsonElement value, string type, List<string>? warnings = null)
     {
+        var result = new List<JsonElement>();
         foreach (var key in SegmentFields)
-            if (Values(value, key) is { Count: > 0 } segments) return segments;
-        return [];
+            foreach (var segment in Values(value, key))
+            {
+                ValidateSegment(segment, type);
+                var id = Text(segment, "id");
+                var index = id is null ? -1 : result.FindIndex(item => Text(item, "id") == id);
+                if (index >= 0)
+                {
+                    if (JsonElement.DeepEquals(result[index], segment)) warnings?.Add("duplicate_object_reference");
+                    result[index] = MergeSegment(result[index], segment, type);
+                }
+                else result.Add(segment.Clone());
+            }
+        return result;
     }
 
     private static string SegmentIdentity(JsonElement value)
     {
         var start = Date(value, "StartDateTime", "StartDate", "DateTime");
         var end = Date(value, "EndDateTime", "EndDate");
-        var fields = new[] { start.Date, start.Clock, start.Zone, start.Offset, end.Date, end.Clock, end.Zone, end.Offset,
+        var fields = new[] { start.Date, ComparableClock(start.Clock), start.Zone, start.Offset, end.Date, ComparableClock(end.Clock), end.Zone, end.Offset,
             Text(value, "start_airport_code"), Text(value, "end_airport_code"), Text(value, "start_city_name"), Text(value, "end_city_name"),
             Text(value, "start_station_name"), Text(value, "end_station_name"), Text(value, "start_location"), Text(value, "end_location"),
             Text(value, "marketing_airline_code"), Text(value, "marketing_airline"), Text(value, "marketing_flight_number"),
@@ -426,9 +545,20 @@ public static class TripItDrafts
     private static (string? Date, string? Clock, string? Zone, string? Offset) DatePart(JsonElement value)
     {
         if (value.ValueKind == JsonValueKind.Object)
-            return (DateText(value, "date"), Text(value, "time"), Text(value, "timezone"), Text(value, "utc_offset"));
+            return (DateText(value, "date"), Clock(value), Text(value, "timezone"), Text(value, "utc_offset"));
         if (value.ValueKind == JsonValueKind.String) return (DateText(value.GetString()), null, null, null);
         return (null, null, null, null);
+    }
+
+    private static string? Clock(JsonElement value)
+    {
+        if (!value.TryGetProperty("time", out var field) || field.ValueKind == JsonValueKind.Null) return null;
+        if (field.ValueKind != JsonValueKind.String) throw InvalidResponse();
+        var text = field.GetString();
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        if (!TimeOnly.TryParseExact(text, ["HH:mm", "HH:mm:ss"], CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+            throw InvalidResponse();
+        return text;
     }
 
     private static string? Utc((string? Date, string? Clock, string? Zone, string? Offset) value)
@@ -474,12 +604,14 @@ public static class TripItDrafts
 
     private static string? Location(JsonElement value)
     {
-        var origin = Text(value, "start_airport_code") ?? Text(value, "start_city_name") ?? Text(value, "start_station_name") ??
-            Text(value, "start_location");
-        var destination = Text(value, "end_airport_code") ?? Text(value, "end_city_name") ?? Text(value, "end_station_name") ??
-            Text(value, "end_location");
+        var origin = SegmentLocation(value, true);
+        var destination = SegmentLocation(value, false);
         return origin is null ? destination : destination is null ? origin : origin + " -> " + destination;
     }
+
+    private static string? SegmentLocation(JsonElement value, bool start) =>
+        start ? Text(value, "start_airport_code") ?? Text(value, "start_city_name") ?? Text(value, "start_station_name") ?? Text(value, "start_location") :
+            Text(value, "end_airport_code") ?? Text(value, "end_city_name") ?? Text(value, "end_station_name") ?? Text(value, "end_location");
 
     private static List<JsonElement> Values(JsonElement value, string name)
     {
