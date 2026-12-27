@@ -104,6 +104,9 @@ public sealed class CosmosGatewayTests
         Assert.IsFalse(store.Snapshot().Any(item => item.Type == "tripit-state" && item.Data.Text("owner_id") == owner));
         Assert.AreEqual("fresh", store.Snapshot().Single(item => item.Type == "tripit-draft" && item.Data.Text("owner_id") == owner).Data.Text("provider_trip_id"));
         Assert.IsTrue(store.BatchSizes.All(size => size <= 100));
+    }
+
+    [TestMethod]
     public async Task Membership_lookup_is_user_indexed_and_sees_writes_from_another_client()
     {
         var backing = new ConcurrentDictionary<string, CosmosItem>();

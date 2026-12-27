@@ -251,6 +251,9 @@ public sealed class TripItOAuthBatchTests
         public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(items.ContainsKey(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == "member" &&
+                item.Data.TryGetProperty("user_id", out var owner) && owner.GetString() == user).ToArray());
         public void Seed(string type, string[] keys, object data, string? trip = null)
         {
             var id = type + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\0', keys)))).ToLowerInvariant();
