@@ -50,9 +50,11 @@ must not carry it.
 
 In `M01 checks`, the separate `coverage` job runs these fixtures and measures
 the exact PR head (not the merge commit), or the exact push/dispatch SHA. The
-`travel-coverage` artifact retains `measurement/coverage-receipt.json`, raw
-reports and `coverage-gate-tests.json` for 5 days (the effective repository
-retention cap), including below-floor runs.
+`travel-coverage-<run-attempt>` artifact (for example `travel-coverage-2`)
+retains `measurement/coverage-receipt.json`, raw reports and
+`coverage-gate-tests.json` for 5 days (the effective repository retention
+cap), including below-floor runs. The attempt suffix keeps a rerun's upload
+distinct from earlier attempts.
 Hosted receipts add the GitHub repository, run ID, attempt, workflow/job, event,
 and exact attempt URL; a local receipt does not claim a hosted run. The raw
 report is validated against its receipt hash and counts; a missing or stale
@@ -71,9 +73,13 @@ compares it to the current PR head returned by GitHub before fetching. If the
 head changed (including on a rerun), the job fails closed rather than
 associating another commit with that event. It verifies both `FETCH_HEAD` and
 the checked-out `HEAD`. It captures the executing workflow revision's checkout
-script and fixture/measurement tools separately from the PR checkout, so an
-unrebased head cannot change which checkout script is tested or remove the gate
-tooling. The measurement tool uses the PR checkout as its repository directory. The shell
-and receipt fixtures run independently, so a shell failure does not suppress
-the receipt fixture report. Run the shell fixture locally with
-`bash infra/coverage/exact-head.test.sh`.
+script, fixture/measurement tools and `.config/dotnet-tools.json` separately
+from the PR checkout, so an unrebased head cannot change which checkout script
+is tested, remove the gate tooling or select a different Coverlet version. The
+measurement tool uses the PR checkout as its repository and build/test working
+directory; it installs the captured manifest's pinned Coverlet version into an
+isolated tool path and runs that executable directly. Local measurement defaults
+to the repository manifest; `-ToolManifest` can explicitly select another
+manifest. The shell and receipt fixtures run independently, so a shell failure
+does not suppress the receipt fixture report. Run the shell fixture locally
+with `bash infra/coverage/exact-head.test.sh`.

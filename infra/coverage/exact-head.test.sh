@@ -23,6 +23,7 @@ git() {
     if grep -Fq "git fetch --no-tags origin $WORKFLOW_SHA" "$MOCK_CALLS"; then return 0; fi
     return 1
   fi
+  if [[ "$1" == "show" && "$2" == *:.config/dotnet-tools.json && "${MOCK_MISSING_MANIFEST:-}" == "1" ]]; then return 1; fi
   if [[ "$1" == "show" ]]; then printf 'mock %s\n' "$2"; fi
   return 0
 }
@@ -43,7 +44,7 @@ reset() {
   : > "$MOCK_CALLS"
   : > "$GITHUB_OUTPUT"
   export EVENT_NAME=pull_request EVENT_SHA="$merge" WORKFLOW_SHA="$head" MOCK_CURRENT_HEAD="$head" GITHUB_RUN_ATTEMPT=1
-  unset MOCK_FETCH_HEAD MOCK_CHECKOUT_HEAD MOCK_API_FAIL MOCK_FETCH_FAIL MOCK_WORKFLOW_MISSING
+  unset MOCK_FETCH_HEAD MOCK_CHECKOUT_HEAD MOCK_API_FAIL MOCK_FETCH_FAIL MOCK_WORKFLOW_MISSING MOCK_MISSING_MANIFEST
   printf '{"pull_request":{"number":142,"head":{"sha":"%s"}}}\n' "$head" > "$GITHUB_EVENT_PATH"
 }
 
@@ -64,9 +65,10 @@ assert_fetch() {
   grep -Fxq 'git rev-parse HEAD' "$MOCK_CALLS"
   grep -Fxq "sha=$expected" "$GITHUB_OUTPUT"
   grep -Fxq "tooling=$RUNNER_TEMP/travel-coverage-tooling" "$GITHUB_OUTPUT"
-  for file in exact-head.sh exact-head.test.sh verify.test.ps1 verify.ps1 measure.ps1; do
+  for file in exact-head.sh exact-head.test.sh verify.test.ps1 verify.ps1 measure.ps1 dotnet-tools.json; do
     test -s "$RUNNER_TEMP/travel-coverage-tooling/$file"
   done
+  grep -Fxq "mock $WORKFLOW_SHA:.config/dotnet-tools.json" "$RUNNER_TEMP/travel-coverage-tooling/dotnet-tools.json"
 }
 
 assert_no_fetch() {
@@ -79,6 +81,7 @@ reset
 run pass ''
 assert_fetch "$head"
 grep -Fxq 'gh api repos/Jamula/Travel/pulls/142 --jq .head.sha' "$MOCK_CALLS"
+grep -Fxq "git show $head:.config/dotnet-tools.json" "$MOCK_CALLS"
 echo 'same head uses event snapshot and verifies fetched and checked-out HEAD'
 
 reset
@@ -96,7 +99,17 @@ grep -Fxq "git show $other:infra/coverage/exact-head.test.sh" "$MOCK_CALLS"
 grep -Fxq "git show $other:infra/coverage/verify.test.ps1" "$MOCK_CALLS"
 grep -Fxq "git show $other:infra/coverage/verify.ps1" "$MOCK_CALLS"
 grep -Fxq "git show $other:infra/coverage/measure.ps1" "$MOCK_CALLS"
+grep -Fxq "git show $other:.config/dotnet-tools.json" "$MOCK_CALLS"
+if grep -Fq "git show $head:.config/dotnet-tools.json" "$MOCK_CALLS"; then exit 1; fi
 echo 'distinct executing revision tooling is captured separately from PR head'
+
+reset
+export WORKFLOW_SHA="$other" MOCK_MISSING_MANIFEST=1
+run fail ''
+grep -Fxq "git show $other:.config/dotnet-tools.json" "$MOCK_CALLS"
+if grep -Fq 'git checkout' "$MOCK_CALLS" || [[ -s "$GITHUB_OUTPUT" ]]; then exit 1; fi
+test ! -s "$RUNNER_TEMP/travel-coverage-tooling/dotnet-tools.json"
+echo 'missing executing revision manifest fails before checkout'
 
 reset
 export WORKFLOW_SHA="$other" MOCK_WORKFLOW_MISSING=1

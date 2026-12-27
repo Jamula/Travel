@@ -108,12 +108,12 @@ jobs:
         env:
           EXPECTED_COMMIT: ${{ steps.checkout.outputs.sha }}
           TOOLING: ${{ steps.checkout.outputs.tooling }}
-        run: pwsh -NoProfile -File "$TOOLING/measure.ps1" -OutputDirectory "$RUNNER_TEMP/travel-coverage/measurement" -ExpectedCommit "$EXPECTED_COMMIT" -RepositoryDirectory "$GITHUB_WORKSPACE"
+        run: pwsh -NoProfile -File "$TOOLING/measure.ps1" -OutputDirectory "$RUNNER_TEMP/travel-coverage/measurement" -ExpectedCommit "$EXPECTED_COMMIT" -RepositoryDirectory "$GITHUB_WORKSPACE" -ToolManifest "$TOOLING/dotnet-tools.json"
       - name: Publish exact-head coverage evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: travel-coverage
+          name: travel-coverage-${{ github.run_attempt }}
           path: ${{ runner.temp }}/travel-coverage
           if-no-files-found: error
           retention-days: 5

@@ -4,16 +4,25 @@ param(
     [string] $OutputDirectory,
     [ValidatePattern('^[0-9a-fA-F]{64}$')]
     [string] $ExpectedCommit,
-    [string] $RepositoryDirectory = (Join-Path $PSScriptRoot '..' '..')
+    [string] $RepositoryDirectory = (Join-Path $PSScriptRoot '..' '..'),
+    [string] $ToolManifest
 )
 
 $ErrorActionPreference = 'Stop'
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 if ($ExpectedCommit) { $ExpectedCommit = $ExpectedCommit.ToLowerInvariant() }
+if (-not $ToolManifest) { $ToolManifest = Join-Path $RepositoryDirectory '.config' 'dotnet-tools.json' }
+$ToolManifest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ToolManifest)
+$toolPath = $null
 
 function Invoke-DotNet {
     & dotnet @args
     if ($LASTEXITCODE -ne 0) { throw "dotnet $($args -join ' ') failed (exit $LASTEXITCODE)." }
+}
+
+function Invoke-Coverlet {
+    & $coverlet @args
+    if ($LASTEXITCODE -ne 0) { throw "coverlet $($args -join ' ') failed (exit $LASTEXITCODE)." }
 }
 
 function Get-CleanHead {
@@ -65,12 +74,19 @@ try {
     } | Sort-Object Version -Descending | Select-Object -First 1
     if (-not $sdk) { throw 'Install a stable .NET 10 SDK before collecting Travel coverage.' }
     $sdkDll = Join-Path $sdk.Root $sdk.Version 'dotnet.dll'
-    $manifest = Get-Content -Raw -LiteralPath '.config/dotnet-tools.json' | ConvertFrom-Json
+    $manifest = Get-Content -Raw -LiteralPath $ToolManifest | ConvertFrom-Json
     $coverletVersion = $manifest.tools.'coverlet.console'.version
+    if ($coverletVersion -isnot [string] -or $coverletVersion -cnotmatch '^\d+\.\d+\.\d+$' -or
+        @($manifest.tools.'coverlet.console'.commands) -cnotcontains 'coverlet') {
+        throw "Missing or invalid pinned coverlet.console tool in $ToolManifest."
+    }
 
     # A new directory prevents reuse of coverage from a different run.
     New-Item -ItemType Directory -Path $out | Out-Null
-    Invoke-DotNet $sdkDll tool restore
+    $toolPath = Join-Path $out '.tools'
+    Invoke-DotNet $sdkDll tool install coverlet.console --version $coverletVersion --tool-path $toolPath
+    $coverlet = Join-Path $toolPath $(if ($IsWindows) { 'coverlet.exe' } else { 'coverlet' })
+    if (-not (Test-Path -LiteralPath $coverlet -PathType Leaf)) { throw "Missing installed Coverlet executable: $coverlet." }
     Invoke-DotNet $sdkDll restore Travel.sln
     # .NET 10 SourceLink may reject native SHA-256 OIDs on this host.
     Invoke-DotNet $sdkDll build Travel.sln -c Release --no-restore --no-incremental '-p:EnableSourceLink=false'
@@ -89,12 +105,12 @@ try {
         $assembly = Join-Path (Split-Path $project) 'bin' 'Release' 'net10.0' "$name.dll"
         $stem = Join-Path $out $name.Replace('.', '-')
         $targetArgs = "`"$sdkDll`" test `"$project`" -c Release --no-build --no-restore --results-directory `"$out`" --logger `"trx;LogFileName=$name.trx`""
-        $options = @($sdkDll, 'tool', 'run', 'coverlet', $assembly, '--target', 'dotnet',
+        $options = @($assembly, '--target', 'dotnet',
             '--targetargs', $targetArgs, '--output', $stem, '--format', 'json',
             '--format', 'cobertura')
         foreach ($module in $assemblies) { $options += @('--include', "[$module]*") }
         if ($previous) { $options += @('--merge-with', $previous) }
-        Invoke-DotNet @options
+        Invoke-Coverlet @options
         $previous = "$stem.json"
         $report = Get-Content -Raw -LiteralPath "$stem.cobertura.xml"
         if (-not (Test-Path -LiteralPath $previous -PathType Leaf)) {
@@ -142,6 +158,7 @@ try {
 
     Write-Output "Coverage receipt: $receipt"
     if ($env:GITHUB_STEP_SUMMARY) {
+        $artifact = if ($run) { "travel-coverage-$($run.attempt)" } else { 'travel-coverage-<run-attempt>' }
         @(
             '### Exact-head synthetic .NET coverage'
             ''
@@ -153,11 +170,14 @@ try {
             '| Independent floors | 95% lines; 95% branches |'
             '| Native GitHub rule | 98% minimum; zero drop (separate from this producer) |'
             ''
-            'See the `travel-coverage` artifact for the receipt, raw reports and negative gate fixtures.'
+            "See the ``$artifact`` artifact for the receipt, raw reports and negative gate fixtures."
         ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
     }
     if ($run) { & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head -CurrentRun }
     else { & "$PSScriptRoot/verify.ps1" -Receipt $receipt -ExpectedCommit $head }
 } finally {
     Pop-Location
+    if ($toolPath -and (Test-Path -LiteralPath $toolPath -PathType Container)) {
+        Remove-Item -LiteralPath $toolPath -Recurse -Force
+    }
 }

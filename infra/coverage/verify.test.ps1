@@ -7,6 +7,8 @@ $receipt = Join-Path $dir.FullName 'coverage-receipt.json'
 $raw = Join-Path $dir.FullName 'fixture.cobertura.xml'
 $head = 'a' * 64
 $results = [Collections.Generic.List[object]]::new()
+$fixtureKey = $null
+$fixtureHash = $null
 $hosted = [ordered]@{
     GITHUB_ACTIONS = 'true'
     GITHUB_SERVER_URL = 'https://github.com'
@@ -25,15 +27,16 @@ foreach ($key in $hosted.Keys) {
     [Environment]::SetEnvironmentVariable($key, $hosted[$key], 'Process')
 }
 
-function New-Fixture($lines = 9500, $branches = 9500, $commit = $head, $total = 10000) {
+function New-Fixture($lines = 950, $branches = 950, $commit = $head, $total = 1000) {
     if (Test-Path -LiteralPath $receipt) { Remove-Item -LiteralPath $receipt }
-    if (Test-Path -LiteralPath $raw) { Remove-Item -LiteralPath $raw }
-    $xml = @"
-<coverage lines-covered="$lines" lines-valid="$total" branches-covered="$branches" branches-valid="$total">
-  <packages><package name="Travel.Api"/><package name="Travel.Azure"/><package name="Travel.Web"/></packages>
-</coverage>
-"@
-    Set-Content -LiteralPath $raw -Value $xml
+    $key = "$lines/$branches/$total"
+    $hash = if (Test-Path -LiteralPath $raw) { (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash }
+    if ($key -cne $script:fixtureKey -or $hash -cne $script:fixtureHash) {
+        $xml = New-Cobertura $lines $branches $total
+        Set-Content -LiteralPath $raw -Value $xml
+        $script:fixtureKey = $key
+        $script:fixtureHash = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash
+    }
     $data = @{
         schemaVersion = 2
         repository = 'Jamula/Travel'
@@ -55,11 +58,68 @@ function New-Fixture($lines = 9500, $branches = 9500, $commit = $head, $total = 
         floors = @{ lines = 95; branches = 95 }
         assemblies = @('Travel.Web', 'Travel.Api', 'Travel.Azure')
         cobertura = 'fixture.cobertura.xml'
-        coberturaSha256 = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash.ToLowerInvariant()
+        coberturaSha256 = $script:fixtureHash.ToLowerInvariant()
         lines = @{ covered = $lines; total = $total }
         branches = @{ covered = $branches; total = $total }
     }
     $data
+}
+
+function New-Cobertura($coveredLines, $coveredBranches, $total) {
+    $xml = [Text.StringBuilder]::new()
+    $null = $xml.AppendLine("<coverage lines-covered=`"$coveredLines`" lines-valid=`"$total`" branches-covered=`"$coveredBranches`" branches-valid=`"$total`">")
+    $null = $xml.AppendLine('<packages>')
+    $names = @('Travel.Api', 'Travel.Azure', 'Travel.Web')
+    $remainingLines = $coveredLines
+    $remainingBranches = $coveredBranches
+    $remainingTotal = $total
+    foreach ($name in $names) {
+        $packageTotal = [int] [Math]::Ceiling($remainingTotal / ($names.Count - [array]::IndexOf($names, $name)))
+        $packageLines = [Math]::Min($remainingLines, $packageTotal)
+        $packageBranches = [Math]::Min($remainingBranches, $packageTotal)
+        $remainingLines -= $packageLines
+        $remainingBranches -= $packageBranches
+        $remainingTotal -= $packageTotal
+        $rate = if ($packageTotal) { ([decimal] $packageBranches / $packageTotal).ToString('0.0000', [Globalization.CultureInfo]::InvariantCulture) } else { '1' }
+        $lineRate = if ($packageTotal) { ([decimal] $packageLines / $packageTotal).ToString('0.0000', [Globalization.CultureInfo]::InvariantCulture) } else { '1' }
+        $complexity = [Math]::Max(1, $packageTotal)
+        $null = $xml.AppendLine("<package name=`"$name`" line-rate=`"$lineRate`" branch-rate=`"$rate`" complexity=`"$complexity`"><classes>")
+        $null = $xml.AppendLine("<class name=`"$name.Fixture`" filename=`"$name/Fixture.cs`" line-rate=`"$lineRate`" branch-rate=`"$rate`" complexity=`"$complexity`"><methods>")
+        $null = $xml.AppendLine("<method name=`"Fixture`" signature=`"()`" line-rate=`"$lineRate`" branch-rate=`"$rate`" complexity=`"$complexity`"><lines>")
+        $lineXml = [Text.StringBuilder]::new()
+        $branchCount = 0
+        for ($line = 1; $line -le $packageTotal; $line++) {
+            $hits = if ($line -le $packageLines) { 1 } else { 0 }
+            $branch = ''
+            $conditions = ''
+            if ($branchCount -lt $packageTotal -and $line -le [Math]::Ceiling($packageTotal / 2)) {
+                $branchTotal = [Math]::Min(2, $packageTotal - $branchCount)
+                $branchCovered = [Math]::Min($branchTotal, [Math]::Max(0, $packageBranches - $branchCount))
+                $percent = ([decimal] $branchCovered * 100 / $branchTotal).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
+                $branch = " branch=`"True`" condition-coverage=`"$percent% ($branchCovered/$branchTotal)`""
+                $conditions = "<conditions><condition number=`"1`" type=`"jump`" coverage=`"$percent%`"/></conditions>"
+                $branchCount += $branchTotal
+            } else { $branch = ' branch="False"' }
+            $end = if ($conditions) { ">$conditions</line>" } else { '/>' }
+            $null = $lineXml.AppendLine("<line number=`"$line`" hits=`"$hits`"$branch$end")
+        }
+        $null = $xml.Append($lineXml.ToString())
+        $null = $xml.AppendLine('</lines></method></methods><lines>')
+        $null = $xml.Append($lineXml.ToString())
+        $null = $xml.AppendLine('</lines></class></classes></package>')
+    }
+    $null = $xml.AppendLine('</packages></coverage>')
+    $xml.ToString()
+}
+
+function Set-Cobertura($data, $xml) {
+    $xml.Save($raw)
+    $data.coberturaSha256 = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-Cobertura {
+    [xml] $xml = Get-Content -Raw -LiteralPath $raw
+    return $xml
 }
 
 function Write-Fixture($data) {
@@ -73,7 +133,7 @@ function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt, [stri
     try {
         $path = if ($BareReceipt) { Split-Path -Leaf $receipt } else { $receipt }
         $options = @{ Receipt = $path; ExpectedCommit = $head }
-        if ($ExpectedRun) { $options.ExpectedRun = $ExpectedRun }
+        if ($PSBoundParameters.ContainsKey('ExpectedRun')) { $options.ExpectedRun = $ExpectedRun }
         if ($CurrentRun) { $options.CurrentRun = $true }
         & "$PSScriptRoot/verify.ps1" @options
     }
@@ -94,13 +154,13 @@ function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt, [stri
 
 try {
     Test-Receipt 'missing-receipt-fails' $null 'Missing coverage receipt.'
-    Test-Receipt 'exact-floors-pass' (New-Fixture) $null
+    Test-Receipt 'exact-floors-pass' (New-Fixture 9500 9500 $head 10000) $null
     Test-Receipt 'bare-relative-receipt-passes' (New-Fixture) $null -BareReceipt
-    Test-Receipt 'line-below-floor-fails-independently' (New-Fixture 9499 9500) 'Coverage below 95% for lines.'
-    Test-Receipt 'branch-below-floor-fails-independently' (New-Fixture 9500 9499) 'Coverage below 95% for branches.'
-    Test-Receipt 'both-below-floor-fail' (New-Fixture 9499 9499) 'Coverage below 95% for lines and branches.'
-    Test-Receipt 'unrounded-line-below-floor-fails' (New-Fixture 94999 95000 $head 100000) 'Coverage below 95% for lines.'
-    Test-Receipt 'unrounded-branch-below-floor-fails' (New-Fixture 95000 94999 $head 100000) 'Coverage below 95% for branches.'
+    Test-Receipt 'line-below-floor-fails-independently' (New-Fixture 949 950) 'Coverage below 95% for lines.'
+    Test-Receipt 'branch-below-floor-fails-independently' (New-Fixture 950 949) 'Coverage below 95% for branches.'
+    Test-Receipt 'both-below-floor-fail' (New-Fixture 949 949) 'Coverage below 95% for lines and branches.'
+    Test-Receipt 'unrounded-line-below-floor-fails' (New-Fixture 19000 19001 $head 20001) 'Coverage below 95% for lines.'
+    Test-Receipt 'unrounded-branch-below-floor-fails' (New-Fixture 19001 19000 $head 20001) 'Coverage below 95% for branches.'
     $data = New-Fixture
     $data.branches.covered = $null
     Test-Receipt 'missing-branch-count-fails' $data 'Missing or invalid branches coverage counts.'
@@ -108,13 +168,13 @@ try {
     $data.lines.total = 0
     Test-Receipt 'zero-line-total-fails' $data 'Missing or invalid lines coverage counts.'
     $data = New-Fixture
-    $data.branches.covered = 10001
+    $data.branches.covered = 1001
     Test-Receipt 'branch-count-above-total-fails' $data 'Missing or invalid branches coverage counts.'
     $data = New-Fixture
-    $data.lines.covered = '9500'
+    $data.lines.covered = '950'
     Test-Receipt 'non-integer-line-count-fails' $data 'Missing or invalid lines coverage counts.'
     $stale = 'b' * 64
-    Test-Receipt 'stale-receipt-fails' (New-Fixture 9500 9500 $stale) "Stale coverage receipt: expected $head, got $stale."
+    Test-Receipt 'stale-receipt-fails' (New-Fixture 950 950 $stale) "Stale coverage receipt: expected $head, got $stale."
     $data = New-Fixture
     $data.commitOid = 'invalid'
     Test-Receipt 'invalid-commit-fails' $data 'Missing or invalid coverage commit OID.'
@@ -149,6 +209,40 @@ try {
     $data = New-Fixture
     $data.run.eventSha = 'invalid'
     Test-Receipt 'invalid-hosted-event-sha-fails' $data 'Missing or stale GitHub Actions coverage provenance.'
+    foreach ($invalid in @('', 0, $false)) {
+        $data = New-Fixture
+        $data.run.eventSha = $invalid
+        $name = if ($invalid -is [bool]) { 'false' } elseif ($invalid -is [int]) { 'zero' } else { 'empty' }
+        Test-Receipt "falsy-hosted-event-sha-$name-fails" $data 'Missing or stale GitHub Actions coverage provenance.'
+    }
+    $data = New-Fixture
+    $data.run.Remove('eventSha')
+    Test-Receipt 'pull-request-without-event-sha-passes' $data $null
+    $data = New-Fixture
+    $data.run.eventSha = $null
+    Test-Receipt 'pull-request-with-null-event-sha-passes' $data $null
+    $data = New-Fixture
+    $mergeSha = 'b' * 64
+    $data.run.eventSha = $mergeSha
+    Test-Receipt 'pull-request-merge-sha-differs-from-measured-commit' $data $null -ExpectedRun "{`"eventSha`":`"$mergeSha`"}"
+    foreach ($event in @('push', 'workflow_dispatch')) {
+        $data = New-Fixture
+        $data.run.event = $event
+        $data.run.eventSha = $head.ToUpperInvariant()
+        Test-Receipt "$event-matching-event-sha-passes" $data $null -ExpectedRun '{"id":"123","attempt":1}'
+        $data = New-Fixture
+        $data.run.event = $event
+        $data.run.Remove('eventSha')
+        Test-Receipt "$event-missing-event-sha-fails" $data 'Missing or stale GitHub Actions coverage provenance.' -ExpectedRun '{"id":"123","attempt":1}'
+        $data = New-Fixture
+        $data.run.event = $event
+        $data.run.eventSha = $null
+        Test-Receipt "$event-null-event-sha-fails" $data 'Missing or stale GitHub Actions coverage provenance.'
+        $data = New-Fixture
+        $data.run.event = $event
+        $data.run.eventSha = 'b' * 64
+        Test-Receipt "$event-mismatched-event-sha-fails" $data 'Missing or stale GitHub Actions coverage provenance.' -ExpectedRun '{"id":"123","attempt":1}'
+    }
     $data = New-Fixture
     $data.run.workflow = ''
     Test-Receipt 'empty-hosted-workflow-fails' $data 'Missing or stale GitHub Actions coverage provenance.'
@@ -174,7 +268,32 @@ try {
     $data = New-Fixture
     Test-Receipt 'explicit-empty-run-fails' $data 'Missing or invalid expected GitHub Actions coverage provenance.' -ExpectedRun '{}'
     $data = New-Fixture
+    Test-Receipt 'explicit-empty-string-run-fails' $data 'Missing or invalid expected GitHub Actions coverage provenance.' -ExpectedRun ''
+    $data = New-Fixture
+    Test-Receipt 'explicit-whitespace-run-fails' $data 'Missing or invalid expected GitHub Actions coverage provenance.' -ExpectedRun '  '
+    $data = New-Fixture
+    Test-Receipt 'explicit-empty-run-with-current-run-fails' $data 'Use either ExpectedRun or CurrentRun, not both.' -ExpectedRun '' -CurrentRun
+    $data = New-Fixture
+    $data.classification = 'LOCAL_SYNTHETIC_NOT_LIVE'
+    $data.Remove('run')
+    Test-Receipt 'explicit-empty-run-with-local-receipt-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ExpectedRun ''
+    $data = New-Fixture
     Test-Receipt 'producer-current-run-passes' $data $null -CurrentRun
+    $originalEvent = $env:GITHUB_EVENT_NAME
+    $originalSha = $env:GITHUB_SHA
+    try {
+        $env:GITHUB_EVENT_NAME = 'push'
+        $data = New-Fixture
+        $data.run.event = 'push'
+        Test-Receipt 'producer-current-push-matching-sha-passes' $data $null -CurrentRun
+        $env:GITHUB_SHA = $null
+        $data = New-Fixture
+        $data.run.event = 'push'
+        Test-Receipt 'producer-current-push-missing-env-sha-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -CurrentRun
+    } finally {
+        $env:GITHUB_EVENT_NAME = $originalEvent
+        $env:GITHUB_SHA = $originalSha
+    }
     $data = New-Fixture
     $data.run.id = '124'
     $data.run.url = 'https://github.com/Jamula/Travel/actions/runs/124/attempts/1'
@@ -216,7 +335,7 @@ try {
     Add-Content -LiteralPath $raw ' '
     Test-Receipt 'stale-cobertura-fails' $data 'Stale Cobertura coverage report: SHA-256 does not match the receipt.'
     $data = New-Fixture
-    $data.branches.covered = 9499
+    $data.branches.covered = 949
     Test-Receipt 'receipt-raw-count-mismatch-fails' $data 'Stale branches coverage counts: receipt does not match Cobertura.'
     $data = New-Fixture
     $data.assemblies = @('Travel.Api', 'Travel.Web')
@@ -226,13 +345,109 @@ try {
     $data.coberturaSha256 = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash.ToLowerInvariant()
     Test-Receipt 'missing-cobertura-assembly-fails' $data 'Missing or invalid Cobertura coverage assemblies.'
     $data = New-Fixture
-    Set-Content -LiteralPath $raw '<coverage lines-covered="9500" lines-valid="10000"><packages><package name="Travel.Api"/><package name="Travel.Azure"/><package name="Travel.Web"/></packages></coverage>'
+    Set-Content -LiteralPath $raw '<coverage lines-covered="950" lines-valid="1000"><packages><package name="Travel.Api"/><package name="Travel.Azure"/><package name="Travel.Web"/></packages></coverage>'
     $data.coberturaSha256 = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash.ToLowerInvariant()
     Test-Receipt 'missing-cobertura-branch-count-fails' $data 'Missing or invalid Cobertura branches coverage counts.'
     $data = New-Fixture
     $data.schemaVersion = 1
     $data.Remove('floors')
     Test-Receipt 'legacy-hashed-receipt-passes' $data $null
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    foreach ($package in $xml.coverage.packages.package) {
+        $name = $package.name
+        $null = $package.RemoveAll()
+        $null = $package.SetAttribute('name', $name)
+    }
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-packages-without-classes-fail' $data 'Missing or invalid Cobertura coverage detail: Missing or invalid Cobertura coverage detail for Travel.Api.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $package = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Azure"]')
+    $class = $package.SelectSingleNode('classes/class')
+    $null = $class.RemoveChild($class.SelectSingleNode('methods'))
+    $null = $class.RemoveChild($class.SelectSingleNode('lines'))
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-assembly-without-lines-fails' $data 'Missing or invalid Cobertura coverage detail: Missing or invalid Cobertura coverage detail for Travel.Azure.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    foreach ($line in $xml.SelectNodes('//line[@branch="True"]')) {
+        $null = $line.RemoveAttribute('condition-coverage')
+        $line.SetAttribute('branch', 'False')
+        $conditions = $line.SelectSingleNode('conditions')
+        if ($conditions) { $null = $line.RemoveChild($conditions) }
+    }
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-without-branch-detail-fails' $data 'Missing or invalid Cobertura coverage detail: Missing or invalid Cobertura branch coverage detail for Travel.Api.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $xml.coverage.SetAttribute('lines-covered', '951')
+    $data.lines.covered = 951
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-claimed-lines-without-detail-fail' $data 'Stale Cobertura lines coverage detail: does not match report totals.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $xml.coverage.SetAttribute('branches-covered', '951')
+    $data.branches.covered = 951
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-claimed-branches-without-detail-fail' $data 'Stale Cobertura branches coverage detail: does not match report totals.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    foreach ($line in $xml.SelectNodes('/coverage/packages/package[@name="Travel.Api"]/classes/class//line[@number="1"]')) { $line.SetAttribute('hits', '0') }
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-line-hits-do-not-match-claimed-totals' $data 'Stale Cobertura lines coverage detail: does not match report totals.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $line = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class/lines/line[@number="1"]')
+    $line.SetAttribute('hits', '0')
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-class-method-line-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Inconsistent Cobertura class coverage lines.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    foreach ($line in $xml.SelectNodes('/coverage/packages/package[@name="Travel.Api"]/classes/class//line[@number="1"]')) {
+        $line.SetAttribute('condition-coverage', '0% (0/2)')
+    }
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-branch-detail-does-not-match-method-rate' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage rate.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $line = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class/lines/line[@number="1"]')
+    $line.SetAttribute('condition-coverage', '0% (2/2)')
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-branch-percentage-does-not-match-counts' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage percentage.'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    foreach ($class in $xml.SelectNodes('//class')) { $null = $class.RemoveChild($class.SelectSingleNode('methods')) }
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-class-line-detail-without-methods-passes' $data $null
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $classes = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes')
+    $generated = $xml.CreateElement('class')
+    $generated.SetAttribute('name', 'Travel.Api.Generated')
+    $generated.SetAttribute('complexity', '2')
+    $generated.SetAttribute('branch-rate', '1')
+    $null = $generated.AppendChild($xml.CreateElement('methods'))
+    $null = $generated.AppendChild($xml.CreateElement('lines'))
+    $null = $classes.AppendChild($generated)
+    $xml.coverage.SetAttribute('branches-covered', '952')
+    $xml.coverage.SetAttribute('branches-valid', '1002')
+    $data.branches.covered = 952
+    $data.branches.total = 1002
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-branch-only-generated-class-reconciles' $data $null
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $class = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class')
+    $method = $class.SelectSingleNode('methods/method')
+    $class.SetAttribute('complexity', '336')
+    $method.SetAttribute('complexity', '336')
+    $xml.coverage.SetAttribute('branches-covered', '952')
+    $xml.coverage.SetAttribute('branches-valid', '1002')
+    $data.branches.covered = 952
+    $data.branches.total = 1002
+    Set-Cobertura $data $xml
+    Test-Receipt 'cobertura-method-branches-without-line-detail-reconcile' $data $null
 } finally {
     foreach ($key in $original.Keys) { [Environment]::SetEnvironmentVariable($key, $original[$key], 'Process') }
     if (Test-Path -LiteralPath $expectedRun) { Remove-Item -LiteralPath $expectedRun }

@@ -26,7 +26,7 @@ fi
 git fetch --no-tags origin "$EVENT_SHA"
 test "$(git rev-parse FETCH_HEAD)" = "$EVENT_SHA"
 test -s "$tooling/exact-head.sh"
-for file in infra/coverage/exact-head.test.sh infra/coverage/verify.test.ps1 infra/coverage/verify.ps1 infra/coverage/measure.ps1; do
+for file in .config/dotnet-tools.json infra/coverage/exact-head.test.sh infra/coverage/verify.test.ps1 infra/coverage/verify.ps1 infra/coverage/measure.ps1; do
   git show "$WORKFLOW_SHA:$file" > "$tooling/$(basename "$file")"
   test -s "$tooling/$(basename "$file")"
 done
