@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Microsoft.Extensions.Options;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
@@ -108,6 +109,7 @@ public static class Observability
                 AllowAutoRedirect = false,
                 UseCookies = false
             });
+        services.AddOptions<OtlpExporterOptions>();
         var endpoint = ResolveEndpoint(options.OtelEndpoint, Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT"));
         logging.ClearProviders();
         logging.AddFilter("Microsoft", LogLevel.None);
@@ -122,10 +124,10 @@ public static class Observability
                 if (endpoint is not null)
                     tracing.AddProcessor(provider =>
                     {
-                        var options = new OtlpExporterOptions();
+                        var options = provider.GetRequiredService<IOptionsFactory<OtlpExporterOptions>>().Create(Options.DefaultName);
                         ConfigureExporter(options, endpoint, "traces");
-                        var factory = provider.GetService<IHttpClientFactory>();
-                        if (factory is not null) options.HttpClientFactory = () =>
+                        var factory = provider.GetRequiredService<IHttpClientFactory>();
+                        options.HttpClientFactory = () =>
                         {
                             var client = factory.CreateClient("OtlpTraceExporter");
                             client.Timeout = TimeSpan.FromMilliseconds(options.TimeoutMilliseconds);

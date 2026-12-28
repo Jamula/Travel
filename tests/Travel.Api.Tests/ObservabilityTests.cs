@@ -11,6 +11,7 @@ using Microsoft.Azure.Cosmos;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
@@ -150,6 +151,7 @@ public sealed class ObservabilityTests
     private static void AssertTraceTimeout(int milliseconds)
     {
         var services = new ServiceCollection();
+        services.AddHttpClient();
         services.AddLogging(logging => Observability.Configure(services, logging, new TravelOptions { OtelEndpoint = Observability.WorkerOtelEndpoint }));
         using var factory = new RecordingClientFactory();
         services.AddSingleton<IHttpClientFactory>(factory);
@@ -158,6 +160,30 @@ public sealed class ObservabilityTests
 
         Assert.IsTrue(factory.Clients.TryGetValue("OtlpTraceExporter", out var client));
         Assert.AreEqual(TimeSpan.FromMilliseconds(milliseconds), client.Timeout);
+    }
+
+    [TestMethod]
+    public void Configured_trace_exporter_retains_registered_options_and_named_factory()
+    {
+        var services = new ServiceCollection();
+        services.AddHttpClient();
+        services.AddLogging(logging => Observability.Configure(services, logging, new TravelOptions { OtelEndpoint = "https://approved.test/otel" }));
+        services.AddSingleton<IHttpClientFactory>(new RecordingClientFactory());
+        services.Configure<OtlpExporterOptions>(options =>
+        {
+            options.Protocol = OtlpExportProtocol.HttpProtobuf;
+            options.Headers = "authorization=synthetic-configuration-header";
+            options.TimeoutMilliseconds = 4321;
+        });
+        using var provider = services.BuildServiceProvider();
+        _ = provider.GetRequiredService<TracerProvider>();
+        var options = provider.GetRequiredService<IOptionsFactory<OtlpExporterOptions>>().Create(Options.DefaultName);
+        Assert.AreEqual(OtlpExportProtocol.HttpProtobuf, options.Protocol);
+        Assert.AreEqual("authorization=synthetic-configuration-header", options.Headers);
+        var factory = provider.GetRequiredService<IHttpClientFactory>();
+        Assert.IsTrue(factory is RecordingClientFactory);
+        var client = ((RecordingClientFactory)factory).Clients["OtlpTraceExporter"];
+        Assert.AreEqual(TimeSpan.FromMilliseconds(4321), client.Timeout);
     }
 
     private static async Task Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels()
@@ -647,6 +673,7 @@ public sealed class ObservabilityTests
     {
         var spans = new ConcurrentQueue<Activity>();
         var observed = new ConcurrentQueue<string>();
+        var sent = new ConcurrentQueue<(string Path, byte[] Body)>();
         using var listener = new ActivityListener
         {
             ShouldListenTo = source => source.Name.Contains("Cosmos", StringComparison.OrdinalIgnoreCase),
@@ -658,17 +685,19 @@ public sealed class ObservabilityTests
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Travel:CosmosEndpoint"] = "https://localhost:8081/",
-            ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only"
+            ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only",
+            ["Travel:OtelEndpoint"] = "https://collector.test/otel"
         });
         builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        builder.Services.AddHttpClient("OtlpTraceExporter").ConfigurePrimaryHttpMessageHandler(() => new TraceHandler(sent));
+        builder.Services.Configure<OtlpExporterOptions>(options => options.Protocol = OtlpExportProtocol.HttpProtobuf);
         using var services = builder.Services.BuildServiceProvider();
+        var tracer = services.GetRequiredService<TracerProvider>();
         var configured = services.GetRequiredService<CosmosClient>().ClientOptions.CosmosClientTelemetryOptions;
         Assert.IsFalse(configured.DisableDistributedTracing);
         Assert.IsTrue(configured.DisableSendingMetricsToService);
         Assert.IsTrue(AppContext.TryGetSwitch("Azure.Experimental.EnableActivitySource", out var enabled) && enabled);
 
-        using var provider = Sdk.CreateTracerProviderBuilder().AddSource(Observability.CosmosOperationSource)
-            .AddProcessor(new SafeActivityProcessor()).AddProcessor(new CaptureSpans(spans)).Build();
         using var client = new CosmosClient("https://localhost:8081/", Convert.ToBase64String(new byte[64]), new CosmosClientOptions
         {
             ConnectionMode = ConnectionMode.Gateway,
@@ -681,14 +710,20 @@ public sealed class ObservabilityTests
         var exception = await Assert.ThrowsExactlyAsync<CosmosException>(() =>
             client.GetContainer("travel", "data").ReadItemAsync<Dictionary<string, string>>(key, new PartitionKey("travel"), cancellationToken: default));
         Assert.AreEqual(HttpStatusCode.NotFound, exception.StatusCode);
-        var span = spans.SingleOrDefault(activity => activity.Source.Name == Observability.CosmosOperationSource);
-        Assert.IsNotNull(span, string.Join("|", observed));
-        Assert.AreEqual("cosmos.operation", span.DisplayName);
-        Assert.AreEqual("cosmos", span.GetTagItem("data.system"));
-        Assert.AreEqual(parent.TraceId, span.TraceId);
-        Assert.IsFalse(SpanText(span).Contains(Private, StringComparison.Ordinal), SpanText(span));
-        Assert.IsFalse(SpanText(span).Contains(key, StringComparison.Ordinal), SpanText(span));
-        Assert.IsFalse(span.Events.Any());
+        parent.Stop();
+        Assert.IsTrue(tracer.ForceFlush());
+        var wire = sent.Single();
+        var decoded = DecodeTraceSpans(wire.Body);
+        var span = decoded.Single(item => item.Name == "cosmos.operation");
+        CollectionAssert.AreEqual(Convert.FromHexString(parent.TraceId.ToHexString()), span.TraceId);
+        CollectionAssert.AreEqual(Convert.FromHexString(parent.SpanId.ToHexString()), span.ParentSpanId);
+        Assert.IsTrue(span.SpanId.Length == 8);
+        Assert.IsFalse(span.HasEvents);
+        Assert.IsFalse(span.HasLinks);
+        var payload = Encoding.UTF8.GetString(wire.Body);
+        Assert.IsFalse(payload.Contains(Private, StringComparison.Ordinal));
+        Assert.IsFalse(payload.Contains(key, StringComparison.Ordinal));
+        Assert.IsTrue(observed.Any(item => item.StartsWith(Observability.CosmosOperationSource, StringComparison.Ordinal)));
     }
 
     private static string SpanText(Activity activity) => $"{activity.DisplayName}|{activity.StatusDescription}|{activity.TraceStateString}|" +
