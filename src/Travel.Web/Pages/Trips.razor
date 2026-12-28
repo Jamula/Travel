@@ -25,7 +25,7 @@ else if (status == 0 || status >= 500)
         <div>
             <h2 id="trips-unavailable">Travel is unavailable</h2>
             <p>@(message ?? "Please try again in a moment.")</p>
-            <button type="button" @onclick="Load">Try again</button>
+            <button type="button" @onclick="() => Load()">Try again</button>
         </div>
     </section>
 }
@@ -109,6 +109,7 @@ else
     private ManagedMember[]? members;
     private bool loading = true, busy;
     private int status;
+    private long selectionVersion;
     private string? message, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, templateName;
     private string memberRole = "viewer";
     private DateOnly? start, end, editStart, editEnd;
@@ -117,20 +118,23 @@ else
 
     protected override async Task OnInitializedAsync() => await Load();
 
-    private async Task Load()
+    private async Task Load(bool refreshSelection = true)
     {
         loading = true;
+        var generation = selectionVersion;
         var result = await Client.DashboardAsync();
+        if (generation != selectionVersion && !refreshSelection) { loading = false; return; }
         status = result.Status;
         dashboard = result.Value;
         message = result.Error;
+        if (!result.IsSuccess) { selected = null; members = null; }
         loading = false;
-        if (selected is not null) await Select(selected.Id);
+        if (refreshSelection && generation == selectionVersion && selected is not null) await Select(selected.Id);
     }
 
     private RenderFragment Group(string name, ManagedTrip[] trips) => @<section class="trip-group">
         <h2>@name (@trips.Length)</h2>
-        @if (trips.Length == 0) { <p class="muted">None.</p> }
+        @if (trips.Length == 0) { <p class="muted">No @name.ToLowerInvariant() trips.</p> }
         else
         {
             <ul class="trip-list">
@@ -147,15 +151,39 @@ else
 
     private async Task Select(string id)
     {
+        var generation = ++selectionVersion;
         var trip = await Client.TripAsync(id);
+        if (generation != selectionVersion) return;
         selected = trip.Value;
-        message = trip.Error;
         preferenceError = null;
-        if (selected is null) return;
+        members = null;
+        message = trip.Status == 404 ? "This trip is unavailable or is no longer shared with you." : trip.Error;
+        if (selected is null) { await ClearUnavailable(trip.Status, generation); return; }
         editTitle = selected.Title; editStart = selected.StartDate; editEnd = selected.EndDate;
         budget = selected.Budget; currency = selected.Currency; zone = selected.TimeZone;
         preferences = TripPreferences.Format(selected.Preferences);
-        members = selected.Role == "owner" ? (await Client.MembersAsync(id)).Value?.Members : null;
+        if (selected.Role == "owner")
+        {
+            var access = await Client.MembersAsync(id);
+            if (generation != selectionVersion) return;
+            if (await ClearUnavailable(access.Status, generation)) return;
+            members = access.Value?.Members;
+        }
+    }
+
+    private async Task<bool> ClearUnavailable(int code, long generation)
+    {
+        if (generation != selectionVersion) return true;
+        if (code == 401)
+        {
+            status = 401; dashboard = null; selected = null; members = null; message = null;
+            return true;
+        }
+        if (code != 404) return false;
+        selected = null; members = null;
+        await Load(false);
+        if (generation == selectionVersion && status is >= 200 and <= 299) message = "This trip is unavailable or is no longer shared with you.";
+        return true;
     }
 
     private async Task Create()
@@ -171,11 +199,14 @@ else
     {
         if (selected is null) return;
         if (!TripPreferences.TryParse(preferences, selected.Preferences, out var preference, out preferenceError)) return;
+        var generation = selectionVersion;
         busy = true;
         var result = await Client.SettingsAsync(selected.Id, new { title = editTitle, startDate = editStart?.ToString("yyyy-MM-dd"), endDate = editEnd?.ToString("yyyy-MM-dd"),
             budget, currency = string.IsNullOrWhiteSpace(currency) ? null : currency, timeZone = string.IsNullOrWhiteSpace(zone) ? null : zone,
             preferences = preference, revision = selected.Revision });
+        if (generation != selectionVersion) { busy = false; return; }
         message = result.Error;
+        if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess) await Load();
         busy = false;
     }
@@ -183,19 +214,31 @@ else
     private async Task ToggleArchive()
     {
         if (selected is null) return;
+        var generation = selectionVersion;
+        var id = selected.Id;
         busy = true;
-        var result = await Client.LifecycleAsync(selected.Id, selected.State != "archived");
+        var result = await Client.LifecycleAsync(id, selected.State != "archived", selected.Revision);
+        if (generation != selectionVersion) { busy = false; return; }
         message = result.Error;
+        if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess) await Load();
+        else if (result.Status == 409)
+        {
+            await Load();
+            if (selected?.Id == id) message = "This trip changed. Review its current state before trying again.";
+        }
         busy = false;
     }
 
     private async Task Snapshot()
     {
         if (selected is null || string.IsNullOrWhiteSpace(templateName)) return;
+        var generation = selectionVersion;
         busy = true;
         var result = await Client.SnapshotAsync(selected.Id, templateName);
+        if (generation != selectionVersion) { busy = false; return; }
         message = result.IsSuccess ? "Template saved." : result.Error;
+        if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess) templateName = "";
         busy = false;
     }
@@ -203,9 +246,12 @@ else
     private async Task Add()
     {
         if (selected is null || string.IsNullOrWhiteSpace(memberId)) return;
+        var generation = selectionVersion;
         busy = true;
         var result = await Client.AddMemberAsync(selected.Id, memberId, memberRole);
+        if (generation != selectionVersion) { busy = false; return; }
         message = result.Error;
+        if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess) { memberId = ""; await Select(selected.Id); }
         busy = false;
     }
@@ -213,9 +259,12 @@ else
     private async Task Change(ManagedMember member, string role)
     {
         if (selected is null) return;
+        var generation = selectionVersion;
         busy = true;
         var result = await Client.MemberAsync(selected.Id, member.UserId, role);
+        if (generation != selectionVersion) { busy = false; return; }
         message = result.Error;
+        if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess) await Select(selected.Id);
         busy = false;
     }
@@ -223,9 +272,12 @@ else
     private async Task Remove(ManagedMember member)
     {
         if (selected is null) return;
+        var generation = selectionVersion;
         busy = true;
         var result = await Client.RemoveMemberAsync(selected.Id, member.UserId);
+        if (generation != selectionVersion) { busy = false; return; }
         message = result.Error;
+        if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess) await Select(selected.Id);
         busy = false;
     }

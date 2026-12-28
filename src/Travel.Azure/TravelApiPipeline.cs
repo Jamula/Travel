@@ -7,6 +7,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
 using Travel.Api;
 using Travel.Api.Data;
 
@@ -17,14 +19,14 @@ public static class TravelAzureHosting
     public static IServiceCollection AddTravelApiPipeline(this IServiceCollection services)
     {
         services.TryAddSingleton<TravelApiPipeline>();
-        services.AddHostedService<TravelReminderScheduler>();
+        services.AddHostedService<TravelBackgroundServices>();
         return services;
     }
 
-    private sealed class TravelReminderScheduler(TravelApiPipeline pipeline) : IHostedService
+    private sealed class TravelBackgroundServices(TravelApiPipeline pipeline) : IHostedService
     {
-        public Task StartAsync(CancellationToken token) => pipeline.StartSchedulerAsync(token);
-        public Task StopAsync(CancellationToken token) => pipeline.StopSchedulerAsync(token);
+        public Task StartAsync(CancellationToken token) => pipeline.StartBackgroundServicesAsync(token);
+        public Task StopAsync(CancellationToken token) => pipeline.StopBackgroundServicesAsync(token);
     }
 }
 
@@ -34,6 +36,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     private readonly WebApplication app;
     private readonly RequestDelegate pipeline;
     private bool schedulerStarted;
+    private bool cleanupStarted;
 
     public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
 
@@ -57,32 +60,56 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         builder.Services.AddMcp();
         configureServices?.Invoke(builder.Services);
         app = builder.Build();
+        _ = app.Services.GetRequiredService<TracerProvider>();
+        _ = app.Services.GetRequiredService<MeterProvider>();
         app.UseTravelApi();
         app.MapMcp();
         app.UseEndpoints(_ => { });
         pipeline = ((IApplicationBuilder)app).Build();
     }
 
-    internal async Task StartSchedulerAsync(CancellationToken token)
+    internal async Task StartBackgroundServicesAsync(CancellationToken token)
     {
         var options = app.Services.GetRequiredService<IOptions<TravelOptions>>().Value;
-        if (options.UnattendedRemindersEnabled != true) return;
-        if (options.ReminderSchedulingSeconds == 0 || schedulerStarted) return;
-        if (options.ReminderSchedulingHost != TravelOptions.AzureFunctionsSchedulingHost)
+        if (options.UnattendedRemindersEnabled == true && options.ReminderSchedulingSeconds != 0 &&
+            options.ReminderSchedulingHost != TravelOptions.AzureFunctionsSchedulingHost)
             throw new OptionsValidationException(TravelOptions.SectionName, typeof(TravelOptions),
                 ["Travel:ReminderSchedulingHost must be azure-functions when enabling unattended reminders in the Functions adapter; managed Static Web Apps must remain disabled."]);
+        if (!cleanupStarted)
+        {
+            await Cleanup.StartAsync(token);
+            cleanupStarted = true;
+        }
+        if (options.UnattendedRemindersEnabled != true) return;
+        if (options.ReminderSchedulingSeconds == 0 || schedulerStarted) return;
         await Scheduler.StartAsync(token);
         schedulerStarted = true;
     }
-    internal async Task StopSchedulerAsync(CancellationToken token)
+    internal async Task StopBackgroundServicesAsync(CancellationToken token)
     {
-        if (!schedulerStarted) return;
-        await Scheduler.StopAsync(token);
-        schedulerStarted = false;
+        try
+        {
+            if (schedulerStarted)
+            {
+                await Scheduler.StopAsync(token);
+                schedulerStarted = false;
+            }
+        }
+        finally
+        {
+            if (cleanupStarted)
+            {
+                await Cleanup.StopAsync(token);
+                cleanupStarted = false;
+            }
+        }
     }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
+    private TripItCleanupService Cleanup => app.Services.GetServices<IHostedService>().OfType<TripItCleanupService>().Single();
 
-    public async Task Invoke(HttpContext outer)
+    public Task Invoke(HttpContext outer) => Observability.AzureRequest(outer, () => InvokePipeline(outer));
+
+    private async Task InvokePipeline(HttpContext outer)
     {
         await using var scope = app.Services.CreateAsyncScope();
         var features = new FeatureCollection(outer.Features);
