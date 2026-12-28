@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Reflection;
 using Microsoft.Extensions.Options;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
@@ -15,6 +16,7 @@ public static class Observability
     public const string Source = "Travel.Api";
     public const string WorkerOtelEndpoint = "http://travel-otel.internal";
     public const string CosmosOperationSource = "Azure.Cosmos.Operation";
+    private static readonly MethodInfo SdkFactoryMethod = new OtlpExporterOptions().HttpClientFactory.Method;
     public static readonly ActivitySource Activities = new(Source);
     public static readonly Meter Meter = new(Source);
     public static readonly Counter<long> Requests = Meter.CreateCounter<long>("travel.request.count");
@@ -126,6 +128,8 @@ public static class Observability
                     {
                         var options = provider.GetRequiredService<IOptionsFactory<OtlpExporterOptions>>().Create(Options.DefaultName);
                         ConfigureExporter(options, endpoint, "traces");
+                        if (options.HttpClientFactory.Method != SdkFactoryMethod)
+                            throw new InvalidOperationException("Travel does not support a custom OTLP HttpClientFactory. Configure authentication through the named OtlpTraceExporter IHttpClientFactory or OTLP headers.");
                         var factory = provider.GetRequiredService<IHttpClientFactory>();
                         options.HttpClientFactory = () =>
                         {

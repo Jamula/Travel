@@ -186,6 +186,29 @@ public sealed class ObservabilityTests
         Assert.AreEqual(TimeSpan.FromMilliseconds(4321), client.Timeout);
     }
 
+    [TestMethod]
+    public void Unsupported_custom_trace_factory_fails_explicitly_without_silently_replacing_authentication()
+    {
+        var services = new ServiceCollection();
+        var called = 0;
+        services.AddHttpClient();
+        services.AddLogging(logging => Observability.Configure(services, logging, new TravelOptions { OtelEndpoint = "https://approved.test/otel" }));
+        services.Configure<OtlpExporterOptions>(options =>
+        {
+            options.Protocol = OtlpExportProtocol.HttpProtobuf;
+            options.HttpClientFactory = () =>
+            {
+                called++;
+                return new HttpClient();
+            };
+        });
+        using var provider = services.BuildServiceProvider();
+        var exception = Assert.ThrowsExactly<InvalidOperationException>(() => provider.GetRequiredService<TracerProvider>());
+        StringAssert.Contains(exception.Message, "custom OTLP HttpClientFactory");
+        StringAssert.Contains(exception.Message, "OtlpTraceExporter");
+        Assert.AreEqual(0, called);
+    }
+
     private static async Task Azure_api_and_cosmos_share_w3c_trace_without_exporting_private_sentinels()
     {
         var spans = new ConcurrentQueue<Activity>();
