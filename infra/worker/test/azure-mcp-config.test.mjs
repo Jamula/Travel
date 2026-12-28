@@ -33,7 +33,7 @@ $global:putUrl = $null
 $global:authorized = $false
 $global:contentType = $null
 $global:rawPayload = $null
-$initial = ConvertFrom-Json -InputObject ${quote(JSON.stringify({ properties: current }))}
+$initial = ConvertFrom-Json -AsHashtable -InputObject ${quote(JSON.stringify({ properties: current }))}
 function az {
   if ($args[0] -eq 'staticwebapp' -and $args[1] -eq 'appsettings' -and $args[2] -eq 'list') {
     $global:calls += 'list'
@@ -54,12 +54,12 @@ function Invoke-RestMethod {
   $global:putUrl = $Uri
   $global:authorized = $Headers.Authorization -ceq 'Bearer synthetic-test-token'
   $global:contentType = $ContentType
-  $payload = ConvertFrom-Json -InputObject $Body
+  $payload = ConvertFrom-Json -AsHashtable -InputObject $Body
   $global:rawPayload = $Body
-  $global:deleted = @($initial.properties.PSObject.Properties.Name | Where-Object { $_ -notin $payload.properties.PSObject.Properties.Name })
-  $global:written = @($payload.properties.PSObject.Properties | Where-Object { $_.Name -like 'Travel__Mcp*' } | ForEach-Object { "$($_.Name)=$($_.Value)" })
-  $global:preserved = @($payload.properties.PSObject.Properties | Where-Object { $_.Name -notlike 'Travel__Mcp*' } | ForEach-Object { $_.Name })
-  $global:secretPreserved = $payload.properties.PSObject.Properties['Travel__BootstrapSecret'].Value -ceq 'keep-secret'
+  $global:deleted = @($initial.properties.psbase.Keys | Where-Object { $_ -notin $payload.properties.psbase.Keys })
+  $global:written = @($payload.properties.psbase.Keys | Where-Object { $_ -like 'Travel__Mcp*' } | ForEach-Object { "$_=$($payload.properties[$_])" })
+  $global:preserved = @($payload.properties.psbase.Keys | Where-Object { $_ -notlike 'Travel__Mcp*' })
+  $global:secretPreserved = $payload.properties['Travel__BootstrapSecret'] -ceq 'keep-secret'
 }
 & ${quote(script)} ${supplied ? `-PublicOrigin 'https://travel.test' -Audience 'https://travel.test/api/mcp' -Issuer 'https://issuer.test/tenant' -JwksUri 'https://keys.test/' -TokenAudience '49b3e142-2061-4918-8928-4ca4d638957e' -Scopes @('api://49b3e142-2061-4918-8928-4ca4d638957e/read') -ScopeGrants @{'api://49b3e142-2061-4918-8928-4ca4d638957e/read'='read'}` : ""} ${args}
 @{calls=$global:calls;deleted=$global:deleted;written=$global:written;preserved=$global:preserved;secretPreserved=$global:secretPreserved;putUrl=$global:putUrl;authorized=$global:authorized;contentType=$global:contentType;rawPayload=$global:rawPayload} | ConvertTo-Json -Depth 4 -Compress
@@ -87,6 +87,27 @@ test("Azure MCP configuration preserves unrelated secrets and replaces only stal
   assert.equal(result.putUrl, "https://management.test/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web/config/appsettings?api-version=2024-11-01");
   assert.equal(result.authorized, true);
   assert.equal(result.contentType, "application/json");
+});
+
+test("Azure MCP preserves ordinal setting names and dictionary property names in full replacement", () => {
+  const unrelated = {
+    API_KEY: "upper-secret", api_key: "lower-secret", Keys: "keep", Count: "count-secret",
+    Values: "values-secret", Item: "item-secret", psbase: "base-secret", ContainsKey: "contains-secret",
+    Travel__BootstrapSecret: "keep-secret",
+  };
+  const result = run("", {
+    ...unrelated,
+    Travel__McpOAuthScopes__0: "old-canonical",
+    travel__mcpoauthscopes__0: "old-lower",
+    Travel__McpOAuthIssuers__0__ScopeGrants__legacy: "read",
+  });
+  const properties = JSON.parse(result.rawPayload).properties;
+  assert.deepEqual(Object.fromEntries(Object.entries(properties).filter(([key]) => Object.hasOwn(unrelated, key))), unrelated);
+  assert.deepEqual(new Set(result.preserved), new Set(Object.keys(unrelated)));
+  assert.equal(result.secretPreserved, true);
+  assert.deepEqual(Object.keys(properties).filter(key => key.toLowerCase() === "travel__mcpoauthscopes__0"), ["Travel__McpOAuthScopes__0"]);
+  assert.equal(properties.Travel__McpOAuthScopes__0, "api://49b3e142-2061-4918-8928-4ca4d638957e/read");
+  assert.equal(Object.hasOwn(properties, "Travel__McpOAuthIssuers__0__ScopeGrants__legacy"), false);
 });
 
 test("Azure MCP configuration clears omitted optional values and stale indexes without touching unrelated issuer settings", () => {

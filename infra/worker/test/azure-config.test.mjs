@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -128,6 +129,45 @@ const app = (site, data = {}) => ({
   [site]: { "Travel__BootstrapSecret": "keep-secret", "Unrelated": "keep-setting", ...data }
 });
 
+test("app-settings lock uses the global name across processes and releases it for the next writer", () => {
+  const hash = createHash("sha256").update("mutex-rg/mutex-site").digest("hex").toUpperCase();
+  const probe = `
+$ErrorActionPreference = 'Stop'
+$mutex = [Threading.Mutex]::new($false, $env:AZURE_CONFIG_TEST_MUTEX)
+$held = $mutex.WaitOne(200)
+if ($held) { $mutex.ReleaseMutex() }
+$mutex.Dispose()
+$held
+`;
+  const holder = `
+$ErrorActionPreference = 'Stop'
+. $env:AZURE_CONFIG_TEST_LOCK_HELPER
+$pwsh = (Get-Process -Id $PID).Path
+Invoke-TravelAppSettingsLock -ResourceGroup mutex-rg -SiteName mutex-site -Action {
+  $env:AZURE_CONFIG_TEST_MUTEX = 'Global\\TravelAzureSettings-' + $env:AZURE_CONFIG_TEST_MUTEX_HASH
+  $held = & $pwsh -NoProfile -NonInteractive -Command $env:AZURE_CONFIG_TEST_MUTEX_PROBE
+  if ($LASTEXITCODE -ne 0 -or $held -ne $false) { throw 'Global mutex did not block a separate process.' }
+  $env:AZURE_CONFIG_TEST_MUTEX = 'TravelAzureSettings-' + $env:AZURE_CONFIG_TEST_MUTEX_HASH
+  $held = & $pwsh -NoProfile -NonInteractive -Command $env:AZURE_CONFIG_TEST_MUTEX_PROBE
+  if ($LASTEXITCODE -ne 0 -or $held -ne $true) { throw 'Unprefixed mutex unexpectedly blocked a separate process.' }
+}
+$env:AZURE_CONFIG_TEST_MUTEX = 'Global\\TravelAzureSettings-' + $env:AZURE_CONFIG_TEST_MUTEX_HASH
+$held = & $pwsh -NoProfile -NonInteractive -Command $env:AZURE_CONFIG_TEST_MUTEX_PROBE
+if ($LASTEXITCODE -ne 0 -or $held -ne $true) { throw 'Global mutex was not released.' }
+`;
+  const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", holder], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      AZURE_CONFIG_TEST_LOCK_HELPER: fileURLToPath(new URL("../../azure/app-settings-lock.ps1", import.meta.url)),
+      AZURE_CONFIG_TEST_MUTEX_HASH: hash,
+      AZURE_CONFIG_TEST_MUTEX_PROBE: probe
+    }
+  });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test("Cosmos configuration removes only obsolete numbered origins and preserves secrets and unrelated settings", () => {
   const { calls, settings, failure } = run("configure-cosmos", { CosmosAccountName: "cosmos", AllowedOrigins: [] }, {
     ...app("travel-web", {
@@ -144,6 +184,10 @@ test("Cosmos configuration removes only obsolete numbered origins and preserves 
     })
   });
   assert.equal(failure, undefined);
+  for (const command of ["list", "delete", "set"]) {
+    assert.deepEqual(matching(calls, `staticwebapp/appsettings/${command}`).map(call => call[call.indexOf("--name") + 1]),
+      ["travel-web", "travel-web-preview"]);
+  }
   const deletes = matching(calls, "staticwebapp/appsettings/delete");
   assert.deepEqual(names(deletes[0]).sort(), ["Travel__AllowedOrigins__01", "Travel__AllowedOrigins__1", "Travel__AllowedOrigins__9"]);
   assert.deepEqual(names(deletes[1]), ["Travel__AllowedOrigins__2"]);
