@@ -108,7 +108,10 @@ public sealed class ArchivedMemberVerificationTests
         var other = await host.Create(owner, "other-trip");
         var member = await host.User("Synthetic member", "viewer", owner, owner.Trip);
         var memberOther = await host.Send("POST", $"{host.Path(other)}/members", owner, new { userId = member.UserId, role = "viewer" });
-        Assert.AreEqual(HttpStatusCode.OK, memberOther.StatusCode, await memberOther.Content.ReadAsStringAsync());
+        Assert.AreEqual(HttpStatusCode.Accepted, memberOther.StatusCode, await memberOther.Content.ReadAsStringAsync());
+        var invitation = (await Body(memberOther)).GetProperty("token").GetString();
+        var accepted = await host.Send("POST", "/api/v1/auth/accept-invite", member, new { token = invitation, consent = true });
+        Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
         var memory = await host.Entry(owner, owner.Trip, "memories", "Synthetic memory", "Shared memory fixture");
         var lesson = await host.Entry(owner, owner.Trip, "lessons", "Synthetic lesson", "Shared lesson fixture");
         var otherMemory = await host.Entry(owner, other, "memories", "Other memory", "Other memory fixture");

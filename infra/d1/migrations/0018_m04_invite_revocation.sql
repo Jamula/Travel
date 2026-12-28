@@ -9,4 +9,4 @@ BEGIN
   UPDATE invites SET consumed_at=NEW.created_at
     WHERE trip_id=NEW.trip_id AND target_user_id=NEW.target_user_id AND consumed_at IS NULL AND expires_at>NEW.created_at;
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(14,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(18,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
