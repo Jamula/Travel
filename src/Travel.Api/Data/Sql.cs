@@ -26,7 +26,7 @@ public static class Sql
             AND (SELECT COUNT(*) FROM trip_members WHERE trip_id=? AND role='owner')=1))
         RETURNING id
         """;
-    public const string InviteTarget = "SELECT target_user_id FROM invites WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?";
+    public const string InviteTarget = "SELECT target_user_id,trip_id,role FROM invites WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?";
     public const string Redeem = """
         INSERT INTO auth_commands(id,kind,user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,created_at,session_expires_at)
         SELECT ?, 'redeem', COALESCE(i.target_user_id,?), i.trip_id, i.token_hash, ?, ?, ?, ?, ?, ?
@@ -61,19 +61,19 @@ public static class Sql
         RETURNING id
         """;
     public const string Trips = """
-        SELECT t.id, t.slug, t.title, t.revision, m.role FROM trips t
-        JOIN trip_members m ON m.trip_id=t.id WHERE m.user_id=? ORDER BY t.slug
+        SELECT t.id, t.slug, t.title, t.revision, m.role, l.archived_at FROM trips t
+        JOIN trip_members m ON m.trip_id=t.id LEFT JOIN trip_lifecycle l ON l.trip_id=t.id WHERE m.user_id=? ORDER BY t.slug
         """;
     public const string Memberships = "SELECT trip_id AS id,role FROM trip_members WHERE user_id=? ORDER BY trip_id";
     public const string Trip = """
-        SELECT t.id, t.slug, t.title, t.revision, m.role FROM trips t
-        JOIN trip_members m ON m.trip_id=t.id WHERE m.user_id=? AND t.id=?
+        SELECT t.id, t.slug, t.title, t.revision, m.role, l.archived_at FROM trips t
+        JOIN trip_members m ON m.trip_id=t.id LEFT JOIN trip_lifecycle l ON l.trip_id=t.id WHERE m.user_id=? AND t.id=?
         """;
     public const string Member = "SELECT role FROM trip_members WHERE trip_id=? AND user_id=?";
     public const string EditTrip = """
         UPDATE trips SET title=?, revision=revision+1, updated_at=?, updated_by=?
         WHERE id=? AND revision=? AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
-        RETURNING id, slug, title, revision
+        RETURNING id, slug, title, revision, (SELECT l.archived_at FROM trip_lifecycle l WHERE l.trip_id=trips.id) AS archived_at
         """;
     public const string Members = """
         SELECT u.id AS user_id, u.display_name, m.role FROM trip_members m

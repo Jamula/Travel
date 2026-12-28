@@ -1124,6 +1124,22 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    public async Task Release_cookie_and_bearer_must_belong_to_the_same_session()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Synthetic viewer", "viewer", owner, owner.Trip);
+        var ownerGrant = await host.Grant(owner, owner.Trip, "read");
+        var viewerGrant = await host.Grant(viewer, owner.Trip, "read");
+        var list = new { jsonrpc = "2.0", id = 1, method = "tools/list" };
+        var denied = await host.Send("POST", "/api/mcp", viewer, list, authorization: $"Bearer {ownerGrant.Token}");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, denied.StatusCode);
+        var allowed = await host.Send("POST", "/api/mcp", viewer, list, authorization: $"Bearer {viewerGrant.Token}");
+        Assert.AreEqual(HttpStatusCode.OK, allowed.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(viewerGrant, "travel.get_trip", new { tripId = owner.Trip })).Status);
+    }
+
+    [TestMethod]
     public async Task Writes_replay_once_conflict_on_changed_payload_and_require_revision()
     {
         await using var host = await Host.Start();

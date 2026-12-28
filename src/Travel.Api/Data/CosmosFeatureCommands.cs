@@ -8,6 +8,9 @@ internal static class CosmosFeatureCommands
     {
         switch (n)
         {
+            case "tripit-state" or "tripit-generation" or "tripit-draft" or "tripit-session-active" or "tripit-cleanup-pending" or
+                "tripit-revocations-pending" or "tripit-owner-revocations-pending":
+                return await CosmosTripIt.Read(n, a, c);
             case "templates":
                 return (await c.List("template")).Where(row => row.Text("owner_id") == S(a[0])).OrderBy(row => row.Text("name"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)Project(row, "id", "name", "created_at", "updated_at")).ToArray();
@@ -38,6 +41,14 @@ internal static class CosmosFeatureCommands
                 var reminder = n == "reminder" ? await c.Read("reminder", S(a[0])!, S(a[1])!) :
                     (await c.List("reminder", S(a[0]))).FirstOrDefault(row => row.Text("key") == S(a[1]));
                 return reminder is null ? [] : [ReminderOutput(reminder)];
+            case "reminder-source":
+                var linked = await c.Read("reminder", S(a[0])!, S(a[1])!);
+                return linked?.Text("source_key") is { } linkedKey ? [CosmosRow.Map(("source_key", linkedKey))] : [];
+            case "reminder-sources":
+                var ids = JsonSerializer.Deserialize<string[]>(S(a[1])!) ?? [];
+                var selected = (await c.List("reminder", S(a[0]))).Where(row => row.Text("trip_id") == S(a[0]) &&
+                    ids.Contains(row.Text("id"), StringComparer.Ordinal) && row.Text("source_key") is not null);
+                return selected.Select(row => (object?)CosmosRow.Map(("reminder_id", row.Text("id")), ("source_key", row.Text("source_key")))).ToArray();
             case "reminders" or "due":
                 var reminders = n == "due" ? await c.Reminders(CosmosReminderQuery.Due, S(a[0])!, S(a[1]), (int)N(a[3])) :
                     (await c.List("reminder", S(a[0]))).OrderBy(row => row.Text("due_at"), StringComparer.Ordinal)
@@ -58,6 +69,10 @@ internal static class CosmosFeatureCommands
     {
         switch (n)
         {
+            case "tripit-save-state" or "tripit-complete" or "tripit-revoke" or "tripit-delete-state" or "tripit-delete-requests" or
+                "tripit-delete-owner-state" or "tripit-delete-owner-drafts" or "tripit-save-draft" or "tripit-delete-draft" or "tripit-cleanup-owner" or
+                "tripit-save-revocation" or "tripit-finish-revocation":
+                return await CosmosTripIt.Write(n, a, c);
             case "m03-create" or "clone":
                 var clone = n == "clone";
                 var template = clone ? await c.Read("template", S(a[3])!) : null;
@@ -103,10 +118,13 @@ internal static class CosmosFeatureCommands
                     operation == "member_add" && member is not null || operation != "member_add" && member is null ||
                     operation != "member_add" && S(a[5]) != "owner" && member?.Text("role") == "owner" && await c.Owners(S(a[3])!) <= 1 ||
                     !await c.Command(S(a[0])!)) return [];
+                var lostOwnership = operation != "member_add" && member?.Text("role") == "owner" && S(a[5]) != "owner";
                 if (operation == "member_add")
                     c.New("member", [S(a[3])!, S(a[4])!], CosmosRow.Map(("trip_id", a[3]), ("user_id", a[4]), ("role", a[5]), ("created_at", a[6])), S(a[3]));
                 else if (operation == "member_change") { member!.Values["role"] = a[5]; c.Put(member); }
                 else c.Delete(member!);
+                if (lostOwnership)
+                    await CosmosTripIt.LoseOwnership(c, S(a[3])!, S(a[4])!);
                 c.Audit(S(a[2])!, S(a[3]), operation == "member_add" ? "member.add" : operation == "member_change" ? "member.role" : "member.remove", S(a[6])!);
                 return [CosmosRow.Map(("target_user_id", a[4]))];
             case "template-create" or "template-update" or "template-delete":
@@ -170,12 +188,16 @@ internal static class CosmosFeatureCommands
                     CosmosRow.Map(("source", a[3]), ("checked_at", a[4]), ("automatic_sync", 0)), S(a[0]));
                 else { prior.Values["source"] = a[3]; prior.Values["checked_at"] = a[4]; prior.Values["automatic_sync"] = 0; c.Put(prior); }
                 return [Project(prior, "source", "checked_at", "automatic_sync")];
-            case "schedule":
-                if (!await c.Owner(S(a[9]), S(a[10])) || (await c.List("reminder", S(a[1]))).Any(row => row.Text("key") == S(a[2])) ||
-                    (await c.List("reminder")).Any(row => row.Text("idempotency_key") == S(a[6]))) return [];
+            case "schedule" or "schedule-source":
+                var source = n == "schedule-source" ? (await CosmosImportCommands.Read("source", [a[1], a[13]], c)).FirstOrDefault() : null;
+                if (n == "schedule-source" && source is null || !await c.Owner(S(a[9]), S(a[10])) ||
+                    (await c.List("reminder", S(a[1]))).Any(row => row.Text("key") == S(a[2])) ||
+                    (await c.List("reminder")).Any(row => row.Text("idempotency_key") == S(a[6])) ||
+                    S(a[2]) != S(a[12]) || S(a[1]) != S(a[11])) return [];
                 var scheduled = c.New("reminder", [S(a[1])!, S(a[0])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("key", a[2]), ("kind", a[3]),
                     ("message", a[4]), ("due_at", a[5]), ("idempotency_key", a[6]), ("created_at", a[7]), ("updated_at", a[8]), ("state", "pending"),
-                    ("attempts", 0), ("claimed_at", null), ("last_attempt_at", null), ("last_failure", null), ("attempt_history", new Dictionary<string, object?>())), S(a[1]));
+                    ("attempts", 0), ("claimed_at", null), ("last_attempt_at", null), ("last_failure", null), ("attempt_history", new Dictionary<string, object?>()),
+                    ("source_key", n == "schedule-source" ? a[13] : null)), S(a[1]));
                 return [ReminderOutput(scheduled)];
             case "retry" or "claim" or "finish" or "interrupted":
                 return await Reminder(n, a, c);
@@ -242,7 +264,7 @@ internal static class CosmosFeatureCommands
     }
 
     private static Dictionary<string, object?> ReminderOutput(CosmosRow row) => Project(row, "id", "trip_id", "key", "kind", "message", "due_at",
-        "idempotency_key", "state", "attempts", "claimed_at", "last_attempt_at", "last_failure", "created_at", "updated_at");
+        "idempotency_key", "state", "attempts", "claimed_at", "last_attempt_at", "last_failure", "created_at", "updated_at", "source_key");
     internal static string? S(object? value) => CosmosCommands.S(value);
     internal static long N(object? value) => CosmosCommands.N(value);
     internal static int Compare(string? left, string? right) => left is null ? -1 : right is null ? 1 : string.CompareOrdinal(left, right);

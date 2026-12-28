@@ -16,7 +16,7 @@ internal static class ImportSql
     internal const string Itinerary = """
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
           i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
-          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          s.type AS source_type,s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
           COALESCE(r.revision,1) AS revision
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
@@ -27,7 +27,7 @@ internal static class ImportSql
     internal const string ItineraryEntry = """
         SELECT i.id,i.key,i.title,i.kind,i.status,i.source_id,i.source_reference,i.reservation_id,i.local_date,
           i.starts_at_utc,i.ends_at_utc,i.time_zone,i.date_only,i.position,s.status AS source_status,
-          s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
+          s.type AS source_type,s.checked_at AS source_checked_at,f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,
           COALESCE(r.revision,1) AS revision
         FROM itinerary_entries i JOIN sources s ON s.trip_id=i.trip_id AND s.id=i.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
@@ -79,7 +79,7 @@ internal static class ImportSql
 
     internal const string Reservations = """
         SELECT r.id,r.key,r.title,r.category,r.reference,r.status,r.source_id,r.source_reference,r.starts_at_utc,
-          r.ends_at_utc,r.time_zone,s.status AS source_status,s.checked_at AS source_checked_at,
+          r.ends_at_utc,r.time_zone,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM reservations r JOIN sources s ON s.trip_id=r.trip_id AND s.id=r.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
@@ -145,7 +145,8 @@ internal static class ImportSql
 
     internal const string Readiness = """
         SELECT r.trip_id,r.display_time_zone,r.dietary_requirement,r.suitable_options,r.entry_requirement,r.entry_status,r.source_id,
-          r.source_reference,r.source_url,r.checked_at,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,s.url AS linked_source_url,
+          r.source_reference,r.source_url,r.checked_at,s.key AS source_key,s.status AS source_status,s.type AS source_type,
+          s.checked_at AS source_checked_at,s.url AS linked_source_url,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM travel_readiness r LEFT JOIN sources s ON s.trip_id=r.trip_id AND s.id=r.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id WHERE r.trip_id=?

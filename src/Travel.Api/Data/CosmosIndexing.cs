@@ -18,6 +18,13 @@ public static class CosmosIndexing
         foreach (var trip in new[] { false, true })
         foreach (var interrupted in new[] { false, true })
             policy.CompositeIndexes.Add(Index(trip, interrupted));
+        policy.CompositeIndexes.Add(new Collection<CompositePath>
+        {
+            new() { Path = "/type", Order = CompositePathSortOrder.Ascending },
+            new() { Path = "/tripId", Order = CompositePathSortOrder.Ascending },
+            new() { Path = "/tripitOwnerId", Order = CompositePathSortOrder.Ascending },
+            new() { Path = "/tripitGeneration", Order = CompositePathSortOrder.Ascending }
+        });
         return policy;
     }
 

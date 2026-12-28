@@ -11,13 +11,35 @@ internal static class M07Sql
         JOIN trip_members m ON m.trip_id=t.id LEFT JOIN trip_lifecycle l ON l.trip_id=t.id
         WHERE t.id=? AND m.user_id=?
         """;
-    internal const string Reminder = "SELECT * FROM m07_reminders WHERE trip_id=? AND id=?";
-    internal const string ReminderByKey = "SELECT * FROM m07_reminders WHERE trip_id=? AND key=?";
-    internal const string Reminders = "SELECT * FROM m07_reminders WHERE trip_id=? ORDER BY due_at,id";
+    internal const string Reminder = """
+        SELECT r.*,a.source_key FROM m07_reminders r LEFT JOIN m07_reminder_sources a ON a.trip_id=r.trip_id AND a.reminder_id=r.id
+        WHERE r.trip_id=? AND r.id=?
+        """;
+    internal const string ReminderByKey = """
+        SELECT r.*,a.source_key FROM m07_reminders r LEFT JOIN m07_reminder_sources a ON a.trip_id=r.trip_id AND a.reminder_id=r.id
+        WHERE r.trip_id=? AND r.key=?
+        """;
+    internal const string Reminders = """
+        SELECT r.*,a.source_key FROM m07_reminders r LEFT JOIN m07_reminder_sources a ON a.trip_id=r.trip_id AND a.reminder_id=r.id
+        WHERE r.trip_id=? ORDER BY r.due_at,r.id
+        """;
     internal const string Schedule = """
         INSERT INTO m07_reminders(id,trip_id,key,kind,message,due_at,idempotency_key,created_at,updated_at)
         SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
           AND NOT EXISTS(SELECT 1 FROM m07_reminders WHERE trip_id=? AND key=?) RETURNING *
+        """;
+    internal const string ScheduleWithSource = """
+        INSERT INTO m07_reminder_source_commands(id,trip_id,key,kind,message,due_at,idempotency_key,created_at,updated_at,source_key)
+        SELECT ?,?,?,?,?,?,?,?,?,s.key FROM sources s WHERE s.trip_id=?
+          AND EXISTS(SELECT 1 FROM trip_members WHERE trip_id=s.trip_id AND user_id=? AND role='owner')
+          AND NOT EXISTS(SELECT 1 FROM m07_reminders WHERE trip_id=? AND key=?) AND s.key=?
+        RETURNING id,trip_id,key,kind,message,due_at,idempotency_key,created_at,updated_at,source_key,'pending' AS state,
+          0 AS attempts,NULL AS claimed_at,NULL AS last_attempt_at,NULL AS last_failure
+        """;
+    internal const string ReminderSource = "SELECT source_key FROM m07_reminder_sources WHERE trip_id=? AND reminder_id=?";
+    internal const string ReminderSources = """
+        SELECT reminder_id,source_key FROM m07_reminder_sources
+        WHERE trip_id=? AND reminder_id IN (SELECT value FROM json_each(?))
         """;
     internal const string Retry = """
         UPDATE m07_reminders SET state='submitting',attempts=attempts+1,claimed_at=?,last_attempt_at=?,updated_at=?
@@ -46,12 +68,12 @@ internal static class M07Sql
         RETURNING id
         """;
     internal const string Sources = """
-        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,f.stale,f.max_age_seconds,f.updated_at
+        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,s.url,f.stale,f.max_age_seconds,f.updated_at
         FROM sources s LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE s.trip_id=? ORDER BY s.key
         """;
     internal const string Source = """
-        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,f.stale,f.max_age_seconds,f.updated_at
+        SELECT s.id,s.key,s.reference,s.type,s.status,s.checked_at,s.url,f.stale,f.max_age_seconds,f.updated_at
         FROM sources s LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
         WHERE s.trip_id=? AND s.key=?
         """;

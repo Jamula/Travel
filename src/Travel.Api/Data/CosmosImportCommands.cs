@@ -29,8 +29,9 @@ internal static class CosmosImportCommands
             var readiness = import?.Values.GetValueOrDefault("readiness") as Dictionary<string, object?>;
             if (readiness is null) return [];
             var result = new Dictionary<string, object?>(readiness) { ["trip_id"] = trip };
-            if (result.GetValueOrDefault("suitable_options") is object?[] options) result["suitable_options"] = JsonSerializer.Serialize(options);
             var linked = Items(import, "sources").FirstOrDefault(item => Text(item, "id") == Text(readiness, "source_id"));
+            result["source_key"] = linked is null ? null : Text(linked, "key");
+            if (result.GetValueOrDefault("suitable_options") is object?[] options) result["suitable_options"] = JsonSerializer.Serialize(options);
             if (linked is not null)
             {
                 result["source_status"] = Text(linked, "status");

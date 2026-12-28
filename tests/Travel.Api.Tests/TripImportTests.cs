@@ -594,7 +594,7 @@ public sealed class TripImportTests
         Assert.AreEqual("unverified", imported.Get("entryEligibility"));
         await factory.Gateway.Query("UPDATE travel_readiness SET entry_status='confirmed' WHERE trip_id=?", [trip], default);
         var unverified = await Body(await factory.Send("GET", readinessPath, editor));
-        Assert.AreEqual("confirmed", unverified.Get("entryStatus"));
+        Assert.AreEqual("unverified", unverified.Get("entryStatus"));
         Assert.AreEqual("unverified", unverified.Get("entryEligibility"));
         Assert.AreEqual("suggested", unverified.Get("sourceStatus"));
         await factory.Gateway.Query("UPDATE sources SET status='confirmed',checked_at=NULL WHERE trip_id=? AND key='official'", [trip], default);
@@ -1178,10 +1178,12 @@ public sealed class TripImportTests
         var response = await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/readiness", owner);
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         var readiness = await Body(response);
+        Assert.AreEqual(owner.Trip, readiness.Get("tripId"));
         Assert.AreEqual("unverified", readiness.Get("entryStatus"));
         Assert.AreEqual("unverified", readiness.Get("entryEligibility"));
         Assert.AreEqual("unverified", readiness.Get("sourceStatus"));
         Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("entryRequirement").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("sourceId").ValueKind);
         Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("sourceUrl").ValueKind);
         Assert.AreEqual(0, readiness.GetProperty("transferBuffers").GetArrayLength());
     }

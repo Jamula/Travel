@@ -216,6 +216,17 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public void Official_link_labels_require_matching_provenance_not_source_type_alone()
+    {
+        const string url = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        var official = new OfficialLink(url, "unverified", false, "official-domain");
+        Assert.IsTrue(ReadinessEvidence.Official(official, url));
+        Assert.IsFalse(ReadinessEvidence.Official(official, "https://www.ica.gov.sg.example.test/path"));
+        Assert.IsFalse(ReadinessEvidence.Official(new(url, "unverified", false, "unverified"), url));
+        Assert.IsFalse(ReadinessEvidence.Official(null, url));
+    }
+
+    [TestMethod]
     public async Task Readiness_and_documents_clear_only_revoked_or_inaccessible_trip_data()
     {
         var status = HttpStatusCode.Unauthorized;
@@ -318,6 +329,30 @@ public sealed class TravelApiTests
         var result = await client.CreateTripAsync(new { title = "New", slug = "new" });
         Assert.IsTrue(result.IsSuccess);
         CollectionAssert.AreEqual(new[] { ("/api/v1/auth/session", "GET", (string?)null), ("/api/v1/trips", "POST", "synthetic-csrf") }, requests);
+    }
+
+    [TestMethod]
+    public async Task DashboardLifecycleUsesTheDisplayedRevisionForArchiveAndRestore()
+    {
+        var requests = new List<(string Path, string? Csrf, long Revision)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var csrf = request.Headers.TryGetValues("X-Travel-CSRF", out var value) ? value.Single() : null;
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}"""
+                : """{"id":"trip","slug":"synthetic","title":"Synthetic","revision":8,"role":"owner","state":"archived"}""";
+            if (path != "/api/v1/auth/session")
+            {
+                var payload = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+                requests.Add((path, csrf, payload.RootElement.GetProperty("revision").GetInt64()));
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var client = new TemplateApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        Assert.IsTrue((await client.LifecycleAsync("trip", true, 7)).IsSuccess);
+        Assert.IsTrue((await client.LifecycleAsync("trip", false, 8)).IsSuccess);
+        CollectionAssert.AreEqual(new[] { ("/api/v1/trips/trip/archive", "synthetic-csrf", 7L),
+            ("/api/v1/trips/trip/restore", "synthetic-csrf", 8L) }, requests);
     }
 
     [TestMethod]
