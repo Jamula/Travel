@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Travel.Api.Tests;
@@ -29,72 +28,55 @@ public sealed class TripItMigrationTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public void Legacy_TripIt_reapplies_without_rewriting_versions_or_existing_data(bool freshnessFirst)
+    public async Task Legacy_TripIt_reapplies_without_rewriting_versions_or_existing_data(bool freshnessFirst)
     {
-        using var connection = new SqliteConnection("Data Source=:memory:");
-        connection.Open();
-        Execute(connection, "PRAGMA foreign_keys=ON");
-        foreach (var migration in new[]
+        using var gateway = new TestGateway();
+        await gateway.Query("DELETE FROM schema_migrations WHERE version=14", [], default);
+        if (!freshnessFirst)
         {
-            "0001_m01.sql", "0002_m02.sql", "0003_m03.sql", "0004_m04.sql", "0005_m05.sql",
-            "0006_m06.sql", "0007_m07.sql", "0008_m05_oauth.sql", "0009_m05_grant_binding.sql", "0010_m04_oidc_continuation.sql"
-        })
-            Apply(connection, migration);
-        if (freshnessFirst) Apply(connection, Freshness);
-
-        var tripit = IntegrationMigrationFixture.Migration(TripIt);
-        var legacy = tripit.Replace(Marker + "14,", Marker + "11,", StringComparison.Ordinal);
-        Assert.AreNotEqual(tripit, legacy);
-        Execute(connection, legacy);
-        Apply(connection, Itinerary);
-        if (!freshnessFirst) Apply(connection, Freshness);
-        Assert.AreEqual(1L, Scalar(connection, "SELECT COUNT(*) FROM schema_migrations WHERE version=11"));
-        Assert.AreEqual(1L, Scalar(connection, "SELECT COUNT(*) FROM schema_migrations WHERE version=12"));
-        Assert.AreEqual(0L, Scalar(connection, "SELECT COUNT(*) FROM schema_migrations WHERE version=14"));
-        Execute(connection, "UPDATE schema_migrations SET applied_at='2026-01-01T00:00:00.000Z' WHERE version IN (11,12)");
-        Execute(connection, """
-            INSERT INTO users(id,display_name,created_at) VALUES('owner','Synthetic owner','2026-01-01');
-            INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES('trip','synthetic','Synthetic trip','2026-01-01','2026-01-01');
+            await gateway.Query("DROP TRIGGER m07_reminder_source_schedule", [], default);
+            await gateway.Query("DROP TABLE m07_reminder_source_commands", [], default);
+            await gateway.Query("DROP TABLE m07_reminder_sources", [], default);
+            await gateway.Query("DELETE FROM schema_migrations WHERE version=11", [], default);
+        }
+        // The legacy TripIt script differed only in registering 11; its schema and data are retained.
+        await gateway.Query("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(11,?)", [LegacyTimestamp], default);
+        await gateway.Query("UPDATE schema_migrations SET applied_at=? WHERE version IN (11,12)", [LegacyTimestamp], default);
+        Assert.AreEqual(1L, await Number(gateway, "SELECT COUNT(*) AS n FROM schema_migrations WHERE version=11"));
+        Assert.AreEqual(1L, await Number(gateway, "SELECT COUNT(*) AS n FROM schema_migrations WHERE version=12"));
+        Assert.AreEqual(0L, await Number(gateway, "SELECT COUNT(*) AS n FROM schema_migrations WHERE version=14"));
+        await gateway.Query("INSERT INTO users(id,display_name,created_at) VALUES('owner','Synthetic owner','2026-01-01')", [], default);
+        await gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES('trip','synthetic','Synthetic trip','2026-01-01','2026-01-01')", [], default);
+        await gateway.Query("""
             INSERT INTO tripit_state(id,trip_id,owner_id,kind,token,secret,expires_at,created_at,generation)
-              VALUES('access','trip','owner','access','synthetic-token','synthetic-secret','2027-01-01','2026-01-01',3);
+              VALUES('access','trip','owner','access','synthetic-token','synthetic-secret','2027-01-01','2026-01-01',3)
+            """, [], default);
+        await gateway.Query("""
             INSERT INTO tripit_drafts(id,trip_id,owner_id,provider_trip_id,payload,created_at,updated_at,generation)
-              VALUES('draft','trip','owner','synthetic-provider','{"id":"synthetic"}','2026-01-01','2026-01-01',3);
-            INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES('trip','owner',3);
-            """);
+              VALUES('draft','trip','owner','synthetic-provider','{"id":"synthetic"}','2026-01-01','2026-01-01',3)
+            """, [], default);
+        await gateway.Query("INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES('trip','owner',3)", [], default);
 
-        Apply(connection, TripIt);
-        Assert.AreEqual(1L, Scalar(connection, "SELECT COUNT(*) FROM schema_migrations WHERE version=14"));
-        Execute(connection, "UPDATE schema_migrations SET applied_at='2026-01-01T00:00:00.000Z' WHERE version=14");
-        Apply(connection, TripIt);
-        Apply(connection, Freshness);
-        Apply(connection, Itinerary);
+        gateway.Migrate();
+        Assert.AreEqual(1L, await Number(gateway, "SELECT COUNT(*) AS n FROM schema_migrations WHERE version=14"));
+        await gateway.Query("UPDATE schema_migrations SET applied_at=? WHERE version=14", [LegacyTimestamp], default);
+        gateway.Migrate();
 
-        Assert.AreEqual(3L, Scalar(connection, "SELECT COUNT(*) FROM schema_migrations WHERE version IN (11,12,14)"));
+        Assert.AreEqual(3L, await Number(gateway, "SELECT COUNT(*) AS n FROM schema_migrations WHERE version IN (11,12,14)"));
         foreach (var version in new[] { 11, 12, 14 })
-            Assert.AreEqual(LegacyTimestamp, Scalar(connection, $"SELECT applied_at FROM schema_migrations WHERE version={version}"));
-        Assert.AreEqual("synthetic-token", Scalar(connection, "SELECT token FROM tripit_state WHERE id='access'"));
-        Assert.AreEqual("synthetic-secret", Scalar(connection, "SELECT secret FROM tripit_state WHERE id='access'"));
-        Assert.AreEqual(3L, Scalar(connection, "SELECT generation FROM tripit_state WHERE id='access'"));
-        Assert.AreEqual("{\"id\":\"synthetic\"}", Scalar(connection, "SELECT payload FROM tripit_drafts WHERE id='draft'"));
-        Assert.AreEqual(3L, Scalar(connection, "SELECT generation FROM tripit_generation WHERE trip_id='trip'"));
-        Assert.AreEqual(1L, Scalar(connection, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='m07_reminder_sources'"));
-        Assert.AreEqual(1L, Scalar(connection, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='m02_itinerary_revisions'"));
+            Assert.AreEqual(LegacyTimestamp, await Text(gateway, "SELECT applied_at AS value FROM schema_migrations WHERE version=?", [version]));
+        Assert.AreEqual("synthetic-token", await Text(gateway, "SELECT token AS value FROM tripit_state WHERE id='access'"));
+        Assert.AreEqual("synthetic-secret", await Text(gateway, "SELECT secret AS value FROM tripit_state WHERE id='access'"));
+        Assert.AreEqual(3L, await Number(gateway, "SELECT generation AS n FROM tripit_state WHERE id='access'"));
+        Assert.AreEqual("{\"id\":\"synthetic\"}", await Text(gateway, "SELECT payload AS value FROM tripit_drafts WHERE id='draft'"));
+        Assert.AreEqual(3L, await Number(gateway, "SELECT generation AS n FROM tripit_generation WHERE trip_id='trip'"));
+        Assert.AreEqual(1L, await Number(gateway, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='m07_reminder_sources'"));
+        Assert.AreEqual(1L, await Number(gateway, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='m02_itinerary_revisions'"));
     }
 
-    private static void Apply(SqliteConnection connection, string migration) =>
-        Execute(connection, IntegrationMigrationFixture.Migration(migration));
+    private static async Task<long> Number(TestGateway gateway, string sql) =>
+        (await gateway.Query(sql, [], default)).First!.Value.GetProperty("n").GetInt64();
 
-    private static void Execute(SqliteConnection connection, string sql)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        command.ExecuteNonQuery();
-    }
-
-    private static object? Scalar(SqliteConnection connection, string sql)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        return command.ExecuteScalar();
-    }
+    private static async Task<string?> Text(TestGateway gateway, string sql, object?[]? parameters = null) =>
+        (await gateway.Query(sql, parameters ?? [], default)).First!.Value.GetProperty("value").GetString();
 }
