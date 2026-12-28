@@ -12,8 +12,8 @@ const grants = new Map([["read", "read"], ["write", "write"], ["travel:read", "r
 const scopeToken = value => typeof value === "string" && value.length <= 256 && /^[\x21\x23-\x5b\x5d-\x7e]+$/.test(value);
 const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function safeUrl(value) {
-  if (typeof value !== "string" || /[\s?#]/.test(value)) return;
+function safeUrl(value, { allowQuery = false } = {}) {
+  if (typeof value !== "string" || /[\s#]/.test(value) || !allowQuery && value.includes("?")) return;
   try {
     const url = new URL(value);
     if (url.protocol === "https:" && url.hostname && !url.username && !url.password) return url;
@@ -226,7 +226,8 @@ async function discovery(fetchImpl, config) {
       else if (new URL(document.jwks_uri).origin !== new URL(config.issuer).origin)
         throw new Error("Issuer discovery: unpinned jwks_uri must be on the issuer origin.");
       for (const key of ["authorization_endpoint", "token_endpoint"]) {
-        if (document[key] !== undefined && !safeUrl(document[key])) throw new Error(`Issuer discovery: ${key} must be safe HTTPS.`);
+        if (document[key] !== undefined && !safeUrl(document[key], { allowQuery: true }))
+          throw new Error(`Issuer discovery: ${key} must be HTTPS without credentials or fragment.`);
       }
       return document.jwks_uri;
     } catch (error) {

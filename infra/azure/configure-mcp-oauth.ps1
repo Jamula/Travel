@@ -62,12 +62,11 @@ function Get-Settings([string]$Site, [string]$Group) {
         } finally { $document.Dispose() }
         $etag = $response.Headers['ETag']
         if ($etag -is [array]) { $etag = $etag[0] }
-        if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot.' }
-        return [pscustomobject]@{ Url = $url; Headers = $headers; Settings = $content; ETag = [string]$etag }
     } catch {
-        if ($_.Exception.Message -like '*ETag*') { throw }
         throw "Azure app settings could not be read for $Site."
     }
+    if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot.' }
+    return [pscustomobject]@{ Url = $url; Headers = $headers; Settings = $content; ETag = [string]$etag }
 }
 function Set-Settings($Snapshot, [System.Collections.Generic.Dictionary[string,object]]$Values) {
     $body = @{ properties = $Values } | ConvertTo-Json -Depth 5 -Compress
@@ -89,7 +88,12 @@ if ($ConfigurationFile) {
     Assert ($config -is [hashtable]) 'ConfigurationFile must contain a public OAuth settings object.'
     Assert (@($config.Keys | Where-Object { $_ -cnotin $fields }).Count -eq 0) 'ConfigurationFile contains an unsupported setting; credentials must not be supplied.'
     foreach ($key in @('publicOrigin','audience','issuer','jwksUri','tokenAudience','discoveryUrl')) {
-        if ($config.ContainsKey($key)) { Assert ($config[$key] -is [string]) "Configuration $key must be a string." }
+        if ($config.ContainsKey($key)) {
+            Assert ($config[$key] -is [string]) "Configuration $key must be a string."
+            if ($key -in @('jwksUri','tokenAudience','discoveryUrl')) {
+                Assert (-not [string]::IsNullOrWhiteSpace($config[$key])) "Configuration $key must not be empty when present; omit it to remove the setting."
+            }
+        }
     }
     $PublicOrigin = $config.publicOrigin; $Audience = $config.audience; $Issuer = $config.issuer
     $JwksUri = $config.jwksUri; $TokenAudience = $config.tokenAudience; $DiscoveryUrl = $config.discoveryUrl
@@ -106,6 +110,11 @@ if ($ConfigurationFile) {
         Assert ($config.algorithms -is [array]) 'Configuration algorithms must be an array.'
         Assert (@($config.algorithms | Where-Object { $_ -isnot [string] }).Count -eq 0) 'Configuration algorithms must contain strings.'
         $Algorithms = @($config.algorithms)
+    }
+}
+foreach ($key in @('JwksUri','TokenAudience','DiscoveryUrl')) {
+    if ($PSBoundParameters.ContainsKey($key)) {
+        Assert (-not [string]::IsNullOrWhiteSpace((Get-Variable $key -ValueOnly))) "$key must not be empty when supplied."
     }
 }
 Assert (Test-Uri $PublicOrigin) 'PublicOrigin must be an explicit HTTPS origin without credentials, query or fragment.'

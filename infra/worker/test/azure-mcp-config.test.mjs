@@ -359,8 +359,12 @@ test("manifest validation rejects table-driven unsafe shapes and values before a
     [{ ...configuration, publicOrigin: "https://user@travel.test" }, /exact canonical/],
     [{ ...configuration, audience: "https://travel.test/API/MCP" }, /audience must/],
     [{ ...configuration, issuer: "https://issuer.test/tenant?" }, /issuer must/],
+    [{ ...configuration, issuer: "https://issuer.test/tenant?tenant=synthetic" }, /issuer must/],
+    [{ ...configuration, issuer: "https://issuer.test/tenant#fragment" }, /issuer must/],
     [{ ...configuration, issuer: "not a url" }, /issuer must/],
     [{ ...configuration, jwksUri: "http://keys.test/jwks" }, /jwksUri must/],
+    [{ ...configuration, jwksUri: "https://keys.test/jwks?tenant=synthetic" }, /jwksUri must/],
+    [{ ...configuration, jwksUri: "https://keys.test/jwks#fragment" }, /jwksUri must/],
     [{ ...configuration, tokenAudience: "*" }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "https://user@keys.test" }, /tokenAudience/],
     [{ ...configuration, tokenAudience: "urn:" }, /tokenAudience/],
@@ -422,6 +426,34 @@ test("standard discovery falls back on non-404, network and malformed failures b
     const mock = fixture({ [custom]: first });
     await assert.rejects(verifyMcpOAuth({ ...configuration, discoveryUrl: custom }, { fetchImpl: mock.fetchImpl }), error);
     assert.equal(mock.requests.some(([url]) => url === oidc || url === discovery), false);
+  }
+});
+
+test("discovery allows endpoint queries but still rejects HTTP, credentials and fragments", async () => {
+  const valid = { issuer, jwks_uri: jwks };
+  const endpoints = {
+    authorization_endpoint: "https://issuer.test/auth?tenant=synthetic&redirect=%2Fcallback%3Fx%3D1",
+    token_endpoint: "https://issuer.test/token?tenant=synthetic&scope=read%20write",
+  };
+  for (const document of [valid, { ...valid, authorization_endpoint: endpoints.authorization_endpoint },
+    { ...valid, token_endpoint: endpoints.token_endpoint }, { ...valid, ...endpoints }]) {
+    const mock = fixture({ [oidc]: { body: document } });
+    assert.equal((await verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl })).jwksUri, jwks);
+  }
+  for (const key of Object.keys(endpoints)) {
+    for (const value of ["http://issuer.test/path?tenant=synthetic", "https://user@issuer.test/path?tenant=synthetic",
+      "https://user:pass@issuer.test/path?tenant=synthetic", "https://:pass@issuer.test/path?tenant=synthetic",
+      "https://issuer.test/path#fragment", "https://issuer.test/path?tenant=synthetic#fragment",
+      "https://issuer.test/path?tenant=synthetic#", "https://issuer.test/path?tenant=synthetic value", "not a URL"]) {
+      const mock = fixture({ [oidc]: { body: { ...valid, [key]: value } } });
+      await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }),
+        new RegExp(`Issuer discovery: ${key} must be HTTPS without credentials or fragment`));
+      assert.equal(mock.requests.some(([url]) => url === jwks), false);
+    }
+  }
+  for (const value of ["https://keys.test/jwks?tenant=synthetic", "https://keys.test/jwks#fragment"]) {
+    const mock = fixture({ [oidc]: { body: { issuer, jwks_uri: value } } });
+    await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }), /jwks_uri must/);
   }
 });
 
