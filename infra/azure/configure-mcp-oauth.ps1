@@ -127,8 +127,8 @@ if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and re
     $currentJson = az staticwebapp appsettings list --name $SiteName --resource-group $ResourceGroup --output json
     if ($LASTEXITCODE -ne 0 -or -not $currentJson) { throw "Azure app settings could not be read for $SiteName." }
     try { $current = Read-TravelAppSettingsJson ($currentJson -join "`n") } catch { throw "Azure app settings could not be read for $SiteName." }
-    $merged = @{}
-    foreach ($name in $current.Keys) {
+    $merged = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $current.psbase.Keys) {
         if ($name -in $desired -or $name -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience') -or
             $name -match '^Travel__Mcp(OAuthScopes__.*|OAuthIssuers__0__(ScopeGrants__.*|ScopeMappings__.*|Algorithms__.*))$') { continue }
         $merged[$name] = $current[$name]

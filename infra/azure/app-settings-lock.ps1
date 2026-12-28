@@ -2,8 +2,8 @@ function Invoke-TravelAppSettingsLock {
     param([string]$ResourceGroup, [string]$SiteName, [string]$LockUri, [scriptblock]$Action)
     $id = "$($ResourceGroup.ToLowerInvariant())/$($SiteName.ToLowerInvariant())"
     $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($id))).Replace('-', '')
-    $name = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { "Global\TravelAzureSettings-$hash" } else { "TravelAzureSettings-$hash" }
-    $mutex = [Threading.Mutex]::new($false, $name)
+    $mutexName = "Global\TravelAzureSettings-$hash"
+    $mutex = [Threading.Mutex]::new($false, $mutexName)
     $held = $false
     try {
         try { $held = $mutex.WaitOne([TimeSpan]::FromSeconds(30)) }
@@ -43,7 +43,7 @@ function Read-TravelAppSettingsJson {
         $wrapper = @($root.EnumerateObject() | Where-Object { $_.Name -eq 'properties' })
         if ($wrapper.Count -eq 1 -and $wrapper[0].Value.ValueKind -eq [Text.Json.JsonValueKind]::Object) { $root = $wrapper[0].Value }
         if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
-        $settings = @{}
+        $settings = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
         foreach ($property in $root.EnumerateObject()) {
             if ($property.Value.ValueKind -ne [Text.Json.JsonValueKind]::String) { throw 'Invalid app setting value.' }
             $settings[$property.Name] = $property.Value.GetString()
