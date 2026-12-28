@@ -562,6 +562,7 @@ public static class TripItCalendarParser
     {
         private readonly Dictionary<int, System.DateTime[]> cache = [];
         private readonly Dictionary<int, System.DateTime[]> ruleCache = [];
+        private System.DateTime[]? startDate;
         private System.DateTime[]? explicitDates;
 
         public bool Supported
@@ -671,6 +672,7 @@ public static class TripItCalendarParser
 
         public IEnumerable<System.DateTime> BoundedOccurrences(int year)
         {
+            if (Rule is null) return Start.Year <= year ? startDate ??= [Start] : [];
             if (!cache.TryGetValue(year, out var result))
             {
                 result = Expand(year);

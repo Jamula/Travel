@@ -456,6 +456,28 @@ public sealed class TripItCalendarParserTests
     }
 
     [TestMethod]
+    public void Custom_timezone_dtstart_only_observances_do_not_retain_yearly_results()
+    {
+        const int observances = 1000;
+        const int events = 200;
+        var transitions = Enumerable.Range(0, observances).Select(index =>
+            "BEGIN:STANDARD\nDTSTART:" + new DateTime(1900, 1, 1).AddDays(index).ToString("yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture) +
+            "\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\nEND:STANDARD");
+        var items = Enumerable.Range(0, events).Select(index =>
+            "BEGIN:VEVENT\nUID:event-" + index + "\nDTSTART;TZID=Synthetic/Fixed:" +
+            new DateTime(2000 + index * 3, 1, 1).ToString("yyyyMMdd'T'090000", CultureInfo.InvariantCulture) + "\nEND:VEVENT");
+        var content = Calendar("BEGIN:VTIMEZONE\nTZID:Synthetic/Fixed\n" + string.Join("\n", transitions) + "\nEND:VTIMEZONE\n" + string.Join("\n", items));
+        Assert.IsTrue(content.Length < TripItCalendarParser.MaximumBytes);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var draft = TripItCalendarParser.Parse(content, Checked);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.AreEqual(events, draft.Items.Count);
+        Assert.AreEqual("2000-01-01T07:00:00Z", TripImport.UtcText(draft.Items[0].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2597-01-01T07:00:00Z", TripImport.UtcText(draft.Items[^1].Time!.StartsAtUtc!.Value));
+        Assert.IsTrue(allocated < 250_000_000, $"DTSTART-only observances allocated {allocated:N0} bytes.");
+    }
+
+    [TestMethod]
     public void Custom_timezone_offsets_reject_signed_hour_or_minute_slices()
     {
         var zone = "BEGIN:VTIMEZONE\nTZID:Synthetic/Offset\nBEGIN:STANDARD\nDTSTART:20270101T000000\nTZOFFSETFROM:+0000\nTZOFFSETTO:+0000\nEND:STANDARD\nEND:VTIMEZONE";
