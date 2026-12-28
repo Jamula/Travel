@@ -432,6 +432,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             if (args.TryGetProperty("prompt", out var promptValue) && (promptValue.ValueKind != JsonValueKind.String ||
                 (prompt = promptValue.GetString()) is null || prompt.Length > 500)) return Invalid();
             var matching = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim();
+            const int limit = 20;
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 var version = (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version");
@@ -439,7 +440,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 var items = new List<JsonElement>();
                 long? position = null;
                 string? cursor = null;
-                while (items.Count < 20)
+                while (items.Count < limit)
                 {
                     var page = (await data.Query(position is null ? McpSql.Suggestions : McpSql.SuggestionPage,
                         position is null ? [trip, source, matching] : [trip, source, matching, position, cursor], token)).Rows;
@@ -447,9 +448,9 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                         if (MatchesSuggestion(item.Text("title"), matching))
                         {
                             items.Add(item);
-                            if (items.Count == 20) break;
+                            if (items.Count == limit) break;
                         }
-                    if (page.Count < 256) break;
+                    if (items.Count == limit || page.Count < (matching is null ? limit : 256)) break;
                     var last = page[^1];
                     position = last.Number("position"); cursor = last.Text("key");
                 }
@@ -773,7 +774,7 @@ internal static class McpSql
 {
     private const string SuggestionWhitespace = "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)";
     private const string SuggestionColumns = """
-        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
+        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,i.position,i.key FROM itinerary_entries i
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
@@ -857,7 +858,7 @@ internal static class McpSql
         LEFT JOIN m05_suggestion_versions v ON v.trip_id=t.id WHERE t.id=?
         """;
     internal const string Suggestions = "WITH filters(trip,source,prompt) AS (VALUES(?,?,?)) " + SuggestionColumns +
-        " ORDER BY i.position,i.key LIMIT 256";
+        " ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)";
     internal const string SuggestionPage = "WITH filters(trip,source,prompt,cursor_position,cursor_key) AS (VALUES(?,?,?,?,?)) " + SuggestionColumns +
-        " AND (i.position,i.key)>((SELECT cursor_position FROM filters),(SELECT cursor_key FROM filters)) ORDER BY i.position,i.key LIMIT 256";
+        " AND (i.position,i.key)>((SELECT cursor_position FROM filters),(SELECT cursor_key FROM filters)) ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)";
 }

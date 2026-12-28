@@ -122,7 +122,7 @@ internal static class CosmosImportCommands
                 var matched = sources.FirstOrDefault(value => Text(value, "id") == Text(item, "source_id"));
                 var current = matched is null ? null : freshness?.GetValueOrDefault(Text(matched, "id")!) as Dictionary<string, object?>;
                 values["source_status"] = matched is null ? null : Text(matched, "status");
-                if (section == "documents") values["source_type"] = matched is null ? null : Text(matched, "type");
+                if (section is "documents" or "itinerary" or "reservations") values["source_type"] = matched is null ? null : Text(matched, "type");
                 values["source_checked_at"] = matched is null ? null : Text(matched, "checked_at");
                 if (section == "documents") values["source_url"] = matched is null ? null : Text(matched, "url");
                 values["source_stale"] = current?.GetValueOrDefault("stale");
@@ -160,7 +160,7 @@ internal static class CosmosImportCommands
             if (a.Length == 5)
                 list = list.Where(item => Number(item, "position") > CosmosCommands.N(a[3]) ||
                     Number(item, "position") == CosmosCommands.N(a[3]) && string.CompareOrdinal(Text(item, "key"), S(a[4])) > 0).ToArray();
-            list = list.Where(item => McpService.MatchesSuggestion(Text(item, "title") ?? "", S(a[2]))).Take(256).ToArray();
+            list = list.Where(item => McpService.MatchesSuggestion(Text(item, "title") ?? "", S(a[2]))).Take(20).ToArray();
         }
         if (n is "reservations" or "archive-reservations" or "import-documents" or "transportation")
             list = list.OrderBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
@@ -168,16 +168,16 @@ internal static class CosmosImportCommands
         var names = n switch
         {
             "itinerary" or "itinerary-entry" => new[] { "id", "key", "title", "kind", "status", "source_id", "source_reference", "reservation_id", "local_date",
-                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
+                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
             "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone",
-                "source_status", "source_checked_at", "source_stale", "source_max_age_seconds"],
+                "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference",
                 "source_status", "source_type", "source_checked_at", "source_url", "source_stale", "source_max_age_seconds"],
             "import-conflicts" => ["id", "target_type", "target_id", "source_id", "other_source_id", "detail"],
             "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
                 "time_zone", "buffer_minutes", "required_buffer_minutes", "status", "source_status", "source_matched_reference", "source_checked_at",
                 "source_url", "source_stale", "source_max_age_seconds", "reservation_status", "reservation_conflict"],
-            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_checked_at", "source_stale", "source_max_age_seconds", "position", "key"],
+            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "position", "key"],
             "archive-itinerary" => ["id", "key", "title", "kind", "status", "source_reference", "local_date", "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position"],
             "archive-reservations" => ["id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone"],
             _ => []
