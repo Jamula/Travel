@@ -1178,21 +1178,6 @@ public sealed class TripImportTests
         var response = await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/readiness", owner);
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         var readiness = await Body(response);
-        Assert.AreEqual("unverified", readiness.Get("entryStatus"));
-        Assert.AreEqual("unverified", readiness.Get("entryEligibility"));
-        Assert.AreEqual("unverified", readiness.Get("sourceStatus"));
-        Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("entryRequirement").ValueKind);
-        Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("sourceUrl").ValueKind);
-        Assert.AreEqual(0, readiness.GetProperty("transferBuffers").GetArrayLength());
-    }
-
-    private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
-
-    private static async Task AssertEmptyReadiness(Factory factory, Session owner)
-    {
-        var response = await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/readiness", owner);
-        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-        var readiness = await Body(response);
         Assert.AreEqual(owner.Trip, readiness.Get("tripId"));
         Assert.AreEqual("unverified", readiness.Get("entryStatus"));
         Assert.AreEqual("unverified", readiness.Get("entryEligibility"));
@@ -1202,6 +1187,8 @@ public sealed class TripImportTests
         Assert.AreEqual(JsonValueKind.Null, readiness.GetProperty("sourceUrl").ValueKind);
         Assert.AreEqual(0, readiness.GetProperty("transferBuffers").GetArrayLength());
     }
+
+    private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 
     private sealed record Session(string Trip, string SessionId, string UserId, string Token, string Csrf);
 
