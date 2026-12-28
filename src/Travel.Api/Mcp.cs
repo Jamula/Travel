@@ -229,7 +229,8 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private async Task<bool> Proves(string issuer, string subject, string proof, CancellationToken token)
     {
         if (options.Value.McpOAuthAudience is not { } audience) return false;
-        var verified = await jwt.Validate(proof, new Uri(audience).AbsolutePath, token);
+        var path = new Uri(audience).AbsolutePath;
+        var verified = await jwt.Validate(proof, path == "/" ? "/mcp" : path, token);
         return verified is not null && verified.Issuer == issuer && verified.Subject == subject;
     }
 
@@ -820,7 +821,7 @@ internal static class McpSql
         ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
         """;
     internal const string Suggestions = """
-        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.checked_at AS source_checked_at,
+        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds FROM itinerary_entries i
         JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id

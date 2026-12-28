@@ -396,8 +396,8 @@ public sealed class ReliabilityTests
         var arrival = itineraryBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "arrival");
         Assert.AreEqual(hotel.GetProperty("id").GetString(), arrival.GetProperty("reservationId").GetString());
         Assert.AreEqual("PRIVATE-BOOKING-SENTINEL", hotel.GetProperty("reference").GetString());
-        Assert.AreEqual("https://user:SECRET-SENTINEL@example.test", sourcesBefore.EnumerateArray()
-            .Single(row => row.GetProperty("key").GetString() == "hotel").GetProperty("url").GetString());
+        Assert.AreEqual(JsonValueKind.Null, sourcesBefore.EnumerateArray()
+            .Single(row => row.GetProperty("key").GetString() == "hotel").GetProperty("url").ValueKind);
 
         var archived = await host.Send("POST", path + "/archive", owner, new { revision = 2 });
         Assert.AreEqual(HttpStatusCode.OK, archived.StatusCode, await archived.Content.ReadAsStringAsync());

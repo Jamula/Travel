@@ -425,6 +425,26 @@ public sealed class ReminderDeliveryTests
     }
 
     [TestMethod]
+    public async Task Fault_gateway_forwards_document_availability_when_finish_is_suppressed()
+    {
+        using var inner = new TestGateway();
+        var gateway = new FaultGateway(inner) { SuppressFinish = true };
+        using var cancellation = new CancellationTokenSource();
+        var calls = 0;
+        inner.Availability = (key, token) =>
+        {
+            calls++;
+            Assert.AreEqual("synthetic-document", key);
+            Assert.AreEqual(cancellation.Token, token);
+            return Task.FromResult(calls == 1);
+        };
+
+        Assert.IsTrue(await gateway.DocumentExists("synthetic-document", cancellation.Token));
+        Assert.IsFalse(await gateway.DocumentExists("synthetic-document", cancellation.Token));
+        Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
     [DataRow("sqlite", "missing")]
     [DataRow("cosmos", "missing")]
     [DataRow("sqlite", "lower")]
@@ -470,6 +490,31 @@ public sealed class ReminderDeliveryTests
             Assert.AreEqual(fault == "lower" ? 1 : 0, metrics.Count("rejected"));
         }
         finally { release.TrySetResult(); try { await old; } catch (DataUnavailableException) { } }
+    }
+
+    [TestMethod]
+    public async Task Fault_gateway_forwards_document_availability_failures_and_cancellation()
+    {
+        using var inner = new TestGateway();
+        var gateway = new FaultGateway(inner) { SuppressFinish = true };
+        using var cancellation = new CancellationTokenSource();
+        var failure = new DataUnavailableException();
+        var calls = new List<(string Key, CancellationToken Token)>();
+        inner.Availability = (key, token) =>
+        {
+            calls.Add((key, token));
+            if (key == "synthetic-missing") return Task.FromResult(false);
+            if (key == "synthetic-failure") return Task.FromException<bool>(failure);
+            return token.IsCancellationRequested ? Task.FromCanceled<bool>(token) : Task.FromResult(true);
+        };
+
+        Assert.IsFalse(await gateway.DocumentExists("synthetic-missing", default));
+        var forwarded = await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.DocumentExists("synthetic-failure", default));
+        Assert.AreSame(failure, forwarded);
+        cancellation.Cancel();
+        var canceled = await Assert.ThrowsAsync<OperationCanceledException>(() => gateway.DocumentExists("synthetic-canceled", cancellation.Token));
+        Assert.AreEqual(cancellation.Token, canceled.CancellationToken);
+        CollectionAssert.AreEqual(new[] { ("synthetic-missing", default), ("synthetic-failure", default), ("synthetic-canceled", cancellation.Token) }, calls);
     }
 
     private static async Task<IResult> Dispatch(ReliabilityService service, string trip) =>

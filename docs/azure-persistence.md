@@ -18,7 +18,7 @@ Use an identity with data-plane item read/query/write and container metadata rea
 
 | Area | SQL constants |
 | --- | --- |
-| M01 | `Sql.Health`, `Session`, `Bootstrap`, `Invite`, `InviteTarget`, `Redeem`, `Recovery`, `RotateRecovery`, `RevokeSession`, `RevokeMemberSession`, `Trips`, `Trip`, `Member`, `EditTrip`, `Members`, `ChangeMember`, `RemoveMember`, `Document`, `SaveDocument` |
+| M01 | `Sql.Health`, `Session`, `Bootstrap`, `Invite`, `InviteTarget`, `Redeem`, `Recovery`, `RotateRecovery`, `RevokeSession`, `RevokeMemberSession`, `Trips`, `Memberships`, `Trip`, `Member`, `EditTrip`, `Members`, `ChangeMember`, `RemoveMember`, `Document`, `SaveDocument` |
 | M02 | `ImportSql.Import`, `Itinerary`, `Reservations`, `Sources`, `Source`, `UpdateSource`, `ClearStale`, `Documents`, `Document`, `Conflicts`, `Transportation`, `Readiness` |
 | M03 | `M03Sql.Trips`, `Trip`, `TripCreate`, `Settings`, `Lifecycle`, `Member`, `Templates`, `Template`, `TemplateEntries`, `TemplateCreate`, `TemplateUpdate`, `TemplateDelete`, `Clone`, `ClonedEntries`, `RollbackClone` |
 | M04 | `M04Sql.Messages`, `Message`, `Trip`, `Command`, `Conflicts`, `Conflict`, `History`, `Identities`, `Identity`, `IdentityLink`, `IdentityUnlink`, `Create`, `EditMessage`, `EditTrip` |
@@ -27,6 +27,21 @@ Use an identity with data-plane item read/query/write and container metadata rea
 | M07 | `M07Sql.Access`, `Trip`, `Reminder`, `ReminderByKey`, `Reminders`, `Schedule`, `Retry`, `Due`, `ClaimDue`, `Finish`, `Interrupted`, `Sources`, `Source`, `Freshness`, `Entries`, `Entry`, `AddEntry`, `Itinerary`, `Reservations` |
 
 All data uses the same logical partition to support cross-entity transactional batches. Each mutation includes an ETag-protected coordinator document, so global owner/slug/identity uniqueness and last-owner rules cannot race. The adapter retries optimistic conflicts up to ten times and rejects transactions above Cosmos's 100-operation limit; it never splits an atomic operation into independently committed pieces. Session revocation may touch every active session for an owner, and interrupted reminder recovery can touch many reminders; when a transaction would exceed the SDK limit it returns 503 without partial writes. This is a deliberately bounded single-partition foundation, not an unbounded multi-tenant design: there is no cross-partition transaction or distributed saga, and a single partition has a 20 GB service limit. Individual documents are bounded by Cosmos's 2 MB limit; raw uploads are capped at the API's 1,048,576 bytes (base64 encoded in the SDK document). Synthetic import and template entries are packed to avoid one operation per fixture record.
+
+The single-region Azure account must use `Strong` consistency so release membership queries see prior writes from other API clients. The operator must approve and apply that account change separately before deploying this API; package upload does not change Cosmos account consistency. Verify `az cosmosdb show --name <account> --resource-group rg-travel --query consistencyPolicy.defaultConsistencyLevel -o tsv` returns `Strong`. Ordinary client reads default to `Session` to preserve the lower RU cost; only membership reads and index migration explicitly use `Strong`. Strong reads on a single-region account use roughly twice the RU of equivalent Session reads; the database still shares its 1,000 RU/s hard cap, so do not raise provisioned throughput without explicit owner approval.
+
+Memberships are indexed by top-level `memberUserId`. The request path never backfills: it checks indexed memberships and a bounded set of up to 100 legacy unindexed membership records, so a legacy writer cannot silently hide another trip after the first request. If more than 100 unindexed records remain, it fails closed with `503`; do not increase that limit on the request path. The operator can run a bounded, resumable migration ahead of deployment or whenever the endpoint reports a backlog. It processes up to 25 records per invocation by default, ETag-protects changes and can safely be rerun; after a conflict it may be retried on the next invocation. The query returns only matching membership IDs/roles and never scans trip documents or returns trip details. Existing writers may continue to create unindexed records during transition; the read path still checks for them, and migration should be rerun until zero remain.
+
+With an operator-authorized data-plane identity (for example Cosmos DB Built-in Data Contributor) and separate approval for the account consistency change, run:
+
+```powershell
+$env:TRAVEL_COSMOS_ENDPOINT = 'https://<account>.documents.azure.com:443/'
+$env:TRAVEL_COSMOS_DATABASE = 'travel'
+$env:TRAVEL_COSMOS_CONTAINER = 'data'
+dotnet run --project infra/azure/MembershipIndexMigration -- --limit 25
+```
+
+The output is only `updated=<count>`; rerun until it reports zero, separately for `preview-data` when applicable. The migration does not use application secrets or real trip data and does not change account consistency. A `Session`-configured account rejects the Strong request; do not bypass that failure or deploy as authenticated-ready before operator verification.
 
 The store abstraction permits deterministic fake tests for contract behavior, transaction rollback/retry and privacy. The real SDK store uses point reads, parameterized fixed-partition queries and `TransactionalBatch`. Azure resource provisioning and local emulator verification are separate from application-level restore and transaction acceptance.
 
@@ -52,6 +67,11 @@ Local integration compatibility can be run without credentials; the Azure Functi
 ```powershell
 dotnet test src/Travel.Azure/Tests/Travel.Azure.Tests.csproj --filter FullyQualifiedName~TravelHttpTests
 dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~MultiTripTests
+dotnet test tests/Travel.Web.Tests/Travel.Web.Tests.csproj --filter FullyQualifiedName~TravelApiTests
+node --test infra/worker/test/azure-m03.test.mjs
+npm --prefix infra/worker run test:e2e -- dashboard.spec.js
 ```
+
+The dashboard browser fixture covers empty and unscheduled states, creation, archive/restore revision protection and clearing inaccessible links/member data after a protected `404`. The browser fixture and verifier tests use synthetic responses; they are not live Azure/Cosmos evidence. The tracker [#19](https://github.com/Jamula/Travel/issues/19) retains the live acceptance gates for [#56](https://github.com/Jamula/Travel/issues/56), [#73](https://github.com/Jamula/Travel/issues/73) and [#75](https://github.com/Jamula/Travel/issues/75). The operator must provision the distinct synthetic trip-owner accounts described above; the protected M01 release-account setup [#50](https://github.com/Jamula/Travel/issues/50) remains a separate hard gate and does not by itself supply those accounts.
 
 Read-only verifies separate account sessions, dashboard isolation and identical `404` errors for inaccessible/unknown trips. The mutation flag is an explicit operator action for disposable synthetic data only: it creates and deletes templates, clones two trips, temporarily adds/changes/removes B's membership on A, verifies viewer/editor/owner and last-owner rules, and archives/restores a clone while checking retained itinerary/settings and revision. It checks template entry order, itinerary dates and positions, the synthetic template source, and that no reservation or private sentinel is copied. It retries only `GET` requests on transient network failures, `429` or `503` (up to two retries); mutations are never retried automatically. It cleans up temporary membership and templates and archives both clones, because there is no trip-delete API; archived synthetic trips remain and must be identified by their `m03-synthetic-` slugs for later operator cleanup. If a mutation response is lost, it looks up only exact, run-specific synthetic template names and clone slugs before cleanup. A is used only for temporary B membership and a revision-only editor update (same title); B is never mutated. If interrupted, inspect A's membership and any still-active synthetic clones before rerunning; the probe refuses if B already has A access. It emits only check labels, numeric clone revisions and the public build revision, never account IDs, trip IDs, tokens, names or response bodies. Use the read-only command first; mutation mode requires explicit owner authorization for the target environment. No live production mutation or production acceptance is claimed by local tests.

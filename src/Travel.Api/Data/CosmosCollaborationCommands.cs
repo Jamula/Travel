@@ -14,7 +14,7 @@ internal static class CosmosCollaborationCommands
                     .OrderBy(row => row.Text("created_at"), StringComparer.Ordinal).ThenBy(row => row.Text("id"), StringComparer.Ordinal).Cast<object?>().ToArray();
             case "m04-trip":
                 var trip = await c.Trip(S(a[0]));
-                return trip is null ? [] : [CosmosFeatureCommands.Project(trip, "title", "revision")];
+                return trip is null ? [] : [CosmosFeatureCommands.Project(trip, "title", "revision", "archived_at")];
             case "collaboration-command":
                 var command = await c.Read("collaboration", S(a[0])!, S(a[1])!, S(a[2])!);
                 return command is null ? [] : [command];
