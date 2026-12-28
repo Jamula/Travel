@@ -78,7 +78,7 @@ public static class Http
 
     public static bool Public(string path) => path is "/api/v1/auth/bootstrap" or "/api/v1/auth/accept-invite" or
         "/api/v1/auth/invites/redeem" or "/api/v1/auth/recovery" or "/api/v1/feedback" or "/api/v1/auth/oidc" or
-        "/api/v1/auth/oidc/signin" || path.StartsWith("/api/v1/auth/oidc/signin/", StringComparison.Ordinal) || OidcService.IsCallback(path);
+        "/api/v1/auth/oidc/signin" or TripItRegistration.CallbackPath || path.StartsWith("/api/v1/auth/oidc/signin/", StringComparison.Ordinal) || OidcService.IsCallback(path);
 
     public static bool Mutation(string method) => method is "POST" or "PUT" or "PATCH" or "DELETE";
 

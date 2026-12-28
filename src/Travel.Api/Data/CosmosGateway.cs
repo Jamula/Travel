@@ -31,6 +31,15 @@ public interface ICosmosStore
         if (items.Length > 100) throw new DataUnavailableException();
         return items.FirstOrDefault(item => item.Data.OptionalText("id") == id);
     }
+    async Task<IReadOnlyList<CosmosItem>> TripItOlder(string type, string trip, string owner, long generation, int limit, CancellationToken token)
+    {
+        if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
+        return (await List(type, trip, token)).Where(item =>
+            item.Data.TryGetProperty("owner_id", out var user) && user.GetString() == owner &&
+            (!item.Data.TryGetProperty("generation", out var revision) || revision.ValueKind == JsonValueKind.Null ||
+                revision.TryGetInt64(out var number) && number < generation))
+            .OrderBy(item => item.Id, StringComparer.Ordinal).Take(limit).ToArray();
+    }
     async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
     {
         if (limit is < 1 or > 98) throw new ArgumentOutOfRangeException(nameof(limit));
@@ -163,6 +172,90 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         var legacy = await ReadMemberships(LegacyMembershipQuery(LegacyMembershipLimit + 1), token);
         return MergeMemberships(user, indexed, legacy, LegacyMembershipLimit);
     }
+
+    public async Task<IReadOnlyList<CosmosItem>> TripItOlder(string type, string trip, string owner, long generation, int limit, CancellationToken token)
+    {
+        if (type is not ("tripit-state" or "tripit-draft") || string.IsNullOrWhiteSpace(trip) || string.IsNullOrWhiteSpace(owner) ||
+            generation < 0 || limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(type));
+        var indexed = await ReadTripIt(TripItCleanupQuery(type, trip, owner, generation, limit), limit, token);
+        if (indexed.Count >= limit) return indexed;
+        using var legacy = container.GetItemQueryIterator<Dictionary<string, string>>(TripItLegacyQuery(type, trip),
+            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 100 });
+        while (legacy.HasMoreResults)
+        {
+            var page = await legacy.ReadNextAsync(token);
+            foreach (var item in page)
+            {
+                var id = item["id"];
+                if (await BackfillTripIt(id, token) is { } updated && indexed.Count < limit &&
+                    updated.Data.TryGetProperty("owner_id", out var user) && user.GetString() == owner &&
+                    (!updated.Data.TryGetProperty("generation", out var revision) || revision.ValueKind == JsonValueKind.Null ||
+                        revision.TryGetInt64(out var number) && number < generation))
+                    indexed.Add(updated);
+            }
+        }
+        return indexed;
+    }
+
+    internal static QueryDefinition TripItCleanupQuery(string type, string trip, string owner, long generation, int limit) =>
+        new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.tripId = @trip AND c.tripitOwnerId = @owner AND c.tripitGeneration < @generation")
+            .WithParameter("@limit", limit).WithParameter("@type", type).WithParameter("@trip", trip)
+            .WithParameter("@owner", owner).WithParameter("@generation", TripItGeneration(generation));
+
+    internal static QueryDefinition TripItLegacyQuery(string type, string trip) =>
+        new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.tripId = @trip AND NOT IS_DEFINED(c.tripitOwnerId)")
+            .WithParameter("@type", type).WithParameter("@trip", trip);
+
+    private async Task<List<CosmosItem>> ReadTripIt(QueryDefinition query, int limit, CancellationToken token)
+    {
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query,
+            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = Math.Min(limit, 100) });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults && result.Count < limit)
+        {
+            var page = await iterator.ReadNextAsync(token);
+            foreach (var item in page)
+            {
+                result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+                if (result.Count == limit) break;
+            }
+        }
+        return result;
+    }
+
+    private async Task<CosmosItem?> BackfillTripIt(string id, CancellationToken token)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                var current = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, cancellationToken: token);
+                if (!TripItIndexes(current.Resource)) return null;
+                var saved = await container.ReplaceItemAsync(current.Resource, id, Key, new ItemRequestOptions { IfMatchEtag = current.ETag }, token);
+                return Decode(saved.Resource, saved.ETag);
+            }
+            catch (CosmosException exception) when (exception.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed) { }
+            catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+        }
+        throw new DataUnavailableException();
+    }
+
+    private static bool TripItIndexes(Dictionary<string, string> item)
+    {
+        if (item.GetValueOrDefault("type") is not ("tripit-state" or "tripit-draft")) return false;
+        using var data = JsonDocument.Parse(item["data"]);
+        if (!data.RootElement.TryGetProperty("owner_id", out var owner) || owner.ValueKind != JsonValueKind.String) return false;
+        var generation = data.RootElement.TryGetProperty("generation", out var revision) && revision.TryGetInt64(out var number) ? number : 0;
+        var ownerId = owner.GetString()!;
+        var value = TripItGeneration(generation);
+        if (item.TryGetValue("tripitOwnerId", out var existingOwner) && existingOwner == ownerId &&
+            item.TryGetValue("tripitGeneration", out var existingGeneration) && existingGeneration == value) return false;
+        item["tripitOwnerId"] = ownerId;
+        item["tripitGeneration"] = value;
+        return true;
+    }
+
+    private static string TripItGeneration(long value) => value.ToString("D20", System.Globalization.CultureInfo.InvariantCulture);
 
     internal static QueryDefinition MembershipQuery(string user) =>
         new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.memberUserId = @user")
@@ -501,6 +594,7 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             foreach (var field in CollaborationIndex.Fields(item.Type))
                 if (item.Data.TryGetProperty(field.Value, out var indexed) && indexed.ValueKind == JsonValueKind.String)
                     value[field.Key] = indexed.GetString()!;
+        if (item.Type is "tripit-state" or "tripit-draft") TripItIndexes(value);
         return value;
     }
 
@@ -807,6 +901,7 @@ public static class CosmosRegistration
             return services.AddSingleton<IWorkerGateway, UnavailableGateway>();
         services.AddSingleton<CosmosClient>(_ =>
         {
+            Observability.EnableCosmosTracing();
             var clientOptions = CreateClientOptions();
             if (emulator)
             {
@@ -827,7 +922,8 @@ public static class CosmosRegistration
     }
 
     internal static CosmosClientOptions CreateClientOptions() =>
-        new() { ApplicationName = "Travel", ConsistencyLevel = ConsistencyLevel.Session };
+        new() { ApplicationName = "Travel", ConsistencyLevel = ConsistencyLevel.Session,
+            CosmosClientTelemetryOptions = new() { DisableDistributedTracing = false } };
 
     public static string? ResolveConnectionString(IConfiguration configuration, TravelOptions options) =>
         options.CosmosConnectionString ?? configuration.GetConnectionString("cosmos");
@@ -1084,6 +1180,14 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
             if (result.All(row => row.Key != change.Item.Id))
                 result.Add(items[change.Item.Id]!);
         return result.Where(row => !writes.TryGetValue(row.Key, out var change) || !change.Delete).ToArray();
+    }
+
+    public async Task<IReadOnlyList<CosmosRow>> TripItOlder(string type, string trip, string owner, long generation, int limit)
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.TripItOlder(type, trip, owner, generation, limit, token))
+            if (Cache(item) is { } row && (!writes.TryGetValue(row.Key, out var change) || !change.Delete)) result.Add(row);
+        return result;
     }
 
     public async Task<IReadOnlyList<CosmosRow>> Memberships(string user)

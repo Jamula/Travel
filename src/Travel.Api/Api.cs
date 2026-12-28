@@ -24,6 +24,7 @@ public static class Api
         services.AddScoped<FeedbackService>();
         services.AddScoped<ITripTemplateItinerary, TripTemplateItinerary>();
         services.AddIntegrations();
+        services.AddTripIt();
         services.AddReliability();
         services.AddPdfImport();
         services.AddTravelOidc(options.Oidc, environment);
@@ -69,6 +70,7 @@ public static class Api
         api.MapCollaboration();
         api.MapOidc();
         api.MapIntegrations();
+        api.MapTripIt();
         api.MapReliability();
         api.MapFallback(() => Http.Error(Http.NotFound)).WithMetadata(new OperationName("unmatched"));
         api.MapPost("/auth/bootstrap", (BootstrapRequest body, HttpContext context, AccessService service, CancellationToken token) =>
@@ -194,6 +196,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
             TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now), principal?.UserId], token);
         if (result.First is not { } row) return Http.Error(InviteUnavailable);
+        if (invite.Value.OptionalText("target_user_id") is { } target && invite.Value.Text("role") != "owner")
+            await TripItService.CleanupOwnership(data, invite.Value.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }
 
@@ -290,7 +294,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.EditTrip, [body.Title.Trim(), Now, principal.UserId, tripId, body.Revision, tripId, principal.UserId], token);
         if (result.First is not { } row) return Http.Error(Http.Conflict);
-        return Http.Json(new { id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = access });
+        return Http.Json(new { id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = access,
+            archivedAt = row.OptionalText("archived_at") });
     }
 
     public async Task<IResult> Members(string tripId, HttpContext context, CancellationToken token)
@@ -313,6 +318,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.ChangeMember, [TokenService.NewId(), principal.UserId, tripId, userId, body.Role, Now,
             tripId, principal.UserId, tripId, userId, body.Role, tripId, userId, tripId], token);
+        if (result.First is not null && body.Role != "owner")
+            await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = body.Role });
     }
 
@@ -326,6 +333,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.RemoveMember, [TokenService.NewId(), principal.UserId, tripId, userId, Now,
             tripId, principal.UserId, tripId, userId, tripId, userId, tripId], token);
+        if (result.First is not null)
+            await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = (string?)null, removed = true });
     }
 
@@ -378,7 +387,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
 
     private static object TripView(System.Text.Json.JsonElement row) => new
     {
-        id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = row.Text("role")
+        id = row.Text("id"), slug = row.Text("slug"), title = row.Text("title"), revision = row.Number("revision"), role = row.Text("role"),
+        archivedAt = row.OptionalText("archived_at")
     };
 
     private static IResult Denied(string operation, ApiError? error = null)

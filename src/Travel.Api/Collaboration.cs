@@ -259,7 +259,8 @@ public sealed class CollaborationService(IWorkerGateway data, TimeProvider clock
         if (operation == "trip.edit")
         {
             var trip = (await data.Query(M04Sql.Trip, [tripId], token)).First;
-            return trip is { } current ? Http.Json(new { id = tripId, title = current.Text("title"), revision = current.Number("revision") }, status) : Http.Error(Http.NotFound);
+            return trip is { } current ? Http.Json(new { id = tripId, title = current.Text("title"), revision = current.Number("revision"),
+                archivedAt = current.OptionalText("archived_at") }, status) : Http.Error(Http.NotFound);
         }
         var message = (await data.Query(M04Sql.Message, [tripId, resource], token)).First;
         return message is { } valueMessage ? Http.Json(Message(valueMessage), status) : Http.Error(Http.NotFound);
@@ -301,7 +302,7 @@ internal static class M04Sql
 {
     public const string Messages = "SELECT * FROM collaboration_messages WHERE trip_id=? AND (? IS NULL OR kind=?) ORDER BY created_at,id";
     public const string Message = "SELECT * FROM collaboration_messages WHERE trip_id=? AND id=?";
-    public const string Trip = "SELECT title,revision FROM trips WHERE id=?";
+    public const string Trip = "SELECT t.title,t.revision,l.archived_at FROM trips t LEFT JOIN trip_lifecycle l ON l.trip_id=t.id WHERE t.id=?";
     public const string Command = """
         SELECT c.*,m.id AS marker FROM (SELECT 1) dummy
         LEFT JOIN collaboration_commands c ON c.trip_id=? AND c.actor_id=? AND c.key=?

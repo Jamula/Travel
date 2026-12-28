@@ -384,6 +384,8 @@ public sealed class ReliabilityTests
         Assert.HasCount(2, reservationsBefore.EnumerateArray().ToArray());
         Assert.HasCount(7, sourcesBefore.EnumerateArray().ToArray());
         Assert.HasCount(2, documentsBefore.EnumerateArray().ToArray());
+        CollectionAssert.AreEquivalent(new[] { "private", "sg-test-itinerary" },
+            documentsBefore.EnumerateArray().Select(row => row.GetProperty("key").GetString()).ToArray());
         Assert.IsTrue(documentsBefore.EnumerateArray().Any(row => row.GetProperty("key").GetString() == "private"));
         var hotel = reservationsBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "hotel");
         var arrival = itineraryBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "arrival");

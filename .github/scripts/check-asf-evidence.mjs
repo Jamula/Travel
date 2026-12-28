@@ -1,10 +1,24 @@
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const travelCommit = /^[0-9a-f]{64}$/i;
 const callerPin = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const githubEvidence = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?:#[A-Za-z0-9_-]+)?$/;
+
+async function readEvidence(file) {
+  const root = await realpath(process.cwd());
+  const candidate = resolve(root, file);
+  if (file.split(/[\\/]/).includes("..")) throw Object.assign(new Error("Unsafe evidence path"), { code: "UNSAFE_PATH" });
+  const lexical = relative(root, candidate);
+  if (!lexical || lexical.startsWith("..") || isAbsolute(lexical))
+    throw Object.assign(new Error("Unsafe evidence path"), { code: "UNSAFE_PATH" });
+  const canonical = await realpath(candidate);
+  const location = relative(root, canonical);
+  if (!location || location.startsWith("..") || isAbsolute(location))
+    throw Object.assign(new Error("Unsafe evidence path"), { code: "UNSAFE_PATH" });
+  return readFile(canonical, "utf8");
+}
 
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -34,14 +48,21 @@ export function checkEvidence(value, expectedCommit) {
     else if (expectedIsValid && actual.toLowerCase() !== expectedCommit.toLowerCase()) add(`${label} does not match the expected commit`);
   };
   const evidence = (actual, label) => match(actual, githubEvidence, label);
-  const metric = (counts, label) => {
-    if (!fields(counts, ["covered", "total"], label)) return;
+  const metric = (counts, label, floor = false) => {
+    if (!fields(counts, ["covered", "total"], label)) return null;
     if (!Number.isSafeInteger(counts.covered) || !Number.isSafeInteger(counts.total) ||
       counts.total <= 0 || counts.covered < 0 || counts.covered > counts.total) {
       add(`${label} must contain integer covered/total counts with 0 <= covered <= total and total > 0`);
-    } else if (100n * BigInt(counts.covered) < 98n * BigInt(counts.total)) {
+      return null;
+    }
+    if (floor && 100n * BigInt(counts.covered) < 98n * BigInt(counts.total)) {
       add(`${label} is below the 98% Travel floor`);
     }
+    return counts;
+  };
+  const compare = (current, baseline, label) => {
+    if (current && baseline && BigInt(current.covered) * BigInt(baseline.total) < BigInt(baseline.covered) * BigInt(current.total))
+      add(`${label} dropped below the baseline (coverage.maxDrop is 0)`);
   };
 
   if (!expectedIsValid) add("expected commit must be a 64-character Travel commit");
@@ -67,15 +88,22 @@ export function checkEvidence(value, expectedCommit) {
       evidence(registration.rollback.evidence, "registration.rollback.evidence");
     }
   }
-  if (fields(value.coverage, ["commitOid", "producer", "evidence", "lines", "branches", "floorPercent", "maxDrop", "negativeEvidence"], "coverage")) {
+  if (fields(value.coverage, ["commitOid", "producer", "evidence", "lines", "branches", "floorPercent", "maxDrop", "baseline", "negativeEvidence"], "coverage")) {
     const coverage = value.coverage;
     head(coverage.commitOid, "coverage.commitOid");
     evidence(coverage.producer, "coverage.producer");
     evidence(coverage.evidence, "coverage.evidence");
-    metric(coverage.lines, "coverage.lines");
-    metric(coverage.branches, "coverage.branches");
+    const lines = metric(coverage.lines, "coverage.lines", true);
+    const branches = metric(coverage.branches, "coverage.branches", true);
     equals(coverage.floorPercent, 98, "coverage.floorPercent");
     equals(coverage.maxDrop, 0, "coverage.maxDrop");
+    if (fields(coverage.baseline, ["evidence", "lines", "branches"], "coverage.baseline")) {
+      evidence(coverage.baseline.evidence, "coverage.baseline.evidence");
+      const baselineLines = metric(coverage.baseline.lines, "coverage.baseline.lines");
+      const baselineBranches = metric(coverage.baseline.branches, "coverage.baseline.branches");
+      compare(lines, baselineLines, "coverage.lines");
+      compare(branches, baselineBranches, "coverage.branches");
+    }
     if (fields(coverage.negativeEvidence, ["lineBelowFloor", "branchBelowFloor", "missingFailsClosed", "staleFailsClosed", "evidence"], "coverage.negativeEvidence")) {
       for (const gate of ["lineBelowFloor", "branchBelowFloor", "missingFailsClosed", "staleFailsClosed"])
         equals(coverage.negativeEvidence[gate], true, `coverage.negativeEvidence.${gate}`);
@@ -102,7 +130,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   } else {
     let receipt;
     try {
-      const text = await readFile(args[3], "utf8");
+      const text = await readEvidence(args[3]);
       try { receipt = JSON.parse(text); }
       catch { console.error("Cannot read ASF evidence: invalid JSON"); process.exitCode = 1; }
     } catch (error) {
