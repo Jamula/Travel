@@ -122,6 +122,8 @@ Travel is standalone. It owns its application, trip data, access model, notifica
 - Low operational overhead; prefer free-tier services and explicit cost controls.
 - Track roadmap and implementation work in GitHub issues and milestones.
 
+<a id="initial-roadmap"></a>
+
 ## Project roadmap
 
 | Milestone | Goal |
