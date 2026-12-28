@@ -33,14 +33,14 @@ The 95% line and 95% branch floors in ASF are minimums, not permission to weaken
 
 ## Local evidence validator
 
-This optional [Node script](../.github/scripts/check-asf-evidence.mjs) checks a sanitized, externally supplied receipt against a specific 64-character Travel commit. It does not contact GitHub or SoftwareFactory, register Travel, start a workflow, mutate a ruleset, enable an exporter or claim live verification. It enforces Travel's 98% floors and zero-drop policy; a passing result is local validation of supplied evidence only.
+This optional [Node script](../.github/scripts/check-asf-evidence.mjs) checks a sanitized, externally supplied receipt against a specific 64-character Travel commit. It does not contact GitHub or SoftwareFactory, register Travel, start a workflow, mutate a ruleset, enable an exporter or claim live verification. It enforces Travel's independent 98% line and branch floors and zero-drop policy against supplied baseline counts; a passing result is local validation of supplied evidence only.
 
 ```powershell
 node --test .github/scripts/check-asf-evidence.test.mjs
 node .github/scripts/check-asf-evidence.mjs --expected-commit <64-character-Travel-SHA> --evidence <sanitized-json-file>
 ```
 
-The input is a JSON object outside Git (for example in the operator's temporary directory); do not commit tokens or private data. Use these exact field names. Every `evidence`, `configuration` and `producer` value is a sanitized GitHub HTTPS URL for the exact evidence; URLs with query parameters or embedded credentials are rejected. `callerPin` is the external immutable caller pin, not the Travel commit. Coverage `covered`/`total` must be integer counts; both metrics must independently meet 98%, and `negativeEvidence` must separately record that each below-floor case and missing/stale reports fail closed. Do not enter live-looking links until they actually exist.
+The input is a JSON object outside Git (for example, `artifacts/asf-receipt.json` in the checkout, which is ignored by Git); do not commit tokens or private data. The CLI accepts relative paths from the current checkout working directory or absolute paths inside it, rejects `..` traversal and paths outside that directory, and rejects symlink escapes after resolving the real path. It cannot read a file from an operator's external temporary directory; copy the sanitized receipt into the checkout instead. Use these exact field names. Every `evidence`, `configuration` and `producer` value is a sanitized GitHub HTTPS URL for the exact evidence; URLs with query parameters or embedded credentials are rejected. `callerPin` is the external immutable caller pin, not the Travel commit. Coverage `covered`/`total` must be safe integer counts with `0 <= covered <= total` and `total > 0`. Head line and branch coverage must each meet 98%, independently. The required `baseline` contains its own sanitized `evidence` URL and covered/total counts for both metrics; those counts may be below 98% (an improvement is allowed), but each head ratio must not be lower than its corresponding baseline ratio. The comparison uses exact integer arithmetic across potentially different totals; a smaller covered count with a proportionally smaller total is not itself a drop. `maxDrop: 0` is required, and `negativeEvidence` must separately record that each below-floor case and missing/stale reports fail closed. Do not enter live-looking links until they actually exist.
 
 ```json
 {
@@ -64,6 +64,11 @@ The input is a JSON object outside Git (for example in the operator's temporary 
     "branches": { "covered": 0, "total": 0 },
     "floorPercent": 98,
     "maxDrop": 0,
+    "baseline": {
+      "lines": { "covered": 0, "total": 0 },
+      "branches": { "covered": 0, "total": 0 },
+      "evidence": "<public-GitHub-baseline-coverage-URL>"
+    },
     "negativeEvidence": {
       "lineBelowFloor": false, "branchBelowFloor": false, "missingFailsClosed": false, "staleFailsClosed": false,
       "evidence": "<public-GitHub-negative-evidence-URL>"
