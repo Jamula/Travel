@@ -120,4 +120,4 @@ BEGIN
       EXISTS(SELECT 1 FROM tripit_drafts WHERE trip_id=OLD.trip_id AND owner_id=OLD.user_id AND generation<tripit_generation.generation))
     ON CONFLICT(trip_id,owner_id) DO UPDATE SET generation=excluded.generation;
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(11,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(14,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
