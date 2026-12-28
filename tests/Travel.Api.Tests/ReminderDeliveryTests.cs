@@ -425,6 +425,26 @@ public sealed class ReminderDeliveryTests
     }
 
     [TestMethod]
+    public async Task Fault_gateway_forwards_document_availability_when_finish_is_suppressed()
+    {
+        using var inner = new TestGateway();
+        var gateway = new FaultGateway(inner) { SuppressFinish = true };
+        using var cancellation = new CancellationTokenSource();
+        var calls = 0;
+        inner.Availability = (key, token) =>
+        {
+            calls++;
+            Assert.AreEqual("synthetic-document", key);
+            Assert.AreEqual(cancellation.Token, token);
+            return Task.FromResult(calls == 1);
+        };
+
+        Assert.IsTrue(await gateway.DocumentExists("synthetic-document", cancellation.Token));
+        Assert.IsFalse(await gateway.DocumentExists("synthetic-document", cancellation.Token));
+        Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
     [DataRow("sqlite", "missing")]
     [DataRow("cosmos", "missing")]
     [DataRow("sqlite", "lower")]
