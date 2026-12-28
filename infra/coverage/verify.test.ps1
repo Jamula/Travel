@@ -127,7 +127,7 @@ function New-Cobertura($coveredLines, $coveredBranches, $total) {
 
 function Get-FixtureRate($covered, $total) {
     if (-not $total) { return '1' }
-    ([Math]::Floor([decimal] $covered * 10000 / $total) / 10000).ToString('0.0000', [Globalization.CultureInfo]::InvariantCulture)
+    (([Math]::Floor(([double] $covered / [double] $total) * 10000) / 100) / 100).ToString('G17', [Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Set-Cobertura($data, $xml) {
@@ -242,6 +242,19 @@ function Move-FixtureBranchesToCompiler($data, $assembly, $className) {
     Set-Coverlet $data $json
 }
 
+function Move-FixtureBranchesToHidden($data, $assembly) {
+    $json = Get-Coverlet
+    $method = Get-FixtureMethod $json $assembly
+    $branches = [Collections.Generic.List[object]]::new()
+    $i = 0
+    foreach ($branch in $method.Branches) {
+        $offset = 1000 + $i++
+        $branches.Add(@{ Line = 0; Offset = $offset; EndOffset = $offset + 1; Path = 0; Ordinal = $offset; Hits = $branch.Hits })
+    }
+    $method.Branches = $branches.ToArray()
+    Set-Coverlet $data $json
+}
+
 function Write-Fixture($data) {
     $data | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $receipt
 }
@@ -334,6 +347,12 @@ try {
     $data = New-Fixture
     $data.run.eventSha = 'invalid'
     Test-Receipt 'invalid-hosted-event-sha-fails' $data 'Missing or stale GitHub Actions coverage provenance.'
+    foreach ($event in @('push ', 'PUSH', 'workflow_dispatch ', 'merge_group', 'schedule')) {
+        $data = New-Fixture
+        $data.run.event = $event
+        $data.run.eventSha = 'b' * 64
+        Test-Receipt "unsupported-hosted-event-$($event.Trim().Replace('_', '-'))-$([int][char]$event[0])-fails" $data 'Missing or stale GitHub Actions coverage provenance.' -ExpectedRun '{"id":"123"}'
+    }
     foreach ($invalid in @('', 0, $false)) {
         $data = New-Fixture
         $data.run.eventSha = $invalid
@@ -659,7 +678,19 @@ try {
         if ($conditions) { $null = $line.RemoveChild($conditions) }
     }
     Set-Cobertura $data $xml
-    Test-Receipt 'cobertura-without-branch-detail-fails' $data 'Missing or invalid Cobertura coverage detail: Missing or invalid Cobertura branch coverage detail for Travel.Api.'
+    Test-Receipt 'cobertura-without-branch-detail-fails' $data 'Stale Cobertura method branch identities: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
+    $data = New-Fixture
+    $xml = Get-Cobertura
+    $package = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]')
+    foreach ($line in $package.SelectNodes('.//line[@branch="True"]')) {
+        $null = $line.RemoveAttribute('condition-coverage')
+        $line.SetAttribute('branch', 'False')
+        $conditions = $line.SelectSingleNode('conditions')
+        if ($conditions) { $null = $line.RemoveChild($conditions) }
+    }
+    Set-Cobertura $data $xml
+    Move-FixtureBranchesToHidden $data 'Travel.Api'
+    Test-Receipt 'cobertura-assembly-line-less-method-branches-pass' $data $null
     $data = New-Fixture
     $xml = Get-Cobertura
     $xml.coverage.SetAttribute('lines-covered', '951')
@@ -775,6 +806,23 @@ try {
     Set-Cobertura $data $xml
     Add-FixtureBranches $data 'Travel.Api' 2 3 'Travel.Api.Generated'
     Test-Receipt 'cobertura-rounded-up-rate-does-not-match-exact-json-fails' $data 'Missing or invalid Cobertura coverage detail: Invalid Cobertura branch coverage rate.'
+    $data = New-Fixture 950 1000
+    $xml = Get-Cobertura
+    $classes = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes')
+    $generated = $xml.CreateElement('class')
+    $generated.SetAttribute('name', 'Travel.Api.Generated')
+    $generated.SetAttribute('complexity', '100')
+    $generated.SetAttribute('branch-rate', '0.5699000000000001')
+    $null = $generated.AppendChild($xml.CreateElement('methods'))
+    $null = $generated.AppendChild($xml.CreateElement('lines'))
+    $null = $classes.AppendChild($generated)
+    $xml.coverage.SetAttribute('branches-covered', '1057')
+    $xml.coverage.SetAttribute('branches-valid', '1100')
+    $data.branches.covered = 1057
+    $data.branches.total = 1100
+    Set-Cobertura $data $xml
+    Add-FixtureBranches $data 'Travel.Api' 57 100 'Travel.Api.Generated'
+    Test-Receipt 'cobertura-double-truncation-57-of-100-passes' $data $null
     $data = New-Fixture
     $xml = Get-Cobertura
     $class = $xml.SelectSingleNode('/coverage/packages/package[@name="Travel.Api"]/classes/class')

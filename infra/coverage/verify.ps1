@@ -15,6 +15,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ExpectedCommit = $ExpectedCommit.ToLowerInvariant()
+$supportedEvents = @('push', 'pull_request', 'workflow_dispatch')
 $Receipt = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Receipt)
 if (-not (Test-Path -LiteralPath $Receipt -PathType Leaf)) {
     throw 'Missing coverage receipt.'
@@ -106,9 +107,9 @@ function Get-RawInteger($value) {
 }
 
 function Get-Rate($value) {
-    $parsed = 0D
+    $parsed = 0.0
     if ($value -is [string] -and $value -cmatch '^(0(\.\d+)?|1(\.0+)?)$' -and
-        [decimal]::TryParse($value, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref] $parsed)) {
+        [double]::TryParse($value, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref] $parsed)) {
         return $parsed
     }
     throw 'Expected Cobertura coverage rate.'
@@ -116,7 +117,7 @@ function Get-Rate($value) {
 
 function Get-BranchCovered($rate, $total, $knownCovered = $null) {
     if ($null -eq $knownCovered) { throw 'Missing exact Coverlet branch coverage count.' }
-    $truncated = if ($total -gt 0) { [Math]::Floor([decimal] $knownCovered * 10000 / $total) / 10000 } else { 0D }
+    $truncated = if ($total -gt 0) { ([Math]::Floor(([double] $knownCovered / [double] $total) * 10000) / 100) / 100 } else { 0.0 }
     if ($total -gt 0 -and [Math]::Abs($rate - $truncated) -gt 0.000000000001D) {
         throw 'Invalid Cobertura branch coverage rate.'
     }
@@ -240,9 +241,7 @@ function Get-CoberturaDetail($report, $raw) {
         if (-not $classes.Count) { throw "Missing or invalid Cobertura coverage detail for $($package.name)." }
         $packageLines = 0L
         $packageCoveredLines = 0L
-        $packageBranchLines = 0L
         $packageBranches = 0L
-        $packageBranchOnly = $false
         $packageBranchCovered = 0L
         foreach ($class in $classes) {
             $methods = @($class.SelectNodes('methods/method'))
@@ -285,7 +284,6 @@ function Get-CoberturaDetail($report, $raw) {
                         $covered -gt $methodDetail.branches.covered + $branches - $methodDetail.branches.total) {
                         throw 'Inconsistent Cobertura method branch coverage detail.'
                     }
-                    if ($branches -gt 0 -and -not $methodDetail.lines.total) { $packageBranchOnly = $true }
                     $detail.methods[$key].hidden.covered = $covered - $methodDetail.branches.covered
                     $detail.methods[$key].hidden.total = $branches - $methodDetail.branches.total
                     $methodBranches.covered += $covered
@@ -317,7 +315,6 @@ function Get-CoberturaDetail($report, $raw) {
             }
             $packageLines += $lineDetail.lines.total
             $packageCoveredLines += $lineDetail.lines.covered
-            $packageBranchLines += $lineDetail.branches.total
             $detail.lines.covered += $lineDetail.lines.covered
             $detail.lines.total += $lineDetail.lines.total
 
@@ -351,7 +348,6 @@ function Get-CoberturaDetail($report, $raw) {
                     $branches.covered = Get-BranchCovered (Get-Rate $class.GetAttribute('branch-rate')) $branches.total $rawClass.covered
                 }
                 elseif ($branches.total -eq 1) { $branches.total = 0 }
-                if ($branches.total -gt 0) { $packageBranchOnly = $true }
                 if ($branches.total -gt 0) { $detail.hidden[$classKey] = @{ covered = $branches.covered; total = $branches.total } }
             }
             if ($branches.total -gt 0 -and $class.HasAttribute('branch-rate')) {
@@ -363,9 +359,6 @@ function Get-CoberturaDetail($report, $raw) {
             $detail.branches.total += $branches.total
         }
         if (-not $packageLines) { throw "Missing or invalid Cobertura coverage detail for $($package.name)." }
-        if ($packageBranches -and -not $packageBranchLines -and -not $packageBranchOnly) {
-            throw "Missing or invalid Cobertura branch coverage detail for $($package.name)."
-        }
         $detail.assemblies[$package.name] = @{ covered = $packageBranchCovered; total = $packageBranches }
         $detail.assemblyLines[$package.name] = @{ covered = $packageCoveredLines; total = $packageLines }
     }
@@ -546,7 +539,7 @@ function Get-RunMetadata {
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_SERVER_URL -cne 'https://github.com' -or
         $env:GITHUB_REPOSITORY -cne 'Jamula/Travel' -or $env:GITHUB_RUN_ID -notmatch '^[1-9]\d*$' -or
         $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9]\d*$' -or -not $env:GITHUB_WORKFLOW -or
-        -not $env:GITHUB_JOB -or -not $env:GITHUB_EVENT_NAME -or
+        -not $env:GITHUB_JOB -or $env:GITHUB_EVENT_NAME -cnotin $supportedEvents -or
         ($env:GITHUB_EVENT_NAME -cin @('push', 'workflow_dispatch') -and $env:GITHUB_SHA -cnotmatch '^[0-9a-fA-F]{64}$')) {
         throw 'Missing or stale GitHub Actions coverage provenance.'
     }
@@ -565,7 +558,7 @@ function Test-RunMetadata($run) {
         ($run.attempt -isnot [int] -and $run.attempt -isnot [long]) -or $run.attempt -le 0 -or
         $run.workflow -isnot [string] -or [string]::IsNullOrWhiteSpace($run.workflow) -or
         $run.job -isnot [string] -or [string]::IsNullOrWhiteSpace($run.job) -or
-        $run.event -isnot [string] -or [string]::IsNullOrWhiteSpace($run.event) -or
+        $run.event -isnot [string] -or $run.event -cnotin $supportedEvents -or
         $run.url -cne "https://github.com/Jamula/Travel/actions/runs/$($run.id)/attempts/$($run.attempt)") {
         throw 'Missing or stale GitHub Actions coverage provenance.'
     }
@@ -592,6 +585,10 @@ function Test-ExpectedRun($expected) {
         } elseif ($key -eq 'eventSha') {
             if ($expected[$key] -isnot [string] -or $expected[$key] -cnotmatch '^[0-9a-fA-F]{64}$' -or
                 $data.run[$key] -isnot [string] -or $expected[$key].ToLowerInvariant() -cne $data.run[$key].ToLowerInvariant()) {
+                throw 'Missing or stale GitHub Actions coverage provenance.'
+            }
+        } elseif ($key -eq 'event') {
+            if ($expected[$key] -isnot [string] -or $expected[$key] -cnotin $supportedEvents -or $expected[$key] -cne $data.run[$key]) {
                 throw 'Missing or stale GitHub Actions coverage provenance.'
             }
         } elseif ($expected[$key] -isnot [string] -or $expected[$key] -cne $data.run[$key]) {
