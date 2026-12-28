@@ -472,6 +472,31 @@ public sealed class ReminderDeliveryTests
         finally { release.TrySetResult(); try { await old; } catch (DataUnavailableException) { } }
     }
 
+    [TestMethod]
+    public async Task Fault_gateway_forwards_document_availability_failures_and_cancellation()
+    {
+        using var inner = new TestGateway();
+        var gateway = new FaultGateway(inner) { SuppressFinish = true };
+        using var cancellation = new CancellationTokenSource();
+        var failure = new DataUnavailableException();
+        var calls = new List<(string Key, CancellationToken Token)>();
+        inner.Availability = (key, token) =>
+        {
+            calls.Add((key, token));
+            if (key == "synthetic-missing") return Task.FromResult(false);
+            if (key == "synthetic-failure") return Task.FromException<bool>(failure);
+            return token.IsCancellationRequested ? Task.FromCanceled<bool>(token) : Task.FromResult(true);
+        };
+
+        Assert.IsFalse(await gateway.DocumentExists("synthetic-missing", default));
+        var forwarded = await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.DocumentExists("synthetic-failure", default));
+        Assert.AreSame(failure, forwarded);
+        cancellation.Cancel();
+        var canceled = await Assert.ThrowsAsync<OperationCanceledException>(() => gateway.DocumentExists("synthetic-canceled", cancellation.Token));
+        Assert.AreEqual(cancellation.Token, canceled.CancellationToken);
+        CollectionAssert.AreEqual(new[] { ("synthetic-missing", default), ("synthetic-failure", default), ("synthetic-canceled", cancellation.Token) }, calls);
+    }
+
     private static async Task<IResult> Dispatch(ReliabilityService service, string trip) =>
         Http.Json(await service.DispatchDueAsync(trip, 1, default));
 

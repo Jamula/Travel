@@ -53,6 +53,9 @@ Supported fields are `repository`, `id`, `attempt`, `workflow`, `job`, `event`,
 `-CurrentRun` to require an exact match with its own Actions environment. A
 hosted classification always requires valid run metadata; a local classification
 must not carry it.
+The equivalent producer aliases `-ExpectedProducerRun`, `-ExpectedProducerAttempt`,
+`-ExpectedProducerJob` and `-CurrentProducer` are also supported for callers
+that pin individual fields.
 
 In `M01 checks`, the separate `coverage` job runs these fixtures and measures
 the exact PR head (not the merge commit), or the exact push/dispatch SHA. The

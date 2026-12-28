@@ -6,7 +6,11 @@ param(
     [ValidatePattern('^[0-9a-fA-F]{64}$')]
     [string] $ExpectedCommit,
     [string] $ExpectedRun,
-    [switch] $CurrentRun
+    [switch] $CurrentRun,
+    [string] $ExpectedProducerRun,
+    [string] $ExpectedProducerAttempt,
+    [string] $ExpectedProducerJob,
+    [switch] $CurrentProducer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -596,7 +600,33 @@ function Test-ExpectedRun($expected) {
     }
 }
 
-if ($CurrentRun -and $PSBoundParameters.ContainsKey('ExpectedRun')) { throw 'Use either ExpectedRun or CurrentRun, not both.' }
+$producerFields = @(@('ExpectedProducerRun', 'ExpectedProducerAttempt', 'ExpectedProducerJob') |
+    Where-Object { $PSBoundParameters.ContainsKey($_) })
+if ($CurrentProducer) { $CurrentRun = $true }
+if ($CurrentRun -and ($PSBoundParameters.ContainsKey('ExpectedRun') -or $producerFields.Count)) {
+    throw 'Use either ExpectedRun or CurrentRun, not both.'
+}
+if ($producerFields.Count -and $PSBoundParameters.ContainsKey('ExpectedRun')) {
+    throw 'Use either ExpectedRun or producer fields, not both.'
+}
+$producerExpected = @{}
+if ($producerFields.Count) {
+    if ($PSBoundParameters.ContainsKey('ExpectedProducerRun')) {
+        if ($ExpectedProducerRun -cnotmatch '^[1-9]\d*$') { throw 'Invalid expected GitHub Actions coverage producer.' }
+        $producerExpected.id = $ExpectedProducerRun
+    }
+    if ($PSBoundParameters.ContainsKey('ExpectedProducerAttempt')) {
+        $attempt = 0L
+        if ($ExpectedProducerAttempt -cnotmatch '^[1-9]\d*$' -or -not [long]::TryParse($ExpectedProducerAttempt, [ref] $attempt)) {
+            throw 'Invalid expected GitHub Actions coverage producer.'
+        }
+        $producerExpected.attempt = $attempt
+    }
+    if ($PSBoundParameters.ContainsKey('ExpectedProducerJob')) {
+        if ($ExpectedProducerJob -cnotmatch '^[A-Za-z0-9_.-]+$') { throw 'Invalid expected GitHub Actions coverage producer.' }
+        $producerExpected.job = $ExpectedProducerJob
+    }
+}
 if ($data.classification -cne 'HOSTED_SYNTHETIC_NOT_LIVE' -and $data.classification -cne 'LOCAL_SYNTHETIC_NOT_LIVE' -and
     ($data.schemaVersion -eq 2 -or $data.classification)) {
     throw 'Missing or invalid coverage classification.'
@@ -607,11 +637,12 @@ if ($data.classification -ceq 'LOCAL_SYNTHETIC_NOT_LIVE' -and $null -ne $data.ru
 if ($data.classification -ceq 'HOSTED_SYNTHETIC_NOT_LIVE' -or $null -ne $data.run) {
     Test-RunMetadata $data.run
 }
-if ($CurrentRun -or $PSBoundParameters.ContainsKey('ExpectedRun')) {
+if ($CurrentRun -or $PSBoundParameters.ContainsKey('ExpectedRun') -or $producerFields.Count) {
     if ($data.classification -ceq 'LOCAL_SYNTHETIC_NOT_LIVE' -or $null -eq $data.run) {
         throw 'Missing or stale GitHub Actions coverage provenance.'
     }
     if ($CurrentRun) { Test-ExpectedRun (Get-RunMetadata) }
+    elseif ($producerFields.Count) { Test-ExpectedRun $producerExpected }
     else {
         if ([string]::IsNullOrWhiteSpace($ExpectedRun)) { throw 'Missing or invalid expected GitHub Actions coverage provenance.' }
         try {

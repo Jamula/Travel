@@ -246,7 +246,8 @@ function Write-Fixture($data) {
     $data | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $receipt
 }
 
-function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt, [string] $ExpectedRun, [switch] $CurrentRun) {
+function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt, [string] $ExpectedRun, [switch] $CurrentRun,
+    [string] $ExpectedProducerRun, [string] $ExpectedProducerAttempt, [string] $ExpectedProducerJob, [switch] $CurrentProducer) {
     if ($null -ne $data) { Write-Fixture $data }
     $failure = $null
     if ($BareReceipt) { Push-Location $dir.FullName }
@@ -255,6 +256,10 @@ function Test-Receipt($name, $data, $expectedError, [switch] $BareReceipt, [stri
         $options = @{ Receipt = $path; ExpectedCommit = $head }
         if ($PSBoundParameters.ContainsKey('ExpectedRun')) { $options.ExpectedRun = $ExpectedRun }
         if ($CurrentRun) { $options.CurrentRun = $true }
+        foreach ($field in @('ExpectedProducerRun', 'ExpectedProducerAttempt', 'ExpectedProducerJob')) {
+            if ($PSBoundParameters.ContainsKey($field)) { $options[$field] = $PSBoundParameters[$field] }
+        }
+        if ($CurrentProducer) { $options.CurrentProducer = $true }
         & "$PSScriptRoot/verify.ps1" @options
     }
     catch { $failure = $_.Exception.Message }
@@ -378,6 +383,14 @@ try {
     Test-Receipt 'invalid-classification-fails' $data 'Missing or invalid coverage classification.'
     $data = New-Fixture
     Test-Receipt 'explicit-matching-run-passes' $data $null -ExpectedRun '{"id":"123","attempt":1,"job":"coverage"}'
+    $data = New-Fixture
+    Test-Receipt 'producer-aliases-match' $data $null -ExpectedProducerRun '123' -ExpectedProducerAttempt '1' -ExpectedProducerJob 'coverage'
+    $data = New-Fixture
+    Test-Receipt 'producer-run-alias-mismatch-fails' $data 'Missing or stale GitHub Actions coverage provenance.' -ExpectedProducerRun '124'
+    $data = New-Fixture
+    Test-Receipt 'producer-attempt-alias-empty-fails' $data 'Invalid expected GitHub Actions coverage producer.' -ExpectedProducerAttempt ''
+    $data = New-Fixture
+    Test-Receipt 'current-producer-alias-passes' $data $null -CurrentProducer
     $data = New-Fixture
     @{ id = '123'; attempt = 1 } | ConvertTo-Json | Set-Content -LiteralPath $expectedRun
     Test-Receipt 'explicit-matching-run-file-passes' $data $null -ExpectedRun $expectedRun

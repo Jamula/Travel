@@ -39,6 +39,8 @@ jobs:
           cache-dependency-path: infra/worker/package-lock.json
       - name: Test roadmap updater
         run: node --test .github/scripts/update-roadmap.test.mjs
+      - name: Test ASF evidence gates
+        run: node --test .github/scripts/check-asf-evidence.test.mjs
       - name: Restore .NET
         run: dotnet restore Travel.sln
       - name: Build .NET
@@ -65,6 +67,8 @@ jobs:
   coverage:
     name: coverage
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Initialize exact-head SHA-256 checkout
         id: checkout
