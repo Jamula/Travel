@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
@@ -45,7 +46,7 @@ public static class Api
         services.AddLogging(logging => Observability.Configure(services, logging, options));
     }
 
-    public static void UseTravelApi(this WebApplication app)
+    public static void UseTravelApi(this WebApplication app, bool includeImportReview = true)
     {
         if (app.Environment.IsProduction()) app.UseHsts();
         app.UseRouting();
@@ -65,7 +66,10 @@ public static class Api
         api.MapPost("/feedback", (HttpContext context, FeedbackService service, CancellationToken token) =>
             service.Submit(context, token)).WithMetadata(new OperationName("feedback.submit")).RequireRateLimiting("public-feedback");
         api.MapTripImport();
+        if (includeImportReview) api.MapTripImportReview();
         api.MapPdfImport();
+        api.MapTripItCalendarPreview();
+        api.MapManualReservations();
         api.MapMultiTrip();
         api.MapCollaboration();
         api.MapOidc();
@@ -77,6 +81,8 @@ public static class Api
             service.Bootstrap(body, context, token)).WithMetadata(new OperationName("auth.bootstrap")).RequireRateLimiting("public-auth");
         api.MapPost("/auth/invites", (InviteRequest body, HttpContext context, AccessService service, CancellationToken token) =>
             service.Invite(body, context, token)).WithMetadata(new OperationName("auth.invite"));
+        api.MapDelete("/trips/{tripId}/invites/{inviteId}", (string tripId, string inviteId, HttpContext context, AccessService service, CancellationToken token) =>
+            service.CancelInvite(tripId, inviteId, context, token)).WithMetadata(new OperationName("auth.invite.cancel"));
         api.MapPost("/auth/accept-invite", (RedeemRequest body, HttpContext context, AccessService service, CancellationToken token) =>
             service.Redeem(body, context, token)).WithMetadata(new OperationName("auth.redeem")).RequireRateLimiting("public-auth");
         api.MapPost("/auth/invites/redeem", (RedeemRequest body, HttpContext context, AccessService service, CancellationToken token) =>
@@ -106,7 +112,7 @@ public static class Api
 
 public sealed record BootstrapRequest(string DisplayName, string? TripTitle, string? TripSlug);
 public sealed record InviteRequest(string TripId, string Role, string? TargetUserId);
-public sealed record RedeemRequest(string Token, string? DisplayName);
+public sealed record RedeemRequest(string Token, string? DisplayName, bool? Consent = null);
 public sealed record RecoveryRequest(string Token);
 public sealed record EditRequest(string Title, long Revision);
 public sealed record MemberRequest(string Role);
@@ -116,6 +122,9 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     private static readonly Regex Slug = new("^[a-z0-9]+(?:-[a-z0-9]+)*$", RegexOptions.CultureInvariant);
     private static readonly Regex Key = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly string[] Roles = ["owner", "editor", "viewer"];
+    private static readonly ApiError ConsentRequired = new(400, "consent_required", "Explicit consent is required to accept the invitation.");
+    private static readonly ApiError InviteUnavailable = new(403, "invite_unavailable", "This invitation is unavailable, expired, already accepted or revoked.");
+    private static readonly ApiError InviteWrongAccount = new(403, "invite_wrong_account", "This invitation belongs to another Travel account.");
     private string Now => Http.Stamp(clock.GetUtcNow());
 
     public async Task<IResult> Bootstrap(BootstrapRequest body, HttpContext context, CancellationToken token)
@@ -140,7 +149,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             now.AddDays(options.Value.RecoveryDays), 201);
     }
 
-    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token)
+    public async Task<IResult> Invite(InviteRequest body, HttpContext context, CancellationToken token, int status = 201, bool requireNonmember = false)
     {
         if (!Id(body.TripId) || !Role(body.Role) || body.TargetUserId is not null && !Id(body.TargetUserId)) return Http.Error(Http.Invalid);
         var access = await TripAccess(body.TripId, context, token);
@@ -150,11 +159,24 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var invite = TokenService.NewToken();
         var expires = clock.GetUtcNow().AddMinutes(options.Value.InviteMinutes);
         var principal = Http.Principal(context);
-        var result = await data.Query(Sql.Invite, [id, body.TripId, principal.UserId, body.TargetUserId, body.Role,
+        var args = new List<object?> { id, body.TripId, principal.UserId, body.TargetUserId, body.Role,
             TokenService.Hash(invite), Http.Stamp(expires), Now, body.TripId, principal.UserId, body.TargetUserId, body.TargetUserId,
-            body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId], token);
+            body.TargetUserId, body.Role, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, body.TripId, body.TargetUserId, Now };
+        if (requireNonmember) { args.Add(body.TripId); args.Add(body.TargetUserId); }
+        var result = await data.Query(requireNonmember ? Sql.InviteNonmember : Sql.Invite, args.ToArray(), token);
         if (result.First is null) return Http.Error(Http.Conflict);
-        return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, 201);
+        return Http.Json(new { id, token = invite, tripId = body.TripId, role = body.Role, expiresAt = expires }, status);
+    }
+
+    public async Task<IResult> CancelInvite(string tripId, string inviteId, HttpContext context, CancellationToken token)
+    {
+        if (!Id(tripId) || !Id(inviteId)) return Http.Error(Http.NotFound);
+        var access = await TripAccess(tripId, context, token);
+        if (access is null) return Http.Error(Http.NotFound);
+        if (access != "owner") return Denied("invite.cancel");
+        var principal = Http.Principal(context);
+        var result = await data.Query(Sql.CancelInvite, [inviteId, tripId, principal.UserId, Now, inviteId, tripId, tripId, principal.UserId], token);
+        return result.First is null ? Http.Error(Http.NotFound) : Http.Json(new { id = inviteId, revoked = true });
     }
 
     public async Task<IResult> Redeem(RedeemRequest body, HttpContext context, CancellationToken token)
@@ -163,18 +185,34 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var hash = TokenService.Hash(body.Token);
         var now = clock.GetUtcNow();
         var invite = (await data.Query(Sql.InviteTarget, [hash, Http.Stamp(now)], token)).First;
-        if (invite is null) return Http.Error(Http.Forbidden);
-        if (invite.Value.OptionalText("target_user_id") is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
+        if (invite is null) return Http.Error(InviteUnavailable);
+        var target = invite.Value.OptionalText("target_user_id");
+        var principal = context.Items[typeof(Principal)] as Principal;
+        if (target is not null && principal is null) return Http.Error(Http.Unauthorized);
+        if (target is not null && principal!.UserId != target) return Denied("invite.redeem", InviteWrongAccount);
+        if (body.Consent is false) return Http.Error(ConsentRequired);
+        if (target is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
+        if (target is not null)
+        {
+            var existing = await data.Query(Sql.RedeemTargeted, [TokenService.NewId(), principal!.SessionId, Http.Stamp(now), hash,
+                Http.Stamp(now), target, principal.SessionId, Http.Stamp(now)], token);
+            if (existing.First is not { } current) return Http.Error(InviteUnavailable);
+            if (invite.Value.Text("role") != "owner")
+                await TripItService.CleanupOwnership(data, current.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+            var expiry = DateTimeOffset.Parse(current.Text("expires_at"), CultureInfo.InvariantCulture);
+            var currentCsrf = Http.Cookie(context, Http.CsrfCookie) ?? context.Request.Headers[Http.CsrfHeader].ToString();
+            Http.SessionCookies(context, Http.Cookie(context, Http.SessionCookie)!, currentCsrf, expiry);
+            return Http.Json(new { userId = current.Text("user_id"), sessionId = current.Text("session_id"), csrfToken = currentCsrf,
+                expiresAt = expiry, tripId = current.Text("trip_id"), recoveryToken = (string?)null, recoveryExpiresAt = (DateTimeOffset?)null });
+        }
         var id = TokenService.NewId();
         var sessionId = TokenService.NewId();
         var sessionToken = TokenService.NewToken();
         var csrf = TokenService.NewToken();
         var expires = now.AddDays(options.Value.SessionDays);
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
-            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now)], token);
-        if (result.First is not { } row) return Http.Error(Http.Forbidden);
-        if (invite.Value.OptionalText("target_user_id") is { } target && invite.Value.Text("role") != "owner")
-            await TripItService.CleanupOwnership(data, invite.Value.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+            TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now), principal?.UserId], token);
+        if (result.First is not { } row) return Http.Error(InviteUnavailable);
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }
 
@@ -312,7 +350,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             tripId, principal.UserId, tripId, userId, tripId, userId, tripId], token);
         if (result.First is not null)
             await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
-        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, removed = true });
+        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = (string?)null, removed = true });
     }
 
     public async Task<IResult> Document(string tripId, string key, HttpContext context, CancellationToken token)
@@ -368,10 +406,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         archivedAt = row.OptionalText("archived_at")
     };
 
-    private static IResult Denied(string operation)
+    private static IResult Denied(string operation, ApiError? error = null)
     {
         Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", operation));
-        return Http.Error(Http.Forbidden);
+        return Http.Error(error ?? Http.Forbidden);
     }
 
     private static bool Name(string? value) => value is not null && value.Trim().Length is >= 1 and <= 80;

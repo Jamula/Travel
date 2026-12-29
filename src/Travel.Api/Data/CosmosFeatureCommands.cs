@@ -59,8 +59,14 @@ internal static class CosmosFeatureCommands
                 if (n == "entry") return entries.Where(row => row.Text("id") == S(a[1])).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
                 return entries.Where(row => a[1] is null || row.Text("kind") == S(a[1])).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
-            case "itinerary" or "itinerary-entry" or "itinerary-command" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "archive-itinerary" or "archive-reservations" or "freshness-sources" or "freshness-source":
+            case "archive-reservations":
+                return await CosmosManualReservations.Archive(S(a[0])!, c);
+            case "itinerary" or "itinerary-entry" or "itinerary-command" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "suggestions-snapshot" or "suggestion-version" or "archive-itinerary" or "freshness-sources" or "freshness-source":
                 return await CosmosImportCommands.Read(n, a, c);
+            case "import-draft" or "import-existing" or "import-known":
+                return await CosmosImportReviewCommands.Read(n, a, c);
+            case "manual-reservations" or "manual-reservation" or "manual-reservation-create-command":
+                return await CosmosManualReservations.Read(n, a, c);
             default: return await CosmosCollaborationCommands.Read(n, a, c);
         }
     }
@@ -73,6 +79,10 @@ internal static class CosmosFeatureCommands
                 "tripit-delete-owner-state" or "tripit-delete-owner-drafts" or "tripit-save-draft" or "tripit-delete-draft" or "tripit-cleanup-owner" or
                 "tripit-save-revocation" or "tripit-finish-revocation":
                 return await CosmosTripIt.Write(n, a, c);
+            case "manual-reservation-command":
+                return await CosmosManualReservations.Write(a, c);
+            case "manual-reservation-create":
+                return await CosmosManualReservations.Create(a, c);
             case "m03-create" or "clone":
                 var clone = n == "clone";
                 var template = clone ? await c.Read("template", S(a[3])!) : null;
@@ -121,8 +131,12 @@ internal static class CosmosFeatureCommands
                 var lostOwnership = operation != "member_add" && member?.Text("role") == "owner" && S(a[5]) != "owner";
                 if (operation == "member_add")
                     c.New("member", [S(a[3])!, S(a[4])!], CosmosRow.Map(("trip_id", a[3]), ("user_id", a[4]), ("role", a[5]), ("created_at", a[6])), S(a[3]));
-                else if (operation == "member_change") { member!.Values["role"] = a[5]; c.Put(member); }
-                else c.Delete(member!);
+                else if (operation == "member_change")
+                {
+                    if (member!.Text("role") != S(a[5])) await CosmosInvitations.Invalidate(c, S(a[3])!, S(a[4])!, S(a[0])!);
+                    member.Values["role"] = a[5]; c.Put(member);
+                }
+                else { await CosmosInvitations.Invalidate(c, S(a[3])!, S(a[4])!, S(a[0])!); c.Delete(member!); }
                 if (lostOwnership)
                     await CosmosTripIt.LoseOwnership(c, S(a[3])!, S(a[4])!);
                 c.Audit(S(a[2])!, S(a[3]), operation == "member_add" ? "member.add" : operation == "member_change" ? "member.role" : "member.remove", S(a[6])!);
@@ -208,6 +222,8 @@ internal static class CosmosFeatureCommands
                 return [Project(entry, "id", "kind", "title", "body", "created_at", "updated_at")];
             case "import" or "update-source" or "freshness" or "itinerary-create" or "itinerary-edit":
                 return await CosmosImportCommands.Write(n, a, c);
+            case "import-preview" or "import-confirm" or "import-command":
+                return await CosmosImportReviewCommands.Write(n, a, c);
             default: return await CosmosCollaborationCommands.Write(n, a, c);
         }
     }

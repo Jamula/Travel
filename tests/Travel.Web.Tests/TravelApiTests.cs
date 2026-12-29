@@ -3,9 +3,11 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Web;
@@ -50,6 +52,85 @@ public sealed class TravelApiTests
             var trace = request.Headers.GetValues("traceparent").Single();
             StringAssert.Matches(trace, new System.Text.RegularExpressions.Regex("^00-[0-9a-f]{32}-[0-9a-f]{16}-01$"));
         }
+    }
+
+    [TestMethod]
+    public async Task Targeted_invitation_acceptance_sends_explicit_consent_and_existing_csrf()
+    {
+        var requests = new List<(string Path, string? Csrf, string? Body)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add((path, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null, request.Content?.ReadAsStringAsync().Result));
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" : """{"userId":"synthetic","tripId":"trip"}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.AcceptInviteAsync("synthetic-token", null);
+        Assert.IsTrue(result.IsSuccess);
+        Assert.AreEqual("trip", result.Value!.TripId);
+        Assert.AreEqual("synthetic-csrf", requests[1].Csrf);
+        var payload = JsonDocument.Parse(requests[1].Body!).RootElement;
+        Assert.AreEqual("synthetic-token", payload.GetProperty("token").GetString());
+        Assert.IsTrue(payload.GetProperty("consent").GetBoolean());
+        Assert.AreEqual(JsonValueKind.Null, payload.GetProperty("displayName").ValueKind);
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("   ")]
+    public async Task Login_page_sends_null_for_blank_signed_out_names_to_reach_targeted_sign_in_guidance(string name)
+    {
+        var requests = new List<string>();
+        var handler = new StubHandler(async (request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return JsonResponse("{}", HttpStatusCode.Unauthorized);
+            var body = await request.Content!.ReadAsStringAsync();
+            requests.Add(body);
+            using var payload = JsonDocument.Parse(body);
+            return payload.RootElement.GetProperty("displayName").ValueKind == JsonValueKind.Null ?
+                JsonResponse("""{"error":{"code":"unauthorized","message":"A valid session is required."}}""", HttpStatusCode.Unauthorized) :
+                JsonResponse("""{"error":{"code":"invalid_request","message":"The request is invalid."}}""", HttpStatusCode.BadRequest);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var page = LoginPage(api, "synthetic-targeted", name);
+        await (Task)typeof(Login).GetMethod("AcceptAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(page, null)!;
+        var sent = JsonDocument.Parse(requests.Single()).RootElement;
+        Assert.AreEqual("synthetic-targeted", sent.GetProperty("token").GetString());
+        Assert.AreEqual(JsonValueKind.Null, sent.GetProperty("displayName").ValueKind);
+        Assert.IsTrue(sent.GetProperty("consent").GetBoolean());
+        var message = (string)typeof(Login).GetField("message", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
+        Assert.Contains("Sign in to the Travel account this invitation was sent to", message);
+        Assert.AreEqual("synthetic-targeted", typeof(Login).GetField("token", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page));
+    }
+
+    [TestMethod]
+    [DataRow("", false)]
+    [DataRow("Synthetic traveler", false)]
+    [DataRow("Synthetic traveler", true)]
+    public async Task Login_page_preserves_new_account_name_guidance_and_omits_names_when_signed_in(string name, bool authenticated)
+    {
+        var requests = new List<string>();
+        var handler = new StubHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return authenticated ? JsonResponse("""{"userId":"synthetic","csrfToken":"synthetic-csrf"}""") : JsonResponse("{}", HttpStatusCode.Unauthorized);
+            requests.Add(await request.Content!.ReadAsStringAsync());
+            return JsonResponse("""{"error":{"code":"invalid_request","message":"The request is invalid."}}""", HttpStatusCode.BadRequest);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var page = LoginPage(api, "synthetic-new", name, authenticated);
+        await (Task)typeof(Login).GetMethod("AcceptAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(page, null)!;
+        var sent = JsonDocument.Parse(requests.Single()).RootElement;
+        Assert.AreEqual("synthetic-new", sent.GetProperty("token").GetString());
+        if (name.Length > 0 && !authenticated) Assert.AreEqual(name, sent.GetProperty("displayName").GetString());
+        else Assert.AreEqual(JsonValueKind.Null, sent.GetProperty("displayName").ValueKind);
+        Assert.IsTrue(sent.GetProperty("consent").GetBoolean());
+        var message = (string)typeof(Login).GetField("message", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
+        if (authenticated) Assert.Contains("sign out and enter a display name", message);
+        else if (name.Length == 0) Assert.Contains("Enter a display name if this invitation creates a new account", message);
+        else Assert.AreEqual("The request is invalid.", message);
     }
 
     [TestMethod]
@@ -120,6 +201,72 @@ public sealed class TravelApiTests
         Assert.AreEqual(403, forbidden.Status);
         Assert.AreEqual(403, forbidden.AccessStatus);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
+    [DataRow(404, 200, null)]
+    [DataRow(404, 503, null)]
+    [DataRow(404, 401, 401)]
+    [DataRow(404, 404, 404)]
+    [DataRow(401, 200, 401)]
+    [DataRow(403, 200, 403)]
+    [DataRow(503, 200, null)]
+    public async Task Dietary_transfer_readiness_distinguishes_endpoint_failure_from_trip_access(int readinessStatus, int tripStatus, int? expectedAccess)
+    {
+        var requests = new List<string>();
+        var accessDenied = new List<(string Trip, int Status)>();
+        var status = readinessStatus;
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            var readiness = path.EndsWith("/readiness", StringComparison.Ordinal);
+            var responseStatus = readiness ? status : tripStatus;
+            var body = readiness && responseStatus == 200 ? """{"tripId":"trip","dietaryRequirement":"Synthetic option"}""" : "{}";
+            return new HttpResponseMessage((HttpStatusCode)responseStatus) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (trip, access) =>
+            {
+                accessDenied.Add((trip, access));
+                return Task.CompletedTask;
+            });
+            return root;
+        });
+
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            const string accessMessage = "Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.";
+            const string errorMessage = "Dietary and transfer options could not be loaded. Try again.";
+            const string retry = "Retry dietary and transfer options";
+            Assert.AreEqual(expectedAccess is not null, renderer.HasText(page, accessMessage));
+            Assert.AreEqual(expectedAccess is null, renderer.HasText(page, errorMessage));
+            Assert.AreEqual(expectedAccess is null, renderer.HasText(page, retry));
+            if (expectedAccess is { } access) CollectionAssert.AreEqual(new[] { ("trip", access) }, accessDenied);
+            else Assert.AreEqual(0, accessDenied.Count);
+        });
+        var expectedPaths = readinessStatus == 404 ? new[] { "/api/v1/trips/trip/readiness", "/api/v1/trips/trip" } : new[] { "/api/v1/trips/trip/readiness" };
+        CollectionAssert.AreEqual(expectedPaths, requests);
+
+        if (expectedAccess is null)
+        {
+            status = 200;
+            await renderer.Dispatcher.InvokeAsync(() => renderer.Retry(page));
+            await renderer.Dispatcher.InvokeAsync(() =>
+            {
+                Assert.IsTrue(renderer.HasText(page, "Synthetic option"));
+                Assert.IsFalse(renderer.HasText(page, "Dietary and transfer options could not be loaded. Try again."));
+                Assert.IsFalse(renderer.HasText(page, "Retry dietary and transfer options"));
+                Assert.AreEqual(0, accessDenied.Count);
+            });
+            Assert.AreEqual(expectedPaths.Length + 1, requests.Count);
+            Assert.AreEqual("/api/v1/trips/trip/readiness", requests[^1]);
+        }
     }
 
     [TestMethod]
@@ -1432,6 +1579,17 @@ public sealed class TravelApiTests
     private static HttpResponseMessage JsonResponse(string body, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
+    private static Login LoginPage(TravelApi api, string token, string name, bool authenticated = false)
+    {
+        var page = new Login();
+        typeof(Login).GetProperty("Api", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(page, api);
+        typeof(Login).GetField("token", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(page, token);
+        typeof(Login).GetField("name", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(page, name);
+        if (authenticated) typeof(Login).GetField("session", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(page, new SessionInfo("synthetic", "synthetic-session", false, "synthetic-csrf"));
+        return page;
+    }
+
     private static string ImportDraftResponse(string state, long revision, bool? imported = null, bool candidates = true, string tripId = "trip",
         string draftId = "draft", bool includeCalendar = true, bool includeSource = true) => JsonSerializer.Serialize(new
     {
@@ -1511,6 +1669,7 @@ public sealed class TravelApiTests
                     path.EndsWith("/messages") ? """{"messages":[],"suggestions":[]}""" :
                     path.EndsWith("/history") ? JsonSerializer.Serialize(new { history = new[] { new { id = "history", action = HistoryAction, createdAt = "2026-12-01" } } }) :
                     path.EndsWith("/conflicts") ? """{"conflicts":[]}""" :
+                    path.EndsWith("/reservation-editor") ? """{"reservations":[],"conflicts":[]}""" :
                     path.EndsWith("/preview") ? ImportDraftResponse("draft", PreviewRevision, candidates: candidates, tripId: tripId,
                         draftId: PreviewDraftId, includeCalendar: IncludePreviewCalendar, includeSource: IncludePreviewSource) :
                     path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2, candidates: candidates, tripId: tripId) : ImportDraftResponse("committed", 2, imported, candidates, tripId);
@@ -1584,6 +1743,41 @@ public sealed class TravelApiTests
             return ValueTask.FromResult(default(TValue)!);
         }
     }
+
+#pragma warning disable BL0006
+    private sealed class ReadinessRenderer(IServiceProvider services) : Renderer(services, NullLoggerFactory.Instance)
+    {
+        public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
+        protected override void HandleException(Exception exception) => throw exception;
+        protected override Task UpdateDisplayAsync(in RenderBatch renderBatch) => Task.CompletedTask;
+        public int Mount() => AssignRootComponentId(InstantiateComponent(typeof(DietaryTransferReadiness)));
+        public Task Render(int id, Func<string, int, Task> accessDenied) => RenderRootComponentAsync(id,
+            ParameterView.FromDictionary(new Dictionary<string, object?> { ["TripId"] = "trip", ["AccessDenied"] = accessDenied }));
+        public bool HasText(int id, string text) => Frames(id).Any(frame =>
+            frame.FrameType == RenderTreeFrameType.Text && frame.TextContent == text ||
+            frame.FrameType == RenderTreeFrameType.Markup && frame.MarkupContent.Contains(text, StringComparison.Ordinal));
+        public Task Retry(int id)
+        {
+            var frames = Frames(id);
+            for (var index = 0; index < frames.Length; index++)
+            {
+                var frame = frames[index];
+                if (frame.FrameType != RenderTreeFrameType.Element || frame.ElementName != "button") continue;
+                var contents = frames.Skip(index + 1).Take(frame.ElementSubtreeLength - 1).ToArray();
+                if (!contents.Any(item => item.FrameType == RenderTreeFrameType.Text && item.TextContent == "Retry dietary and transfer options" ||
+                    item.FrameType == RenderTreeFrameType.Markup && item.MarkupContent.Contains("Retry dietary and transfer options", StringComparison.Ordinal))) continue;
+                var handler = contents.TakeWhile(item => item.FrameType == RenderTreeFrameType.Attribute).Single(item => item.AttributeName == "onclick");
+                return DispatchEventAsync(handler.AttributeEventHandlerId, null, new MouseEventArgs());
+            }
+            throw new InvalidOperationException("No readiness retry button found.");
+        }
+        private RenderTreeFrame[] Frames(int id)
+        {
+            var frames = GetCurrentRenderTreeFrames(id);
+            return frames.Array.Take(frames.Count).ToArray();
+        }
+    }
+#pragma warning restore BL0006
 
     private sealed class StubHandler : HttpMessageHandler
     {

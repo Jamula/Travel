@@ -117,7 +117,7 @@ public sealed class CosmosGatewayTests
         var invitation = TokenService.Hash("next-owner");
         await Invite(gateway, TokenService.NewId(), trip, owner, null, "owner", invitation, now, future);
         await gateway.Query(Sql.Redeem, [TokenService.NewId(), next, TokenService.Hash("next-session"), TokenService.NewId(), TokenService.Hash("next-csrf"),
-            "Synthetic next", now, future, invitation, now], default);
+            "Synthetic next", now, future, invitation, now, null], default);
         for (var index = 0; index < 80; index++)
         {
             await gateway.Query(TripItStatement("SaveState"), ["request-" + index, trip, owner, "request", "token", "secret", future, now, 0, null, null, trip, owner, trip, owner, 0], default);
@@ -161,7 +161,7 @@ public sealed class CosmosGatewayTests
         await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, expiry);
         await Invite(gateway, TokenService.NewId(), trip, owner, null, "viewer", TokenService.Hash("invite"), now, expiry);
         await gateway.Query(Sql.Redeem, [TokenService.NewId(), user, TokenService.Hash("session"), TokenService.NewId(),
-            TokenService.Hash("csrf"), "Synthetic", now, expiry, TokenService.Hash("invite"), now], default);
+            TokenService.Hash("csrf"), "Synthetic", now, expiry, TokenService.Hash("invite"), now, null], default);
         var before = (await otherClient.Query(Sql.Memberships, [user], default)).Rows;
         Assert.AreEqual(trip, before.Single().Text("id"));
         Assert.IsTrue(await writer.Commit([new(new("member-extra", "member", extra, JsonSerializer.SerializeToElement(
@@ -207,6 +207,23 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public void Suggestion_version_query_projects_only_etags_for_fixed_ids_and_trip_scoped_calendar_pages()
+    {
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var method = typeof(CosmosStore).GetMethod("EtagQuery", flags)!;
+        var query = (QueryDefinition)method.Invoke(null, [new[] { "trip", "calendar" }, "synthetic-trip"])!;
+        StringAssert.Contains(query.QueryText, "SELECT c.id,c._etag");
+        StringAssert.Contains(query.QueryText, "ARRAY_CONTAINS(@ids,c.id) OR (c.type = @type AND c.tripId = @trip)");
+        Assert.IsFalse(query.QueryText.Contains("c.data", StringComparison.Ordinal));
+        var parameters = query.GetQueryParameters().ToDictionary(item => item.Name, item => item.Value);
+        CollectionAssert.AreEqual(new[] { "trip", "calendar" }, (string[])parameters["@ids"]);
+        Assert.AreEqual("import-calendar-page", parameters["@type"]);
+        Assert.AreEqual("synthetic-trip", parameters["@trip"]);
+        var fixedOnly = (QueryDefinition)method.Invoke(null, [new[] { "trip" }, null])!;
+        Assert.IsFalse(fixedOnly.QueryText.Contains("c.type", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public void Legacy_memberships_remain_visible_after_the_first_read_and_excess_fails_closed()
     {
         var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
@@ -245,6 +262,39 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Import_review_commands_reject_unsupported_arities_before_dispatch()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var draft = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, "2027-01-01T00:00:00Z");
+        var command = SqlText("ImportSql", "Command", "Travel.Api.Data");
+        var reads = store.Reads;
+        var commits = store.Commits;
+        object?[] Args(string kind) => [TokenService.NewId(), trip, draft, owner, 2, kind, now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft];
+        foreach (var count in new[] { 13, 17, 20, 22 })
+        {
+            Assert.IsFalse(CosmosGateway.IsSupported(command, count), $"arity {count}");
+            foreach (var kind in new[] { "commit", "rollback" })
+            {
+                var args = Args(kind);
+                if (count > args.Length) args = [.. args, null];
+                await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(command, args.Take(count).ToArray(), default));
+            }
+        }
+        Assert.AreEqual(reads, store.Reads);
+        Assert.AreEqual(commits, store.Commits);
+        Assert.IsTrue(CosmosGateway.IsSupported(command));
+        Assert.IsTrue(CosmosGateway.IsSupported(command, 21));
+        Assert.AreEqual(0, (await gateway.Query(command, Args("commit"), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, Args("rollback"), default)).Rows.Count);
+        Assert.AreEqual(commits, store.Commits);
+    }
+
+    [TestMethod]
     public async Task Bootstrap_invite_recovery_and_membership_preserve_atomicity_and_privacy()
     {
         var store = new FakeCosmosStore();
@@ -270,10 +320,10 @@ public sealed class CosmosGatewayTests
         var editor = TokenService.NewId();
         var editorSession = TokenService.NewId();
         var redeemed = (await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), editorSession, TokenService.Hash("editor-csrf"),
-            "Synthetic editor", now, expiry, invite, now], default)).First!.Value;
+            "Synthetic editor", now, expiry, invite, now, null], default)).First!.Value;
         Assert.AreEqual(editor, redeemed.Text("user_id"));
         Assert.AreEqual(0, (await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), editorSession, TokenService.Hash("editor-csrf"),
-            "Synthetic editor", now, expiry, invite, now], default)).Rows.Count);
+            "Synthetic editor", now, expiry, invite, now, null], default)).Rows.Count);
         Assert.AreEqual("editor", (await gateway.Query(Sql.Member, [trip, editor], default)).First!.Value.Text("role"));
         var members = (await gateway.Query(Sql.Members, [trip], default)).Rows;
         Assert.AreEqual(2, members.Count);
@@ -297,6 +347,103 @@ public sealed class CosmosGatewayTests
         Assert.IsFalse(data.Contains("private-token", StringComparison.Ordinal));
         Assert.IsTrue(store.Snapshot().Any(item => item.Type == "audit"));
     }
+
+    [TestMethod]
+    public async Task Legacy_invitation_cancellation_finds_an_active_token_beyond_one_hundred_unindexed_records()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string expired = "2026-12-01T00:00:00Z";
+        const string future = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("synthetic-recovery"), now, future);
+        for (var index = 0; index < 120; index++)
+        {
+            var token = TokenService.Hash("synthetic-unused-" + index);
+            var item = LegacyInvitation("synthetic-unused-" + index, trip, token, index % 2 == 0 ? expired : future, index % 2 == 0 ? null : now);
+            await store.Commit([new(item)], default);
+        }
+        const string id = "synthetic-legacy-target";
+        var hash = TokenService.Hash("synthetic-active-token");
+        await store.Commit([new(LegacyInvitation(id, trip, hash, future, null))], default);
+        Assert.AreEqual(trip, (await gateway.Query(Sql.InviteTarget, [hash, now], default)).First!.Value.Text("trip_id"));
+        Assert.IsNull(await store.Get(LegacyId("invite-id", id), default));
+        Assert.AreEqual(id, (await gateway.Query(Sql.CancelInvite, [id, trip, owner, now, id, trip, trip, owner], default)).First!.Value.Text("id"));
+        Assert.AreEqual(hash, (await store.Get(LegacyId("invite-id", id), default))!.Data.Text("token_hash"));
+        Assert.AreEqual(now, (await store.Get(LegacyId("invite", hash), default))!.Data.Text("consumed_at"));
+        Assert.AreEqual(0, (await gateway.Query(Sql.InviteTarget, [hash, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.Redeem, [TokenService.NewId(), TokenService.NewId(), TokenService.Hash("synthetic-session"), TokenService.NewId(),
+            TokenService.Hash("synthetic-csrf"), "Synthetic", now, future, hash, now, null], default)).Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Legacy_invitation_scan_resumes_after_overflow_and_preserves_cursor_on_page_failure()
+    {
+        var index = typeof(CosmosStore).GetNestedType("InvitationIndex", System.Reflection.BindingFlags.NonPublic)!;
+        var state = Activator.CreateInstance(typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.InvitationScanState", true)!, nonPublic: true)!;
+        var method = index.GetMethod("FindLegacy", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        Task<(CosmosItem? Item, string? Cursor, bool Complete)> Find(string id, Func<string?, CancellationToken, Task<(IReadOnlyList<CosmosItem>, string?)>> page) =>
+            (Task<(CosmosItem? Item, string? Cursor, bool Complete)>)method.Invoke(null, [id, state, page, CancellationToken.None])!;
+        var first = Enumerable.Range(0, 100).Select(number => LegacyInvitation("unused-" + number, "trip", "synthetic", "future", null)).ToArray();
+        var target = LegacyInvitation("target", "trip", "synthetic-token", "future", null);
+        var cursors = new List<string?>();
+        var page = 0;
+        Task<(IReadOnlyList<CosmosItem>, string?)> Pages(string? cursor, CancellationToken token)
+        {
+            cursors.Add(cursor);
+            page++;
+            return Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(page switch
+            {
+                1 => (first, "one"),
+                2 => ([], "two"),
+                3 => ([target], "unused"),
+                _ => ([], null)
+            });
+        }
+        var overflow = await Find("target", Pages);
+        Assert.IsNull(overflow.Item);
+        Assert.AreEqual("one", overflow.Cursor);
+        Assert.IsFalse(overflow.Complete);
+        var found = await Find("target", Pages);
+        Assert.AreEqual("target", found.Item!.Data.Text("id"));
+        Assert.IsTrue(found.Complete);
+        CollectionAssert.AreEqual(new[] { (string?)null, "one", "two" }, cursors);
+        var samePage = await Find("target", (_, _) => Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>((first.Append(target).ToArray(), "unused")));
+        Assert.AreEqual("target", samePage.Item!.Data.Text("id"));
+        Assert.IsTrue(samePage.Complete);
+        var missing = await Find("missing", (_, _) => Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([], null)));
+        Assert.IsNull(missing.Item);
+        Assert.IsTrue(missing.Complete);
+
+        var attempts = 0;
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(() => Find("target", (cursor, _) =>
+        {
+            attempts++;
+            if (attempts == 1) return Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([], "kept"));
+            Assert.AreEqual("kept", cursor);
+            throw new HttpRequestException("synthetic-outage");
+        }));
+        Assert.AreEqual("kept", state.GetType().GetProperty("Cursor", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(state));
+
+        var query = (QueryDefinition)index.GetMethod("Query", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, ["trip", "target"])!;
+        StringAssert.Contains(query.QueryText, "c.tripId = @trip AND c.inviteId = @id");
+        Assert.AreEqual("target", query.GetQueryParameters().Single(item => item.Name == "@id").Value);
+        var legacy = (QueryDefinition)index.GetMethod("LegacyQuery", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, ["trip"])!;
+        StringAssert.Contains(legacy.QueryText, "c.tripId = @trip AND NOT IS_DEFINED(c.inviteId)");
+        Assert.IsFalse(legacy.QueryText.Contains("TOP", StringComparison.Ordinal));
+        Assert.AreEqual("trip", legacy.GetQueryParameters().Single(item => item.Name == "@trip").Value);
+    }
+
+    private static CosmosItem LegacyInvitation(string id, string trip, string hash, string expiry, string? consumed) =>
+        new(LegacyId("invite", hash), "invite", trip, JsonSerializer.SerializeToElement(new
+        {
+            id, trip_id = trip, token_hash = hash, expires_at = expiry, consumed_at = consumed, target_user_id = (string?)null
+        }));
+
+    private static string LegacyId(string type, string key) =>
+        type + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
 
     [TestMethod]
     public async Task Transactions_retry_and_private_documents_preserve_limits()
@@ -344,9 +491,9 @@ public sealed class CosmosGatewayTests
         var message = TokenService.NewId();
         var command = TokenService.NewId();
         var key = "message-key";
-        var args = new object?[] { command, trip, owner, "message.create", key, "fingerprint", message, 1L, now, "message", "Synthetic body", 1L, trip, 1L, trip, owner };
+        var args = new object?[] { command, trip, owner, "message.create", key, "fingerprint", message, 1L, now, "message", "Synthetic body", 1L, trip, 1L, trip, owner, TokenService.Hash(string.Join('\0', trip, owner, key)) };
         Assert.AreEqual("applied", (await gateway.Query(SqlText("M04Sql", "Create"), args, default)).First!.Value.Text("status"));
-        Assert.AreEqual("applied", (await gateway.Query(SqlText("M04Sql", "Command"), [trip, owner, key], default)).First!.Value.Text("status"));
+        Assert.AreEqual("applied", (await gateway.Query(SqlText("M04Sql", "Command"), [trip, owner, key, TokenService.Hash(string.Join('\0', trip, owner, key))], default)).First!.Value.Text("status"));
         Assert.AreEqual("Synthetic body", (await gateway.Query(SqlText("M04Sql", "Message"), [trip, message], default)).First!.Value.Text("body"));
         Assert.AreEqual(0, (await gateway.Query(SqlText("M04Sql", "Create"), args, default)).Rows.Count);
         var eventHash = new string('a', 64);
@@ -358,6 +505,44 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual("pending", scheduled.Text("state"));
         Assert.AreEqual("submitting", (await gateway.Query(SqlText("M07Sql", "ClaimDue"), [now, now, now, reminder, trip, now], default)).First!.Value.Text("state"));
         Assert.AreEqual("accepted", (await gateway.Query(SqlText("M07Sql", "Finish"), ["accepted", null, now, trip, reminder, 1L], default)).First!.Value.Text("state"));
+    }
+
+    [TestMethod]
+    public async Task Import_review_commands_commit_once_and_rollback_without_changing_membership()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, "2027-01-01T00:00:00Z");
+        var draft = TokenService.NewId();
+        var preview = SqlText("ImportSql", "Preview", "Travel.Api.Data");
+        var read = SqlText("ImportSql", "Draft", "Travel.Api.Data");
+        var confirm = SqlText("ImportSql", "Confirm", "Travel.Api.Data");
+        var command = SqlText("ImportSql", "Command", "Travel.Api.Data");
+        var source = TokenService.NewId();
+        var payload = JsonSerializer.Serialize(new
+        {
+            sources = new[] { new { id = source, key = "icalendar", reference = "tripit-calendar", type = "TripItCalendar", status = "unverified", checkedAt = now } },
+            reservations = Array.Empty<object>(),
+            itinerary = new[] { new { id = TokenService.NewId(), key = "synthetic-key", title = "Synthetic entry", kind = "activity", status = "unverified", sourceId = source,
+                sourceReference = "tripit-calendar", localDate = "2027-04-02", dateOnly = true, position = 1 } },
+            documents = Array.Empty<object>(), conflicts = Array.Empty<object>(), transportation = Array.Empty<object>(), readiness = new { }
+        });
+        Assert.AreEqual(1, (await gateway.Query(preview, [draft, trip, owner, null, "icalendar", now, now, payload, trip, owner], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 1, "commit", now, draft, trip, 1, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(confirm, ["[]", now, payload, trip, draft, 1, trip, owner], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        var state = (await gateway.Query(read, [trip, draft], default)).First!.Value;
+        Assert.AreEqual("committed", state.Text("state"));
+        Assert.AreEqual(1L, state.Number("created_import"));
+        Assert.AreEqual(1, (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 3, "rollback", now, draft, trip, 3, "committed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        Assert.AreEqual("rolled_back", (await gateway.Query(read, [trip, draft], default)).First!.Value.Text("state"));
+        Assert.AreEqual(0, (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).Rows.Count);
+        Assert.AreEqual("owner", (await gateway.Query(Sql.Member, [trip, owner], default)).First!.Value.Text("role"));
     }
 
     [TestMethod]
@@ -518,10 +703,10 @@ public sealed class CosmosGatewayTests
         var owner = TokenService.NewId(); var editor = TokenService.NewId(); var viewer = TokenService.NewId(); var trip = TokenService.NewId();
         var now = "2026-12-21T00:00:00Z"; var expiry = "2027-01-01T00:00:00Z";
         await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, expiry);
-        await gateway.Query(Sql.Invite, [TokenService.NewId(), trip, owner, null, "editor", TokenService.Hash("editor-invite"), expiry, now, trip, owner, null, null, null, "editor", trip, null, trip], default);
-        await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), TokenService.NewId(), TokenService.Hash("editor-csrf"), "Editor", now, expiry, TokenService.Hash("editor-invite"), now], default);
-        await gateway.Query(Sql.Invite, [TokenService.NewId(), trip, owner, null, "viewer", TokenService.Hash("viewer-invite"), expiry, now, trip, owner, null, null, null, "viewer", trip, null, trip], default);
-        await gateway.Query(Sql.Redeem, [TokenService.NewId(), viewer, TokenService.Hash("viewer-session"), TokenService.NewId(), TokenService.Hash("viewer-csrf"), "Viewer", now, expiry, TokenService.Hash("viewer-invite"), now], default);
+        await Invite(gateway, TokenService.NewId(), trip, owner, null, "editor", TokenService.Hash("editor-invite"), now, expiry);
+        await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), TokenService.NewId(), TokenService.Hash("editor-csrf"), "Editor", now, expiry, TokenService.Hash("editor-invite"), now, null], default);
+        await Invite(gateway, TokenService.NewId(), trip, owner, null, "viewer", TokenService.Hash("viewer-invite"), now, expiry);
+        await gateway.Query(Sql.Redeem, [TokenService.NewId(), viewer, TokenService.Hash("viewer-session"), TokenService.NewId(), TokenService.Hash("viewer-csrf"), "Viewer", now, expiry, TokenService.Hash("viewer-invite"), now, null], default);
         var create = SqlText("ImportSql", "ItineraryCreate", "Travel.Api.Data");
         var edit = SqlText("ImportSql", "ItineraryEdit", "Travel.Api.Data");
         var list = SqlText("ImportSql", "Itinerary", "Travel.Api.Data");
@@ -1009,13 +1194,14 @@ public sealed class CosmosGatewayTests
     }
 
     private static async Task Invite(CosmosGateway gateway, string id, string trip, string owner, string? target, string role, string hash, string now, string expiry) =>
-        Assert.AreEqual(1, (await gateway.Query(Sql.Invite, [id, trip, owner, target, role, hash, expiry, now, trip, owner, target, target, target, role, trip, target, trip], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(Sql.Invite, [id, trip, owner, target, role, hash, expiry, now, trip, owner, target, target, target, role, trip, target, trip, target, trip, target, now], default)).Rows.Count);
 
     internal sealed class FakeCosmosStore : ICosmosStore
     {
         private readonly ConcurrentDictionary<string, CosmosItem> items;
         private readonly SemaphoreSlim gate = new(1, 1);
         private int revision;
+        private ApprovalReadBarrier? approvalBarrier;
         public FakeCosmosStore(ConcurrentDictionary<string, CosmosItem>? shared = null) { items = shared ?? new(); }
         public bool Available { get; set; } = true;
         public int Conflicts { get; set; }
@@ -1024,6 +1210,8 @@ public sealed class CosmosGatewayTests
         public bool FailMemberships { get; set; }
         public bool FailMembershipArgument { get; set; }
         public int Reads { get; private set; }
+        public int EtagReads { get; private set; }
+        public int CalendarPageListReads { get; private set; }
         public int GrantListReads { get; private set; }
         public int MembershipReads { get; private set; }
         public int MembershipListReads { get; private set; }
@@ -1036,20 +1224,37 @@ public sealed class CosmosGatewayTests
         public bool HideActiveContinuationOnce { get; set; }
         public CosmosItem? StaleCoordinatorOnce { get; set; }
         public int Commits { get; private set; }
+        public int RejectedCommits { get; private set; }
         public List<int> BatchSizes { get; } = [];
+        public bool ApprovalReadsOverlapped => approvalBarrier?.Overlapped ?? false;
+        public List<(CosmosCollaborationQuery Query, int Limit, int Returned)> CollaborationReads { get; } = [];
+        public List<(string Type, string? Trip)> ListReads { get; } = [];
+        public Func<IReadOnlyList<CosmosWrite>, Task>? BeforeCommit { get; set; }
 
         public Task<bool> Health(CancellationToken token) => Task.FromResult(Available);
-        public Task<CosmosItem?> Get(string id, CancellationToken token)
+        public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token) => Etags(ids, null, token);
+        public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, string? calendarTrip, CancellationToken token)
+        {
+            if (!Available) throw new DataUnavailableException();
+            EtagReads++;
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => ids.Contains(item.Id, StringComparer.Ordinal) ||
+                calendarTrip is not null && item.Type == "import-calendar-page" && item.TripId == calendarTrip)
+                .Select(item => new CosmosItem(item.Id, item.Type, item.TripId, JsonSerializer.SerializeToElement(new { }), item.ETag)).ToArray());
+        }
+        public async Task<CosmosItem?> Get(string id, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
             Reads++;
             if (id.StartsWith("coordinator-", StringComparison.Ordinal) && StaleCoordinatorOnce is { } stale)
             {
                 StaleCoordinatorOnce = null;
-                return Task.FromResult<CosmosItem?>(stale);
+                return stale;
             }
-            return Task.FromResult(items.GetValueOrDefault(id));
+            var item = items.GetValueOrDefault(id);
+            if (approvalBarrier is { } barrier) await barrier.Wait(item, token);
+            return item;
         }
+        public void HoldApprovalReads(string approvalId, int participants) => approvalBarrier = new(approvalId, participants);
         public Task<bool> Exists(string id, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
@@ -1058,9 +1263,11 @@ public sealed class CosmosGatewayTests
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
+            ListReads.Add((type, tripId));
             if (type == "grant") GrantListReads++;
             if (type == "member") MembershipListReads++;
             if (type is "tripit-state" or "tripit-draft") TripItListReads++;
+            if (type == "import-calendar-page") CalendarPageListReads++;
             if (type == "oidc-continuation") ContinuationListReads++;
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
@@ -1097,9 +1304,29 @@ public sealed class CosmosGatewayTests
                 string.CompareOrdinal(item.Data.GetProperty("expires_at").GetString(), now) > 0 &&
                 (!item.Data.TryGetProperty("consumed_at", out var consumed) || consumed.ValueKind == JsonValueKind.Null));
         }
+        public Task<IReadOnlyList<CosmosItem>> Collaboration(CosmosCollaborationQuery query, string? tripId, string? actorId,
+            IReadOnlyList<string>? commandIds, int limit, CancellationToken token)
+        {
+            if (!Available) throw new DataUnavailableException();
+            Assert.IsTrue(limit is >= 1 and <= 40);
+            var rows = query switch
+            {
+                CosmosCollaborationQuery.Commands => items.Values.Where(item => item.Type == "collaboration" && item.TripId == tripId &&
+                    item.Data.OptionalText("actor_id") == actorId).OrderBy(item => item.Data.Text("created_at"), StringComparer.Ordinal)
+                    .ThenBy(item => item.Data.Text("id"), StringComparer.Ordinal).Take(limit).ToArray(),
+                CosmosCollaborationQuery.Remaining => items.Values.Where(item => item.Type == "collaboration" && item.TripId == tripId &&
+                    item.Data.OptionalText("actor_id") == actorId).Take(1).ToArray(),
+                CosmosCollaborationQuery.Conflicts => items.Values.Where(item => item.Type == "conflict" &&
+                    commandIds!.Contains(item.Data.Text("command_id"), StringComparer.Ordinal)).ToArray(),
+                _ => throw new ArgumentOutOfRangeException(nameof(query))
+            };
+            CollaborationReads.Add((query, limit, rows.Length));
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(rows);
+        }
         public async Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
+            if (BeforeCommit is { } before) await before(writes);
             await gate.WaitAsync(token);
             try
             {
@@ -1108,7 +1335,7 @@ public sealed class CosmosGatewayTests
                 if (FailTemplateCopy && writes.Any(write => write.Item.Type == "template-itinerary" &&
                     write.Item.Data.GetProperty("entries").GetArrayLength() > 0))
                 { FailTemplateCopy = false; throw new DataUnavailableException(); }
-                if (writes.Any(write => items.GetValueOrDefault(write.Item.Id)?.ETag != write.Item.ETag)) return false;
+                if (writes.Any(write => items.GetValueOrDefault(write.Item.Id)?.ETag != write.Item.ETag)) { RejectedCommits++; return false; }
                 foreach (var write in writes)
                     if (write.Delete) items.TryRemove(write.Item.Id, out _);
                     else items[write.Item.Id] = write.Item with { ETag = (++revision).ToString() };
@@ -1117,5 +1344,21 @@ public sealed class CosmosGatewayTests
             finally { gate.Release(); }
         }
         public CosmosItem[] Snapshot() => items.Values.ToArray();
+
+        private sealed class ApprovalReadBarrier(string approvalId, int participants)
+        {
+            private readonly TaskCompletionSource reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int reads;
+            public bool Overlapped => reached.Task.IsCompletedSuccessfully;
+
+            public async Task Wait(CosmosItem? item, CancellationToken token)
+            {
+                if (item?.Type != "approval" || item.Data.Text("id") != approvalId) return;
+                var position = Interlocked.Increment(ref reads);
+                if (position > participants) return;
+                if (position == participants) reached.TrySetResult();
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            }
+        }
     }
 }

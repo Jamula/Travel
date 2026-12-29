@@ -35,6 +35,33 @@ function Test-Scope([string]$Value) {
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+function Get-Settings([string]$Site, [string]$Group) {
+    $id = az staticwebapp show --name $Site --resource-group $Group --query id --output tsv --only-show-errors
+    if ($LASTEXITCODE -ne 0 -or -not $id) { throw "Azure static site could not be identified for $Site." }
+    $manager = az cloud show --query endpoints.resourceManager -o tsv --only-show-errors
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($manager)) { throw 'Azure Resource Manager could not be resolved.' }
+    $token = az account get-access-token --resource-type arm --query accessToken -o tsv --only-show-errors
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($token)) { throw 'Azure Resource Manager access token could not be resolved.' }
+    $url = "$($manager.TrimEnd('/'))$id"
+    $headers = @{ Authorization = "Bearer $token" }
+    try {
+        $response = Invoke-WebRequest -Method Post -Uri "$url/listAppSettings?api-version=2024-11-01" -Headers $headers -ErrorAction Stop -Verbose:$false -Debug:$false
+        $content = Read-TravelAppSettingsJson ([string]$response.Content)
+        $etag = $response.Headers['ETag']
+        if ($etag -is [array]) { $etag = $etag[0] }
+    } catch { throw "Azure app settings could not be read for $Site." }
+    if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot.' }
+    return [pscustomobject]@{ Url = $url; Headers = $headers; Settings = $content; ETag = [string]$etag }
+}
+function Set-Settings($Snapshot, [System.Collections.Generic.Dictionary[string,object]]$Values) {
+    $headers = @{} + $Snapshot.Headers
+    $headers['If-Match'] = $Snapshot.ETag
+    try {
+        $body = @{ properties = $Values } | ConvertTo-Json -Depth 5 -Compress
+        $null = Invoke-RestMethod -Method Put -Uri "$($Snapshot.Url)/config/appsettings?api-version=2024-11-01" -Headers $headers -ContentType 'application/json' -Body $body -ErrorAction Stop -Verbose:$false -Debug:$false
+    } catch { throw 'MCP OAuth settings could not be updated; Azure rejected the write or the settings changed. Read the latest settings and retry.' }
+    finally { $body = $null; $headers.Clear() }
+}
 
 if ($ConfigurationFile) {
     $fields = @('publicOrigin','audience','issuer','jwksUri','tokenAudience','scopes','scopeGrants','algorithms','discoveryUrl')
@@ -48,7 +75,7 @@ if ($ConfigurationFile) {
         if ($config.ContainsKey($key)) {
             Assert ($config[$key] -is [string]) "Configuration $key must be a string."
             if ($key -cin @('jwksUri','tokenAudience','discoveryUrl')) {
-                Assert (-not [string]::IsNullOrWhiteSpace($config[$key])) "Configuration $key must be a nonempty string when supplied."
+                Assert (-not [string]::IsNullOrWhiteSpace($config[$key])) "Configuration $key must not be empty when present; it must be a nonempty string."
             }
         }
     }
@@ -69,9 +96,9 @@ if ($ConfigurationFile) {
         $Algorithms = @($config.algorithms)
     }
 }
-if ($PSBoundParameters.ContainsKey('JwksUri')) { Assert (-not [string]::IsNullOrWhiteSpace($JwksUri)) 'JwksUri must be a nonempty string when supplied.' }
-if ($PSBoundParameters.ContainsKey('TokenAudience')) { Assert (-not [string]::IsNullOrWhiteSpace($TokenAudience)) 'TokenAudience must be a nonempty string when supplied.' }
-if ($PSBoundParameters.ContainsKey('DiscoveryUrl')) { Assert (-not [string]::IsNullOrWhiteSpace($DiscoveryUrl)) 'DiscoveryUrl must be a nonempty string when supplied.' }
+if ($PSBoundParameters.ContainsKey('JwksUri')) { Assert (-not [string]::IsNullOrWhiteSpace($JwksUri)) 'JwksUri must not be empty when supplied; it must be a nonempty string.' }
+if ($PSBoundParameters.ContainsKey('TokenAudience')) { Assert (-not [string]::IsNullOrWhiteSpace($TokenAudience)) 'TokenAudience must not be empty when supplied; it must be a nonempty string.' }
+if ($PSBoundParameters.ContainsKey('DiscoveryUrl')) { Assert (-not [string]::IsNullOrWhiteSpace($DiscoveryUrl)) 'DiscoveryUrl must not be empty when supplied; it must be a nonempty string.' }
 Assert (Test-Uri $PublicOrigin) 'PublicOrigin must be an explicit HTTPS origin without credentials, query or fragment.'
 Assert (([uri]$PublicOrigin).AbsolutePath -ceq '/' -and $PublicOrigin -ceq ([uri]$PublicOrigin).GetLeftPart([UriPartial]::Authority)) 'PublicOrigin must be the exact canonical origin without a path or trailing slash.'
 Assert (Test-Uri $Issuer) 'Issuer must be an explicit HTTPS URL without credentials, query or fragment.'
@@ -124,10 +151,9 @@ if ($WhatIfPreference) {
 $desired = @($settings | ForEach-Object { $_.Split('=', 2)[0] })
 if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and remove obsolete settings')) {
     Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $SiteName -LockUri $SettingsLockUri -Action {
-    $currentJson = az staticwebapp appsettings list --name $SiteName --resource-group $ResourceGroup --output json
-    if ($LASTEXITCODE -ne 0 -or -not $currentJson) { throw "Azure app settings could not be read for $SiteName." }
-    try { $current = Read-TravelAppSettingsJson ($currentJson -join "`n") } catch { throw "Azure app settings could not be read for $SiteName." }
-    $merged = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $snapshot = Get-Settings $SiteName $ResourceGroup
+    $current = $snapshot.Settings
+    $merged = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($name in $current.psbase.Keys) {
         if ($name -in $desired -or $name -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience') -or
             $name -match '^Travel__Mcp(OAuthScopes__.*|OAuthIssuers__0__(ScopeGrants__.*|ScopeMappings__.*|Algorithms__.*))$') { continue }
@@ -137,24 +163,7 @@ if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and re
         $name, $value = $setting.Split('=', 2)
         $merged[$name] = $value
     }
-    $siteId = az staticwebapp show --name $SiteName --resource-group $ResourceGroup --query id -o tsv --only-show-errors
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($siteId)) { throw "Azure static site could not be resolved for $SiteName." }
-    $resourceManager = az cloud show --query endpoints.resourceManager -o tsv --only-show-errors
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($resourceManager)) { throw 'Azure Resource Manager could not be resolved.' }
-    $accessToken = az account get-access-token --resource-type arm --query accessToken -o tsv --only-show-errors
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accessToken)) { throw 'Azure Resource Manager access token could not be resolved.' }
-    $siteUrl = "$($resourceManager.TrimEnd('/'))$siteId"
-    $headers = @{ Authorization = "Bearer $accessToken" }
-    $body = $null
-    try {
-        # Keep the full replacement (including unrelated secrets) in memory, not in CLI diagnostics.
-        $body = @{ properties = $merged } | ConvertTo-Json -Depth 4 -Compress
-        $null = Invoke-RestMethod -Method Put -Uri "$siteUrl/config/appsettings?api-version=2024-11-01" -Headers $headers -ContentType 'application/json' -Body $body -ErrorAction Stop -Verbose:$false -Debug:$false
-    } catch {
-        throw "MCP OAuth settings could not be updated for $SiteName."
-    } finally {
-        $accessToken = $null; $headers = $null; $body = $null; $merged = $null; $current = $null
-    }
+    Set-Settings $snapshot $merged
     }
     Write-Output "Configured public MCP OAuth settings for $SiteName; existing unrelated settings and secrets were preserved."
 }

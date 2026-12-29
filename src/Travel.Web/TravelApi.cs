@@ -8,7 +8,7 @@ using Microsoft.JSInterop;
 
 namespace Travel.Web;
 
-public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
+public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
 {
     private string? csrfToken;
     private string? readinessTrip;
@@ -103,7 +103,10 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         generation == AuthorizationGeneration && !sessionDenied && (observedUser is null || observedUser == user);
     public Task<ApiResult<AccessResult>> BootstrapAsync(string displayName, string secret) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/bootstrap", new { displayName }, secret);
     public Task<ApiResult<InviteResult>> InviteAsync(string tripId, string role) => SendAsync<InviteResult>(HttpMethod.Post, "api/v1/auth/invites", new { tripId, role });
-    public Task<ApiResult<AccessResult>> AcceptInviteAsync(string token, string? displayName) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/accept-invite", new { token, displayName });
+    public Task<ApiResult<AccessResult>> AcceptInviteAsync(string token, string? displayName) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/accept-invite", new { token, displayName, consent = true });
+    public Task<string?> InvitationTokenAsync() => PrivateAsync<string?>("invitationToken");
+    public Task RememberInvitationAsync(string token) => PrivateAsync<object?>("rememberInvitation", token);
+    public Task ForgetInvitationAsync() => PrivateAsync<object?>("forgetInvitation");
     public Task<ApiResult<AccessResult>> RecoverAsync(string token) => SendAsync<AccessResult>(HttpMethod.Post, "api/v1/auth/recovery", new { token });
     public async Task<ApiResult<AccessResult>> LogoutAsync()
     {
@@ -205,6 +208,8 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         GetAsync<ImportCapability>($"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/capability");
     public Task<ApiResult<ImportDraft>> PreviewImportAsync(string trip) =>
         SendAsync<ImportDraft>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/preview", new { fixture = "SG-TEST" });
+    public Task<ApiResult<ImportDraft>> PreviewCalendarImportAsync(string trip, string content) =>
+        SendAsync<ImportDraft>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/preview", new { source = "icalendar", content });
     public Task<ApiResult<ImportDraft>> ConfirmImportAsync(string trip, string draft, long revision, ImportSelection[] selections) =>
         SendAsync<ImportDraft>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/imports/{Uri.EscapeDataString(draft)}/confirm", new { revision, selections });
     public Task<ApiResult<ImportDraft>> CommitImportAsync(string trip, string draft, long revision) =>
@@ -485,7 +490,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             ErrorEnvelope? error = null;
             try { error = await response.Content.ReadFromJsonAsync<ErrorEnvelope>(new JsonSerializerOptions(JsonSerializerDefaults.Web), token); }
             catch (JsonException) { }
-            return Complete<T>(path, (int)response.StatusCode, default, error?.Error?.Message ?? error?.Message ?? "The request could not be completed.", start);
+            return Complete<T>(path, (int)response.StatusCode, default, error?.Error?.Message ?? error?.Message ?? "The request could not be completed.", start, error?.Error?.Code);
         }
         catch (HttpRequestException)
         {
@@ -498,7 +503,7 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return new(0, default, null); }
     }
 
-    private ApiResult<T> Complete<T>(string path, int status, T? value, string? error, long start)
+    private ApiResult<T> Complete<T>(string path, int status, T? value, string? error, long start, string? code = null)
     {
         if (js is not null)
         {
@@ -508,11 +513,11 @@ public sealed class TravelApi(HttpClient http, IJSRuntime? js = null)
             var outcome = status is >= 200 and < 300 ? "success" : status == 401 ? "unauthorized" : status == 404 ? "not_found" : status == 409 ? "conflict" : "failure";
             _ = js.InvokeVoidAsync("Travel.measure", operation, outcome, Stopwatch.GetElapsedTime(start).TotalMilliseconds).AsTask().ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
         }
-        return new(status, value, error);
+        return new(status, value, error, Code: code);
     }
 }
 
-public sealed record ApiResult<T>(int Status, T? Value, string? Error, int? AccessStatus = null)
+public sealed record ApiResult<T>(int Status, T? Value, string? Error, int? AccessStatus = null, string? Code = null)
 {
     public bool IsSuccess => Status >= 200 && Status <= 299;
 }
@@ -592,6 +597,9 @@ public sealed record ImportDraft(string DraftId, string TripId, long Revision, s
     public JsonElement? Warnings { get; init; }
     public JsonElement? Calendar { get; init; }
     public JsonElement? Source { get; init; }
+    public ImportChange[] Candidates { get; init; } = [];
+    public JsonElement? Normalized { get; init; }
+    public bool CanCommit { get; init; } = true;
     public string? ProposedTarget => TargetTripId ?? ProposedTargetTripId ?? ProposedTripId ?? TripId;
 }
 public sealed record ImportSource(string Id, string? Key, string? Reference, string? Type, string? Status, string? CheckedAt, JsonElement? Confidence, JsonElement? Unknowns);
@@ -607,12 +615,29 @@ public sealed record ImportChange(string? Kind, string? Key, string? Title, stri
     public JsonElement? Recurrence { get; init; }
     public JsonElement? Cancellation { get; init; }
     public JsonElement? Proposed { get; init; }
+    public string? CandidateId { get; init; }
+    public string? LocalStart { get; init; }
+    public string? LocalEnd { get; init; }
+    public string? EndTimeZone { get; init; }
+    public string? SourceTimeZone { get; init; }
+    public bool AllDay { get; init; }
+    public bool Floating { get; init; }
+    public bool Cancelled { get; init; }
+    public string? RecurrenceRule { get; init; }
+    public string[] RecurrenceDates { get; init; } = [];
+    public string[] ExcludedDates { get; init; } = [];
+    public string? Location { get; init; }
+    public string? Description { get; init; }
+    public string? Reference { get; init; }
+    public JsonElement? UnknownValues { get; init; }
+    public bool ReviewOnly { get; init; }
+    public string[] ReviewReasons { get; init; } = [];
 }
 public sealed record ImportConflict(string Id, string? TargetType, string? TargetId, string? SourceId, string? OtherSourceId, string? Detail)
 {
     public ImportCandidate[] Candidates { get; init; } = [];
 }
-public sealed record ImportCandidate(string Id, string? Title = null, string? LocalDate = null, string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null);
+public sealed record ImportCandidate(string Id, string? Title = null, string? LocalDate = null, string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, string? CandidateId = null);
 public sealed record ImportCounts(int Sources = 0, int Reservations = 0, int Itinerary = 0, int Documents = 0, int Conflicts = 0, int Duplicates = 0);
 public sealed record ImportSelection(string ConflictId, string Choice, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CandidateId = null);
 public sealed record ExternalIdentities(ExternalIdentityView[] Identities);
@@ -627,7 +652,7 @@ public sealed record McpRevocation(string? Id, bool Revoked);
 public sealed record ItineraryResult(ItineraryEntry[] Itinerary);
 public sealed record ItineraryEntry(string Id, string Key, string Title, string Kind, string Status, string? SourceId, string? SourceReference,
     string? ReservationId, string? SourceStatus, bool DateOnly, string? Day, string? LocalDate, string? StartsAtUtc, string? EndsAtUtc,
-    string? TimeZone, int Position, long Revision);
+    string? TimeZone, int Position, long Revision, string? SourceTimeZone = null);
 public sealed record OfflineEntry(string Title, string? Kind, string? Status, string? Day, int Position);
 public sealed record OfflineItinerary(string Trip, OfflineEntry[] Entries);
 public sealed record OfflineState(bool Enabled, int Pending, bool Conflict);

@@ -22,6 +22,14 @@ public static class CosmosIndexing
         {
             new() { Path = "/type", Order = CompositePathSortOrder.Ascending },
             new() { Path = "/tripId", Order = CompositePathSortOrder.Ascending },
+            new() { Path = "/collaborationActor", Order = CompositePathSortOrder.Ascending },
+            new() { Path = "/collaborationCreatedAt", Order = CompositePathSortOrder.Ascending },
+            new() { Path = "/collaborationId", Order = CompositePathSortOrder.Ascending }
+        });
+        policy.CompositeIndexes.Add(new Collection<CompositePath>
+        {
+            new() { Path = "/type", Order = CompositePathSortOrder.Ascending },
+            new() { Path = "/tripId", Order = CompositePathSortOrder.Ascending },
             new() { Path = "/tripitOwnerId", Order = CompositePathSortOrder.Ascending },
             new() { Path = "/tripitGeneration", Order = CompositePathSortOrder.Ascending }
         });

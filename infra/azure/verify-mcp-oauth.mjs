@@ -20,8 +20,8 @@ export function requireMcpOAuthRuntime(version = process.versions.node, main = i
 
 requireMcpOAuthRuntime();
 
-function safeUrl(value) {
-  if (typeof value !== "string" || /[\s?#]/.test(value)) return;
+function safeUrl(value, { allowQuery = false } = {}) {
+  if (typeof value !== "string" || /[\s#]/.test(value) || !allowQuery && value.includes("?")) return;
   try {
     const url = new URL(value);
     if (url.protocol === "https:" && url.hostname && !url.username && !url.password) return url;
@@ -71,9 +71,10 @@ function signingKey(key, allowed) {
 }
 
 function importSigningKey(key, algorithm) {
-  if (algorithm !== "ES256") return base64url(key.n)[0] !== 0 && base64url(key.e)[0] !== 0;
+  if (algorithm !== "ES256" && (base64url(key.n)[0] === 0 || base64url(key.e)[0] === 0)) return false;
   try {
-    createPublicKey({ format: "jwk", key: { kty: "EC", crv: "P-256", x: key.x, y: key.y } });
+    const material = key.kty === "EC" ? { kty: "EC", crv: "P-256", x: key.x, y: key.y } : { kty: "RSA", n: key.n, e: key.e };
+    createPublicKey({ format: "jwk", key: material });
     return true;
   } catch { return false; }
 }
@@ -243,7 +244,7 @@ async function discovery(fetchImpl, config) {
       else if (new URL(document.jwks_uri).origin !== new URL(config.issuer).origin)
         throw new Error("Issuer discovery: unpinned jwks_uri must be on the issuer origin.");
       for (const key of ["authorization_endpoint", "token_endpoint"]) {
-        if (document[key] !== undefined && !safeUrl(document[key])) throw new Error(`Issuer discovery: ${key} must be safe HTTPS.`);
+        if (document[key] !== undefined && !safeUrl(document[key], { allowQuery: true })) throw new Error(`Issuer discovery: ${key} must be safe HTTPS.`);
       }
       return document.jwks_uri;
     } catch (error) {

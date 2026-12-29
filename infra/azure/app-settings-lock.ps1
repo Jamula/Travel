@@ -46,10 +46,11 @@ function Read-TravelAppSettingsJson {
             $root = $wrapper[0].Value
         }
         if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
-        $settings = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $settings = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         foreach ($property in $root.EnumerateObject()) {
-            if ($property.Value.ValueKind -ne [Text.Json.JsonValueKind]::String) { throw 'Invalid app setting value.' }
-            $settings[$property.Name] = $property.Value.GetString()
+            if ($property.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $settings[$property.Name] = $property.Value.GetString() }
+            elseif ($property.Value.ValueKind -eq [Text.Json.JsonValueKind]::Null) { $settings[$property.Name] = $null }
+            else { throw 'Invalid app setting value.' }
         }
         return $settings
     } finally { if ($null -ne $document) { $document.Dispose() } }

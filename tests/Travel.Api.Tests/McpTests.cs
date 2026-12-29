@@ -6,6 +6,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -1265,6 +1266,630 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Consequential_denials_make_no_mutation_and_only_one_exact_action_can_win(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var otherTrip = await host.Create(owner, "other");
+        var grant = await host.Grant(owner, owner.Trip, "write");
+        var otherGrant = await host.Grant(owner, otherTrip, "write");
+        var editor = await host.User("Editor", "editor", owner, owner.Trip);
+        var editorGrant = await host.Grant(editor, owner.Trip, "write");
+        var approval = await host.Tool(grant, "travel.approve_action", new { tripId = owner.Trip, action = "booking", target = "hotel-A", idempotencyKey = "pending" });
+        Assert.AreEqual(HttpStatusCode.OK, approval.Status);
+        var id = approval.Structured.GetProperty("approvalId").GetString()!;
+        var attempts = new (object Auth, object Args, HttpStatusCode Status)[]
+        {
+            (grant, new { tripId = owner.Trip, action = "booking", target = "hotel-A", idempotencyKey = "missing" }, HttpStatusCode.BadRequest),
+            (grant, new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = Guid.NewGuid().ToString(), idempotencyKey = "unknown" }, HttpStatusCode.Forbidden),
+            (grant, new { tripId = owner.Trip, action = "booking", target = "hotel-B", approvalId = id, idempotencyKey = "wrong-target" }, HttpStatusCode.Forbidden),
+            (grant, new { tripId = owner.Trip, action = "payment", target = "hotel-A", approvalId = id, idempotencyKey = "wrong-action" }, HttpStatusCode.Forbidden),
+            (otherGrant, new { tripId = otherTrip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = "wrong-trip" }, HttpStatusCode.Forbidden),
+            (editorGrant, new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = "wrong-actor" }, HttpStatusCode.Forbidden)
+        };
+        foreach (var (auth, args, status) in attempts)
+            Assert.AreEqual(status, (await host.Tool(auth, "travel.external_action", args)).Status);
+        Assert.AreEqual(0, host.Fake.Calls);
+        Assert.AreEqual(0, await host.Count("commands", owner.Trip, "travel.external_action"));
+        Assert.AreEqual(0, await host.Count("commands", otherTrip, "travel.external_action"));
+        Assert.AreEqual(0, await host.Count("effects", owner.Trip));
+        Assert.AreEqual(0, await host.Count("audits", owner.Trip));
+        Assert.AreEqual(1, (await host.Tool(grant, "travel.get_trip", new { tripId = owner.Trip })).Structured.GetProperty("revision").GetInt32());
+
+        host.Cosmos?.HoldApprovalReads(id, 4);
+        var race = await Task.WhenAll(Enumerable.Range(0, 4).Select(index => host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = "race-" + index })));
+        Assert.AreEqual(1, race.Count(result => result.Status == HttpStatusCode.OK));
+        Assert.AreEqual(3, race.Count(result => result.Status == HttpStatusCode.Forbidden));
+        if (host.Cosmos is not null) Assert.IsTrue(host.Cosmos.ApprovalReadsOverlapped);
+        var winner = race.Single(result => result.Status == HttpStatusCode.OK);
+        var winningKey = "race-" + Array.FindIndex(race, result => result.Status == HttpStatusCode.OK);
+        var effect = winner.Structured.GetProperty("effectId").GetString();
+        Assert.AreEqual(1, host.Fake.Calls);
+        Assert.AreEqual((owner.Trip, "booking", "hotel-A", effect), host.Fake.Effects.Single());
+        Assert.IsTrue(winner.Structured.GetProperty("simulated").GetBoolean());
+        var replay = await host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = winningKey });
+        Assert.AreEqual(HttpStatusCode.OK, replay.Status);
+        Assert.AreEqual(effect, replay.Structured.GetProperty("effectId").GetString());
+        Assert.AreEqual(HttpStatusCode.Conflict, (await host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel-B", approvalId = id, idempotencyKey = winningKey })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(grant, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel-A", approvalId = id, idempotencyKey = "reuse" })).Status);
+        Assert.AreEqual(1, host.Fake.Calls);
+        Assert.AreEqual(1, await host.Count("commands", owner.Trip, "travel.external_action"));
+        Assert.AreEqual(1, await host.Count("effects", owner.Trip));
+        Assert.AreEqual(1, await host.Count("audits", owner.Trip));
+
+        var rejected = await host.Tool(grant, "travel.approve_action", new { tripId = owner.Trip, action = "seat_change", target = "seat-B", idempotencyKey = "reject-pending" });
+        var rejectedId = rejected.Structured.GetProperty("approvalId").GetString()!;
+        var rejection = await host.Tool(grant, "travel.approve_action", new { tripId = owner.Trip, action = "seat_change", target = "seat-B",
+            decision = "reject", approvalId = rejectedId, idempotencyKey = "reject" });
+        Assert.AreEqual(HttpStatusCode.OK, rejection.Status);
+        foreach (var invalid in new[] { rejectedId, rejection.Structured.GetProperty("approvalId").GetString()! })
+            Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(grant, "travel.external_action",
+                new { tripId = owner.Trip, action = "seat_change", target = "seat-B", approvalId = invalid, idempotencyKey = "rejected-" + invalid })).Status);
+        Assert.AreEqual(1, host.Fake.Calls);
+        Assert.AreEqual(1, await host.Count("commands", owner.Trip, "travel.external_action"));
+        Assert.AreEqual(1, await host.Count("effects", owner.Trip));
+        Assert.AreEqual(1, await host.Count("audits", owner.Trip));
+    }
+
+    [TestMethod]
+    public async Task Suggestion_query_uses_the_trip_index_before_limiting_results()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        foreach (var prompt in new string?[] { null, "optional" })
+        {
+            var plan = await host.Gateway.Query("EXPLAIN QUERY PLAN " + McpSqlText("Suggestions"), [owner.Trip, null, prompt], default);
+            Assert.IsTrue(plan.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip_order (trip_id=?)", StringComparison.Ordinal)),
+                string.Join(Environment.NewLine, plan.Rows.Select(row => row.Text("detail"))));
+            Assert.IsFalse(plan.Rows.Any(row => row.Text("detail").Contains("TEMP B-TREE", StringComparison.Ordinal)));
+        }
+        var page = await host.Gateway.Query("EXPLAIN QUERY PLAN " + McpSqlText("SuggestionPage"), [owner.Trip, "optional", "optional", 1, "entry"], default);
+        Assert.IsTrue(page.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip_order (trip_id=? AND (position,key)>(?,?))", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, page.Rows.Select(row => row.Text("detail"))));
+        Assert.IsFalse(page.Rows.Any(row => row.Text("detail").Contains("TEMP B-TREE", StringComparison.Ordinal)));
+        var snapshot = await host.Gateway.Query("EXPLAIN QUERY PLAN " + McpSqlText("SuggestionsSnapshot"), [owner.Trip, null, null], default);
+        Assert.IsTrue(snapshot.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip_order (trip_id=?)", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, snapshot.Rows.Select(row => row.Text("detail"))));
+        Assert.IsFalse(snapshot.Rows.Any(row => row.Text("detail").Contains("TEMP B-TREE", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_single_page_avoids_redundant_version_reads(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        Assert.AreEqual("unverified", result.Structured.GetProperty("status").GetString());
+        if (cosmos)
+        {
+            Assert.AreEqual(1, host.Cosmos!.EtagReads);
+            Assert.AreEqual(1, host.Cosmos.CalendarPageListReads);
+        }
+        else
+        {
+            Assert.AreEqual(1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot")));
+            Assert.AreEqual(0, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionVersion")));
+        }
+    }
+
+    [TestMethod]
+    public async Task Cosmos_suggestion_retries_calendar_page_changes_without_reloading_packed_documents()
+    {
+        await using var host = await Host.Start(cosmos: true);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        var store = host.Cosmos!;
+        var calendar = new CosmosItem(CosmosId("import-calendar", owner.Trip), "import-calendar", owner.Trip,
+            JsonSerializer.SerializeToElement(new { sources = new[] { new { id = "source", key = "icalendar", reference = "tripit-calendar",
+                type = "TripItCalendar", status = "suggested", checked_at = "2026-12-21T00:00:00Z" } } }));
+        var page = new CosmosItem(CosmosId("import-calendar-page", owner.Trip, "0", "0"), "import-calendar-page", owner.Trip,
+            JsonSerializer.SerializeToElement(new { shard = "0", page = 0, records = new Dictionary<string, object?>
+            {
+                ["calendar-entry"] = new { entry = new { id = "entry", key = "calendar-entry", title = "Initial calendar activity", position = 0,
+                    source_id = "source", source_reference = "tripit-calendar" } }
+            } }));
+        Assert.IsTrue(await store.Commit([new(calendar), new(page)], default));
+        var version = (await new CosmosGateway(store).Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version");
+        Assert.AreEqual(0, store.CalendarPageListReads);
+        var changes = 0;
+        host.AfterSuggestionPage = async () =>
+        {
+            if (Interlocked.CompareExchange(ref changes, 1, 0) != 0) return;
+            var current = store.Snapshot().Single(item => item.Id == page.Id);
+            var data = JsonNode.Parse(current.Data.GetRawText())!;
+            data["records"]!["calendar-entry"]!["entry"]!["title"] = "Updated calendar activity";
+            Assert.IsTrue(await store.Commit([new(current with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        };
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "icalendar" });
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        var suggestions = result.Structured.GetProperty("suggestions");
+        Assert.AreEqual(1, suggestions.GetArrayLength());
+        Assert.AreEqual("Updated calendar activity", suggestions[0].GetProperty("title").GetString());
+        Assert.AreEqual("suggested", suggestions[0].GetProperty("sourceStatus").GetString());
+        Assert.AreEqual(1, changes);
+        Assert.AreEqual(2, store.CalendarPageListReads);
+        Assert.AreEqual(3, store.EtagReads);
+        Assert.AreNotEqual(version, (await new CosmosGateway(store).Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version"));
+        Assert.AreEqual(2, store.CalendarPageListReads);
+        Assert.AreEqual(4, store.EtagReads);
+    }
+
+    [TestMethod]
+    public async Task Cosmos_suggestion_version_tracks_legacy_calendar_and_new_pages_but_not_other_trips()
+    {
+        await using var host = await Host.Start(cosmos: true);
+        var owner = await host.Bootstrap();
+        var other = await host.Create(owner, "other");
+        var store = host.Cosmos!;
+        var data = new CosmosGateway(store);
+        async Task<string> Version() => (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version");
+        var initial = await Version();
+        var legacy = new CosmosItem(CosmosId("import-records", owner.Trip), "import-records", owner.Trip,
+            JsonSerializer.SerializeToElement(new { records = new { } }));
+        Assert.IsTrue(await store.Commit([new(legacy)], default));
+        var withLegacy = await Version();
+        Assert.AreNotEqual(initial, withLegacy);
+        var unrelated = new CosmosItem(CosmosId("import-calendar-page", other, "0", "0"), "import-calendar-page", other,
+            JsonSerializer.SerializeToElement(new { shard = "0", page = 0, records = new { } }));
+        Assert.IsTrue(await store.Commit([new(unrelated)], default));
+        Assert.AreEqual(withLegacy, await Version());
+        var page = new CosmosItem(CosmosId("import-calendar-page", owner.Trip, "0", "0"), "import-calendar-page", owner.Trip,
+            JsonSerializer.SerializeToElement(new { shard = "0", page = 0, records = new { } }));
+        Assert.IsTrue(await store.Commit([new(page)], default));
+        var withPage = await Version();
+        Assert.AreNotEqual(withLegacy, withPage);
+        var calendar = store.Snapshot().SingleOrDefault(item => item.Id == CosmosId("import-calendar", owner.Trip));
+        if (calendar is null) calendar = new(CosmosId("import-calendar", owner.Trip), "import-calendar", owner.Trip,
+            JsonSerializer.SerializeToElement(new { sources = Array.Empty<object>() }));
+        else calendar = calendar with { Data = JsonSerializer.SerializeToElement(new { sources = Array.Empty<object>(), changed = true }) };
+        Assert.IsTrue(await store.Commit([new(calendar)], default));
+        Assert.AreNotEqual(withPage, await Version());
+        Assert.AreEqual(0, store.CalendarPageListReads);
+        Assert.AreEqual(5, store.EtagReads);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestions_preserve_provenance_freshness_and_viewer_denial_without_booking(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
+        var read = await host.Grant(owner, owner.Trip, "read");
+        var viewerGrant = await host.Grant(viewer, owner.Trip, "write");
+        var empty = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual(HttpStatusCode.OK, empty.Status);
+        Assert.AreEqual("unverified", empty.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, empty.Structured.GetProperty("suggestions").GetArrayLength());
+        Assert.IsFalse(empty.Structured.GetProperty("confirmed").GetBoolean());
+        Assert.AreEqual(HttpStatusCode.Created, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+
+        var all = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual(HttpStatusCode.OK, all.Status);
+        Assert.AreEqual("suggested", all.Structured.GetProperty("status").GetString());
+        Assert.IsFalse(all.Structured.GetProperty("confirmed").GetBoolean());
+        var items = all.Structured.GetProperty("suggestions").EnumerateArray().ToArray();
+        CollectionAssert.AreEqual(new[] { "Synthetic optional activity", "Synthetic unverified planning" }, items.Select(item => item.GetProperty("title").GetString()).ToArray());
+        foreach (var item in items)
+        {
+            Assert.AreEqual("suggested", item.GetProperty("status").GetString());
+            Assert.IsFalse(item.GetProperty("confirmed").GetBoolean());
+            Assert.IsFalse(string.IsNullOrWhiteSpace(item.GetProperty("sourceId").GetString()));
+            Assert.IsFalse(string.IsNullOrWhiteSpace(item.GetProperty("sourceReference").GetString()));
+            Assert.AreEqual("2026-12-21T00:00:00Z", item.GetProperty("sourceCheckedAt").GetString());
+        }
+        Assert.AreEqual("suggested", items[0].GetProperty("sourceStatus").GetString());
+        Assert.AreEqual("unverified", items[1].GetProperty("sourceStatus").GetString());
+
+        var reservations = await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reservations", owner);
+        Assert.AreEqual(HttpStatusCode.OK, reservations.StatusCode);
+        var bookings = (await reservations.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("reservations");
+        Assert.IsTrue(bookings.EnumerateArray().Any(item => item.GetProperty("status").GetString() == "confirmed"));
+        var filtered = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "optional", prompt = "  OPTIONAL  " });
+        Assert.AreEqual(1, filtered.Structured.GetProperty("suggestions").GetArrayLength());
+        var wrongPrompt = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, prompt = "not present" });
+        Assert.AreEqual("unverified", wrongPrompt.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, wrongPrompt.Structured.GetProperty("suggestions").GetArrayLength());
+        var wrongSource = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "missing" });
+        Assert.AreEqual("unverified", wrongSource.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, wrongSource.Structured.GetProperty("suggestions").GetArrayLength());
+        var wrongSourcePrompt = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "research", prompt = "optional" });
+        Assert.AreEqual(0, wrongSourcePrompt.Structured.GetProperty("suggestions").GetArrayLength());
+
+        var freshness = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/freshness/optional", owner, new { stale = true, maxAgeSeconds = 60 });
+        Assert.AreEqual(HttpStatusCode.OK, freshness.StatusCode);
+        var stale = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "optional" });
+        var staleItem = stale.Structured.GetProperty("suggestions")[0];
+        Assert.AreEqual("stale", staleItem.GetProperty("sourceStatus").GetString());
+        Assert.IsFalse(staleItem.GetProperty("confirmed").GetBoolean());
+        Assert.AreEqual("2026-12-21T00:00:00Z", staleItem.GetProperty("sourceCheckedAt").GetString());
+        var verified = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/freshness/optional", owner,
+            new { checkedAt = "2026-12-21T12:00:00Z", stale = false });
+        Assert.AreEqual(HttpStatusCode.OK, verified.StatusCode);
+        var refreshed = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "optional" });
+        Assert.AreEqual(TripImport.ToUtc("2026-12-21T12:00:00Z"),
+            TripImport.ToUtc(refreshed.Structured.GetProperty("suggestions")[0].GetProperty("sourceCheckedAt").GetString()!));
+
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Tool(viewerGrant, "travel.suggest_itinerary", new { tripId = owner.Trip })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(viewerGrant, "travel.approve_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel", idempotencyKey = "viewer-approval" })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(viewerGrant, "travel.update_trip",
+            new { tripId = owner.Trip, title = "No", revision = 1, idempotencyKey = "viewer-write" })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(read, "travel.update_trip",
+            new { tripId = owner.Trip, title = "No", revision = 1, idempotencyKey = "read-write" })).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Tool(read, "travel.external_action",
+            new { tripId = owner.Trip, action = "booking", target = "hotel", approvalId = Guid.NewGuid().ToString(), idempotencyKey = "read-booking" })).Status);
+
+        await host.ChangeItineraryReference(owner.Trip, "optional", "");
+        await host.ChangeItineraryReference(owner.Trip, "research", "wrong-reference");
+        var broken = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual("unverified", broken.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, broken.Structured.GetProperty("suggestions").GetArrayLength());
+        Assert.AreEqual(0, host.Fake.Calls);
+        Assert.AreEqual(0, await host.Count("effects", owner.Trip));
+        Assert.AreEqual(0, await host.Count("audits", owner.Trip));
+        Assert.AreEqual(1, (await host.Tool(read, "travel.get_trip", new { tripId = owner.Trip })).Structured.GetProperty("revision").GetInt32());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_prompt_filters_before_the_twenty_item_limit(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        var settings = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2027-04-30", revision = 1 });
+        Assert.AreEqual(HttpStatusCode.OK, settings.StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 21)
+            .Select(index => new TemplateEntry(index == 21 ? "Éclair plan" : $"Plan {index}", index - 1, index)).ToArray(), default);
+        var all = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual(20, all.Structured.GetProperty("suggestions").GetArrayLength());
+        var filtered = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "éCLAIR" });
+        var suggestions = filtered.Structured.GetProperty("suggestions");
+        Assert.AreEqual(1, suggestions.GetArrayLength());
+        Assert.AreEqual("Éclair plan", suggestions[0].GetProperty("title").GetString());
+        Assert.AreEqual("template", suggestions[0].GetProperty("sourceReference").GetString());
+        Assert.AreEqual("suggested", suggestions[0].GetProperty("sourceStatus").GetString());
+        Assert.AreEqual(JsonValueKind.Null, suggestions[0].GetProperty("sourceCheckedAt").ValueKind);
+        Assert.IsFalse(suggestions[0].GetProperty("confirmed").GetBoolean());
+        Assert.AreEqual(0, host.Fake.Calls);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_prompt_paging_stops_after_twenty_matches(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2027-06-30", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 70)
+            .Select(index => new TemplateEntry(index is >= 21 and <= 45 ? $"Match {index}" : $"Other {index}", index - 1, index)).ToArray(), default);
+        var initial = (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "template", "match"], default)).Rows;
+        if (cosmos)
+        {
+            Assert.AreEqual(20, initial.Count);
+            Assert.IsTrue(initial.All(row => row.Text("title").StartsWith("Match", StringComparison.Ordinal)));
+        }
+        else
+        {
+            Assert.AreEqual(70, initial.Count);
+            Assert.IsTrue(initial.Take(20).All(row => row.Text("title").StartsWith("Other", StringComparison.Ordinal)));
+            var page = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", "match", initial[19].Number("position"), initial[19].Text("key")], default)).Rows;
+            Assert.AreEqual(50, page.Count);
+            Assert.AreEqual("Match 21", page[0].Text("title"));
+        }
+        var initialCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot"));
+        var pageCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage"));
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "mAtCh" });
+        var suggestions = result.Structured.GetProperty("suggestions").EnumerateArray().ToArray();
+        Assert.AreEqual(20, suggestions.Length);
+        Assert.AreEqual("Match 21", suggestions[0].GetProperty("title").GetString());
+        Assert.AreEqual("Match 40", suggestions[^1].GetProperty("title").GetString());
+        if (!cosmos)
+        {
+            Assert.AreEqual(initialCalls + 1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot")));
+            Assert.AreEqual(pageCalls, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
+        }
+        var absent = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "absent" });
+        Assert.AreEqual("unverified", absent.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, absent.Structured.GetProperty("suggestions").GetArrayLength());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_no_match_paginates_equal_positions_without_repeating_rows(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2027-12-31", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 200)
+            .Select(index => new TemplateEntry($"Other {index}", index - 1, 1)).ToArray(), default);
+        if (!cosmos)
+            Assert.AreEqual(200L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM itinerary_entries WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n"));
+        var absent = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "absent" });
+        Assert.AreEqual("unverified", absent.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, absent.Structured.GetProperty("suggestions").GetArrayLength());
+        if (!cosmos)
+        {
+            Assert.AreEqual(1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot")));
+            Assert.AreEqual(0, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_reorders_are_detected_and_retried_without_duplicate_or_missing_results(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2028-04-01", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 300)
+            .Select(index => new TemplateEntry(index > 256 ? $"Match {index}" : $"Other {index}", index - 1, index)).ToArray(), default);
+        var version = (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version");
+        var changes = 0;
+        host.AfterSuggestionPage = async () =>
+        {
+            if (Interlocked.CompareExchange(ref changes, 1, 0) != 0) return;
+            await host.ChangeTemplatePosition(owner.Trip, "template-257", 1);
+        };
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "match" });
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        var suggestions = result.Structured.GetProperty("suggestions").EnumerateArray().ToArray();
+        Assert.AreEqual(20, suggestions.Length);
+        Assert.AreEqual("Match 257", suggestions[0].GetProperty("title").GetString());
+        Assert.AreEqual(20, suggestions.Select(row => row.GetProperty("title").GetString()).Distinct().Count());
+        Assert.AreEqual(1, changes);
+        Assert.AreNotEqual(version, (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_source_freshness_between_pages_retries_without_mixed_metadata(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2028-04-01", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 300)
+            .Select(index => new TemplateEntry(index <= 10 || index > 256 ? $"Match {index}" : $"Other {index}", index - 1, index)).ToArray(), default);
+        var itineraryVersion = (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version");
+        var old = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/freshness/template", owner, new { stale = true, maxAgeSeconds = 60 });
+        Assert.AreEqual(HttpStatusCode.OK, old.StatusCode);
+        var version = (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version");
+        Assert.AreNotEqual(itineraryVersion, version);
+        var changes = 0;
+        host.AfterSuggestionPage = async () =>
+        {
+            if (Interlocked.CompareExchange(ref changes, 1, 0) != 0) return;
+            var fresh = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/freshness/template", owner,
+                new { stale = false, checkedAt = "2026-12-21T12:00:00Z" });
+            Assert.AreEqual(HttpStatusCode.OK, fresh.StatusCode, await fresh.Content.ReadAsStringAsync());
+        };
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "match" });
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        var suggestions = result.Structured.GetProperty("suggestions").EnumerateArray().ToArray();
+        CollectionAssert.AreEqual(Enumerable.Range(1, 10).Concat(Enumerable.Range(257, 10)).Select(index => $"Match {index}").ToArray(),
+            suggestions.Select(item => item.GetProperty("title").GetString()).ToArray());
+        Assert.IsTrue(suggestions.All(item => item.GetProperty("sourceStatus").GetString() == "suggested" &&
+            TripImport.ToUtc(item.GetProperty("sourceCheckedAt").GetString()!) == TripImport.ToUtc("2026-12-21T12:00:00Z")));
+        Assert.AreEqual(1, changes);
+        Assert.AreNotEqual(version, (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version"));
+        if (!cosmos)
+            Assert.IsTrue(host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")) >= 2);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_snapshot_exhaustion_retries_three_times_and_recovers_without_partial_data(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2028-04-01", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip, Enumerable.Range(1, 300)
+            .Select(index => new TemplateEntry(index > 256 ? $"Match {index}" : $"Other {index}", index - 1, index)).ToArray(), default);
+        var attempts = 0;
+        host.AfterSuggestionPage = async () =>
+        {
+            var attempt = Interlocked.Increment(ref attempts);
+            if (attempt <= 3) await host.ChangeTemplatePosition(owner.Trip, "template-257", 500 + attempt);
+        };
+        var failed = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "match" });
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.Status);
+        Assert.AreEqual(-32000, failed.Body.GetProperty("error").GetProperty("code").GetInt32());
+        Assert.IsFalse(failed.Body.TryGetProperty("result", out _));
+        Assert.IsFalse(failed.Body.GetProperty("error").TryGetProperty("suggestions", out _));
+        Assert.AreEqual(3, attempts);
+        host.AfterSuggestionPage = null;
+        var recovered = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "match" });
+        Assert.AreEqual(HttpStatusCode.OK, recovered.Status);
+        Assert.AreEqual(20, recovered.Structured.GetProperty("suggestions").GetArrayLength());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_checked_at_rejects_invalid_offsets_and_future_dates(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.Created, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        foreach (var timestamp in new[] { "2026-12-21T12:00:00", "invalid", "2027-01-01T12:00:00Z" })
+        {
+            await host.ChangeSourceCheckedAt(owner.Trip, "optional", timestamp);
+            var response = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "optional" });
+            Assert.AreEqual(HttpStatusCode.OK, response.Status);
+            var item = response.Structured.GetProperty("suggestions")[0];
+            Assert.AreEqual(JsonValueKind.Null, item.GetProperty("sourceCheckedAt").ValueKind);
+            Assert.AreEqual("unverified", item.GetProperty("sourceStatus").GetString());
+        }
+        await host.ChangeSourceCheckedAt(owner.Trip, "optional", "2026-12-21T12:00:00+00:00");
+        var valid = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "optional" });
+        Assert.AreEqual("2026-12-21T12:00:00+00:00", valid.Structured.GetProperty("suggestions")[0].GetProperty("sourceCheckedAt").GetString());
+    }
+
+    [TestMethod]
+    public async Task Cosmos_suggestion_version_ignores_unrelated_trip_edits()
+    {
+        await using var host = await Host.Start(cosmos: true);
+        var owner = await host.Bootstrap();
+        var data = new CosmosGateway(host.Cosmos!);
+        var initial = (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { title = "New trip title", revision = 1 })).StatusCode);
+        Assert.AreEqual(initial, (await data.Query(McpSqlText("SuggestionVersion"), [owner.Trip], default)).First!.Value.Text("version"));
+    }
+
+    [TestMethod]
+    public async Task Suggestion_snapshot_rolls_back_a_template_clone_after_copy_commit_failure()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var template = await host.Send("POST", "/api/v1/templates", owner, new { name = "Reusable",
+            entries = new[] { new { title = "Museum", dayOffset = 0, sortOrder = 1 } } });
+        Assert.AreEqual(HttpStatusCode.Created, template.StatusCode);
+        var templateId = (await template.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+        var attempts = 0;
+        host.AfterTemplateCopy = async () =>
+        {
+            if (Interlocked.CompareExchange(ref attempts, 1, 0) != 0) return;
+            var trip = (await host.Gateway.Query("SELECT id FROM trips WHERE slug=?", ["retryable"], default)).First!.Value.Text("id");
+            Assert.AreEqual(1L, (await host.Gateway.Query("SELECT revision FROM m05_suggestion_versions WHERE trip_id=?", [trip], default)).First!.Value.Number("revision"));
+            Assert.AreEqual(1L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM itinerary_entries WHERE trip_id=?", [trip], default)).First!.Value.Number("n"));
+            Assert.AreEqual(1L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM audit_events WHERE trip_id=? AND action='template.clone'", [trip], default)).First!.Value.Number("n"));
+            throw new DataUnavailableException();
+        };
+        var failed = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
+            new { title = "Retryable", slug = "retryable", startDate = "2027-05-10", endDate = "2027-05-11" });
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode, await failed.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, attempts);
+        Assert.AreEqual(0L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM trips WHERE slug=?", ["retryable"], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM m05_suggestion_versions v LEFT JOIN trips t ON t.id=v.trip_id WHERE t.id IS NULL", [], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM itinerary_entries i LEFT JOIN trips t ON t.id=i.trip_id WHERE t.id IS NULL", [], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM sources s LEFT JOIN trips t ON t.id=s.trip_id WHERE t.id IS NULL", [], default)).First!.Value.Number("n"));
+        Assert.AreEqual(0L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM audit_events a LEFT JOIN trips t ON t.id=a.trip_id WHERE a.trip_id IS NOT NULL AND t.id IS NULL", [], default)).First!.Value.Number("n"));
+        var retry = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
+            new { title = "Retryable", slug = "retryable", startDate = "2027-05-10", endDate = "2027-05-11" });
+        Assert.AreEqual(HttpStatusCode.Created, retry.StatusCode, await retry.Content.ReadAsStringAsync());
+        var retriedTrip = (await retry.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+        Assert.AreEqual(1L, (await host.Gateway.Query("SELECT revision FROM m05_suggestion_versions WHERE trip_id=?", [retriedTrip], default)).First!.Value.Number("revision"));
+        Assert.AreEqual(1L, (await host.Gateway.Query("SELECT COUNT(*) AS n FROM audit_events WHERE trip_id=? AND action='template.clone'", [retriedTrip], default)).First!.Value.Number("n"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_page_cursor_excludes_lower_and_equal_keys_and_includes_later_positions(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/settings", owner,
+            new { startDate = "2027-04-01", endDate = "2027-04-04", revision = 1 })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        await new TripTemplateItinerary(data).CopyAsync(owner.Trip,
+            [new("A", 0, 1), new("B", 1, 2), new("C", 1, 2), new("D", 1, 2), new("E", 2, 3)], default);
+        var initial = (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "template", null], default)).Rows;
+        CollectionAssert.AreEqual(new[] { "A", "B", "C", "D", "E" }, initial.Select(row => row.Text("title")).ToArray());
+        Assert.AreEqual("template-3", initial[2].Text("key"));
+        var page = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", null, 2, "template-3"], default)).Rows;
+        CollectionAssert.AreEqual(new[] { "D", "E" }, page.Select(row => row.Text("title")).ToArray());
+        CollectionAssert.AreEqual(new[] { "template-4", "template-5" }, page.Select(row => row.Text("key")).ToArray());
+        var empty = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", null, 3, "template-5"], default)).Rows;
+        Assert.AreEqual(0, empty.Count);
+        if (cosmos)
+        {
+            var filtered = (await data.Query(McpSqlText("SuggestionPage"), [owner.Trip, "template", "d", 2, "template-2"], default)).Rows;
+            CollectionAssert.AreEqual(new[] { "D" }, filtered.Select(row => row.Text("title")).ToArray());
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false, "")]
+    [DataRow(true, "")]
+    [DataRow(false, "\t\u00a0")]
+    [DataRow(true, "\t\u00a0")]
+    public async Task Suggestion_sources_reject_blank_ids_before_paging(bool cosmos, string id)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.Created, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner,
+            new { fixture = "SG-TEST" })).StatusCode);
+        await host.ChangeItinerarySourceId(owner.Trip, "optional", id);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        Assert.AreEqual(0, (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "blank-source", null], default)).Rows.Count);
+        var filtered = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "blank-source" });
+        Assert.AreEqual("unverified", filtered.Structured.GetProperty("status").GetString());
+        Assert.AreEqual(0, filtered.Structured.GetProperty("suggestions").GetArrayLength());
+        var all = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual(1, all.Structured.GetProperty("suggestions").GetArrayLength());
+        Assert.AreEqual("Synthetic unverified planning", all.Structured.GetProperty("suggestions")[0].GetProperty("title").GetString());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_sources_reject_unicode_whitespace_provenance_on_both_backends(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        Assert.AreEqual(HttpStatusCode.Created, (await host.Send("POST", $"/api/v1/trips/{owner.Trip}/import", owner,
+            new { fixture = "SG-TEST" })).StatusCode);
+        IWorkerGateway data = host.Cosmos is null ? host.Gateway : new CosmosGateway(host.Cosmos);
+        foreach (var reference in new[] { "\t", "\u0085", "\u00a0", "\u2003", "\u2028", " \t\u0085\u00a0\u2003\u2028\u202f\u205f\u3000 " })
+        {
+            await host.ChangeItineraryReference(owner.Trip, "optional", reference, true);
+            Assert.AreEqual(0, (await data.Query(McpSqlText("Suggestions"), [owner.Trip, "optional", null], default)).Rows.Count, reference);
+            var filtered = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "optional" });
+            Assert.AreEqual(HttpStatusCode.OK, filtered.Status);
+            Assert.AreEqual("unverified", filtered.Structured.GetProperty("status").GetString());
+            Assert.AreEqual(0, filtered.Structured.GetProperty("suggestions").GetArrayLength());
+            var all = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+            Assert.AreEqual("Synthetic unverified planning", all.Structured.GetProperty("suggestions")[0].GetProperty("title").GetString());
+        }
+        const string valid = " \tSG-TEST:optional\u00a0";
+        await host.ChangeItineraryReference(owner.Trip, "optional", valid, true);
+        var restored = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "optional" });
+        Assert.AreEqual(HttpStatusCode.OK, restored.Status);
+        Assert.AreEqual(valid, restored.Structured.GetProperty("suggestions")[0].GetProperty("sourceReference").GetString());
+        Assert.AreEqual(0, host.Fake.Calls);
+    }
+
+    [TestMethod]
     public async Task Telemetry_contains_only_fixed_operations_and_outcomes()
     {
         var metrics = new ConcurrentBag<string>();
@@ -1352,10 +1977,12 @@ public sealed class McpTests
     {
         private int calls;
         public int Calls => calls;
+        public ConcurrentBag<(string Trip, string Action, string Target, string Effect)> Effects { get; } = [];
         public bool FailOnce { get; set; }
         public Task ExecuteAsync(string tripId, string action, string target, string effectId, CancellationToken token)
         {
             Interlocked.Increment(ref calls);
+            Effects.Add((tripId, action, target, effectId));
             if (FailOnce) { FailOnce = false; throw new TimeoutException(); }
             return Task.CompletedTask;
         }
@@ -1419,6 +2046,8 @@ public sealed class McpTests
 
     private sealed record Session(string UserId, string Token, string Csrf, string Trip);
     private sealed record Grant(string Id, string Token);
+    private static string CosmosId(string type, params string[] keys) =>
+        type + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\0', keys)))).ToLowerInvariant();
     private sealed record Response(HttpStatusCode Status, JsonElement Body)
     {
         public JsonElement Structured => Body.GetProperty("result").GetProperty("structuredContent");
@@ -1433,12 +2062,15 @@ public sealed class McpTests
         public Fake Fake { get; }
         public FeedbackHandler Feedback { get; }
         public OAuthHandler OAuth { get; }
+        public CosmosGatewayTests.FakeCosmosStore? Cosmos { get; }
         public string Audience { get; }
         public string TokenAudience { get; }
-        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback, OAuthHandler oauth, string audience, string tokenAudience)
-        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; OAuth = oauth; Audience = audience; TokenAudience = tokenAudience; }
+        public Func<Task>? AfterSuggestionPage { get; set; }
+        public Func<Task>? AfterTemplateCopy { get; set; }
+        private Host(WebApplication app, TestGateway gateway, TestClock clock, Fake fake, FeedbackHandler feedback, OAuthHandler oauth, CosmosGatewayTests.FakeCosmosStore? cosmos, string audience, string tokenAudience)
+        { this.app = app; client = app.GetTestClient(); Gateway = gateway; Clock = clock; Fake = fake; Feedback = feedback; OAuth = oauth; Cosmos = cosmos; Audience = audience; TokenAudience = tokenAudience; }
 
-        public static async Task<Host> Start(bool feedback = false, bool oauth = false, bool external = false, string? audience = null, string? jwks = null, string? tokenAudience = null)
+        public static async Task<Host> Start(bool feedback = false, bool oauth = false, bool external = false, string? audience = null, string? jwks = null, string? tokenAudience = null, bool cosmos = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -1475,7 +2107,9 @@ public sealed class McpTests
             var fake = new Fake();
             var feedbackHandler = new FeedbackHandler();
             var oauthHandler = new OAuthHandler();
-            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gateway);
+            CosmosGatewayTests.FakeCosmosStore? store = cosmos ? new() : null;
+            var gatewayHook = new SuggestionHookGateway(store is null ? gateway : new CosmosGateway(store));
+            builder.Services.RemoveAll<IWorkerGateway>(); builder.Services.AddSingleton<IWorkerGateway>(gatewayHook);
             builder.Services.RemoveAll<TimeProvider>(); builder.Services.AddSingleton<TimeProvider>(clock);
             builder.Services.RemoveAll<IMcpExternalAction>(); builder.Services.AddSingleton<IMcpExternalAction>(fake);
             builder.Services.RemoveAll<IHttpClientFactory>(); builder.Services.AddSingleton<IHttpClientFactory>(new FeedbackClientFactory(feedbackHandler) { OAuth = oauthHandler });
@@ -1483,7 +2117,111 @@ public sealed class McpTests
             app.UseTravelApi();
             app.MapMcp();
             await app.StartAsync();
-            return new Host(app, gateway, clock, fake, feedbackHandler, oauthHandler, audience ?? "https://travel.test", tokenAudience ?? audience ?? "https://travel.test");
+            var host = new Host(app, gateway, clock, fake, feedbackHandler, oauthHandler, store, audience ?? "https://travel.test", tokenAudience ?? audience ?? "https://travel.test");
+            gatewayHook.AfterPage = () => host.AfterSuggestionPage?.Invoke() ?? Task.CompletedTask;
+            gatewayHook.AfterCopy = () => host.AfterTemplateCopy?.Invoke() ?? Task.CompletedTask;
+            return host;
+        }
+
+        private sealed class SuggestionHookGateway(IWorkerGateway inner) : IWorkerGateway
+        {
+            private static readonly string TemplateCopy = (string)typeof(MultiTrip).Assembly.GetType("Travel.Api.TemplateItinerarySql")!.GetField("Copy",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
+            public Func<Task> AfterPage { get; set; } = () => Task.CompletedTask;
+            public Func<Task> AfterCopy { get; set; } = () => Task.CompletedTask;
+            public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token)
+            {
+                var result = await inner.Query(sql, parameters, token);
+                if (sql == McpSqlText("SuggestionsSnapshot")) await AfterPage();
+                if (sql == TemplateCopy) await AfterCopy();
+                return result;
+            }
+            public Task<bool> Health(CancellationToken token) => inner.Health(token);
+            public Task<bool> DocumentExists(string key, CancellationToken token) => inner.DocumentExists(key, token);
+            public Task<byte[]?> GetDocument(string key, CancellationToken token) => inner.GetDocument(key, token);
+            public Task PutDocument(string key, byte[] content, CancellationToken token) => inner.PutDocument(key, content, token);
+        }
+
+        public async Task<int> Count(string kind, string trip, string? tool = null)
+        {
+            if (Cosmos is not null)
+                return Cosmos.Snapshot().Count(item => item.TripId == trip && (kind switch
+                {
+                    "commands" => item.Type == "mcp" && (tool is null || item.Data.Text("tool") == tool),
+                    "effects" => item.Type == "effect",
+                    "audits" => item.Type == "audit" && item.Data.Text("action") == "mcp.external_action",
+                    _ => throw new ArgumentOutOfRangeException(nameof(kind))
+                }));
+            var sql = kind switch
+            {
+                "commands" => "SELECT COUNT(*) AS n FROM mcp_commands WHERE trip_id=? AND (? IS NULL OR tool=?)",
+                "effects" => "SELECT COUNT(*) AS n FROM mcp_effects WHERE trip_id=?",
+                "audits" => "SELECT COUNT(*) AS n FROM audit_events WHERE trip_id=? AND action='mcp.external_action'",
+                _ => throw new ArgumentOutOfRangeException(nameof(kind))
+            };
+            return (int)(await Gateway.Query(sql, kind == "commands" ? [trip, tool, tool] : [trip], default)).First!.Value.Number("n");
+        }
+
+        public async Task ChangeItineraryReference(string trip, string key, string reference, bool source = false)
+        {
+            if (Cosmos is null)
+            {
+                await Gateway.Query("UPDATE itinerary_entries SET source_reference=? WHERE trip_id=? AND key=?", [reference, trip, key], default);
+                if (source) await Gateway.Query("UPDATE sources SET reference=? WHERE trip_id=? AND key=?", [reference, trip, key], default);
+                return;
+            }
+            var item = Cosmos.Snapshot().Single(value => value.Type == "import" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!;
+            var entry = data["itinerary"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
+            entry["source_reference"] = reference;
+            if (source) data["sources"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!["reference"] = reference;
+            Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task ChangeItinerarySourceId(string trip, string key, string id)
+        {
+            if (Cosmos is null)
+            {
+                await Gateway.Query("INSERT INTO sources(id,trip_id,key,reference,type,status) VALUES(?,?,'blank-source','SG-TEST:optional','synthetic-suggestion','suggested')",
+                    [id, trip], default);
+                await Gateway.Query("UPDATE itinerary_entries SET source_id=? WHERE trip_id=? AND key=?", [id, trip, key], default);
+                return;
+            }
+            var item = Cosmos.Snapshot().Single(value => value.Type == "import" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!;
+            var entry = data["itinerary"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
+            var sourceId = entry["source_id"]!.GetValue<string>();
+            entry["source_id"] = id;
+            var source = data["sources"]!.AsArray().Single(value => value!["id"]!.GetValue<string>() == sourceId)!;
+            source["id"] = id; source["key"] = "blank-source";
+            Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task ChangeTemplatePosition(string trip, string key, int position)
+        {
+            if (Cosmos is null)
+            {
+                await Gateway.Query("UPDATE itinerary_entries SET position=? WHERE trip_id=? AND key=?", [position, trip, key], default);
+                return;
+            }
+            var item = Cosmos.Snapshot().Single(value => value.Type == "template-itinerary" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!;
+            var entry = data["entries"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!;
+            entry["position"] = position;
+            Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+        }
+
+        public async Task ChangeSourceCheckedAt(string trip, string key, string timestamp)
+        {
+            if (Cosmos is null)
+            {
+                await Gateway.Query("UPDATE sources SET checked_at=? WHERE trip_id=? AND key=?", [timestamp, trip, key], default);
+                return;
+            }
+            var item = Cosmos.Snapshot().Single(value => value.Type == "import" && value.TripId == trip);
+            var data = JsonNode.Parse(item.Data.GetRawText())!;
+            data["sources"]!.AsArray().Single(value => value!["key"]!.GetValue<string>() == key)!["checked_at"] = timestamp;
+            Assert.IsTrue(await Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
         }
 
         public async Task<Session> Bootstrap()

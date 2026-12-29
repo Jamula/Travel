@@ -37,11 +37,12 @@ else if (trip is not null)
 {
     @if (trip.Slug is not null) { <p>@trip.Slug</p> }
     @if (trip.Role is not null) { <p>Your trip role: @trip.Role</p> }
+    <ReservationEditor Trip="@Id" Role="@trip.Role" AccessDenied="ReservationAccessDenied" />
     @if (trip.Role == "owner" && importErrorStatus is not (401 or 403))
     {
         <section aria-labelledby="import-heading">
             <h2 id="import-heading">Import trip data</h2>
-            <p>Preview the synthetic SG-TEST fixture before making any changes. Review suggestions and conflicts, then explicitly confirm and commit.</p>
+            <p>Preview the synthetic SG-TEST fixture or a TripIt calendar before making any changes. Review suggestions and conflicts, then explicitly confirm and commit.</p>
             @if (importCapability == false) { <p role="status">Import review is not available on this API yet. No trip data was changed.</p> }
             else if (importCapabilityError is not null)
             {
@@ -49,8 +50,15 @@ else if (trip is not null)
                 <button type="button" @onclick="RetryImportCapability" disabled="@importCapabilityBusy">Check import availability again</button>
             }
             else if (importCapabilityBusy) { <p role="status">Checking import availability…</p> }
-            @if (importCapability == true && (importDraft is null || importDraft.State == "committed" || importErrorStatus is 404 or 409))
+            @if (importCapability == true && (importDraft is null || importDraft.State == "committed" || !importDraft.CanCommit || importErrorStatus is 404 or 409))
             {
+                <label for="import-source">Import source</label>
+                <select id="import-source" @bind="importInputSource"><option value="synthetic">Synthetic SG-TEST fixture</option><option value="icalendar">TripIt calendar (.ics)</option></select>
+                @if (importInputSource == "icalendar")
+                {
+                    <label for="import-calendar">Calendar content</label>
+                    <textarea id="import-calendar" @bind="calendarInput" maxlength="262144"></textarea>
+                }
                 <button type="button" @onclick="PreviewImport" disabled="@importBusy">@(importDraft is null ? "Preview import" : "Start a new preview")</button>
             }
             @if (importBusy) { <p role="status">Working on the import…</p> }
@@ -107,6 +115,29 @@ else if (trip is not null)
                                     </dl>
                                 }
                                 @if (change.DuplicateKeys.Length > 0) { <div>Duplicate keys: @string.Join(", ", change.DuplicateKeys)</div> }
+                                @ChangeTimes(change)
+                            </li>
+                        }
+                    </ul>
+                }
+                @if (importDraft.Candidates.Length > 0)
+                {
+                    <h3>Calendar candidates</h3>
+                    <ul>
+                        @foreach (var candidate in importDraft.Candidates)
+                        {
+                            <li>
+                                <strong>@candidate.Title</strong> · @candidate.CandidateId
+                                @ChangeTimes(candidate)
+                                @if (candidate.Location is not null) { <div>Location: @candidate.Location</div> }
+                                @if (candidate.Description is not null) { <div>Description: @candidate.Description</div> }
+                                @if (candidate.Reference is not null) { <div>UID: @candidate.Reference</div> }
+                                @if (candidate.RecurrenceRule is not null) { <div>Recurrence: @candidate.RecurrenceRule</div> }
+                                @if (candidate.RecurrenceDates.Length > 0) { <div>Recurrence dates: @string.Join(", ", candidate.RecurrenceDates)</div> }
+                                @if (candidate.ExcludedDates.Length > 0) { <div>Excluded dates: @string.Join(", ", candidate.ExcludedDates)</div> }
+                                @if (ImportValue(candidate.Unknowns, "") is { Length: > 0 } unknowns) { <div>Unknowns: @unknowns</div> }
+                                @if (candidate.UnknownValues is { ValueKind: System.Text.Json.JsonValueKind.Object } unknownValues) { @foreach (var value in unknownValues.EnumerateObject()) { <div>@value.Name: @ImportValue(value.Value, "")</div> } }
+                                @if (candidate.ReviewOnly) { <p role="alert">Review only: @string.Join(" ", candidate.ReviewReasons)</p> }
                             </li>
                         }
                     </ul>
@@ -144,7 +175,7 @@ else if (trip is not null)
                                         <option value="" selected="@(ImportCandidateChoice(conflict.Id) == "")">Choose a candidate</option>
                                         @foreach (var candidate in conflict.Candidates)
                                         {
-                                            <option value="@candidate.Id" selected="@(ImportCandidateChoice(conflict.Id) == candidate.Id)">@CandidateLabel(candidate)</option>
+                                            <option value="@(candidate.CandidateId ?? candidate.Id)" selected="@(ImportCandidateChoice(conflict.Id) == (candidate.CandidateId ?? candidate.Id))">@CandidateLabel(candidate)</option>
                                         }
                                     </select>
                                 }
@@ -159,7 +190,8 @@ else if (trip is not null)
                 else if (importDraft.State == "confirmed")
                 {
                     <p>Import confirmed. Nothing has been committed yet.</p>
-                    <button type="button" @onclick="CommitImport" disabled="@(importBusy || importErrorStatus is 404 or 409)">Commit import</button>
+                    @if (!importDraft.CanCommit) { <p role="alert">This draft contains review-only candidates that cannot be committed safely.</p> }
+                    <button type="button" @onclick="CommitImport" disabled="@(importBusy || !importDraft.CanCommit || importErrorStatus is 404 or 409)">Commit import</button>
                 }
                 else if (importDraft.State == "committed")
                 {
@@ -310,6 +342,7 @@ else if (trip is not null)
     private readonly Dictionary<string, string> importCandidates = new();
     private string? importTripId, importUserId, importCalendar, importSource, importError, importNotice, importCapabilityError;
     private int importErrorStatus, importGeneration, pageGeneration;
+    private string importInputSource = "synthetic", calendarInput = "";
     private bool importBusy, importCapabilityBusy;
     private bool? importCapability;
     private ArchiveEntry[]? archiveMemories, archiveLessons;
@@ -326,6 +359,7 @@ else if (trip is not null)
             else { <ul>@foreach (var entry in itineraryDetails) { <li>@entry.Day — @entry.Title (@entry.Status)
                 @if (entry.SourceStatus is not null) { <span> — Source: @entry.SourceStatus</span> }
                 @if (entry.TimeZone is not null) { <span> — @entry.TimeZone</span> }
+                @if (entry.SourceTimeZone is not null && entry.SourceTimeZone != entry.TimeZone) { <span> — Source time zone: @entry.SourceTimeZone</span> }
                 @if (trip?.Role is "owner" or "editor") { <button type="button" class="secondary" aria-label="@($"Edit itinerary entry: {entry.Title}")" @onclick="() => SelectItinerary(entry)" disabled="@busy">Edit</button> }
             </li> }</ul> }
         }
@@ -373,6 +407,8 @@ else if (trip is not null)
         {
             ResetImport();
             importTripId = tripId;
+            importInputSource = "synthetic";
+            calendarInput = "";
         }
         if (activeTrip != Id)
         {
@@ -409,10 +445,14 @@ else if (trip is not null)
         {
             ResetImport();
             importUserId = user;
+            importInputSource = "synthetic";
+            calendarInput = "";
         }
         if (await AccessDenied(tripId, session.Status, navigation))
         {
             ResetImport();
+            calendarInput = "";
+            importInputSource = "synthetic";
             ResetItinerary();
             itineraryOwner = null;
             if (Current(tripId, navigation)) loading = false;
@@ -463,6 +503,8 @@ else if (trip is not null)
         if (Id.Length == 0) return;
         readinessUnavailable = false;
         readinessGeneration++;
+        var priorUser = user;
+        if (priorUser is not null) await Replay();
         var session = await Api.SessionAsync();
         user = session.Value?.UserId;
         var tripId = Id;
@@ -494,26 +536,30 @@ else if (trip is not null)
     {
         if (id != Id) return;
         ResetImport();
-        status = access;
-        trip = null;
-        itinerary = null;
+        pageGeneration++;
+        ClearTrip(access);
         itineraryDetails = null;
         itineraryOwner = null;
         CancelEdit();
         ResetItinerary();
-        messages = null;
-        history = null;
-        conflicts = null;
         title = null;
         body = null;
         editing = null;
         notice = null;
         message = access == 403 ? "You do not have permission to view this trip." : null;
         user = null;
-        if (access == 403) await Api.ForgetTripAsync(Id);
+        if (access == 403) await Api.ForgetTripAsync(Id, Api.AuthorizationGeneration);
         offline = new(false, 0, false);
         loading = false;
         StateHasChanged();
+    }
+    private async Task ReservationAccessDenied(string id, int access)
+    {
+        if (id != Id) return;
+        var authorization = Api.AuthorizationGeneration;
+        await ReadinessAccessDenied(id, access);
+        if (access == 401) await Api.ClearPrivateAsync(authorization);
+        else if (access == 404) await Api.ForgetTripAsync(id, authorization);
     }
     private async Task<ApiResult<ItineraryResult>> Refresh()
     {
@@ -1151,7 +1197,7 @@ else if (trip is not null)
         importDraft?.Counts.Duplicates ?? importDraft?.Duplicates ?? 0;
     private bool AllImportConflictsResolved => importDraft is not null && importDraft.Conflicts.All(conflict =>
         ImportChoice(conflict.Id) == "keep-existing" || ImportChoice(conflict.Id) == "accept-import" &&
-        (conflict.Candidates.Length <= 1 || conflict.Candidates.Any(candidate => candidate.Id == ImportCandidateChoice(conflict.Id))));
+        (conflict.Candidates.Length <= 1 || conflict.Candidates.Any(candidate => (candidate.CandidateId ?? candidate.Id) == ImportCandidateChoice(conflict.Id))));
     private string ImportChoice(string conflict) => importSelections.GetValueOrDefault(conflict, "");
     private string ImportCandidateChoice(string conflict) => importCandidates.GetValueOrDefault(conflict, "");
     private void ChooseConflict(string conflict, string? choice)
@@ -1165,7 +1211,7 @@ else if (trip is not null)
     {
         if (importDraft?.State != "draft" || importErrorStatus is 404 or 409 || ImportChoice(conflict) != "accept-import" ||
             importDraft.Conflicts.FirstOrDefault(item => item.Id == conflict) is not { } item) return;
-        if (candidate is not null && item.Candidates.Any(value => value.Id == candidate)) importCandidates[conflict] = candidate;
+        if (candidate is not null && item.Candidates.Any(value => (value.CandidateId ?? value.Id) == candidate)) importCandidates[conflict] = candidate;
         else importCandidates.Remove(conflict);
     }
     private void ResetImport()
@@ -1221,7 +1267,7 @@ else if (trip is not null)
         importBusy = true;
         try
         {
-            var result = await Api.PreviewImportAsync(tripId);
+            var result = importInputSource == "icalendar" ? await Api.PreviewCalendarImportAsync(tripId, calendarInput) : await Api.PreviewImportAsync(tripId);
             if (CurrentImport(tripId, owner, generation)) await ApplyImport(result, tripId, owner, generation, preview: true);
         }
         finally { if (CurrentImport(tripId, owner, generation)) importBusy = false; }
@@ -1244,7 +1290,7 @@ else if (trip is not null)
     }
     private async Task CommitImport()
     {
-        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 or 404 or 409 || importDraft?.State != "confirmed") return;
+        if (trip?.Role != "owner" || importBusy || importErrorStatus is 401 or 403 or 404 or 409 || importDraft?.State != "confirmed" || importDraft.CanCommit == false) return;
         var tripId = Id;
         var owner = user;
         var generation = ++importGeneration;
@@ -1258,6 +1304,7 @@ else if (trip is not null)
     }
     private async Task ApplyImport(ApiResult<ImportDraft> result, string tripId, string? owner, int generation, bool preview = false)
     {
+        if (!CurrentImport(tripId, owner, generation)) return;
         if (result.Status is 401 or 403)
         {
             await HandleImportAuthorization(result.Status, tripId);
@@ -1334,6 +1381,8 @@ else if (trip is not null)
     {
         var error = status == 401 ? "Sign in again to manage imports." : "Only a trip owner can preview, confirm or commit an import.";
         ResetImport();
+        calendarInput = "";
+        importInputSource = "synthetic";
         importErrorStatus = status;
         importError = error;
         if (trip is not null) trip = trip with { Role = null };
@@ -1377,6 +1426,11 @@ else if (trip is not null)
     }
     private static string CandidateLabel(ImportCandidate candidate) => string.Join(" · ", new[] { candidate.Title ?? candidate.Id,
         candidate.LocalDate, candidate.StartsAtUtc, candidate.EndsAtUtc, candidate.TimeZone }.Where(value => !string.IsNullOrWhiteSpace(value)));
+    private static string ChangeTimes(ImportChange change) => string.Join(" · ", new[] {
+        change.LocalStart is null ? null : $"Local start: {change.LocalStart}", change.LocalEnd is null ? null : $"Local end: {change.LocalEnd}",
+        change.StartsAtUtc is null ? null : $"Start UTC: {change.StartsAtUtc}", change.EndsAtUtc is null ? null : $"End UTC: {change.EndsAtUtc}",
+        change.TimeZone is null ? null : $"Timezone: {change.TimeZone}", change.EndTimeZone is null ? null : $"End timezone: {change.EndTimeZone}",
+        change.AllDay ? "All day" : null, change.Floating ? "Floating time" : null, change.Cancelled ? "Cancelled" : null }.Where(value => value is not null));
     private static List<(string Label, string Value)> TemporalFields(ImportChange change)
     {
         var fields = new List<(string, string)>();

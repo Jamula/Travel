@@ -4,18 +4,21 @@
 in [M08](https://github.com/Jamula/Travel/milestone/8).
 **Review:** 2026-12-22 Pacific (2026-12-23 UTC). Public documentation only;
 no provider contact, registration, sign-in, credentials, live API calls or real
-trip data were used. No owner approval for live access or credentials is
-recorded here.
+trip data were used. **Owner update:** 2026-12-23 Pacific: the owner explicitly
+authorized live qualification and registration at **$0 only**, including review
+of current terms, scopes and credential custody. This does not authorize paid
+resources, secrets in chat, or live API verification.
 
 ## Decision
 
 **GO for public documentation and independent synthetic implementation in
-[#84](https://github.com/Jamula/Travel/issues/84). NO-GO for live access today:
-owner approval is pending, and public evidence does not establish current key
-issuance or an enforceable read-only grant.** This is not a claim that TripIt
-permanently refuses access or that v1 is unavailable. The owner must explicitly
-approve any registration, credentials, permitted use and live verification
-before [#99](https://github.com/Jamula/Travel/issues/99) can proceed.
+[#84](https://github.com/Jamula/Travel/issues/84). GO for owner-authorized,
+$0-only qualification and registration; NO-GO for live API verification
+without separate owner-approved access and an enforceable read-only grant.**
+Public evidence still does not establish current key issuance, fees or an
+enforceable read-only grant. The owner must explicitly approve live access,
+credentials, permitted use and a synthetic trip before
+[#99](https://github.com/Jamula/Travel/issues/99) can proceed.
 
 | Gate | Evidence and qualification | Status |
 | --- | --- | --- |
@@ -25,6 +28,27 @@ before [#99](https://github.com/Jamula/Travel/issues/99) can proceed.
 | Revocation and disconnect | The [OAuth storage guidance](https://tripit.github.io/api/doc/v1/index.html#oauth) says to retain the authorized token/secret until the user asks the consumer to forget them. The [2015 TripIt contributor reply](https://github.com/tripit/api/issues/130#issuecomment-95667701) says there is no API session to log out of; the developer can forget the token and the user can revoke its validity in [TripIt account applications](https://www.tripit.com/account/edit/section/applications). The v1 document's [HTTP errors](https://tripit.github.io/api/doc/v1/index.html#http_status_codes_section) say `401` when the account no longer authorizes the consumer. | **Local deletion is distinct from provider revocation.** No remote programmatic token-revocation endpoint is documented in v1 or described in that official reply; do not guess one. The website revocation route is historical public evidence, not live-verified; an owner can be directed there without sharing credentials. |
 | Trip list and trip object | The [get](https://tripit.github.io/api/doc/v1/index.html#method_get) and [list](https://tripit.github.io/api/doc/v1/index.html#method_list) methods document trip IDs, list filters, individual objects and an optional trip-with-associated-objects read. | Documented retrieval; selected-trip access, data shape and account visibility require fixture and, separately, owner-approved live verification. |
 | Limits, terms and account requirements | The [status](https://tripit.github.io/api/doc/v1/index.html#http_status_codes_section), [pagination](https://tripit.github.io/api/doc/v1/index.html#pagination) and [Pro](https://tripit.github.io/api/doc/v1/index.html#pro_data_section) sections document account confirmation, page defaults and Pro-only data. The [official API Terms of Use link](https://www.tripit.com/developer/termsOfUse), identified in a [2017 TripIt contributor reply](https://github.com/tripit/api/issues/196#issuecomment-311788960), displayed sign-in to an anonymous visitor. | No public API quota, cost/eligibility policy, approval SLA or complete current API terms were verified. Do not assume unlimited access or that the use is permitted. |
+
+## Owner-authorized $0 qualification recheck
+
+The 2026-12-23 anonymous recheck confirmed the following without signing in,
+registering an application, submitting credentials or calling the live API:
+
+| Official URL | Observed result | Next permitted action |
+| --- | --- | --- |
+| [Developer portal](https://www.tripit.com/developer) | Redirected to [TripIt account sign-in](https://www.tripit.com/account/login); the page displayed email/password and Google sign-in, not developer registration or pricing. | The owner can sign in through their protected browser and inspect application registration, current key issuance and any cost before proceeding. |
+| [API Terms of Use](https://www.tripit.com/developer/termsOfUse) | Displayed the same sign-in form; current API terms were not visible. | The owner must review current terms and confirm the intended non-competing use and retention obligations before live access. |
+| [Account creation](https://www.tripit.com/account/create) | The anonymous GET returned HTTP `403` in this environment; this does not establish that registration is unavailable to the owner. | No account creation or credentials were submitted. The owner may use the official protected sign-in path; no secrets belong in chat. |
+| [Privacy statement](https://www.tripit.com/uhp/privacyPolicy) | Publicly accessible; effective September 12, 2025. It says third-party connected applications have their own privacy practices. | Treat it as separate from API terms; do not infer API permission or credential custody from it. |
+
+The owner authorization is for **qualification and registration only at $0**.
+Any paid option remains blocked; do not assume developer registration, API use
+or a TripIt Pro subscription is free. No current key, fee, eligibility rule,
+read-only scope or API terms were verified behind sign-in. The owner can
+record sanitized evidence in [#83](https://github.com/Jamula/Travel/issues/83):
+registration availability/price, current terms, key issuance, read-only
+permission enforcement and credential custody. Never share passwords, tokens,
+consumer secrets or real trip data in GitHub, logs or chat.
 
 ## OAuth 1.0 and permission boundaries
 
@@ -144,16 +168,18 @@ closed/manual-only and does not authorize provider access or credentials.
 ## Handoff and verification gates
 
 - **#83 (this issue):** public qualification and conditional go/no-go recorded
-  here. It does not close the issue or represent owner approval.
+  here. The owner has authorized $0 qualification/registration, but no
+  authenticated portal review or registration is evidenced.
 - **#84:** independent fixture implementation can proceed. It should cover
   OAuth 1.0 flow/denial, trip selection, object fields, missing data,
   pagination and surfaced throttling/denial using synthetic data. It must
   distinguish local token deletion from owner-side revocation; no remote
   endpoint should be invented. The #87 normalized contract remains separate.
 - **#99:** requires #83's owner-approved qualification **and** #84's
-  implementation. Before live verification, the owner must explicitly approve
-  provider registration, key/consumer credential custody, permitted scope
-  and use, and a synthetic trip/approved account. In a protected channel
+  implementation. The owner authorized $0 qualification/registration; before
+  live verification, the owner must still explicitly approve key/consumer
+  credential custody, permitted scope and use, and a synthetic trip/approved
+  account. In a protected channel
   (never chat), the owner must confirm current key issuance, current API
   terms, the actual consent/read-only capability, and the website revocation
   path. No secrets or real trip data belong in GitHub, logs or chat. If access

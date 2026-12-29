@@ -381,11 +381,28 @@ public sealed class TravelHttpTests
         await functions.Mcp(transport.Request);
         Assert.AreEqual(503, transport.Response.StatusCode);
         Assert.AreEqual("unavailable", Body(transport).GetProperty("error").GetProperty("code").GetString());
+        Assert.IsFalse(transport.Response.Headers.ContainsKey("Retry-After"));
 
         var feedback = Request("GET", "/api/v1/feedback");
         await functions.Api(feedback.Request);
         Assert.AreEqual(200, feedback.Response.StatusCode);
         Assert.IsFalse(Body(feedback).GetProperty("enabled").GetBoolean());
+    }
+
+    [TestMethod]
+    public async Task Collaboration_scan_pending_from_the_outer_pipeline_sets_retry_and_removes_cookies()
+    {
+        var gateway = new Gateway { Pending = true };
+        await using var pipeline = Pipeline(gateway);
+        var functions = new TravelHttp(pipeline);
+        var request = Request("GET", "/mcp");
+        request.Request.Headers.Cookie = Travel.Api.Http.SessionCookie + "=" + TokenService.NewToken();
+        request.Response.Headers.SetCookie = "synthetic=stale";
+        await functions.Mcp(request.Request);
+        Assert.AreEqual(503, request.Response.StatusCode);
+        Assert.AreEqual("1", request.Response.Headers.RetryAfter.ToString());
+        Assert.AreEqual(0, request.Response.Headers.SetCookie.Count);
+        Assert.AreEqual("unavailable", Body(request).GetProperty("error").GetProperty("code").GetString());
     }
 
     [TestMethod]
@@ -540,6 +557,7 @@ public sealed class TravelHttpTests
     private sealed class Gateway : IWorkerGateway
     {
         public bool Available { get; set; } = true;
+        public bool Pending { get; set; }
         public int Queries { get; private set; }
         private string? sessionHash, sessionId, userId, csrfHash, tripId, grantHash;
         private long tripRevision = 1;
@@ -549,6 +567,7 @@ public sealed class TravelHttpTests
         public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
         {
             Queries++;
+            if (Pending) throw new CollaborationScanPendingException();
             if (!Available) throw new DataUnavailableException();
             if (sql == Sql.Bootstrap)
             {

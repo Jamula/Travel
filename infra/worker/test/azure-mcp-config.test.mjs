@@ -36,10 +36,6 @@ $global:contentType = $null
 $global:rawPayload = $null
 $initial = ConvertFrom-Json -AsHashtable -InputObject ${quote(JSON.stringify({ properties: current }))}
 function az {
-  if ($args[0] -eq 'staticwebapp' -and $args[1] -eq 'appsettings' -and $args[2] -eq 'list') {
-    $global:calls += 'list'
-    return ${quote(listResponse)}
-  }
   if ($args[0] -eq 'staticwebapp' -and $args[1] -eq 'show') {
     $global:calls += 'show'
     return '/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web'
@@ -48,12 +44,19 @@ function az {
   if ($args[0] -eq 'account' -and $args[1] -eq 'get-access-token') { $global:calls += 'token'; return 'synthetic-test-token' }
   throw 'Unexpected Azure CLI invocation.'
 }
+function Invoke-WebRequest {
+  [CmdletBinding()]
+  param([string]$Method, [string]$Uri, [hashtable]$Headers)
+  $global:calls += 'list'
+  return [pscustomobject]@{ Content=${quote(listResponse)}; Headers=@{ ETag='synthetic-etag' } }
+}
 function Invoke-RestMethod {
   [CmdletBinding()]
   param([string]$Method, [string]$Uri, [hashtable]$Headers, [string]$ContentType, [string]$Body)
   $global:calls += $Method.ToLowerInvariant()
   $global:putUrl = $Uri
   $global:authorized = $Headers.Authorization -ceq 'Bearer synthetic-test-token'
+  if ($Headers['If-Match'] -cne 'synthetic-etag') { throw 'Missing exact ETag.' }
   $global:contentType = $ContentType
   $payload = ConvertFrom-Json -AsHashtable -InputObject $Body
   $global:rawPayload = $Body
@@ -89,7 +92,7 @@ test("Azure MCP configuration preserves unrelated secrets and replaces only stal
   assert.ok(result.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__0__Grant=read"));
   assert.deepEqual(new Set(result.preserved), new Set(["Travel__BootstrapSecret", "Unrelated"]));
   assert.equal(result.secretPreserved, true);
-  assert.deepEqual(result.calls, ["list", "show", "cloud", "token", "put"]);
+  assert.deepEqual(result.calls, ["show", "cloud", "token", "list", "put"]);
   assert.equal(result.putUrl, "https://management.test/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web/config/appsettings?api-version=2024-11-01");
   assert.equal(result.authorized, true);
   assert.equal(result.contentType, "application/json");
@@ -110,7 +113,7 @@ test("Azure MCP rejects a non-object properties wrapper without a PUT", () => {
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stderr, /Azure app settings could not be read/);
     const calls = JSON.parse(result.stdout.trim()).calls;
-    assert.deepEqual(calls, ["list"]);
+    assert.deepEqual(calls, ["show", "cloud", "token", "list"]);
   }
 });
 
@@ -122,7 +125,7 @@ test("Azure MCP accepts raw flat maps and only unwraps exact lowercase propertie
     const properties = JSON.parse(raw.rawPayload).properties;
     assert.deepEqual(Object.fromEntries(Object.entries(properties).filter(([key]) => Object.hasOwn(flat, key))), flat);
     assert.equal(raw.secretPreserved, true);
-    assert.deepEqual(raw.calls, ["list", "show", "cloud", "token", "put"]);
+    assert.deepEqual(raw.calls, ["show", "cloud", "token", "list", "put"]);
   }
 
   const wrapped = run("", current, true, { properties: { ...current, properties: "inner" }, ignored: "metadata" });
@@ -183,7 +186,7 @@ test("Azure MCP configuration clears omitted optional values and stale indexes w
   assert.equal(result.written.some(value => value.toLowerCase().includes("jwksuri") && value.includes("__0__")), false);
   assert.equal(result.written.some(value => value.toLowerCase().includes("tokenaudience") && value.includes("__0__")), false);
   assert.equal(result.secretPreserved, true);
-  assert.deepEqual(result.calls, ["list", "show", "cloud", "token", "put"]);
+  assert.deepEqual(result.calls, ["show", "cloud", "token", "list", "put"]);
 });
 
 test("Azure MCP replaces case-insensitive managed names without changing scope case or duplicate entries", () => {
@@ -213,7 +216,7 @@ test("Azure MCP manifest is public, reproducible and WhatIf never contacts Azure
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__TokenAudience=49b3e142-2061-4918-8928-4ca4d638957e"));
   assert.ok(settings.written.includes("Travel__McpOAuthScopes__1=api://49b3e142-2061-4918-8928-4ca4d638957e/write"));
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__1__Grant=write"));
-  assert.deepEqual(settings.calls, ["list", "show", "cloud", "token", "put"]);
+  assert.deepEqual(settings.calls, ["show", "cloud", "token", "list", "put"]);
   const dryRun = invoke(`-ConfigurationFile ${quote(manifest)} -WhatIf`, {}, false);
   assert.ifError(dryRun.error);
   assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
@@ -276,7 +279,7 @@ test("Azure MCP confirms one replacement and declining skips mutation", () => {
   assert.ifError(accepted.error);
   assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
   const result = JSON.parse(accepted.stdout.trim().split("\n").at(-1));
-  assert.deepEqual(result.calls, ["list", "show", "cloud", "token", "put"]);
+  assert.deepEqual(result.calls, ["show", "cloud", "token", "list", "put"]);
   assert.deepEqual(result.deleted, ["Travel__McpOAuthScopes__9"]);
 });
 
@@ -325,13 +328,13 @@ test("Azure MCP rejects malformed manifest fields without writing settings", t =
   for (const [value, error] of [
     [[], /public OAuth settings object/], [{ ...configuration, secret: "never" }, /unsupported setting/],
     [{ ...configuration, publicOrigin: 1 }, /publicOrigin must be a string/],
-    [{ ...configuration, jwksUri: "" }, /jwksUri must be a nonempty string/],
+    [{ ...configuration, jwksUri: "" }, /jwksUri must not be empty when present/],
     [{ ...configuration, jwksUri: null }, /jwksUri must be a string/],
     [{ ...configuration, jwksUri: 1 }, /jwksUri must be a string/],
-    [{ ...configuration, tokenAudience: "" }, /tokenAudience must be a nonempty string/],
+    [{ ...configuration, tokenAudience: "" }, /tokenAudience must not be empty when present/],
     [{ ...configuration, tokenAudience: null }, /tokenAudience must be a string/],
     [{ ...configuration, tokenAudience: 1 }, /tokenAudience must be a string/],
-    [{ ...configuration, discoveryUrl: "" }, /discoveryUrl must be a nonempty string/],
+    [{ ...configuration, discoveryUrl: "" }, /discoveryUrl must not be empty when present/],
     [{ ...configuration, discoveryUrl: null }, /discoveryUrl must be a string/],
     [{ ...configuration, discoveryUrl: 1 }, /discoveryUrl must be a string/],
     [{ ...configuration, scopes: "read" }, /scopes must be an array/],

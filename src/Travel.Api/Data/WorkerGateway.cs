@@ -135,7 +135,8 @@ public sealed class WorkerGateway(HttpClient client) : IWorkerGateway
     }
 }
 
-public sealed class DataUnavailableException : Exception;
+public class DataUnavailableException : Exception;
+public sealed class CollaborationScanPendingException : DataUnavailableException;
 
 public sealed class UnavailableGateway : IWorkerGateway
 {
