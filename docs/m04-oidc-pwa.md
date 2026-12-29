@@ -49,7 +49,7 @@ Meta direct adapter example (values are public URLs, not credentials): authority
 
 ## PWA and live gates
 
-Private offline data is opt-in: only itinerary titles, kind/status/day/position are stored, plus explicitly queued user edits. Shared messages and protected documents are not cached. A user switch or logout clears private storage; inaccessible trips clear their offline itinerary and queue. Removed members cannot replay on reconnect, and role downgrades stop queued writes. The client never treats an offline response as authorization.
+Private offline data is opt-in: only itinerary titles, kind/status/day/position are stored, plus explicitly queued user edits. Shared messages and protected documents are not cached. A user switch or logout clears private storage; inaccessible trips clear their offline itinerary and queue. Removed members cannot replay on reconnect, and role downgrades stop queued writes. A revoked session is revalidated before reconnect replay: a `401` clears private data and offers sign-in recovery without sending a queued mutation again. The client never treats an offline response as authorization.
 
 Local checks use synthetic identities and trips: `OidcTests`, `CollaborationTests`, `Travel.Web.Tests`, `node --test infra/worker/test/pwa.test.mjs`, and focused Playwright login tests. Physical iPhone, Android and desktop install/reopen, offline behavior, keyboard/screen-reader/focus and horizontal overflow still require owner-run sanitized evidence with browser/device versions. Production OIDC login, logout, revocation, unlinking and invalid callbacks require separately approved preview/production registrations, synthetic accounts, and a deployed API that actually serves these routes; do not use real accounts or data.
 

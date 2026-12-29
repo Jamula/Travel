@@ -1128,6 +1128,9 @@ test("revoked session clears queued and cached private data and offers sign-in r
   state.network = false;
   await context.setOffline(true);
   await queueMessage(page);
+  const queued = await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId });
+  expect(queued).toHaveLength(1);
+  const sessionsBeforeReconnect = state.sessionRequests;
   state.network = true;
   state.access = 401;
   state.session = 401;
@@ -1138,8 +1141,15 @@ test("revoked session clears queued and cached private data and offers sign-in r
   await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
   await expect(page.getByText(offlineMessage, { exact: false })).toHaveCount(0);
   await expect.poll(() => privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+  expect(state.sessionRequests).toBeGreaterThan(sessionsBeforeReconnect);
+  expect(state.sessionAtReplay).toBe(0);
   expect(state.committed).toHaveLength(0);
-  expect(state.attempts.filter(item => item.body.body === offlineMessage)).toHaveLength(2);
+  expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(() => state.sessionRequests).toBeGreaterThan(sessionsBeforeReconnect + 1);
+  expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);
+  expect(state.committed).toHaveLength(0);
+  expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
 });
 
 test("collaboration controls are named, keyboard reachable and fit a mobile viewport", async ({ page }) => {

@@ -175,11 +175,15 @@ test("a readiness 404 clears opted-in data only when trip access is also denied"
   await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
   state.expiryDelay = 0;
   state.status = 404;
-  await expect(section.getByRole("alert")).toContainText("unavailable for this session");
+  await expect(section.getByRole("alert")).toHaveText("Dietary and transfer options are unavailable for this session. Your trip access is unchanged; try again.");
+  await expect(section.getByRole("button", { name: "Retry dietary and transfer options" })).toBeEnabled();
+  expect(state.calls.filter(([path]) => path === `/api/v1/trips/${trip}`).length).toBeGreaterThanOrEqual(2);
   expect(await page.evaluate(trip => window.Travel.itinerary(trip), trip)).not.toBeNull();
   await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
   await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toBeVisible();
   state.status = 200;
+  await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
+  await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
   state.expiryDelay = 8_000;
   await page.reload();
   await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();

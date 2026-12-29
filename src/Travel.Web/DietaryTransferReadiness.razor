@@ -27,6 +27,11 @@
     {
         <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
     }
+    else if (status == 404)
+    {
+        <p role="alert">Dietary and transfer options are unavailable for this session. Your trip access is unchanged; try again.</p>
+        <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
+    }
     else if (error is not null)
     {
         <p role="alert">Dietary and transfer options could not be loaded. Try again.</p>
