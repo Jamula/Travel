@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Web;
 
@@ -109,6 +110,67 @@ public sealed class ManualReservationClientTests
         Assert.IsFalse(first.RootElement.TryGetProperty("key", out _));
         Assert.AreEqual(first.RootElement.GetRawText(), second.RootElement.GetRawText());
         Assert.IsFalse(edit.RootElement.TryGetProperty("idempotencyKey", out _));
+    }
+
+    [TestMethod]
+    [DataRow(401, "Travel.clearPrivate")]
+    [DataRow(404, "Travel.forgetTrip")]
+    public async Task Reservation_list_guards_delayed_denial_after_an_account_switch(int status, string cleanup)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var user = "previous-user";
+        var runtime = new Runtime();
+        var handler = new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return Task.FromResult(JsonResponse(JsonSerializer.Serialize(new { userId = user, csrfToken = "synthetic-csrf" })));
+            started.TrySetResult();
+            return pending.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync(false);
+        var generation = api.AuthorizationGeneration;
+        var list = api.ReservationsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        user = "new-user";
+        await api.SessionAsync(false);
+        Assert.AreEqual(generation + 1, api.AuthorizationGeneration);
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)status));
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(status, result.Status);
+        Assert.IsNull(result.Value);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == cleanup));
+        CollectionAssert.AreEqual(new[] { "previous-user", "new-user" },
+            runtime.Calls.Where(call => call.Identifier == "Travel.setUser").Select(call => (string)call.Arguments[0]!).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(401, "Travel.clearPrivate")]
+    [DataRow(404, "Travel.forgetTrip")]
+    public async Task Reservation_list_cleans_current_denials_only_when_owned_by_the_client(int status, string cleanup)
+    {
+        var runtime = new Runtime();
+        var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        Assert.AreEqual(status, (await api.ReservationsAsync("trip", false)).Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+        Assert.AreEqual(status, (await api.ReservationsAsync("trip")).Status);
+        var call = runtime.Calls.Single(call => call.Identifier == cleanup);
+        if (status == 404) Assert.AreEqual("trip", call.Arguments[0]);
+    }
+
+    private static HttpResponseMessage JsonResponse(string value) => new(HttpStatusCode.OK) { Content = new StringContent(value, Encoding.UTF8, "application/json") };
+
+    private sealed class Runtime : IJSRuntime
+    {
+        public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
+        public ValueTask<T> InvokeAsync<T>(string identifier, object?[]? args) => InvokeAsync<T>(identifier, default, args);
+        public ValueTask<T> InvokeAsync<T>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            Calls.Add((identifier, args ?? []));
+            return ValueTask.FromResult(default(T)!);
+        }
     }
 
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler

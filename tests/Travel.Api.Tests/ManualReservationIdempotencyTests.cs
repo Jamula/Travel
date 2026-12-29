@@ -134,6 +134,43 @@ public sealed class ManualReservationIdempotencyTests
         Assert.AreNotEqual(results[0].Get("key"), (await Body(next)).Get("key"));
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Create_retry_tokens_reject_reference_shapes_in_body_and_headers(bool cosmos)
+    {
+        await using var factory = await Factory.Start(cosmos);
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/reservations";
+        var payload = new { title = "Synthetic", category = "hotel" };
+        foreach (var token in new[] { "PNR_ABC123", "PNR-ABC123", "record_locator_ABC123", "booking-ABC123",
+            "reservation_code_ABC123", "confirmation_ABC123", "ticket-ABC123" })
+        {
+            var fromBody = await factory.Send("POST", path, owner, new { title = "Synthetic", category = "hotel", idempotencyKey = token });
+            Assert.AreEqual(HttpStatusCode.BadRequest, fromBody.StatusCode, token);
+            Assert.IsFalse((await fromBody.Content.ReadAsStringAsync()).Contains(token, StringComparison.Ordinal), token);
+            foreach (var header in new[] { "Idempotency-Key", "X-Idempotency-Key" })
+            {
+                var fromHeader = await factory.Send("POST", path, owner, payload, header, token);
+                Assert.AreEqual(HttpStatusCode.BadRequest, fromHeader.StatusCode, $"{header}: {token}");
+                Assert.IsFalse((await fromHeader.Content.ReadAsStringAsync()).Contains(token, StringComparison.Ordinal), token);
+            }
+        }
+        var list = await Body(await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/reservation-editor", owner));
+        Assert.AreEqual(0, list.GetProperty("reservations").GetArrayLength());
+
+        foreach (var token in new[] { "retry-token", "booking-notes", "PNR", "ticket-number" })
+        {
+            var safe = await factory.Send("POST", path, owner, new { title = "Synthetic", category = "hotel", idempotencyKey = token });
+            Assert.AreEqual(HttpStatusCode.Created, safe.StatusCode, await safe.Content.ReadAsStringAsync());
+            var replay = await factory.Send("POST", path, owner, payload, "Idempotency-Key", token);
+            Assert.AreEqual(HttpStatusCode.Created, replay.StatusCode, await replay.Content.ReadAsStringAsync());
+            Assert.AreEqual((await Body(safe)).Get("key"), (await Body(replay)).Get("key"));
+        }
+        list = await Body(await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/reservation-editor", owner));
+        Assert.AreEqual(4, list.GetProperty("reservations").GetArrayLength());
+    }
+
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 
     private sealed record Session(string Trip, string Token, string Csrf);

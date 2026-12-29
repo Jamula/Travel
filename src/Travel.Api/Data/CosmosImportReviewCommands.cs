@@ -195,6 +195,10 @@ internal static class CosmosImportReviewCommands
                 if (existing is not null && existing.Text("id") == current.Text("import_id"))
                 {
                     var documents = CosmosCalendar.Items(existing, "documents");
+                    var reservations = CosmosCalendar.Items(existing, "reservations");
+                    var manual = await c.List("manual-reservation", trip);
+                    if (manual.Any(row => row.Number("revision") > 1 && reservations.Any(reservation =>
+                        (string?)reservation.GetValueOrDefault("id") == row.Text("id")))) return [];
                     if (current.Values.GetValueOrDefault("source_snapshot") is object?[] sources &&
                         !CosmosCalendar.SameItems(sources, CosmosCalendar.Items(existing, "sources"))) return [];
                     if (current.Values.GetValueOrDefault("freshness_snapshot") is Dictionary<string, object?> freshness &&
@@ -207,8 +211,8 @@ internal static class CosmosImportReviewCommands
                             var actual = CosmosCalendar.Items(existing, "itinerary").FirstOrDefault(item => (string?)item.GetValueOrDefault("id") == (string?)raw.GetValueOrDefault("id"));
                             if (actual is not null && !CosmosCalendar.Same(raw, actual)) return [];
                         }
-                    if (current.Values.GetValueOrDefault("reservation_snapshot") is object?[] reservations)
-                        foreach (var raw in reservations.Cast<Dictionary<string, object?>>())
+                    if (current.Values.GetValueOrDefault("reservation_snapshot") is object?[] reservationSnapshot)
+                        foreach (var raw in reservationSnapshot.Cast<Dictionary<string, object?>>())
                         {
                             var actual = CosmosCalendar.Items(existing, "reservations").FirstOrDefault(item => (string?)item.GetValueOrDefault("id") == (string?)raw.GetValueOrDefault("id"));
                             if (actual is not null && !CosmosCalendar.Same(raw, actual)) return [];

@@ -64,6 +64,46 @@ public sealed class ManualReservationPrivacyTests
     }
 
     [TestMethod]
+    public async Task Reference_shapes_are_rejected_in_titles_and_categories_on_create_and_edit()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Auth("/api/v1/auth/bootstrap", new { displayName = "Synthetic owner" }, Secret);
+        var path = $"/api/v1/trips/{owner.Trip}/reservations";
+        var created = await host.Send("POST", path, owner, new { title = "Safe hotel", category = "hotel" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var key = (await Body(created)).GetProperty("key").GetString()!;
+
+        string[] references =
+        [
+            "PNR TEST12", "reservation code TEST12", "booking ABC123", "confirmation ABCDEF",
+            "ticket ABC123", "booking-ABC123", "booking_ABC123", "reservation ABC-123",
+            "confirmation #ABC", "ticket=ABC", "PNR_ABC123", "record_locator ABC123"
+        ];
+        foreach (var reference in references)
+        {
+            foreach (var inTitle in new[] { true, false })
+            {
+                var title = inTitle ? "Hotel " + reference : "Safe hotel";
+                var category = inTitle ? "hotel" : reference;
+                var rejectedCreate = await host.Send("POST", path, owner, new { title, category });
+                Assert.AreEqual(HttpStatusCode.BadRequest, rejectedCreate.StatusCode, $"create: {reference}, title: {inTitle}");
+                var createError = await rejectedCreate.Content.ReadAsStringAsync();
+                Assert.IsFalse(createError.Contains(reference, StringComparison.Ordinal), reference);
+                var rejectedEdit = await host.Send("PATCH", path + "/" + key, owner, new { title, category, revision = 1 });
+                Assert.AreEqual(HttpStatusCode.BadRequest, rejectedEdit.StatusCode, $"edit: {reference}, title: {inTitle}");
+                var editError = await rejectedEdit.Content.ReadAsStringAsync();
+                Assert.IsFalse(editError.Contains(reference, StringComparison.Ordinal), reference);
+            }
+        }
+
+        var rows = (await Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/reservation-editor", owner))).GetProperty("reservations");
+        Assert.AreEqual(1, rows.GetArrayLength());
+        Assert.AreEqual("Safe hotel", rows[0].GetProperty("title").GetString());
+        Assert.AreEqual("hotel", rows[0].GetProperty("category").GetString());
+        Assert.AreEqual(1, rows[0].GetProperty("revision").GetInt32());
+    }
+
+    [TestMethod]
     public async Task Harmless_text_and_unset_reference_labels_remain_editable()
     {
         await using var host = await Host.Start();
@@ -79,6 +119,17 @@ public sealed class ManualReservationPrivacyTests
         Assert.AreEqual("ticket number", row.GetProperty("category").GetString());
         var bare = await host.Send("PATCH", path + "/" + key, owner, new { title = "PNR", category = "reservation code", revision = 2 });
         Assert.AreEqual(HttpStatusCode.OK, bare.StatusCode, await bare.Content.ReadAsStringAsync());
+        var revision = (await Body(bare)).GetProperty("revision").GetInt32();
+        foreach (var (title, category) in new[] { ("Booking FAQ", "booking-notes"), ("Reservation at hotel", "ticket pickup"),
+            ("Booking details", "confirmation email"), ("Ticket counter", "booking ABC") })
+        {
+            var harmless = await host.Send("PATCH", path + "/" + key, owner, new { title, category, revision });
+            Assert.AreEqual(HttpStatusCode.OK, harmless.StatusCode, await harmless.Content.ReadAsStringAsync());
+            row = await Body(harmless);
+            Assert.AreEqual(title, row.GetProperty("title").GetString());
+            Assert.AreEqual(category, row.GetProperty("category").GetString());
+            revision = row.GetProperty("revision").GetInt32();
+        }
     }
 
     private static Task<JsonElement> Body(HttpResponseMessage response) => response.Content.ReadFromJsonAsync<JsonElement>();

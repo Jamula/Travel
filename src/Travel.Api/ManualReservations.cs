@@ -15,6 +15,8 @@ public static class ManualReservations
     private static readonly Regex KeyPattern = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly Regex Private = new(@"\b(?:passport|booking[_ -]*(?:reference|number|code)|confirmation[_ -]*(?:number|code)|record[_ -]*locator|private[_ -]*document)\b|\b(?:confirmation|pnr|(?:booking|reservation|ticket)[_ -]*(?:ref(?:erence)?|number|code))\s*[:=]\s*\S+|\b(?:passenger|traveler|traveller)[_ -]+(?:name|data|information|details|first[_ -]+name|last[_ -]+name|full[_ -]+name|dob|date[_ -]+of[_ -]+birth|passport)\b|\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|session[_ -]?token|private[_ -]?token|bearer|authorization|booking[_ -]?(?:reference|number|code)|private[_ -]?document)\s*[:=]\s*\S+|\bBearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ReferenceShape = new(@"\b(?:booking|reservation|confirmation|ticket)[ _-]*(?:ref(?:erence)?|number|code|no\b\.?)\s*[:#=]?\s*[A-Za-z0-9-]{3,}\b|\b(?:booking|reservation|confirmation|ticket)(?:\s*[:#=]\s*[A-Za-z0-9-]{3,}|(?:\s*[-_.]\s*|\s+)(?=[A-Za-z0-9-]*[0-9]|(?-i:[A-Z]{4,})\b)[A-Za-z0-9-]{3,})\b|\b(?:PNR|record[\s_-]+locator)(?:[\s_-]*[:#=][\s_-]*|[\s_-]+)[A-Za-z0-9-]{3,}\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static RouteGroupBuilder MapManualReservations(this RouteGroupBuilder api)
     {
@@ -121,7 +123,7 @@ public static class ManualReservations
         if (header.Count == 0) header = context.Request.Headers["X-Idempotency-Key"];
         key = header.Count > 0 ? header.ToString() : body ?? TokenService.NewId();
         return header.Count <= 1 && (header.Count == 0 || body is null || body == key) &&
-            Regex.IsMatch(key, "^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant) && !Private.IsMatch(key);
+            Regex.IsMatch(key, "^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant) && !PrivateIdentifier(key);
     }
 
     private static string Fingerprint(ManualReservationRequest body) =>
@@ -167,9 +169,11 @@ public static class ManualReservations
     internal static string? SafeSourceUrl(string? value) =>
         value is { Length: > 0 and <= 2048 } && Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
         uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
-        Uri.CheckHostName(uri.Host) == UriHostNameType.Dns && !Private.IsMatch(Uri.UnescapeDataString(uri.AbsolutePath))
+        Uri.CheckHostName(uri.Host) == UriHostNameType.Dns && !PrivateIdentifier(Uri.UnescapeDataString(uri.AbsolutePath))
             ? uri.AbsoluteUri : null;
-    private static bool Text(string? value, int max) => value is not null && value.Trim().Length is >= 1 && value.Trim().Length <= max && !Private.IsMatch(value);
+    private static bool PrivateIdentifier(string? value) => value is not null && (Private.IsMatch(value) ||
+        ReferenceShape.IsMatch(value) || ReferenceShape.IsMatch(value.Replace('-', ' ').Replace('_', ' ')));
+    private static bool Text(string? value, int max) => value is not null && value.Trim().Length is >= 1 && value.Trim().Length <= max && !PrivateIdentifier(value);
     private static bool Times(string? starts, string? ends, string? zone)
     {
         if (starts is null) return ends is null && zone is null;

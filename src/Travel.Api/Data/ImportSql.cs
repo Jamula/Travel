@@ -40,8 +40,12 @@ internal static class ImportSql
               AND (e.key=json_extract(i.value,'$.key') OR e.id=json_extract(i.value,'$.id') OR e.id=json_extract(i.value,'$.key') OR e.key=json_extract(i.value,'$.id'))
               WHERE NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=d.trip_id AND r.record_key=e.key AND r.record_key=json_extract(i.value,'$.key') AND e.id=json_extract(i.value,'$.id')))))
           AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.state='committed' AND
-            ((d.source='synthetic' AND EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
-              WHERE v.trip_id=d.trip_id AND v.revision>1)) OR
+            ((d.source='synthetic' AND (EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
+              WHERE v.trip_id=d.trip_id AND v.revision>1) OR
+              EXISTS(SELECT 1 FROM m08_reservation_owners o JOIN m02_reservation_revisions v ON v.trip_id=o.trip_id AND v.reservation_id=o.reservation_id
+                WHERE o.trip_id=d.trip_id AND o.draft_id=d.id AND v.revision>1) OR
+              EXISTS(SELECT 1 FROM m08_reservation_owners o JOIN m02_reservation_edits e ON e.trip_id=o.trip_id AND e.reservation_id=o.reservation_id
+                WHERE o.trip_id=d.trip_id AND o.draft_id=d.id))) OR
              (d.source='icalendar' AND EXISTS(SELECT 1 FROM m08_import_versions v LEFT JOIN m08_import_records r ON r.trip_id=v.trip_id AND r.record_key=v.record_key
               WHERE v.trip_id=d.trip_id AND v.draft_id=d.id AND (r.draft_id IS NULL OR r.draft_id<>d.id)))))
           AND NOT EXISTS(SELECT 1 FROM (SELECT o.trip_id,o.draft_id,o.snapshot,json_object('title',e.title,'kind',e.kind,'status',e.status,'source',e.source_id,'reference',e.source_reference,
