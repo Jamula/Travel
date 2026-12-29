@@ -69,7 +69,9 @@ try {
 & ${quote(script)} ${supplied ? `-PublicOrigin 'https://travel.test' -Audience 'https://travel.test/api/mcp' -Issuer 'https://issuer.test/tenant' -JwksUri 'https://keys.test/' -TokenAudience '49b3e142-2061-4918-8928-4ca4d638957e' -Scopes @('api://49b3e142-2061-4918-8928-4ca4d638957e/read') -ScopeGrants @{'api://49b3e142-2061-4918-8928-4ca4d638957e/read'='read'}` : ""} ${args}
 } catch {
   if ($${response !== undefined}) { @{calls=$global:calls} | ConvertTo-Json -Compress }
-  throw
+  # Report the actual exception without PowerShell's potentially truncated, colored source snippets.
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
 }
 @{calls=$global:calls;deleted=$global:deleted;written=$global:written;preserved=$global:preserved;secretPreserved=$global:secretPreserved;putUrl=$global:putUrl;authorized=$global:authorized;contentType=$global:contentType;rawPayload=$global:rawPayload} | ConvertTo-Json -Depth 4 -Compress
 `;
@@ -259,6 +261,7 @@ test("Azure MCP parameters reject non-exact and duplicate public values before c
     const invalid = invoke(args, {}, false);
     assert.equal(invalid.status, 1, args);
     assert.match(invalid.stderr, error);
+    assert.doesNotMatch(invalid.stderr, /\x1b/);
     assert.equal(invalid.stdout.trim(), "");
   }
   const matching = run(`${base} -Scopes @('custom.Read') -ScopeGrants @{'custom.Read'='read'}`, {}, false);
