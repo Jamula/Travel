@@ -21,7 +21,8 @@ const oidc = `${issuer}/.well-known/openid-configuration`;
 const configuration = { publicOrigin: origin, audience, issuer, jwksUri: jwks, tokenAudience: "11111111-2222-4333-8444-555555555555",
   algorithms: ["RS256"], scopes: ["travel:read", "custom.read"], scopeGrants: { "custom.read": "read" } };
 
-function invoke(args = "", current = {}, supplied = true, input) {
+function invoke(args = "", current = {}, supplied = true, input, response) {
+  const listResponse = typeof response === "string" ? response : JSON.stringify(response === undefined ? { properties: current } : response);
   const mock = `
 $global:LASTEXITCODE = 0
 $global:calls = @()
@@ -37,7 +38,7 @@ $initial = ConvertFrom-Json -AsHashtable -InputObject ${quote(JSON.stringify({ p
 function az {
   if ($args[0] -eq 'staticwebapp' -and $args[1] -eq 'appsettings' -and $args[2] -eq 'list') {
     $global:calls += 'list'
-    return ${quote(JSON.stringify({ properties: current }))}
+    return ${quote(listResponse)}
   }
   if ($args[0] -eq 'staticwebapp' -and $args[1] -eq 'show') {
     $global:calls += 'show'
@@ -61,14 +62,19 @@ function Invoke-RestMethod {
   $global:preserved = @($payload.properties.psbase.Keys | Where-Object { $_ -notlike 'Travel__Mcp*' })
   $global:secretPreserved = $payload.properties['Travel__BootstrapSecret'] -ceq 'keep-secret'
 }
+try {
 & ${quote(script)} ${supplied ? `-PublicOrigin 'https://travel.test' -Audience 'https://travel.test/api/mcp' -Issuer 'https://issuer.test/tenant' -JwksUri 'https://keys.test/' -TokenAudience '49b3e142-2061-4918-8928-4ca4d638957e' -Scopes @('api://49b3e142-2061-4918-8928-4ca4d638957e/read') -ScopeGrants @{'api://49b3e142-2061-4918-8928-4ca4d638957e/read'='read'}` : ""} ${args}
+} catch {
+  if ($${response !== undefined}) { @{calls=$global:calls} | ConvertTo-Json -Compress }
+  throw
+}
 @{calls=$global:calls;deleted=$global:deleted;written=$global:written;preserved=$global:preserved;secretPreserved=$global:secretPreserved;putUrl=$global:putUrl;authorized=$global:authorized;contentType=$global:contentType;rawPayload=$global:rawPayload} | ConvertTo-Json -Depth 4 -Compress
 `;
   return spawnSync("pwsh", ["-NoProfile", "-Command", mock], { encoding: "utf8", input });
 }
 
-function run(args = "", current = {}, supplied = true) {
-  const result = invoke(args, current, supplied);
+function run(args = "", current = {}, supplied = true, response) {
+  const result = invoke(args, current, supplied, undefined, response);
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   return JSON.parse(result.stdout.trim().split("\n").at(-1));
@@ -87,6 +93,42 @@ test("Azure MCP configuration preserves unrelated secrets and replaces only stal
   assert.equal(result.putUrl, "https://management.test/subscriptions/synthetic/resourceGroups/rg-travel/providers/Microsoft.Web/staticSites/travel-web/config/appsettings?api-version=2024-11-01");
   assert.equal(result.authorized, true);
   assert.equal(result.contentType, "application/json");
+});
+
+test("Azure MCP rejects a non-object properties wrapper without a PUT", () => {
+  const current = { Travel__BootstrapSecret: "keep-secret", Unrelated: "keep" };
+  for (const response of [
+    { properties: "unexpected" },
+    { properties: "unexpected", Unrelated: "keep" },
+    { properties: null },
+    { properties: [] },
+    { properties: false },
+    '{"properties":{"Unrelated":"keep"},"properties":"unexpected"}',
+  ]) {
+    const result = invoke("", current, true, undefined, response);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /Azure app settings could not be read/);
+    const calls = JSON.parse(result.stdout.trim()).calls;
+    assert.deepEqual(calls, ["list"]);
+  }
+});
+
+test("Azure MCP accepts raw flat maps and only unwraps exact lowercase properties", () => {
+  const current = { Travel__BootstrapSecret: "keep-secret", Unrelated: "keep", Properties: "upper", PROPERTIES: "all-upper", API_KEY: "upper-key", api_key: "lower-key" };
+  for (const name of ["Properties", "PROPERTIES"]) {
+    const flat = { Travel__BootstrapSecret: "keep-secret", Unrelated: "keep", [name]: current[name], API_KEY: "upper-key", api_key: "lower-key" };
+    const raw = run("", current, true, flat);
+    const properties = JSON.parse(raw.rawPayload).properties;
+    assert.deepEqual(Object.fromEntries(Object.entries(properties).filter(([key]) => Object.hasOwn(flat, key))), flat);
+    assert.equal(raw.secretPreserved, true);
+    assert.deepEqual(raw.calls, ["list", "show", "cloud", "token", "put"]);
+  }
+
+  const wrapped = run("", current, true, { properties: { ...current, properties: "inner" }, ignored: "metadata" });
+  const properties = JSON.parse(wrapped.rawPayload).properties;
+  assert.deepEqual(Object.fromEntries(Object.entries(properties).filter(([key]) => Object.hasOwn(current, key) || key === "properties")), { ...current, properties: "inner" });
+  assert.equal(Object.hasOwn(properties, "ignored"), false);
 });
 
 test("Azure MCP preserves ordinal setting names and dictionary property names in full replacement", () => {

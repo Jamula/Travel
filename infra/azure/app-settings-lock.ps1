@@ -40,8 +40,11 @@ function Read-TravelAppSettingsJson {
         $document = [Text.Json.JsonDocument]::Parse($Json)
         $root = $document.RootElement
         if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
-        $wrapper = @($root.EnumerateObject() | Where-Object { $_.Name -eq 'properties' })
-        if ($wrapper.Count -eq 1 -and $wrapper[0].Value.ValueKind -eq [Text.Json.JsonValueKind]::Object) { $root = $wrapper[0].Value }
+        $wrapper = @($root.EnumerateObject() | Where-Object { $_.Name -ceq 'properties' })
+        if ($wrapper.Count -gt 0) {
+            if ($wrapper.Count -ne 1 -or $wrapper[0].Value.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
+            $root = $wrapper[0].Value
+        }
         if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
         $settings = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
         foreach ($property in $root.EnumerateObject()) {
