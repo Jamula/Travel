@@ -246,7 +246,7 @@ public static class Observability
         "ok", "failure", "failed", "invalid", "unauthorized", "forbidden", "not_found", "conflict", "limited", "unavailable", "cancelled",
         "out_of_order", "duplicate", "imported", "explicit", "accepted", "attempted", "rejected", "interrupted", "provider_failure",
         "invalid_request", "invalid_signature", "revoked", "credential_unavailable", "provider_unavailable", "rate_limited", "timeout",
-        "server_error", "invalid_response", "sourced", "unverified", "superseded"
+        "server_error", "invalid_response",         "sourced", "unverified", "superseded", "retry", "exhausted"
     };
 
     public static bool AllowedTag(string key, object? value) => key switch

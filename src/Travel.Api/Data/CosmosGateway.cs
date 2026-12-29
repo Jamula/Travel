@@ -27,6 +27,13 @@ public interface ICosmosStore
             if (await Get(id, token) is { } item) items.Add(item);
         return items;
     }
+    async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, string? calendarTrip, CancellationToken token)
+    {
+        var items = (await Etags(ids, token)).ToDictionary(item => item.Id, StringComparer.Ordinal);
+        if (calendarTrip is not null)
+            foreach (var item in await List("import-calendar-page", calendarTrip, token)) items[item.Id] = item;
+        return items.Values.ToArray();
+    }
     Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token);
@@ -90,17 +97,25 @@ public sealed class CosmosStore(Container container) : ICosmosStore
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
     }
 
-    public async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
+    public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token) => Etags(ids, null, token);
+
+    public async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, string? calendarTrip, CancellationToken token)
     {
-        var query = new QueryDefinition("SELECT c.id,c._etag FROM c WHERE ARRAY_CONTAINS(@ids,c.id)")
-            .WithParameter("@ids", ids.ToArray());
-        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: Options);
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(EtagQuery(ids, calendarTrip),
+            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 100, ConsistencyLevel = ConsistencyLevel.Strong });
         var result = new List<CosmosItem>();
         while (iterator.HasMoreResults)
             foreach (var item in await iterator.ReadNextAsync(token))
                 if (item.TryGetValue("id", out var id) && item.TryGetValue("_etag", out var etag))
                     result.Add(new(id, "", null, CosmosRow.Json(new { }), etag));
         return result;
+    }
+
+    internal static QueryDefinition EtagQuery(IReadOnlyList<string> ids, string? calendarTrip)
+    {
+        var query = new QueryDefinition("SELECT c.id,c._etag FROM c WHERE ARRAY_CONTAINS(@ids,c.id)" +
+            (calendarTrip is null ? "" : " OR (c.type = @type AND c.tripId = @trip)")).WithParameter("@ids", ids.ToArray());
+        return calendarTrip is null ? query : query.WithParameter("@type", "import-calendar-page").WithParameter("@trip", calendarTrip);
     }
 
     public async Task<bool> Exists(string id, CancellationToken token)
@@ -777,7 +792,7 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     private readonly Dictionary<string, CosmosRow?> items = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CosmosWrite> writes = new(StringComparer.Ordinal);
     public IReadOnlyList<CosmosWrite> Writes => writes.Values.ToArray();
-    public async Task<IReadOnlyList<CosmosItem>> Etags(params string[] ids) => await store.Etags(ids, token);
+    public async Task<IReadOnlyList<CosmosItem>> Etags(string trip, params string[] ids) => await store.Etags(ids, trip, token);
 
     public async Task<CosmosRow?> Read(string type, params string[] keys)
     {

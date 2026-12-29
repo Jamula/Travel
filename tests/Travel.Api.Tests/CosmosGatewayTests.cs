@@ -207,6 +207,23 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public void Suggestion_version_query_projects_only_etags_for_fixed_ids_and_trip_scoped_calendar_pages()
+    {
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var method = typeof(CosmosStore).GetMethod("EtagQuery", flags)!;
+        var query = (QueryDefinition)method.Invoke(null, [new[] { "trip", "calendar" }, "synthetic-trip"])!;
+        StringAssert.Contains(query.QueryText, "SELECT c.id,c._etag");
+        StringAssert.Contains(query.QueryText, "ARRAY_CONTAINS(@ids,c.id) OR (c.type = @type AND c.tripId = @trip)");
+        Assert.IsFalse(query.QueryText.Contains("c.data", StringComparison.Ordinal));
+        var parameters = query.GetQueryParameters().ToDictionary(item => item.Name, item => item.Value);
+        CollectionAssert.AreEqual(new[] { "trip", "calendar" }, (string[])parameters["@ids"]);
+        Assert.AreEqual("import-calendar-page", parameters["@type"]);
+        Assert.AreEqual("synthetic-trip", parameters["@trip"]);
+        var fixedOnly = (QueryDefinition)method.Invoke(null, [new[] { "trip" }, null])!;
+        Assert.IsFalse(fixedOnly.QueryText.Contains("c.type", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public void Legacy_memberships_remain_visible_after_the_first_read_and_excess_fails_closed()
     {
         var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
@@ -1097,6 +1114,7 @@ public sealed class CosmosGatewayTests
         public bool FailMembershipArgument { get; set; }
         public int Reads { get; private set; }
         public int EtagReads { get; private set; }
+        public int CalendarPageListReads { get; private set; }
         public int GrantListReads { get; private set; }
         public int MembershipReads { get; private set; }
         public int MembershipListReads { get; private set; }
@@ -1115,12 +1133,14 @@ public sealed class CosmosGatewayTests
         public Func<IReadOnlyList<CosmosWrite>, Task>? BeforeCommit { get; set; }
 
         public Task<bool> Health(CancellationToken token) => Task.FromResult(Available);
-        public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
+        public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token) => Etags(ids, null, token);
+        public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, string? calendarTrip, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
             EtagReads++;
-            return Task.FromResult<IReadOnlyList<CosmosItem>>(ids.Where(items.ContainsKey)
-                .Select(id => items[id]).Select(item => new CosmosItem(item.Id, item.Type, item.TripId, JsonSerializer.SerializeToElement(new { }), item.ETag)).ToArray());
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => ids.Contains(item.Id, StringComparer.Ordinal) ||
+                calendarTrip is not null && item.Type == "import-calendar-page" && item.TripId == calendarTrip)
+                .Select(item => new CosmosItem(item.Id, item.Type, item.TripId, JsonSerializer.SerializeToElement(new { }), item.ETag)).ToArray());
         }
         public async Task<CosmosItem?> Get(string id, CancellationToken token)
         {
@@ -1147,6 +1167,7 @@ public sealed class CosmosGatewayTests
             if (type == "grant") GrantListReads++;
             if (type == "member") MembershipListReads++;
             if (type is "tripit-state" or "tripit-draft") TripItListReads++;
+            if (type == "import-calendar-page") CalendarPageListReads++;
             if (type == "oidc-continuation") ContinuationListReads++;
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());

@@ -12,9 +12,9 @@ internal static class CosmosImportCommands
         if (n == "suggestion-version")
         {
             var ids = SnapshotIds(trip);
-            var items = await c.Etags(ids);
+            var items = await c.Etags(trip, ids);
             if (!items.Any(item => item.Id == ids[0])) return [];
-            return [CosmosRow.Map(("version", SnapshotVersion(ids, items)))];
+            return [CosmosRow.Map(("version", SnapshotVersion(trip, items)))];
         }
         if (n == "itinerary-command")
         {
@@ -66,7 +66,8 @@ internal static class CosmosImportCommands
         }
         var calendar = section is "sources" or "itinerary" ? await c.Read("import-calendar", trip) : null;
         if (section == "sources") list = list.Concat(Items(calendar, section)).ToArray();
-        if (section == "itinerary") list = list.Concat(await CosmosCalendar.Entries(c, trip)).ToArray();
+        var pages = n == "suggestions-snapshot" ? (await c.List("import-calendar-page", trip)).ToList() : null;
+        if (section == "itinerary") list = list.Concat(await CosmosCalendar.Entries(c, trip, pages)).ToArray();
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         var manual = section is "sources" or "itinerary" ? await c.Read("manual-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
@@ -193,7 +194,9 @@ internal static class CosmosImportCommands
         {
             var current = await c.Trip(trip);
             if (current is null) return [];
-            var version = SnapshotVersion(SnapshotIds(trip), [current.Item, .. new[] { import, state, manual }.Where(item => item is not null).Select(item => item!.Item)]);
+            var legacy = await c.Read("import-records", trip);
+            var version = SnapshotVersion(trip, new[] { current, import, state, manual, calendar, legacy }.Where(item => item is not null)
+                .Select(item => item!.Item).Concat(pages!.Select(item => item.Item)));
             if (list.Length == 0) return [CosmosRow.Map(("title", null), ("snapshot_version", version))];
             return list.Select(item =>
             {
@@ -400,9 +403,11 @@ internal static class CosmosImportCommands
     private static Dictionary<string, object?>[] ManualSources(CosmosRow? state) =>
         state?.Values.GetValueOrDefault("source") is Dictionary<string, object?> source ? [source] : [];
     private static string[] SnapshotIds(string trip) => [CosmosRow.Id("trip", trip), CosmosRow.Id("import", trip),
-        CosmosRow.Id("template-itinerary", trip), CosmosRow.Id("manual-itinerary", trip)];
-    private static string SnapshotVersion(string[] ids, IEnumerable<CosmosItem> items) =>
-        string.Join("|", ids.Select(id => items.FirstOrDefault(item => item.Id == id)?.ETag));
+        CosmosRow.Id("template-itinerary", trip), CosmosRow.Id("manual-itinerary", trip),
+        CosmosRow.Id("import-calendar", trip), CosmosRow.Id("import-records", trip)];
+    private static string SnapshotVersion(string trip, IEnumerable<CosmosItem> items) =>
+        string.Join("|", items.Where(item => item.Id != CosmosRow.Id("trip", trip)).OrderBy(item => item.Id, StringComparer.Ordinal)
+            .Select(item => item.Id + "=" + item.ETag));
 
     private static void Validate(string section, Dictionary<string, object?>[] items)
     {

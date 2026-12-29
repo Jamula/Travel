@@ -97,6 +97,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private static readonly Regex Target = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly Counter<long> Calls = Observability.Meter.CreateCounter<long>("travel.mcp.count");
     private static readonly Counter<long> Approvals = Observability.Meter.CreateCounter<long>("travel.mcp.approval.count");
+    private static readonly Counter<long> SuggestionRetries = Observability.Meter.CreateCounter<long>("travel.mcp.suggestion.retry.count");
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private string Now => Http.Stamp(clock.GetUtcNow());
 
@@ -462,15 +463,20 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                     var last = page[^1];
                     position = last.Number("position"); cursor = last.Text("key");
                 }
-                if ((!atomic || position is not null) && (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version") != version) continue;
+                if ((!atomic || position is not null) && (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version") != version)
+                {
+                    SuggestionRetries.Add(1, new KeyValuePair<string, object?>("outcome", "retry"));
+                    continue;
+                }
                 var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
                     sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
                         item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
-                    sourceCheckedAt = item.OptionalText("source_checked_at"),
+                    sourceCheckedAt = SuggestionCheckedAt(item.OptionalText("source_checked_at")),
                     status = "suggested", confirmed = false }).ToArray();
                 return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
             }
-            return new(null, "failure", new(-32000, "The itinerary changed while suggestions were being read; retry.", 503));
+            SuggestionRetries.Add(1, new KeyValuePair<string, object?>("outcome", "exhausted"));
+            return new(null, "exhausted", new(-32000, "The itinerary changed while suggestions were being read; retry.", 503));
         }
         if (!Property(args, "idempotencyKey", out var key) || !Key.IsMatch(key)) return Invalid();
         var actor = Http.Principal(context).UserId;
@@ -698,6 +704,12 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private static Invocation Ok(object value) => new(value, "ok", null);
     private static Invocation Cached(JsonElement row) => new(JsonSerializer.Deserialize<JsonElement>(row.Text("result")), "ok", null);
     internal static bool MatchesSuggestion(string title, string? prompt) => prompt is null || title.Contains(prompt, StringComparison.OrdinalIgnoreCase);
+    private string? SuggestionCheckedAt(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        try { return TripImport.ToUtc(value) <= clock.GetUtcNow() ? value : null; }
+        catch (FormatException) { return null; }
+    }
 
     private void Measure(string operation, string outcome)
     {
