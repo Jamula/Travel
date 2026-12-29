@@ -2,8 +2,8 @@ import { test, expect } from "@playwright/test";
 import { appendFile, readFile } from "node:fs/promises";
 
 const key = "synthetic-playwright-bootstrap-key-0001";
-const api = "http://localhost:5180";
-const origin = "http://localhost:5181";
+const api = "http://localhost:6180";
+const origin = "http://localhost:6181";
 let recoveryToken;
 let owner;
 let mcp;
@@ -83,7 +83,7 @@ test("first owner can bootstrap, create a trip and invite a traveler", async ({ 
   const failures = [];
   for (const context of [owner, guest]) {
     await context.route("**/appsettings.Development.json", route => route.fulfill({
-      json: { Travel: { ApiUrl: "http://localhost:5180/" } },
+      json: { Travel: { ApiUrl: "http://localhost:6180/" } },
     }));
   }
   page.on("pageerror", error => failures.push(error.message));
@@ -91,7 +91,7 @@ test("first owner can bootstrap, create a trip and invite a traveler", async ({ 
     if (response.url().includes("/api/") && response.status() >= 500) failures.push(`${response.status()} ${response.url()}`);
   });
 
-  await page.goto("http://localhost:5181/trips");
+  await page.goto("http://localhost:6181/trips");
   await expect(page.getByText("You need to sign in to view your trips.")).toBeVisible();
   await page.getByRole("link", { name: "Sign in with an invitation" }).click();
   await expect(page.getByRole("heading", { name: "Traveler access" })).toBeVisible();

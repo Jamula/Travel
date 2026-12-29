@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 
 async function setup(page, enabled = true) {
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5181/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:6181/" } } }));
   await page.route("**/api/v1/feedback", async route => {
     if (route.request().method() === "GET") return route.fulfill({ json: { enabled, siteKey: enabled ? "synthetic-site-key" : null } });
     return route.fulfill({ status: 201, json: { issueUrl: "https://github.com/Jamula/Travel/issues/42" } });

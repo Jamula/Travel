@@ -22,7 +22,7 @@ test("bootstrap denial preserves the key and explains recovery for an existing o
 });
 
 test("external sign-in is opt-in and its controls are named and keyboard reachable", async ({ page }) => {
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5180/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:6180/" } } }));
   await page.route("**/api/v1/auth/session", route => route.fulfill({ status: 200, json: { userId: "synthetic", csrfToken: "synthetic-csrf", isOwner: false } }));
   await page.route("**/api/v1/auth/oidc", route => route.fulfill({ json: { enabled: true, provider: "oidc" } }));
   await page.route("**/api/v1/auth/external-identities", route => route.fulfill({ json: { identities: [] } }));
@@ -264,7 +264,7 @@ test("an old invitation response cannot override a newer trip selection while it
 });
 
 test("multiple external providers are selectable without exposing provider secrets", async ({ page }) => {
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5180/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:6180/" } } }));
   await page.route("**/api/v1/auth/session", route => route.fulfill({ status: 200, json: { userId: "synthetic", csrfToken: "synthetic-csrf", isOwner: false } }));
   await page.route("**/api/v1/auth/oidc", route => route.fulfill({ json: { enabled: true, providers: [{ id: "microsoft", name: "Microsoft / Hotmail" }, { id: "google", name: "Google / Gmail" }, { id: "meta", name: "Meta" }] } }));
   await page.route("**/api/v1/auth/external-identities", route => route.fulfill({ json: { identities: [{ provider: "google" }] } }));
@@ -285,7 +285,7 @@ test("multiple external providers are selectable without exposing provider secre
 
 test("a revoked session clears previously opted-in trip data before showing the sign-in state", async ({ page }) => {
   const trip = "00000000-0000-0000-0000-000000000001";
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5180/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:6180/" } } }));
   await page.route("**/api/v1/auth/session", route => route.fulfill({ status: 401, json: { error: { code: "unauthorized", message: "A valid session is required." } } }));
   await page.goto("/");
   await page.waitForFunction(() => Boolean(window.Travel));

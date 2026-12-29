@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 
 test("a failed MCP grant keeps the existing token and revoke action", async ({ page }) => {
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5181/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:6181/" } } }));
   await page.route("**/api/v1/auth/session", route => route.fulfill({ json: { userId: "synthetic-user", sessionId: "synthetic-session", isOwner: true, csrfToken: "synthetic-csrf" } }));
   await page.route("**/api/v1/trips", route => route.fulfill({ json: { trips: [{ id: "synthetic-trip", title: "Synthetic trip", role: "owner" }] } }));
   let attempts = 0;

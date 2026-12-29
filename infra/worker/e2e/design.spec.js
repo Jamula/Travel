@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 
 test("home and anonymous trips stay usable across desktop and mobile", async ({ page }) => {
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5180/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:6180/" } } }));
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
   await expect(page.getByRole("heading", { name: /Plan together\.\s*Travel smarter\./ })).toBeVisible();
@@ -21,7 +21,7 @@ test("home and anonymous trips stay usable across desktop and mobile", async ({ 
 });
 
 test("unavailable trips show recovery instead of an editable dashboard", async ({ page }) => {
-  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:5180/" } } }));
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: "http://localhost:6180/" } } }));
   await page.route("**/api/v1/trips/dashboard", route => route.fulfill({
     status: 503, json: { error: { code: "unavailable", message: "The data service is unavailable." } },
   }));
