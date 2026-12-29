@@ -45,4 +45,4 @@ BEGIN
       NEW.revision+1,NEW.created_at);
   UPDATE m02_reservation_commands SET title='',category='',starts_at_utc=NULL,ends_at_utc=NULL,time_zone=NULL WHERE id=NEW.id;
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(11,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(15,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
