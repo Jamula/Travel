@@ -6,10 +6,12 @@ param(
     [string]$Database = 'travel',
     [string]$Container = 'data',
     [switch]$Preview,
-    [int]$CredentialYears = 1
+    [int]$CredentialYears = 1,
+    [string]$SettingsLockUri
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'app-settings-lock.ps1')
 if ($CredentialYears -lt 1 -or $CredentialYears -gt 2) { throw 'CredentialYears must be between 1 and 2.' }
 if ($Preview -and -not $PSBoundParameters.ContainsKey('SiteName')) { $SiteName = 'travel-web-preview' }
 if ($Preview -and $PrincipalName -eq 'Travel Cosmos API') { $PrincipalName = 'Travel Cosmos Preview' }
@@ -33,6 +35,7 @@ if ($principals.Count -eq 0) {
 } else {
     $principalId = $principals[0]
 }
+Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $SiteName -LockUri $SettingsLockUri -Action {
 $rsa = [System.Security.Cryptography.RSA]::Create(2048)
 try {
     $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$PrincipalName", $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
@@ -78,6 +81,7 @@ try {
     $protectedCertificate = $null
     $body = $null
     $null = $settings.Remove('Travel__CosmosClientCertificate')
+}
 }
 $principalParameter = if ($Preview) { 'previewCosmosPrincipalId' } else { 'cosmosPrincipalId' }
 $siteParameter = if ($Preview) { 'previewSiteName' } else { 'siteName' }

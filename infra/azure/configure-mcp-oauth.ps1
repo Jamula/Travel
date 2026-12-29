@@ -11,10 +11,12 @@ param(
     [string[]]$Scopes = @(),
     [hashtable]$ScopeGrants = @{},
     [string[]]$Algorithms = @('RS256'),
-    [string]$DiscoveryUrl
+    [string]$DiscoveryUrl,
+    [string]$SettingsLockUri
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'app-settings-lock.ps1')
 function Test-Uri([string]$Value) {
     $uri = $null
     if (-not [uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri)) { return $false }
@@ -37,46 +39,28 @@ function Get-Settings([string]$Site, [string]$Group) {
     $id = az staticwebapp show --name $Site --resource-group $Group --query id --output tsv --only-show-errors
     if ($LASTEXITCODE -ne 0 -or -not $id) { throw "Azure static site could not be identified for $Site." }
     $manager = az cloud show --query endpoints.resourceManager -o tsv --only-show-errors
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($manager)) { throw "Azure Resource Manager could not be resolved." }
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($manager)) { throw 'Azure Resource Manager could not be resolved.' }
     $token = az account get-access-token --resource-type arm --query accessToken -o tsv --only-show-errors
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($token)) { throw "Azure Resource Manager access token could not be resolved." }
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($token)) { throw 'Azure Resource Manager access token could not be resolved.' }
     $url = "$($manager.TrimEnd('/'))$id"
     $headers = @{ Authorization = "Bearer $token" }
     try {
         $response = Invoke-WebRequest -Method Post -Uri "$url/listAppSettings?api-version=2024-11-01" -Headers $headers -ErrorAction Stop -Verbose:$false -Debug:$false
-        $document = [System.Text.Json.JsonDocument]::Parse([string]$response.Content)
-        try {
-            $root = $document.RootElement
-            if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
-            $properties = $root
-            $wrapper = [System.Text.Json.JsonElement]::new()
-            if ($root.TryGetProperty('properties', [ref]$wrapper)) { $properties = $wrapper }
-            if ($properties.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'Invalid app settings.' }
-            $content = [ordered]@{}
-            foreach ($property in $properties.EnumerateObject()) {
-                if ($property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $content[$property.Name] = $property.Value.GetString() }
-                elseif ($property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $content[$property.Name] = $null }
-                else { throw 'Invalid app setting value.' }
-            }
-            $content = [pscustomobject]$content
-        } finally { $document.Dispose() }
+        $content = Read-TravelAppSettingsJson ([string]$response.Content)
         $etag = $response.Headers['ETag']
         if ($etag -is [array]) { $etag = $etag[0] }
-    } catch {
-        throw "Azure app settings could not be read for $Site."
-    }
+    } catch { throw "Azure app settings could not be read for $Site." }
     if ([string]::IsNullOrWhiteSpace($etag)) { throw 'Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot.' }
     return [pscustomobject]@{ Url = $url; Headers = $headers; Settings = $content; ETag = [string]$etag }
 }
 function Set-Settings($Snapshot, [System.Collections.Generic.Dictionary[string,object]]$Values) {
-    $body = @{ properties = $Values } | ConvertTo-Json -Depth 5 -Compress
     $headers = @{} + $Snapshot.Headers
     $headers['If-Match'] = $Snapshot.ETag
     try {
+        $body = @{ properties = $Values } | ConvertTo-Json -Depth 5 -Compress
         $null = Invoke-RestMethod -Method Put -Uri "$($Snapshot.Url)/config/appsettings?api-version=2024-11-01" -Headers $headers -ContentType 'application/json' -Body $body -ErrorAction Stop -Verbose:$false -Debug:$false
-    } catch {
-        throw 'MCP OAuth settings could not be updated; Azure rejected the write or the settings changed. Read the latest settings and retry.'
-    } finally { $body = $null; $headers.Clear() }
+    } catch { throw 'MCP OAuth settings could not be updated; Azure rejected the write or the settings changed. Read the latest settings and retry.' }
+    finally { $body = $null; $headers.Clear() }
 }
 
 if ($ConfigurationFile) {
@@ -90,8 +74,8 @@ if ($ConfigurationFile) {
     foreach ($key in @('publicOrigin','audience','issuer','jwksUri','tokenAudience','discoveryUrl')) {
         if ($config.ContainsKey($key)) {
             Assert ($config[$key] -is [string]) "Configuration $key must be a string."
-            if ($key -in @('jwksUri','tokenAudience','discoveryUrl')) {
-                Assert (-not [string]::IsNullOrWhiteSpace($config[$key])) "Configuration $key must not be empty when present; omit it to remove the setting."
+            if ($key -cin @('jwksUri','tokenAudience','discoveryUrl')) {
+                Assert (-not [string]::IsNullOrWhiteSpace($config[$key])) "Configuration $key must not be empty when present; it must be a nonempty string."
             }
         }
     }
@@ -112,11 +96,9 @@ if ($ConfigurationFile) {
         $Algorithms = @($config.algorithms)
     }
 }
-foreach ($key in @('JwksUri','TokenAudience','DiscoveryUrl')) {
-    if ($PSBoundParameters.ContainsKey($key)) {
-        Assert (-not [string]::IsNullOrWhiteSpace((Get-Variable $key -ValueOnly))) "$key must not be empty when supplied."
-    }
-}
+if ($PSBoundParameters.ContainsKey('JwksUri')) { Assert (-not [string]::IsNullOrWhiteSpace($JwksUri)) 'JwksUri must not be empty when supplied; it must be a nonempty string.' }
+if ($PSBoundParameters.ContainsKey('TokenAudience')) { Assert (-not [string]::IsNullOrWhiteSpace($TokenAudience)) 'TokenAudience must not be empty when supplied; it must be a nonempty string.' }
+if ($PSBoundParameters.ContainsKey('DiscoveryUrl')) { Assert (-not [string]::IsNullOrWhiteSpace($DiscoveryUrl)) 'DiscoveryUrl must not be empty when supplied; it must be a nonempty string.' }
 Assert (Test-Uri $PublicOrigin) 'PublicOrigin must be an explicit HTTPS origin without credentials, query or fragment.'
 Assert (([uri]$PublicOrigin).AbsolutePath -ceq '/' -and $PublicOrigin -ceq ([uri]$PublicOrigin).GetLeftPart([UriPartial]::Authority)) 'PublicOrigin must be the exact canonical origin without a path or trailing slash.'
 Assert (Test-Uri $Issuer) 'Issuer must be an explicit HTTPS URL without credentials, query or fragment.'
@@ -168,22 +150,20 @@ if ($WhatIfPreference) {
 }
 $desired = @($settings | ForEach-Object { $_.Split('=', 2)[0] })
 if ($PSCmdlet.ShouldProcess($SiteName, 'Replace public MCP OAuth settings and remove obsolete settings')) {
+    Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $SiteName -LockUri $SettingsLockUri -Action {
     $snapshot = Get-Settings $SiteName $ResourceGroup
     $current = $snapshot.Settings
-    $obsolete = @($current.PSObject.Properties.Name | Where-Object {
-        ($_ -imatch '^Travel__McpOAuthScopes__' -or $_ -imatch '^Travel__McpOAuthIssuers__0__(ScopeMappings__|ScopeGrants__|Algorithms__)' -or
-            $_ -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience')) -and $desired -inotcontains $_
-    })
-    $values = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($property in $current.PSObject.Properties) {
-        if ($property.Name -in $obsolete) { continue }
-        $values[$property.Name] = $property.Value
+    $merged = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($name in $current.psbase.Keys) {
+        if ($name -in $desired -or $name -in @('Travel__McpOAuthIssuers__0__JwksUri','Travel__McpOAuthIssuers__0__TokenAudience') -or
+            $name -match '^Travel__Mcp(OAuthScopes__.*|OAuthIssuers__0__(ScopeGrants__.*|ScopeMappings__.*|Algorithms__.*))$') { continue }
+        $merged[$name] = $current[$name]
     }
     foreach ($setting in $settings) {
-        $key, $value = $setting.Split('=', 2)
-        $values.Remove($key) | Out-Null
-        $values.Add($key, $value)
+        $name, $value = $setting.Split('=', 2)
+        $merged[$name] = $value
     }
-    Set-Settings $snapshot $values
+    Set-Settings $snapshot $merged
+    }
     Write-Output "Configured public MCP OAuth settings for $SiteName; existing unrelated settings and secrets were preserved."
 }

@@ -7,10 +7,12 @@ param(
     [string]$Container = 'data',
     [string]$PreviewContainer = 'preview-data',
     [string]$PreviewOrigin,
-    [string[]]$AllowedOrigins = @('https://travel.jamula.net')
+    [string[]]$AllowedOrigins = @('https://travel.jamula.net'),
+    [string]$SettingsLockUri
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'app-settings-lock.ps1')
 if ([string]::IsNullOrWhiteSpace($CosmosAccountName)) {
     $accounts = @(az cosmosdb list --resource-group $ResourceGroup --query '[].name' -o json | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or $accounts.Count -ne 1) { throw 'Specify -CosmosAccountName when the resource group does not contain exactly one Cosmos account.' }
@@ -30,6 +32,7 @@ function Set-TravelSettings {
         $settings += "$key=$($Origins[$index])"
     }
 
+    Invoke-TravelAppSettingsLock -ResourceGroup $ResourceGroup -SiteName $Name -LockUri $SettingsLockUri -Action {
     $currentJson = az staticwebapp appsettings list --name $Name --resource-group $ResourceGroup --output json
     if ($LASTEXITCODE -ne 0 -or -not $currentJson) { throw "Azure app settings could not be read for $Name." }
     try { $currentSettings = ConvertFrom-Json -InputObject ($currentJson -join "`n") } catch { throw "Azure app settings could not be read for $Name." }
@@ -47,6 +50,7 @@ function Set-TravelSettings {
     }
     az staticwebapp appsettings set --name $Name --resource-group $ResourceGroup --setting-names @settings --output none
     if ($LASTEXITCODE -ne 0) { throw "Azure app settings could not be updated for $Name." }
+    }
 }
 
 $productionHost = az staticwebapp show --name $SiteName --resource-group $ResourceGroup --query defaultHostname -o tsv
