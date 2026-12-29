@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 const script = fileURLToPath(new URL("../../azure/configure-mcp-oauth.ps1", import.meta.url));
 const quote = value => `'${value.replaceAll("'", "''")}'`;
+const normalizeError = value => value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r?\n\s*\|\s*/g, " ").replace(/\s+/g, " ");
 const origin = "https://travel.test";
 const issuer = "https://issuer.test/tenant";
 const jwks = "https://keys.test/jwks";
@@ -64,7 +65,7 @@ test("Azure MCP read failures containing ETag are sanitized but its own missing 
   }
   const missing = invoke(parameters, { failure: "etag" });
   assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot\./);
+  assert.match(normalizeError(missing.stderr), /Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot\./);
   assert.deepEqual(missing.summary.calls, ["show", "cloud", "token", "list"]);
   assert.deepEqual(missing.summary.written, {});
 });

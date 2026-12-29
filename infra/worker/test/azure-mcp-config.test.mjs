@@ -20,6 +20,7 @@ const discovery = "https://issuer.test/.well-known/oauth-authorization-server/te
 const oidc = `${issuer}/.well-known/openid-configuration`;
 const configuration = { publicOrigin: origin, audience, issuer, jwksUri: jwks, tokenAudience: "11111111-2222-4333-8444-555555555555",
   algorithms: ["RS256"], scopes: ["travel:read", "custom.read"], scopeGrants: { "custom.read": "read" } };
+const normalizeError = value => value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r?\n\s*\|\s*/g, " ").replace(/\s+/g, " ");
 
 function invoke(args = "", current = {}, supplied = true, input, response) {
   const listResponse = typeof response === "string" ? response : JSON.stringify(response === undefined ? { properties: current } : response);
@@ -258,7 +259,7 @@ test("Azure MCP parameters reject non-exact and duplicate public values before c
   ]) {
     const invalid = invoke(args, {}, false);
     assert.equal(invalid.status, 1, args);
-    assert.match(invalid.stderr, error);
+    assert.match(normalizeError(invalid.stderr), error);
     assert.equal(invalid.stdout.trim(), "");
   }
   const matching = run(`${base} -Scopes @('custom.Read') -ScopeGrants @{'custom.Read'='read'}`, {}, false);
