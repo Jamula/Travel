@@ -59,7 +59,7 @@ internal static class CosmosFeatureCommands
                 if (n == "entry") return entries.Where(row => row.Text("id") == S(a[1])).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
                 return entries.Where(row => a[1] is null || row.Text("kind") == S(a[1])).OrderBy(row => row.Text("created_at"), StringComparer.Ordinal)
                     .ThenBy(row => row.Text("id"), StringComparer.Ordinal).Select(row => (object?)Project(row, "id", "kind", "title", "body", "created_at", "updated_at")).ToArray();
-            case "itinerary" or "itinerary-entry" or "itinerary-command" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "archive-itinerary" or "archive-reservations" or "freshness-sources" or "freshness-source":
+            case "itinerary" or "itinerary-entry" or "itinerary-command" or "reservations" or "sources" or "source" or "import-documents" or "import-document" or "import-conflicts" or "transportation" or "readiness" or "suggestions" or "suggestions-snapshot" or "suggestion-version" or "archive-itinerary" or "archive-reservations" or "freshness-sources" or "freshness-source":
                 return await CosmosImportCommands.Read(n, a, c);
             case "import-draft" or "import-existing" or "import-known":
                 return await CosmosImportReviewCommands.Read(n, a, c);

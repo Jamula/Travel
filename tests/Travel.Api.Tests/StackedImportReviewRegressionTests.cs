@@ -765,7 +765,7 @@ public sealed class StackedImportReviewRegressionTests
         Assert.AreEqual(300, itinerary.GetArrayLength());
         var template = await new TripTemplateItinerary(new CosmosGateway(host.Store)).ReadAsync(owner.Trip, default);
         Assert.AreEqual(300, template.Count);
-        var suggestions = await host.Gateway.Query(Sql("McpSql", "Suggestions", "Travel.Api"), [owner.Trip, "icalendar", "icalendar"], default);
+        var suggestions = await host.Gateway.Query(Sql("McpSql", "Suggestions", "Travel.Api"), [owner.Trip, "icalendar", null], default);
         Assert.AreEqual(20, suggestions.Rows.Count);
         Assert.IsTrue(suggestions.Rows.All(item => item.Text("source_status") == "unverified"));
         var refresh = await host.Send("PUT", $"/api/v1/trips/{owner.Trip}/sources/icalendar", owner, new { checkedAt = Now });

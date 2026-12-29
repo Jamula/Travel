@@ -9,6 +9,13 @@ internal static class CosmosImportCommands
     internal static async Task<IReadOnlyList<object?>> Read(string n, object?[] a, CosmosContext c)
     {
         var trip = S(a[0])!;
+        if (n == "suggestion-version")
+        {
+            var ids = SnapshotIds(trip);
+            var items = await c.Etags(trip, ids);
+            if (!items.Any(item => item.Id == ids[0])) return [];
+            return [CosmosRow.Map(("version", SnapshotVersion(trip, items)))];
+        }
         if (n == "itinerary-command")
         {
             var command = await c.Read("itinerary-command", trip, S(a[1])!, S(a[2])!);
@@ -42,7 +49,7 @@ internal static class CosmosImportCommands
         var key = n == "import-document" ? S(a[1]) : null;
         var section = n switch
         {
-            "itinerary" or "itinerary-entry" or "suggestions" or "archive-itinerary" => "itinerary",
+            "itinerary" or "itinerary-entry" or "suggestions" or "suggestions-snapshot" or "archive-itinerary" => "itinerary",
             "reservations" or "archive-reservations" => "reservations",
             "sources" or "source" or "freshness-sources" or "freshness-source" => "sources",
             "import-documents" or "import-document" => "documents",
@@ -59,7 +66,8 @@ internal static class CosmosImportCommands
         }
         var calendar = section is "sources" or "itinerary" ? await c.Read("import-calendar", trip) : null;
         if (section == "sources") list = list.Concat(Items(calendar, section)).ToArray();
-        if (section == "itinerary") list = list.Concat(await CosmosCalendar.Entries(c, trip)).ToArray();
+        var pages = n == "suggestions-snapshot" ? (await c.List("import-calendar-page", trip)).ToList() : null;
+        if (section == "itinerary") list = list.Concat(await CosmosCalendar.Entries(c, trip, pages)).ToArray();
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         var manual = section is "sources" or "itinerary" ? await c.Read("manual-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
@@ -108,10 +116,15 @@ internal static class CosmosImportCommands
         if (n == "itinerary-entry") list = list.Where(item => Text(item, "id") == S(a[1]) || Text(item, "key") == S(a[2]))
             .OrderBy(item => Text(item, "id") == S(a[1]) ? 0 : 1).ThenBy(item => Number(item, "position"))
             .ThenBy(item => Text(item, "key"), StringComparer.Ordinal).Take(1).ToArray();
-        if (n is "itinerary" or "itinerary-entry" or "reservations" or "suggestions" or "import-documents" or "import-document")
+        if (n is "itinerary" or "itinerary-entry" or "reservations" or "suggestions" or "suggestions-snapshot" or "import-documents" or "import-document")
         {
             var sources = Items(import, "sources").Concat(Items(calendar, "sources")).Concat(CosmosTemplateItinerary.Sources(state)).Concat(ManualSources(manual)).ToArray();
-            list = list.Where(item => n != "suggestions" || a[1] is null || sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "key") == S(a[1]))).Select(item =>
+            if (n is "suggestions" or "suggestions-snapshot")
+                list = list.Where(item => Text(item, "reservation_id") is null && !string.IsNullOrWhiteSpace(Text(item, "source_id")) &&
+                    !string.IsNullOrWhiteSpace(Text(item, "source_reference")) &&
+                    sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "reference") == Text(item, "source_reference") &&
+                        (a[1] is null || Text(value, "key") == S(a[1])))).ToArray();
+            list = list.Select(item =>
             {
                 var values = new Dictionary<string, object?>(item);
                 var matched = sources.FirstOrDefault(value => Text(value, "id") == Text(item, "source_id"));
@@ -148,9 +161,15 @@ internal static class CosmosImportCommands
                 return values;
             }).ToArray();
         }
-        if (n is "itinerary" or "suggestions" or "archive-itinerary")
+        if (n is "itinerary" or "suggestions" or "suggestions-snapshot" or "archive-itinerary")
             list = list.OrderBy(item => Number(item, "position")).ThenBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
-        if (n == "suggestions") list = list.Take(20).ToArray();
+        if (n is "suggestions" or "suggestions-snapshot")
+        {
+            if (a.Length == 5)
+                list = list.Where(item => Number(item, "position") > CosmosCommands.N(a[3]) ||
+                    Number(item, "position") == CosmosCommands.N(a[3]) && string.CompareOrdinal(Text(item, "key"), S(a[4])) > 0).ToArray();
+            list = list.Where(item => McpService.MatchesSuggestion(Text(item, "title") ?? "", S(a[2]))).Take(20).ToArray();
+        }
         if (n is "reservations" or "archive-reservations" or "import-documents" or "transportation")
             list = list.OrderBy(item => Text(item, "key"), StringComparer.Ordinal).ToArray();
         if (n == "import-conflicts") list = list.OrderBy(item => Text(item, "target_id"), StringComparer.Ordinal).ThenBy(item => Text(item, "source_id"), StringComparer.Ordinal).ToArray();
@@ -166,11 +185,26 @@ internal static class CosmosImportCommands
             "transportation" => ["id", "key", "title", "source_id", "source_reference", "reservation_id", "origin", "destination", "starts_at_utc", "ends_at_utc",
                 "time_zone", "buffer_minutes", "required_buffer_minutes", "status", "source_status", "source_matched_reference", "source_checked_at",
                 "source_url", "source_stale", "source_max_age_seconds", "reservation_status", "reservation_conflict"],
-            "suggestions" => ["title", "source_id", "source_reference", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds"],
+            "suggestions" or "suggestions-snapshot" => ["title", "source_id", "source_reference", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "position", "key"],
             "archive-itinerary" => ["id", "key", "title", "kind", "status", "source_reference", "local_date", "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position"],
             "archive-reservations" => ["id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone"],
             _ => []
         };
+        if (n == "suggestions-snapshot")
+        {
+            var current = await c.Trip(trip);
+            if (current is null) return [];
+            var legacy = await c.Read("import-records", trip);
+            var version = SnapshotVersion(trip, new[] { current, import, state, manual, calendar, legacy }.Where(item => item is not null)
+                .Select(item => item!.Item).Concat(pages!.Select(item => item.Item)));
+            if (list.Length == 0) return [CosmosRow.Map(("title", null), ("snapshot_version", version))];
+            return list.Select(item =>
+            {
+                var values = Project(item, names);
+                values["snapshot_version"] = version;
+                return (object?)values;
+            }).ToArray();
+        }
         return names.Length == 0 ? list.Cast<object?>().ToArray() : list.Select(item =>
         {
             if (n is "itinerary" or "itinerary-entry" && !item.ContainsKey("revision")) item["revision"] = 1;
@@ -368,6 +402,12 @@ internal static class CosmosImportCommands
 
     private static Dictionary<string, object?>[] ManualSources(CosmosRow? state) =>
         state?.Values.GetValueOrDefault("source") is Dictionary<string, object?> source ? [source] : [];
+    private static string[] SnapshotIds(string trip) => [CosmosRow.Id("trip", trip), CosmosRow.Id("import", trip),
+        CosmosRow.Id("template-itinerary", trip), CosmosRow.Id("manual-itinerary", trip),
+        CosmosRow.Id("import-calendar", trip), CosmosRow.Id("import-records", trip)];
+    private static string SnapshotVersion(string trip, IEnumerable<CosmosItem> items) =>
+        string.Join("|", items.Where(item => item.Id != CosmosRow.Id("trip", trip)).OrderBy(item => item.Id, StringComparer.Ordinal)
+            .Select(item => item.Id + "=" + item.ETag));
 
     private static void Validate(string section, Dictionary<string, object?>[] items)
     {

@@ -97,6 +97,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private static readonly Regex Target = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
     private static readonly Counter<long> Calls = Observability.Meter.CreateCounter<long>("travel.mcp.count");
     private static readonly Counter<long> Approvals = Observability.Meter.CreateCounter<long>("travel.mcp.approval.count");
+    private static readonly Counter<long> SuggestionRetries = Observability.Meter.CreateCounter<long>("travel.mcp.suggestion.retry.count");
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private string Now => Http.Stamp(clock.GetUtcNow());
 
@@ -431,17 +432,51 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             string? prompt = null;
             if (args.TryGetProperty("prompt", out var promptValue) && (promptValue.ValueKind != JsonValueKind.String ||
                 (prompt = promptValue.GetString()) is null || prompt.Length > 500)) return Invalid();
-            var items = (await data.Query(McpSql.Suggestions, [trip, source, source], token)).Rows;
-            if (!string.IsNullOrWhiteSpace(prompt))
+            var matching = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim();
+            const int limit = 20;
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                var matching = items.Where(item => item.Text("title").Contains(prompt.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (matching.Length > 0) items = matching;
+                string? version = null;
+                var atomic = false;
+                var items = new List<JsonElement>();
+                long? position = null;
+                string? cursor = null;
+                while (items.Count < limit)
+                {
+                    var page = (await data.Query(position is null ? McpSql.SuggestionsSnapshot : McpSql.SuggestionPage,
+                        position is null ? [trip, source, matching] : [trip, source, matching, position, cursor], token)).Rows;
+                    if (position is null)
+                    {
+                        if (page.Count == 0) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+                        version = page[0].OptionalText("snapshot_version");
+                        atomic = page[0].TryGetProperty("atomic_snapshot", out var atomicValue) &&
+                            (atomicValue.ValueKind == JsonValueKind.True || atomicValue.ValueKind == JsonValueKind.Number && atomicValue.GetInt32() == 1);
+                        if (version is null) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+                    }
+                    foreach (var item in page)
+                        if (item.OptionalText("title") is { } suggestionTitle && MatchesSuggestion(suggestionTitle, matching))
+                        {
+                            items.Add(item);
+                            if (items.Count == limit) break;
+                        }
+                    if (items.Count == limit || page.Count < (matching is null ? limit : 256)) break;
+                    var last = page[^1];
+                    position = last.Number("position"); cursor = last.Text("key");
+                }
+                if ((!atomic || position is not null) && (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version") != version)
+                {
+                    SuggestionRetries.Add(1, new KeyValuePair<string, object?>("outcome", "retry"));
+                    continue;
+                }
+                var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
+                    sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
+                        item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
+                    sourceCheckedAt = SuggestionCheckedAt(item.OptionalText("source_checked_at")),
+                    status = "suggested", confirmed = false }).ToArray();
+                return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
             }
-            var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
-                sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
-                    item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
-                status = "suggested", confirmed = false }).ToArray();
-            return Ok(new { tripId = trip, status = suggestions.Length == 0 ? "unverified" : "suggested", confirmed = false, suggestions });
+            SuggestionRetries.Add(1, new KeyValuePair<string, object?>("outcome", "exhausted"));
+            return new(null, "exhausted", new(-32000, "The itinerary changed while suggestions were being read; retry.", 503));
         }
         if (!Property(args, "idempotencyKey", out var key) || !Key.IsMatch(key)) return Invalid();
         var actor = Http.Principal(context).UserId;
@@ -668,6 +703,13 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
     private static Invocation Invalid() => new(null, "invalid", new(-32602, "Invalid tool arguments.", 400));
     private static Invocation Ok(object value) => new(value, "ok", null);
     private static Invocation Cached(JsonElement row) => new(JsonSerializer.Deserialize<JsonElement>(row.Text("result")), "ok", null);
+    internal static bool MatchesSuggestion(string title, string? prompt) => prompt is null || title.Contains(prompt, StringComparison.OrdinalIgnoreCase);
+    private string? SuggestionCheckedAt(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        try { return TripImport.ToUtc(value) <= clock.GetUtcNow() ? value : null; }
+        catch (FormatException) { return null; }
+    }
 
     private void Measure(string operation, string outcome)
     {
@@ -697,18 +739,19 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 ["revision"] = new { type = "integer", minimum = 1 }, ["idempotencyKey"] = KeySchema() }),
             Schema(["tripId", "title", "revision"], new() { ["tripId"] = IdSchema(), ["title"] = StringSchema(), ["revision"] = new { type = "integer" } }),
             new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-        new("travel.suggest_itinerary", "Read itinerary suggestions", "Read sourced planning suggestions; never confirms or books a reservation. Optional sourceKey is a trip-local source key; prompt can narrow results.", false,
+        new("travel.suggest_itinerary", "Read itinerary suggestions", "Read sourced planning suggestions; never confirms or books a reservation and excludes reservation-linked itinerary entries. Optional sourceKey is a trip-local source key; prompt narrows titles and returns no suggestions if none match.", false,
             Schema(["tripId"], new() { ["tripId"] = IdSchema(), ["sourceKey"] = new { type = "string", maxLength = 64 },
                 ["prompt"] = new { type = "string", maxLength = 500 } }),
             Schema(["tripId", "status", "confirmed", "suggestions"], new()
             {
                 ["tripId"] = IdSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested", "unverified" } },
-                ["confirmed"] = new { type = "boolean" }, ["suggestions"] = new { type = "array", items = Schema(
-                    ["title", "sourceId", "sourceReference", "sourceStatus", "status", "confirmed"], new()
+                ["confirmed"] = new { type = "boolean", @const = false }, ["suggestions"] = new { type = "array", items = Schema(
+                    ["title", "sourceId", "sourceReference", "sourceStatus", "sourceCheckedAt", "status", "confirmed"], new()
                     {
                         ["title"] = StringSchema(), ["sourceId"] = StringSchema(), ["sourceReference"] = StringSchema(),
-                        ["sourceStatus"] = StringSchema(), ["status"] = new { type = "string", @enum = new[] { "suggested" } },
-                        ["confirmed"] = new { type = "boolean" }
+                        ["sourceStatus"] = new { type = "string", @enum = new[] { "confirmed", "suggested", "unverified", "conflicted", "stale" } },
+                        ["sourceCheckedAt"] = new { type = new[] { "string", "null" }, format = "date-time" },
+                        ["status"] = new { type = "string", @enum = new[] { "suggested" } }, ["confirmed"] = new { type = "boolean", @const = false }
                     }) }
             }),
             new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
@@ -749,6 +792,16 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
 
 internal static class McpSql
 {
+    private const string SuggestionWhitespace = "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)";
+    private const string SuggestionColumns = """
+        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
+          f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds,i.position,i.key FROM itinerary_entries i
+        JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
+        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        WHERE i.trip_id=(SELECT trip FROM filters) AND ((SELECT source FROM filters) IS NULL OR s.key=(SELECT source FROM filters))
+          AND i.reservation_id IS NULL
+          AND length(trim(i.source_id,
+        """ + SuggestionWhitespace + "))>0 AND length(trim(i.source_reference," + SuggestionWhitespace + "))>0 AND i.source_reference=s.reference";
     internal const string Grant = """
         INSERT INTO mcp_grants(id,actor_id,trip_id,session_id,token_hash,scope,created_at,expires_at)
         SELECT ?,?,?,?,?,?,?,min(?,s.expires_at) FROM sessions s
@@ -820,11 +873,24 @@ internal static class McpSql
               AND action=? AND target=? AND consumed_at IS NULL AND rejected_at IS NULL AND expires_at>?)))
         ON CONFLICT(actor_id,trip_id,request_key) DO NOTHING RETURNING id
         """;
-    internal const string Suggestions = """
-        SELECT i.title,i.source_id,i.source_reference,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
-          f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds FROM itinerary_entries i
-        JOIN sources s ON s.id=i.source_id AND s.trip_id=i.trip_id
-        LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
-        WHERE i.trip_id=? AND (? IS NULL OR s.key=?) ORDER BY i.position,i.key LIMIT 20
+    internal const string SuggestionVersion = """
+        SELECT CAST(COALESCE(v.revision,0) AS TEXT) AS version FROM trips t
+        LEFT JOIN m05_suggestion_versions v ON v.trip_id=t.id WHERE t.id=?
         """;
+    internal const string Suggestions = "WITH filters(trip,source,prompt) AS (VALUES(?,?,?)) " + SuggestionColumns +
+        " ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)";
+    internal const string SuggestionsSnapshot = """
+        WITH filters(trip,source,prompt) AS (VALUES(?,?,?)),
+        snapshot AS (SELECT CAST(COALESCE(v.revision,0) AS TEXT) AS version FROM trips t
+          LEFT JOIN m05_suggestion_versions v ON v.trip_id=t.id WHERE t.id=(SELECT trip FROM filters)),
+        candidates AS (
+        """ + SuggestionColumns + """
+          ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)
+        )
+        SELECT c.*,s.version AS snapshot_version,1 AS atomic_snapshot FROM candidates c CROSS JOIN snapshot s
+        UNION ALL SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,s.version,1 FROM snapshot s
+        WHERE NOT EXISTS(SELECT 1 FROM candidates)
+        """;
+    internal const string SuggestionPage = "WITH filters(trip,source,prompt,cursor_position,cursor_key) AS (VALUES(?,?,?,?,?)) " + SuggestionColumns +
+        " AND (i.position,i.key)>((SELECT cursor_position FROM filters),(SELECT cursor_key FROM filters)) ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)";
 }
