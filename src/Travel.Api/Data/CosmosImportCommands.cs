@@ -57,6 +57,9 @@ internal static class CosmosImportCommands
                     ("media_type", "application/octet-stream"), ("status", "unverified"), ("object_key", item.Text("object_key")))).ToArray();
             list = list.Concat(uploaded).ToArray();
         }
+        var calendar = section is "sources" or "itinerary" ? await c.Read("import-calendar", trip) : null;
+        if (section == "sources") list = list.Concat(Items(calendar, section)).ToArray();
+        if (section == "itinerary") list = list.Concat(await CosmosCalendar.Entries(c, trip)).ToArray();
         var state = section is "sources" or "itinerary" ? await c.Read("template-itinerary", trip) : null;
         var manual = section is "sources" or "itinerary" ? await c.Read("manual-itinerary", trip) : null;
         if (section is "sources" or "itinerary")
@@ -72,6 +75,11 @@ internal static class CosmosImportCommands
         {
             freshness = freshness is null ? new() : new(freshness);
             foreach (var pair in manualFreshness) freshness[pair.Key] = pair.Value;
+        }
+        if (calendar?.Values.GetValueOrDefault("freshness") is Dictionary<string, object?> calendarFreshness)
+        {
+            freshness = freshness is null ? new() : new(freshness);
+            foreach (var pair in calendarFreshness) freshness[pair.Key] = pair.Value;
         }
         if (n is "sources" or "source" or "freshness-sources" or "freshness-source")
         {
@@ -102,7 +110,7 @@ internal static class CosmosImportCommands
             .ThenBy(item => Text(item, "key"), StringComparer.Ordinal).Take(1).ToArray();
         if (n is "itinerary" or "itinerary-entry" or "reservations" or "suggestions" or "import-documents" or "import-document")
         {
-            var sources = Items(import, "sources").Concat(CosmosTemplateItinerary.Sources(state)).Concat(ManualSources(manual)).ToArray();
+            var sources = Items(import, "sources").Concat(Items(calendar, "sources")).Concat(CosmosTemplateItinerary.Sources(state)).Concat(ManualSources(manual)).ToArray();
             list = list.Where(item => n != "suggestions" || a[1] is null || sources.Any(value => Text(value, "id") == Text(item, "source_id") && Text(value, "key") == S(a[1]))).Select(item =>
             {
                 var values = new Dictionary<string, object?>(item);
@@ -149,7 +157,7 @@ internal static class CosmosImportCommands
         var names = n switch
         {
             "itinerary" or "itinerary-entry" => new[] { "id", "key", "title", "kind", "status", "source_id", "source_reference", "reservation_id", "local_date",
-                "starts_at_utc", "ends_at_utc", "time_zone", "date_only", "position", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
+                "starts_at_utc", "ends_at_utc", "time_zone", "source_time_zone", "date_only", "position", "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds", "revision" },
             "reservations" => ["id", "key", "title", "category", "reference", "status", "source_id", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone",
                 "source_status", "source_type", "source_checked_at", "source_stale", "source_max_age_seconds"],
             "import-documents" or "import-document" => ["id", "key", "object_key", "title", "media_type", "status", "source_id", "source_reference",
@@ -192,7 +200,8 @@ internal static class CosmosImportCommands
             if (fields.GetValueOrDefault("itinerary") is object?[] proposed && proposed.Cast<Dictionary<string, object?>>().Any(item =>
                 previous.Any(old => (Text(old, "key") == Text(item, "key") || Text(old, "id") == Text(item, "id") ||
                     Text(old, "id") == Text(item, "key") || Text(old, "key") == Text(item, "id"))))) return [];
-            var data = new Dictionary<string, object?> { ["id"] = a[0], ["trip_id"] = trip, ["fixture"] = a[2], ["runs"] = 1, ["freshness"] = new Dictionary<string, object?>() };
+            var data = new Dictionary<string, object?> { ["id"] = a[0], ["trip_id"] = trip, ["fixture"] = a[2], ["runs"] = 1, ["actor_id"] = a[3],
+                ["created_at"] = a[4], ["freshness"] = new Dictionary<string, object?>() };
             foreach (var section in Fields)
             {
                 if (fields.GetValueOrDefault(section) is not object?[] items) throw new DataUnavailableException();
@@ -222,7 +231,7 @@ internal static class CosmosImportCommands
                 var doc = await c.Read("document", trip, key);
                 if (doc is not null) throw new DataUnavailableException();
                 c.New("document", [trip, key], CosmosRow.Map(("trip_id", trip), ("key", key), ("object_key", trip + "." + key),
-                    ("created_by", a[3]), ("created_at", a[4])), trip);
+                    ("created_by", a[3]), ("created_at", a[4]), ("revision", 1)), trip);
                 c.Audit(S(a[3])!, trip, "document.write", S(a[4])!);
             }
             c.New("import", [trip], data, trip);
@@ -244,6 +253,11 @@ internal static class CosmosImportCommands
         {
             state = await c.Read("manual-itinerary", tripId);
             selected = ManualSources(state).FirstOrDefault(item => Text(item, "key") == sourceKey);
+        }
+        if (selected is null)
+        {
+            state = await c.Read("import-calendar", tripId);
+            selected = Items(state, "sources").FirstOrDefault(item => Text(item, "key") == sourceKey);
         }
         if (selected is null) return [];
         var target = state ?? importRow!;
@@ -277,7 +291,10 @@ internal static class CosmosImportCommands
         var imported = await c.Read("import", trip);
         var template = await c.Read("template-itinerary", trip);
         var manual = await c.Read("manual-itinerary", trip);
-        var entries = Items(imported, "itinerary").Concat(CosmosTemplateItinerary.Items(template, "entries")).Concat(CosmosTemplateItinerary.Items(manual, "entries")).ToArray();
+        var calendar = await c.Read("import-calendar", trip);
+        var calendarRecords = await CosmosCalendar.Records(c, trip);
+        var entries = Items(imported, "itinerary").Concat(CosmosTemplateItinerary.Items(template, "entries")).Concat(CosmosTemplateItinerary.Items(manual, "entries"))
+            .Concat(await CosmosCalendar.Entries(c, trip)).ToArray();
         var operation = n == "itinerary-create" ? "create" : "edit";
         var payload = S(a[8])!;
         using var json = JsonDocument.Parse(payload);
@@ -311,10 +328,10 @@ internal static class CosmosImportCommands
             if (current is null || (Number(current, "revision") == 0 ? 1 : Number(current, "revision")) != N(a[7])) return [];
             if (Text(values, "status") == "confirmed" && fields.GetValueOrDefault("preserveConfirmed") is not true)
             {
-                var source = Items(imported, "sources").Concat(CosmosTemplateItinerary.Sources(template)).Concat(ManualSources(manual))
+                var source = Items(imported, "sources").Concat(CosmosTemplateItinerary.Sources(template)).Concat(ManualSources(manual)).Concat(Items(calendar, "sources"))
                     .FirstOrDefault(item => Text(item, "id") == Text(current, "source_id"));
                 if (source is null || Text(source, "status") != "confirmed" || Text(source, "checked_at") is not { } checkedAt) return [];
-                var freshness = new[] { manual, template, imported }.Select(row => row?.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>)
+                var freshness = new[] { manual, template, imported, calendar }.Select(row => row?.Values.GetValueOrDefault("freshness") as Dictionary<string, object?>)
                     .Select(value => value?.GetValueOrDefault(Text(source, "id")!) as Dictionary<string, object?>).FirstOrDefault(value => value is not null);
                 if (freshness is not null && (Number(freshness, "stale") == 1 || CosmosRow.OptionalNumber(freshness.GetValueOrDefault("max_age_seconds")) is { } age &&
                     TripImport.ToUtc(S(a[9])!) - TripImport.ToUtc(checkedAt) >= TimeSpan.FromSeconds(age))) return [];
@@ -323,7 +340,24 @@ internal static class CosmosImportCommands
             current["revision"] = N(a[7]) + 1;
             if (Items(imported, "itinerary").Any(item => Text(item, "id") == entry)) c.Put(imported!);
             else if (CosmosTemplateItinerary.Items(template, "entries").Any(item => Text(item, "id") == entry)) c.Put(template!);
-            else c.Put(manual!);
+            else if (CosmosTemplateItinerary.Items(manual, "entries").Any(item => Text(item, "id") == entry)) c.Put(manual!);
+            else
+            {
+                var record = calendarRecords.FirstOrDefault(pair => pair.Value.Values.GetValueOrDefault("entry") is Dictionary<string, object?> item && Text(item, "id") == entry);
+                if (record.Value is not null && !string.IsNullOrEmpty(record.Value.Key))
+                {
+                    var page = (await c.List("import-calendar-page", trip)).First(row => row.Key == record.Value.Key);
+                    var stored = record.Value.Values.GetValueOrDefault("entry") as Dictionary<string, object?>;
+                    if (stored is not null) foreach (var pair in current) stored[pair.Key] = pair.Value;
+                    c.Put(page);
+                }
+                else if (calendar is not null)
+                {
+                    var stored = Items(calendar, "itinerary").FirstOrDefault(item => Text(item, "id") == entry);
+                    if (stored is not null) foreach (var pair in current) stored[pair.Key] = pair.Value;
+                    c.Put(calendar);
+                }
+            }
         }
         c.New("itinerary-command", [trip, actor, key], CosmosRow.Map(("id", a[0]), ("entry_id", entry), ("operation", operation),
             ("fingerprint", a[4])), trip);
