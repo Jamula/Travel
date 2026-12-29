@@ -169,10 +169,17 @@ public sealed class OidcLiveVerificationTests
         var another = await host.Invite(owner, "viewer");
         var sameUser = await host.Invite(owner, "viewer", member.UserId, member);
         Assert.AreEqual(member.UserId, sameUser.UserId);
-        Assert.AreNotEqual(member.Token, sameUser.Token);
+        Assert.AreEqual(member.Token, sameUser.Token);
         var originalSession = await Host.Body(await host.Send("GET", "/api/v1/auth/session", member));
         var otherSession = await Host.Body(await host.Send("GET", "/api/v1/auth/session", sameUser));
-        Assert.AreNotEqual(originalSession.GetProperty("sessionId").GetString(), otherSession.GetProperty("sessionId").GetString());
+        Assert.AreEqual(originalSession.GetProperty("sessionId").GetString(), otherSession.GetProperty("sessionId").GetString());
+        var initiallyUnlinked = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        Assert.AreEqual(0, initiallyUnlinked.GetProperty("identities").GetArrayLength());
+        var microsoft = await host.StartFlow("microsoft", true, member);
+        Assert.AreEqual("linked", await host.Complete(microsoft, "microsoft", Subject));
+        var independent = await host.SignIn("microsoft", Subject);
+        Assert.AreEqual(member.UserId, independent.UserId);
+        Assert.AreNotEqual(member.Token, independent.Token);
 
         Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("POST", "/api/v1/auth/oidc/complete/google", member)).StatusCode);
         var missingFlow = await host.StartFlow("google", true, member);
@@ -183,14 +190,15 @@ public sealed class OidcLiveVerificationTests
         var wrong = await host.StartFlow("google", true, member);
         var wrongCallback = await host.Callback(wrong, "google", Subject);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Finish(wrongCallback, "google", another)).StatusCode);
-        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Finish(wrongCallback, "google", sameUser)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Finish(wrongCallback, "google", independent)).StatusCode);
 
         var anonymous = await host.StartFlow("google", true, member);
         var anonymousCallback = await host.Callback(anonymous, "google", Subject);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Finish(anonymousCallback, "google")).StatusCode);
 
         var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
-        Assert.AreEqual(0, identities.GetProperty("identities").GetArrayLength());
+        CollectionAssert.AreEqual(new[] { "microsoft" }, identities.GetProperty("identities").EnumerateArray()
+            .Select(item => item.GetProperty("provider").GetString()).ToArray());
         var correct = await host.StartFlow("google", true, member);
         Assert.AreEqual("linked", await host.Complete(correct, "google", Subject));
         await host.Role(member, owner.Trip, "viewer");
