@@ -27,7 +27,10 @@ async function setup(page, role, initial = readiness, baseURL) {
     const json = (value, status = 200) => route.fulfill({ status, json: value });
     if (state.allOffline) return route.abort("internetdisconnected");
     if (path === "/api/v1/auth/session") return json({ userId: "synthetic-user", csrfToken: "synthetic-csrf" });
-    if (path === `/api/v1/trips/${trip}`) return json(state.tripStatus === 404 ? { error: { message: "Not found" } } : { id: trip, title: "Synthetic readiness trip", role }, state.tripStatus);
+    if (path === `/api/v1/trips/${trip}`) {
+      if (state.tripStatus === 0) return route.abort("internetdisconnected");
+      return json(state.tripStatus === 200 ? { id: trip, title: "Synthetic readiness trip", role } : { error: { message: "Not found" } }, state.tripStatus);
+    }
     if (path === `/api/v1/trips/${trip}/readiness`) {
       if (state.offline) return route.abort("internetdisconnected");
       if (state.hold) {
@@ -42,6 +45,9 @@ async function setup(page, role, initial = readiness, baseURL) {
     }
     if (path.endsWith("/itinerary")) return json({ itinerary: state.itinerary });
     if (path.endsWith("/documents")) return json({ documents: [] });
+    if (path.endsWith("/reservation-editor")) return json({ reservations: [], conflicts: [] });
+    if (path.endsWith("/memories")) return json({ memories: [] });
+    if (path.endsWith("/lessons")) return json({ lessons: [] });
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
@@ -173,11 +179,12 @@ test("a readiness 404 clears opted-in data only when trip access is also denied"
   await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
   await page.getByText("Edit trip title with revision protection", { exact: true }).click();
   await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
+  const previousTripReads = state.calls.filter(([path]) => path === `/api/v1/trips/${trip}`).length;
   state.expiryDelay = 0;
   state.status = 404;
   await expect(section.getByRole("alert")).toHaveText("Dietary and transfer options are unavailable for this session. Your trip access is unchanged; try again.");
   await expect(section.getByRole("button", { name: "Retry dietary and transfer options" })).toBeEnabled();
-  expect(state.calls.filter(([path]) => path === `/api/v1/trips/${trip}`).length).toBeGreaterThanOrEqual(2);
+  expect(state.calls.filter(([path]) => path === `/api/v1/trips/${trip}`).length).toBeGreaterThan(previousTripReads);
   expect(await page.evaluate(trip => window.Travel.itinerary(trip), trip)).not.toBeNull();
   await expect(page.getByRole("button", { name: "Save title" })).toBeVisible();
   await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toBeVisible();
@@ -201,6 +208,32 @@ test("a readiness 404 clears opted-in data only when trip access is also denied"
   await expect(section.getByText("Dietary and transfer options are unavailable offline. Reconnect to check their evidence.")).toBeVisible();
   await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toHaveCount(0);
 });
+
+for (const tripStatus of [0, 403, 503]) {
+  test(`a readiness 404 does not claim unchanged access when trip verification returns ${tripStatus}`, async ({ page, baseURL }) => {
+    const state = await setup(page, "editor", readiness, baseURL);
+    state.itinerary = [{ title: "Synthetic itinerary sentinel", kind: "activity", status: "confirmed", day: "2027-04-02", position: 1 }];
+    state.expiryDelay = 8_000;
+    await page.goto(`/trips/${trip}`);
+    const section = page.getByRole("region", { name: "Dietary and transfer options" });
+    await expect(section.getByText("Synthetic vegetarian option")).toBeVisible();
+    await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+    await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
+    const previousTripReads = state.calls.filter(([path]) => path === `/api/v1/trips/${trip}`).length;
+    state.expiryDelay = 0;
+    state.status = 404;
+    state.tripStatus = tripStatus;
+    await expect(section.getByRole("alert")).toHaveText("Dietary and transfer options are unavailable, and trip access could not be verified. Try again.");
+    await expect(section.getByText("Your trip access is unchanged", { exact: false })).toHaveCount(0);
+    await expect(section.getByRole("button", { name: "Retry dietary and transfer options" })).toBeEnabled();
+    expect(state.calls.filter(([path]) => path === `/api/v1/trips/${trip}`).length).toBeGreaterThan(previousTripReads);
+    expect(await page.evaluate(trip => window.Travel.itinerary(trip), trip)).not.toBeNull();
+    await expect(page.getByText("Synthetic itinerary sentinel", { exact: false })).toBeVisible();
+    state.tripStatus = 200;
+    await section.getByRole("button", { name: "Retry dietary and transfer options" }).click();
+    await expect(section.getByRole("alert")).toHaveText("Dietary and transfer options are unavailable for this session. Your trip access is unchanged; try again.");
+  });
+}
 
 test("a direct readiness 401 clears in-memory trip and edit controls and offers sign-in", async ({ page, baseURL }) => {
   const state = await setup(page, "editor", readiness, baseURL);

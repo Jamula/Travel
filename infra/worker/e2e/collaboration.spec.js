@@ -71,6 +71,7 @@ async function collaboration(page) {
       if (state.holdReadStatus === 200) return path.endsWith("/itinerary") ? json({ itinerary }) : denied(404);
       return denied(state.holdReadStatus);
     }
+    if (path.endsWith("/reservation-editor")) return json({ reservations: [], conflicts: [] });
     if (path === "/api/v1/trips/dashboard") return json({ trips: [], upcoming: [], active: [], archived: [], unscheduled: [], past: [] });
     if (path.startsWith(`/api/v1/trips/${secondTripId}`)) {
       if (path === `/api/v1/trips/${secondTripId}` && method === "GET") {
@@ -1122,6 +1123,25 @@ test("a removed member cannot replay or expose cached data on reconnect", async 
 });
 
 test("revoked session clears queued and cached private data and offers sign-in recovery", async ({ page, context }) => {
+  await page.addInitScript(() => {
+    window.syntheticReconnects = { started: 0, completed: 0 };
+    let travel;
+    Object.defineProperty(window, "Travel", {
+      configurable: true,
+      get: () => travel,
+      set(value) {
+        travel = value;
+        const listen = travel.listenReconnect;
+        travel.listenReconnect = reference => listen({
+          invokeMethodAsync(...args) {
+            if (args[0] !== "Reconnect") return reference.invokeMethodAsync(...args);
+            window.syntheticReconnects.started++;
+            return reference.invokeMethodAsync(...args).finally(() => window.syntheticReconnects.completed++);
+          },
+        });
+      },
+    });
+  });
   const state = await collaboration(page);
   await openTrip(page);
   await optIn(page);
@@ -1131,10 +1151,12 @@ test("revoked session clears queued and cached private data and offers sign-in r
   const queued = await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId });
   expect(queued).toHaveLength(1);
   const sessionsBeforeReconnect = state.sessionRequests;
+  const reconnectsBeforeFirst = await page.evaluate(() => window.syntheticReconnects.completed);
   state.network = true;
   state.access = 401;
   state.session = 401;
   await context.setOffline(false);
+  await expect.poll(() => page.evaluate(() => window.syntheticReconnects.completed)).toBe(reconnectsBeforeFirst + 1);
   await expect(page.getByText("You need to sign in to view this trip.")).toBeVisible();
   await expect(page.getByRole("link", { name: "Sign in with an invitation" })).toBeVisible();
   await expect(page.getByText(itineraryTitle, { exact: false })).toHaveCount(0);
@@ -1145,9 +1167,13 @@ test("revoked session clears queued and cached private data and offers sign-in r
   expect(state.sessionAtReplay).toBe(0);
   expect(state.committed).toHaveLength(0);
   expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);
+  const reconnectsBeforeSecond = await page.evaluate(() => window.syntheticReconnects.completed);
+  const sessionsBeforeSecond = state.sessionRequests;
+  const attemptsBeforeSecond = state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await expect.poll(() => state.sessionRequests).toBeGreaterThan(sessionsBeforeReconnect + 1);
-  expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);
+  await expect.poll(() => page.evaluate(() => window.syntheticReconnects.completed)).toBe(reconnectsBeforeSecond + 1);
+  await expect.poll(() => state.sessionRequests).toBeGreaterThan(sessionsBeforeSecond);
+  expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual(attemptsBeforeSecond);
   expect(state.committed).toHaveLength(0);
   expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
 });
