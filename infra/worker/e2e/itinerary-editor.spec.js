@@ -283,6 +283,7 @@ test("date-only conversion sends the displayed date even when it matches the tim
   const state = await setup(page);
   state.entries = [{ ...initial, dateOnly: false, localDate: "2027-04-02", startsAtUtc: "2027-04-02T09:30:00Z", timeZone: "UTC" }];
   await page.getByRole("button", { name: "Refresh itinerary" }).click();
+  await expect(page.getByText("Itinerary refreshed. Select an entry to edit its latest revision.")).toBeVisible();
   await page.getByRole("button", { name: "Edit itinerary entry: Synthetic existing walk" }).click();
   await page.getByLabel("Itinerary timing").selectOption("date");
   await page.getByRole("button", { name: "Save itinerary entry" }).click();
