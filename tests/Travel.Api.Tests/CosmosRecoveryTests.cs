@@ -163,10 +163,10 @@ public sealed class CosmosRecoveryTests
     private static async Task Invite(CosmosGateway gateway, string user, string role, int index, CancellationToken token)
     {
         var invite = TokenService.Hash($"synthetic-{role}-invite");
-        var command = await gateway.Query(Sql.Invite, [Id(index), Trip, Owner, null, role, invite, Expiry, Now, Trip, Owner, null, null, null, role, Trip, null, Trip], token);
+        var command = await gateway.Query(Sql.Invite, [Id(index), Trip, Owner, null, role, invite, Expiry, Now, Trip, Owner, null, null, null, role, Trip, null, Trip, null, Trip, null, Now], token);
         Assert.AreEqual(1, command.Rows.Count);
         var redeemed = await gateway.Query(Sql.Redeem, [Id(index + 1), user, TokenService.Hash($"synthetic-{role}-session"), Id(index + 2),
-            TokenService.Hash($"synthetic-{role}-csrf"), $"Synthetic {role}", Now, Expiry, invite, Now], token);
+            TokenService.Hash($"synthetic-{role}-csrf"), $"Synthetic {role}", Now, Expiry, invite, Now, null], token);
         Assert.AreEqual(1, redeemed.Rows.Count);
     }
 

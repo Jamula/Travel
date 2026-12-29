@@ -499,8 +499,10 @@ public sealed class TripItTests
                 ["pending-" + index, owner.Trip, member, "request", "synthetic", "synthetic", "2027-01-01T00:00:00Z", "2026-12-21T00:00:00Z", 0], default);
         var invitation = await factory.Send("POST", "/api/v1/auth/invites", owner, new { tripId = owner.Trip, role = "viewer", targetUserId = member });
         Assert.AreEqual(HttpStatusCode.Created, invitation.StatusCode, await invitation.Content.ReadAsStringAsync());
-        var accepted = await factory.Send("POST", "/api/v1/auth/accept-invite", body: new { token = (await Body(invitation)).Get("token") });
+        var accepted = await factory.Send("POST", "/api/v1/auth/accept-invite", owner, new { token = (await Body(invitation)).Get("token") });
         Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
+        Assert.AreEqual(owner.Token, accepted.Headers.GetValues("Set-Cookie")
+            .Single(header => header.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal)).Split(';')[0].Split('=', 2)[1]);
         Assert.AreEqual(0, await factory.Count("tripit_state"));
         CollectionAssert.Contains(factory.Gateway.Statements, TripItStatement("DeleteOwnerState"));
         CollectionAssert.Contains(factory.Gateway.Statements, TripItStatement("DeleteOwnerDrafts"));

@@ -55,6 +55,85 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Targeted_invitation_acceptance_sends_explicit_consent_and_existing_csrf()
+    {
+        var requests = new List<(string Path, string? Csrf, string? Body)>();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add((path, request.Headers.TryGetValues("X-Travel-CSRF", out var csrf) ? csrf.Single() : null, request.Content?.ReadAsStringAsync().Result));
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" : """{"userId":"synthetic","tripId":"trip"}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.AcceptInviteAsync("synthetic-token", null);
+        Assert.IsTrue(result.IsSuccess);
+        Assert.AreEqual("trip", result.Value!.TripId);
+        Assert.AreEqual("synthetic-csrf", requests[1].Csrf);
+        var payload = JsonDocument.Parse(requests[1].Body!).RootElement;
+        Assert.AreEqual("synthetic-token", payload.GetProperty("token").GetString());
+        Assert.IsTrue(payload.GetProperty("consent").GetBoolean());
+        Assert.AreEqual(JsonValueKind.Null, payload.GetProperty("displayName").ValueKind);
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("   ")]
+    public async Task Login_page_sends_null_for_blank_signed_out_names_to_reach_targeted_sign_in_guidance(string name)
+    {
+        var requests = new List<string>();
+        var handler = new StubHandler(async (request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return JsonResponse("{}", HttpStatusCode.Unauthorized);
+            var body = await request.Content!.ReadAsStringAsync();
+            requests.Add(body);
+            using var payload = JsonDocument.Parse(body);
+            return payload.RootElement.GetProperty("displayName").ValueKind == JsonValueKind.Null ?
+                JsonResponse("""{"error":{"code":"unauthorized","message":"A valid session is required."}}""", HttpStatusCode.Unauthorized) :
+                JsonResponse("""{"error":{"code":"invalid_request","message":"The request is invalid."}}""", HttpStatusCode.BadRequest);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var page = LoginPage(api, "synthetic-targeted", name);
+        await (Task)typeof(Login).GetMethod("AcceptAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(page, null)!;
+        var sent = JsonDocument.Parse(requests.Single()).RootElement;
+        Assert.AreEqual("synthetic-targeted", sent.GetProperty("token").GetString());
+        Assert.AreEqual(JsonValueKind.Null, sent.GetProperty("displayName").ValueKind);
+        Assert.IsTrue(sent.GetProperty("consent").GetBoolean());
+        var message = (string)typeof(Login).GetField("message", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
+        Assert.Contains("Sign in to the Travel account this invitation was sent to", message);
+        Assert.AreEqual("synthetic-targeted", typeof(Login).GetField("token", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page));
+    }
+
+    [TestMethod]
+    [DataRow("", false)]
+    [DataRow("Synthetic traveler", false)]
+    [DataRow("Synthetic traveler", true)]
+    public async Task Login_page_preserves_new_account_name_guidance_and_omits_names_when_signed_in(string name, bool authenticated)
+    {
+        var requests = new List<string>();
+        var handler = new StubHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return authenticated ? JsonResponse("""{"userId":"synthetic","csrfToken":"synthetic-csrf"}""") : JsonResponse("{}", HttpStatusCode.Unauthorized);
+            requests.Add(await request.Content!.ReadAsStringAsync());
+            return JsonResponse("""{"error":{"code":"invalid_request","message":"The request is invalid."}}""", HttpStatusCode.BadRequest);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var page = LoginPage(api, "synthetic-new", name, authenticated);
+        await (Task)typeof(Login).GetMethod("AcceptAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(page, null)!;
+        var sent = JsonDocument.Parse(requests.Single()).RootElement;
+        Assert.AreEqual("synthetic-new", sent.GetProperty("token").GetString());
+        if (name.Length > 0 && !authenticated) Assert.AreEqual(name, sent.GetProperty("displayName").GetString());
+        else Assert.AreEqual(JsonValueKind.Null, sent.GetProperty("displayName").ValueKind);
+        Assert.IsTrue(sent.GetProperty("consent").GetBoolean());
+        var message = (string)typeof(Login).GetField("message", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
+        if (authenticated) Assert.Contains("sign out and enter a display name", message);
+        else if (name.Length == 0) Assert.Contains("Enter a display name if this invitation creates a new account", message);
+        else Assert.AreEqual("The request is invalid.", message);
+    }
+
+    [TestMethod]
     public async Task MalformedErrorDoesNotLeakResponseContent()
     {
         var handler = new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("private sentinel", Encoding.UTF8, "text/plain") });
@@ -1499,6 +1578,17 @@ public sealed class TravelApiTests
 
     private static HttpResponseMessage JsonResponse(string body, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private static Login LoginPage(TravelApi api, string token, string name, bool authenticated = false)
+    {
+        var page = new Login();
+        typeof(Login).GetProperty("Api", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(page, api);
+        typeof(Login).GetField("token", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(page, token);
+        typeof(Login).GetField("name", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(page, name);
+        if (authenticated) typeof(Login).GetField("session", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(page, new SessionInfo("synthetic", "synthetic-session", false, "synthetic-csrf"));
+        return page;
+    }
 
     private static string ImportDraftResponse(string state, long revision, bool? imported = null, bool candidates = true, string tripId = "trip",
         string draftId = "draft", bool includeCalendar = true, bool includeSource = true) => JsonSerializer.Serialize(new

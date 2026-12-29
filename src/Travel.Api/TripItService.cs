@@ -20,7 +20,8 @@ public static class TripItRegistration
             client.Timeout = TimeSpan.FromSeconds(15);
         }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddScoped<TripItService>();
-        services.AddHostedService<TripItCleanupService>();
+        services.AddSingleton<TripItCleanupService>();
+        services.AddHostedService(provider => provider.GetRequiredService<TripItCleanupService>());
         return services;
     }
 

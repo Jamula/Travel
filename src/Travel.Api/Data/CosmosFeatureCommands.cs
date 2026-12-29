@@ -123,8 +123,12 @@ internal static class CosmosFeatureCommands
                 var lostOwnership = operation != "member_add" && member?.Text("role") == "owner" && S(a[5]) != "owner";
                 if (operation == "member_add")
                     c.New("member", [S(a[3])!, S(a[4])!], CosmosRow.Map(("trip_id", a[3]), ("user_id", a[4]), ("role", a[5]), ("created_at", a[6])), S(a[3]));
-                else if (operation == "member_change") { member!.Values["role"] = a[5]; c.Put(member); }
-                else c.Delete(member!);
+                else if (operation == "member_change")
+                {
+                    if (member!.Text("role") != S(a[5])) await CosmosInvitations.Invalidate(c, S(a[3])!, S(a[4])!, S(a[0])!);
+                    member.Values["role"] = a[5]; c.Put(member);
+                }
+                else { await CosmosInvitations.Invalidate(c, S(a[3])!, S(a[4])!, S(a[0])!); c.Delete(member!); }
                 if (lostOwnership)
                     await CosmosTripIt.LoseOwnership(c, S(a[3])!, S(a[4])!);
                 c.Audit(S(a[2])!, S(a[3]), operation == "member_add" ? "member.add" : operation == "member_change" ? "member.role" : "member.remove", S(a[6])!);

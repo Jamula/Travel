@@ -62,6 +62,9 @@ async function forgetTrip(user, trip) {
   await clearQueue(user, trip);
 }
 globalThis.Travel = {
+  invitationToken() { try { return sessionStorage.getItem("travel.invitation"); } catch { return null; } },
+  rememberInvitation(token) { try { if (token) sessionStorage.setItem("travel.invitation", token); else sessionStorage.removeItem("travel.invitation"); } catch {} },
+  forgetInvitation() { try { sessionStorage.removeItem("travel.invitation"); } catch {} },
   measure(operation, outcome, duration) {
     const allowedOperations = new Set(["session", "login", "trips", "trip", "collaboration", "offline_replay"]);
     const allowedOutcomes = new Set(["success", "failure", "unauthorized", "not_found", "conflict"]);

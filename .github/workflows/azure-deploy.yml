@@ -50,7 +50,7 @@ jobs:
           RESOLVED_SHA: ${{ needs.release-gates.outputs.resolved_sha }}
         run: |
           pwsh -NoProfile -File infra/azure/publish.ps1
-          cp infra/azure/deploy.sh infra/azure/verify-release.mjs artifacts/azure/
+          cp infra/azure/deploy.sh infra/azure/verify-release.mjs infra/azure/verify-cosmos-index.mjs infra/azure/run-cosmos-index.mjs artifacts/azure/
       - name: Upload gated Azure packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -64,6 +64,9 @@ jobs:
     needs: [release-gates, package]
     runs-on: ubuntu-latest
     environment: preview
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: azure-deploy-${{ github.repository }}-preview
       cancel-in-progress: false
@@ -73,6 +76,20 @@ jobs:
         with:
           name: azure-release-${{ needs.release-gates.outputs.resolved_sha }}
           path: artifacts/azure
+      - name: Authenticate preview Cosmos index readiness
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_COSMOS_READINESS_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_COSMOS_READINESS_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_COSMOS_READINESS_SUBSCRIPTION_ID }}
+      - name: Verify preview Cosmos collaboration index
+        timeout-minutes: 6
+        env:
+          AZURE_COSMOS_RESOURCE_GROUP: ${{ vars.AZURE_COSMOS_RESOURCE_GROUP }}
+          AZURE_COSMOS_ACCOUNT: ${{ vars.AZURE_COSMOS_ACCOUNT }}
+          AZURE_COSMOS_DATABASE: ${{ vars.AZURE_COSMOS_DATABASE || 'travel' }}
+          AZURE_COSMOS_CONTAINER: ${{ vars.AZURE_COSMOS_PREVIEW_CONTAINER || 'preview-data' }}
+        run: node artifacts/azure/run-cosmos-index.mjs
       - name: Preflight preview Azure configuration and credentials
         env:
           DEPLOYMENT_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN }}
@@ -119,6 +136,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     concurrency:
       group: azure-deploy-${{ github.repository }}-production
       cancel-in-progress: false
@@ -128,6 +146,20 @@ jobs:
         with:
           name: azure-release-${{ needs.release-gates.outputs.resolved_sha }}
           path: artifacts/azure
+      - name: Authenticate production Cosmos index readiness
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_COSMOS_READINESS_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_COSMOS_READINESS_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_COSMOS_READINESS_SUBSCRIPTION_ID }}
+      - name: Verify production Cosmos collaboration index
+        timeout-minutes: 6
+        env:
+          AZURE_COSMOS_RESOURCE_GROUP: ${{ vars.AZURE_COSMOS_RESOURCE_GROUP }}
+          AZURE_COSMOS_ACCOUNT: ${{ vars.AZURE_COSMOS_ACCOUNT }}
+          AZURE_COSMOS_DATABASE: ${{ vars.AZURE_COSMOS_DATABASE || 'travel' }}
+          AZURE_COSMOS_CONTAINER: ${{ vars.AZURE_COSMOS_CONTAINER || 'data' }}
+        run: node artifacts/azure/run-cosmos-index.mjs
       - name: Find the last verified production artifact
         id: baseline
         env:

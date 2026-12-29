@@ -7,8 +7,10 @@ internal static class CosmosCommands
     private static readonly (string Sql, CosmosCommand Command)[] Commands =
     [
         (Sql.Health, new("health", true, 0)), (Sql.Session, new("session", true, 2)),
-        (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 17)),
-        (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.Redeem, new("redeem", false, 10)),
+        (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 21)),
+        (Sql.InviteNonmember, new("invite-nonmember", false, 23)),
+        (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.CancelInvite, new("cancel-invite", false, 8)), (Sql.Redeem, new("redeem", false, 11)),
+        (Sql.Redeem, new("redeem", false, 10)), (Sql.RedeemTargeted, new("redeem-targeted", false, 8)),
         (Sql.Recovery, new("recovery", false, 10)), (Sql.RotateRecovery, new("rotate", false, 6)),
         (Sql.RevokeSession, new("revoke-session", false, 4)), (Sql.RevokeMemberSession, new("revoke-member-session", false, 6)),
         (Sql.Trips, new("trips", true, 1)), (Sql.Trip, new("trip", true, 2)), (Sql.Member, new("member", true, 2)),
@@ -40,15 +42,18 @@ internal static class CosmosCommands
         (ImportSql.Existing, new("import-existing", true, 1)), (ImportSql.Known, new("import-known", true, 1)),
         (ImportSql.Confirm, new("import-confirm", false, 8)), (ImportSql.Command, new("import-command", false, 21)),
         (M04Sql.Messages, new("messages", true, 3)), (M04Sql.Message, new("message", true, 2)),
-        (M04Sql.Trip, new("m04-trip", true, 1)), (M04Sql.Command, new("collaboration-command", true, 3)),
+        (M04Sql.Trip, new("m04-trip", true, 1)), (M04Sql.Command, new("collaboration-command", true, 4)),
         (M04Sql.Conflicts, new("conflicts", true, 1)), (M04Sql.Conflict, new("conflict", true, 1)),
         (M04Sql.History, new("history", true, 1)), (M04Sql.Identities, new("identities", true, 1)),
+        (M04Sql.PurgeTarget, new("purge-target", true, 3)), (M04Sql.PurgeCandidates, new("purge-candidates", true, 2)),
+        (M04Sql.Purge, new("purge", false, 14)),
+        (M04Sql.PurgeRemaining, new("purge-remaining", true, 7)),
         (M04Sql.Identity, new("identity", true, 4)), (M04Sql.IdentityLink, new("identity-link", false, 9)),
         (M04Sql.IdentitySignIn, new("identity-signin", false, 9)),
         (M04Sql.IdentityUnlink, new("identity-unlink", false, 4)), (M04Sql.ContinuationCreate, new("identity-continuation-create", false, 11)),
         (M04Sql.ContinuationBind, new("identity-continuation-bind", false, 10)), (M04Sql.ContinuationComplete, new("identity-continuation-complete", false, 19)),
-        (M04Sql.Create, new("message-create", false, 16)),
-        (M04Sql.EditMessage, new("message-edit", false, 18)), (M04Sql.EditTrip, new("m04-edit", false, 15)),
+        (M04Sql.Create, new("message-create", false, 17)),
+        (M04Sql.EditMessage, new("message-edit", false, 19)), (M04Sql.EditTrip, new("m04-edit", false, 16)),
         (McpSql.Grant, new("grant", false, 13)), (McpSql.GrantBound, new("grant-bound", false, 19)),
         (McpSql.BoundGrant, new("mcp-bound-grant", true, 5)), (McpSql.Revoke, new("mcp-revoke", false, 3)),
         (McpSql.Authenticate, new("mcp-authenticate", true, 3)), (McpSql.Find, new("mcp-find", true, 3)),
@@ -127,7 +132,8 @@ internal static class CosmosCommands
                         ("expires_at", session.Text("expires_at")), ("is_owner", user.Number("is_owner")))] : [];
             case "invite-target":
                 var invite = await c.Invite(S(a[0]));
-                return invite is not null && invite.Text("consumed_at") is null && Active(invite.Text("expires_at"), S(a[1])) ?
+                return invite is not null && invite.Text("consumed_at") is null && Active(invite.Text("expires_at"), S(a[1])) &&
+                    await CosmosInvitations.Current(c, invite) ?
                     [CosmosRow.Map(("target_user_id", invite.Text("target_user_id")), ("trip_id", invite.Text("trip_id")), ("role", invite.Text("role")))] : [];
             case "trips" or "m03-trips":
                 var trips = new List<object?>();
@@ -176,29 +182,94 @@ internal static class CosmosCommands
                 Recovery(c, S(a[12])!, S(a[1])!, S(a[8])!, S(a[13])!);
                 c.Audit(S(a[1])!, S(a[2]), "owner.bootstrap", S(a[13])!);
                 return [CosmosRow.Map(("id", a[0]), ("user_id", a[1]), ("trip_id", a[2]), ("session_id", a[5]))];
-            case "invite":
+            case "invite" or "invite-nonmember":
+                var fence = a[3] is null ? null : await CosmosInvitations.Fence(c, S(a[1])!, S(a[3])!);
+                var pending = CosmosInvitations.Pending(fence, S(a[20]));
                 if (!await c.Owner(S(a[8]), S(a[9])) || a[3] is not null && await c.User(S(a[3])) is null ||
+                    n == "invite-nonmember" && await c.Member(S(a[21]), S(a[22])) is not null ||
                     a[3] is not null && S(a[13]) != "owner" && (await c.Member(S(a[14]), S(a[15])))?.Text("role") == "owner" && await c.Owners(S(a[16])!) == 1 ||
+                    a[3] is not null && pending.Count >= 32 ||
                     await c.Invite(S(a[5])) is not null || await c.Read("invite-id", S(a[0])!) is not null) return [];
+                if (a[3] is not null)
+                {
+                    pending[S(a[5])!] = S(a[6])!;
+                    CosmosInvitations.Save(c, fence, S(a[1])!, S(a[3])!, CosmosInvitations.Generation(fence), pending);
+                }
                 c.New("invite", [S(a[5])!], CosmosRow.Map(("id", a[0]), ("trip_id", a[1]), ("created_by", a[2]), ("target_user_id", a[3]),
-                    ("role", a[4]), ("token_hash", a[5]), ("expires_at", a[6]), ("created_at", a[7]), ("consumed_at", null), ("consumed_by", null)), S(a[1]));
-                c.New("invite-id", [S(a[0])!], CosmosRow.Map(("id", a[0])));
+                    ("role", a[4]), ("token_hash", a[5]), ("expires_at", a[6]), ("created_at", a[7]), ("consumed_at", null), ("consumed_by", null),
+                    ("generation", a[3] is null ? null : CosmosInvitations.Generation(fence))), S(a[1]));
+                c.New("invite-id", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("token_hash", a[5])));
                 c.Audit(S(a[2])!, S(a[1]), "invite.create", S(a[7])!);
                 return [CosmosRow.Map(("id", a[0]))];
+            case "cancel-invite":
+                var index = await c.Read("invite-id", S(a[0])!);
+                var cancellation = index?.Text("token_hash") is { } hash ? await c.Invite(hash) : null;
+                if (cancellation is null) cancellation = await c.LegacyInvite(S(a[1])!, S(a[0])!);
+                if (cancellation is null || cancellation.Text("trip_id") != S(a[1]) || !await c.Owner(S(a[6]), S(a[7]))) return [];
+                if (cancellation.Text("consumed_at") is not null) return [CosmosRow.Map(("id", a[0]))];
+                if (index is not null && index.Text("token_hash") is null && cancellation.Text("token_hash") is { } tokenHash)
+                { index.Values["token_hash"] = tokenHash; c.Put(index); }
+                else if (index is null && cancellation.Text("token_hash") is { } legacyHash)
+                    c.New("invite-id", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("token_hash", legacyHash)));
+                cancellation.Values["consumed_at"] = a[3]; cancellation.Values["cancelled_by"] = a[2]; c.Put(cancellation);
+                if (cancellation.Text("target_user_id") is { } recipient)
+                    await CosmosInvitations.Release(c, S(a[1])!, recipient, cancellation.Text("token_hash")!, S(a[3]));
+                c.Audit(S(a[2])!, S(a[1]), "invite.cancel", S(a[3])!);
+                return [CosmosRow.Map(("id", a[0]))];
+            case "redeem-targeted":
+                var existingHash = S(a[3]);
+                var existingNow = S(a[2]);
+                var existingSession = await c.Session(S(a[1]));
+                var existingInvite = await c.Invite(existingHash);
+                if (existingInvite is null || existingInvite.Text("target_user_id") is not { } existingTarget ||
+                    existingTarget != S(a[5]) || existingSession is null || existingSession.Text("user_id") != existingTarget ||
+                    existingSession.Text("revoked_at") is not null || !Active(existingSession.Text("expires_at"), S(a[7])) ||
+                    existingInvite.Text("consumed_at") is not null || !Active(existingInvite.Text("expires_at"), existingNow) ||
+                    !await CosmosInvitations.Current(c, existingInvite) || !await c.Command(S(a[0])!)) return [];
+                var existingMember = await c.Member(existingInvite.Text("trip_id"), existingTarget);
+                if (existingInvite.Text("role") != "owner" && existingMember?.Text("role") == "owner" &&
+                    await c.Owners(existingInvite.Text("trip_id")!) == 1) return [];
+                await CosmosInvitations.Release(c, existingInvite.Text("trip_id")!, existingTarget, existingHash!, existingNow);
+                existingInvite.Values["consumed_at"] = existingNow; existingInvite.Values["consumed_by"] = existingTarget; c.Put(existingInvite);
+                if (existingMember?.Text("role") == "owner" && existingInvite.Text("role") != "owner")
+                    await CosmosTripIt.LoseOwnership(c, existingInvite.Text("trip_id")!, existingTarget);
+                if (existingMember is not null)
+                {
+                    if (existingMember.Text("role") != existingInvite.Text("role"))
+                        await CosmosInvitations.Invalidate(c, existingInvite.Text("trip_id")!, existingTarget, S(a[0])!);
+                    existingMember.Values["role"] = existingInvite.Text("role"); c.Put(existingMember);
+                }
+                else c.New("member", [existingInvite.Text("trip_id")!, existingTarget], CosmosRow.Map(("trip_id", existingInvite.Text("trip_id")),
+                    ("user_id", existingTarget), ("role", existingInvite.Text("role")), ("created_at", existingNow)), existingInvite.Text("trip_id"));
+                c.Audit(existingTarget, existingInvite.Text("trip_id"), "invite.redeem", existingNow!);
+                return [CosmosRow.Map(("id", a[0]), ("user_id", existingTarget), ("trip_id", existingInvite.Text("trip_id")),
+                    ("session_id", existingSession.Text("id")), ("expires_at", existingSession.Text("expires_at")))];
             case "redeem":
-                var redeem = await c.Invite(S(a[8]));
-                if (redeem is null || redeem.Text("consumed_at") is not null || !Active(redeem.Text("expires_at"), S(a[9])) ||
+                var inviteHash = S(a[8]);
+                var redeemNow = S(a[9]);
+                var redeemPrincipal = a.Length > 10 ? S(a[10]) : null;
+                var redeem = await c.Invite(inviteHash);
+                if (redeem is null || redeem.Text("consumed_at") is not null || !Active(redeem.Text("expires_at"), redeemNow) ||
+                    !await CosmosInvitations.Current(c, redeem) ||
+                    redeem.Text("target_user_id") is { } principal && principal != redeemPrincipal ||
                     redeem.Text("target_user_id") is { } target && redeem.Text("role") != "owner" &&
                     (await c.Member(redeem.Text("trip_id"), target))?.Text("role") == "owner" && await c.Owners(redeem.Text("trip_id")!) == 1 ||
                     !await c.Command(S(a[0])!) || await c.Session(S(a[3])) is not null || await c.SessionHash(S(a[2])!)) return [];
                 var userId = redeem.Text("target_user_id") ?? S(a[1])!;
+                if (redeem.Text("target_user_id") is { } invited)
+                    await CosmosInvitations.Release(c, redeem.Text("trip_id")!, invited, inviteHash!, S(a[6]));
                 if (redeem.Text("target_user_id") is null)
                     c.New("user", [userId], CosmosRow.Map(("id", userId), ("display_name", a[5]), ("is_owner", 0), ("created_at", a[6])));
                 redeem.Values["consumed_at"] = a[6]; redeem.Values["consumed_by"] = userId; c.Put(redeem);
                 var oldMember = await c.Member(redeem.Text("trip_id"), userId);
                 if (oldMember?.Text("role") == "owner" && redeem.Text("role") != "owner")
                     await CosmosTripIt.LoseOwnership(c, redeem.Text("trip_id")!, userId);
-                if (oldMember is not null) { oldMember.Values["role"] = redeem.Text("role"); c.Put(oldMember); }
+                if (oldMember is not null)
+                {
+                    if (oldMember.Text("role") != redeem.Text("role") && redeem.Text("target_user_id") is not null)
+                        await CosmosInvitations.Invalidate(c, redeem.Text("trip_id")!, userId, S(a[0])!);
+                    oldMember.Values["role"] = redeem.Text("role"); c.Put(oldMember);
+                }
                 else c.New("member", [redeem.Text("trip_id")!, userId], CosmosRow.Map(("trip_id", redeem.Text("trip_id")),
                     ("user_id", userId), ("role", redeem.Text("role")), ("created_at", a[6])), redeem.Text("trip_id"));
                 Session(c, S(a[3])!, userId, S(a[2])!, S(a[4])!, S(a[7])!, S(a[6])!);
@@ -252,8 +323,13 @@ internal static class CosmosCommands
                     !await c.Command(S(a[0])!)) return [];
                 if (targetMember.Text("role") == "owner" && (n == "remove-member" || S(a[4]) != "owner"))
                     await CosmosTripIt.LoseOwnership(c, S(a[2])!, S(a[3])!);
-                if (n == "change-member") { targetMember.Values["role"] = a[4]; c.Put(targetMember); }
-                else c.Delete(targetMember);
+                if (n == "change-member")
+                {
+                    if (targetMember.Text("role") != S(a[4]))
+                        await CosmosInvitations.Invalidate(c, S(a[2])!, S(a[3])!, S(a[0])!);
+                    targetMember.Values["role"] = a[4]; c.Put(targetMember);
+                }
+                else { await CosmosInvitations.Invalidate(c, S(a[2])!, S(a[3])!, S(a[0])!); c.Delete(targetMember); }
                 c.Audit(S(a[1])!, S(a[2]), n == "change-member" ? "member.role" : "member.remove", S(a[n == "change-member" ? 5 : 4])!);
                 return [n == "change-member" ? CosmosRow.Map(("user_id", a[3]), ("role", a[4])) : CosmosRow.Map(("user_id", a[3]))];
             case "save-document":
@@ -267,6 +343,7 @@ internal static class CosmosCommands
                 return [CosmosRow.Map(("key", a[1]))];
             default: return null;
         }
+
     }
 
     private static void Session(CosmosContext c, string id, string user, string hash, string csrf, string expiry, string now) =>
@@ -287,5 +364,45 @@ internal static class CosmosCommands
             foreach (var key in new[] { "start_date", "end_date", "budget", "currency", "time_zone", "preferences" })
                 result[key] = trip.Values.GetValueOrDefault(key);
         return result;
+    }
+}
+
+internal static class CosmosInvitations
+{
+    private const string Initial = "initial";
+    internal static Task<CosmosRow?> Fence(CosmosContext c, string trip, string user) => c.Read("invite-fence", trip, user);
+    internal static string Generation(CosmosRow? fence) => fence?.Text("generation") ?? Initial;
+    internal static Dictionary<string, string> Pending(CosmosRow? fence, string? now)
+    {
+        var pending = fence?.Values.GetValueOrDefault("pending");
+        var values = pending is Dictionary<string, object?> rows ? rows.Where(pair => pair.Value is string)
+            .ToDictionary(pair => pair.Key, pair => (string)pair.Value!, StringComparer.Ordinal) :
+            pending is Dictionary<string, string> strings ? strings : [];
+        return values.Where(pair => now is not null && string.CompareOrdinal(pair.Value, now) > 0)
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+    }
+    internal static void Save(CosmosContext c, CosmosRow? fence, string trip, string user, string generation, Dictionary<string, string> pending)
+    {
+        var values = CosmosRow.Map(("trip_id", trip), ("target_user_id", user), ("generation", generation), ("pending", pending));
+        if (fence is null) c.New("invite-fence", [trip, user], values, trip);
+        else { fence.Values["generation"] = generation; fence.Values["pending"] = pending; c.Put(fence); }
+    }
+    internal static async Task<bool> Current(CosmosContext c, CosmosRow invite)
+    {
+        if (invite.Text("target_user_id") is not { } target) return true;
+        var fence = await Fence(c, invite.Text("trip_id")!, target);
+        return (invite.Text("generation") ?? Initial) == Generation(fence);
+    }
+    internal static async Task Invalidate(CosmosContext c, string trip, string user, string command)
+    {
+        var fence = await Fence(c, trip, user);
+        Save(c, fence, trip, user, command, []);
+    }
+    internal static async Task Release(CosmosContext c, string trip, string user, string hash, string? now)
+    {
+        var fence = await Fence(c, trip, user);
+        if (fence is null) return;
+        var pending = Pending(fence, now);
+        if (pending.Remove(hash)) Save(c, fence, trip, user, Generation(fence), pending);
     }
 }

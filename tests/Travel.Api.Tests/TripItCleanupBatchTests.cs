@@ -33,13 +33,14 @@ public sealed class TripItCleanupBatchTests
         Assert.AreEqual(HttpStatusCode.Created, invitation.StatusCode);
         var inviteToken = (await Body(invitation)).GetProperty("token").GetString();
         factory.Gateway.Fail = Statement("DeleteOwnerState");
-        var accepted = await factory.Send("POST", "/api/v1/auth/accept-invite", body: new { token = inviteToken });
+        var accepted = await factory.Send("POST", "/api/v1/auth/accept-invite", owner, new { token = inviteToken });
         Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
         var cookie = accepted.Headers.GetValues("Set-Cookie").Single(header => header.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
+        Assert.AreEqual(owner.Token, cookie.Split(';')[0].Split('=', 2)[1]);
         var session = await factory.Send("GET", "/api/v1/auth/session", cookie: cookie.Split(';')[0]);
         Assert.AreEqual(HttpStatusCode.OK, session.StatusCode);
         Assert.AreEqual(owner.User, (await Body(session)).GetProperty("userId").GetString());
-        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", "/api/v1/auth/accept-invite", body: new { token = inviteToken })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("POST", "/api/v1/auth/accept-invite", owner, new { token = inviteToken })).StatusCode);
         Assert.AreEqual("viewer", await factory.Role(owner.Trip, owner.User));
         Assert.AreEqual(1, await factory.Count("tripit_cleanup"));
 
