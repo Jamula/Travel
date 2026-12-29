@@ -114,7 +114,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         }
     }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
-    private TripItCleanupService Cleanup => app.Services.GetServices<IHostedService>().OfType<TripItCleanupService>().Single();
+    private TripItCleanupService Cleanup => app.Services.GetRequiredService<TripItCleanupService>();
 
     internal async Task StartCollaborationIndexAsync(CancellationToken token)
     {
@@ -162,7 +162,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         {
             await pipeline(context);
         }
-        catch (CollaborationScanPendingException) when (!context.Response.HasStarted)
+        catch (Exception exception) when (exception is CollaborationScanPendingException or InvitationScanPendingException && !context.Response.HasStarted)
         {
             context.Response.Headers.Remove("Set-Cookie");
             context.Response.Headers.RetryAfter = "1";

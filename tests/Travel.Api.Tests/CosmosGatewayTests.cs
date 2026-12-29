@@ -117,7 +117,7 @@ public sealed class CosmosGatewayTests
         var invitation = TokenService.Hash("next-owner");
         await Invite(gateway, TokenService.NewId(), trip, owner, null, "owner", invitation, now, future);
         await gateway.Query(Sql.Redeem, [TokenService.NewId(), next, TokenService.Hash("next-session"), TokenService.NewId(), TokenService.Hash("next-csrf"),
-            "Synthetic next", now, future, invitation, now], default);
+            "Synthetic next", now, future, invitation, now, null], default);
         for (var index = 0; index < 80; index++)
         {
             await gateway.Query(TripItStatement("SaveState"), ["request-" + index, trip, owner, "request", "token", "secret", future, now, 0, null, null, trip, owner, trip, owner, 0], default);
@@ -297,6 +297,103 @@ public sealed class CosmosGatewayTests
         Assert.IsFalse(data.Contains("private-token", StringComparison.Ordinal));
         Assert.IsTrue(store.Snapshot().Any(item => item.Type == "audit"));
     }
+
+    [TestMethod]
+    public async Task Legacy_invitation_cancellation_finds_an_active_token_beyond_one_hundred_unindexed_records()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string expired = "2026-12-01T00:00:00Z";
+        const string future = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("synthetic-recovery"), now, future);
+        for (var index = 0; index < 120; index++)
+        {
+            var token = TokenService.Hash("synthetic-unused-" + index);
+            var item = LegacyInvitation("synthetic-unused-" + index, trip, token, index % 2 == 0 ? expired : future, index % 2 == 0 ? null : now);
+            await store.Commit([new(item)], default);
+        }
+        const string id = "synthetic-legacy-target";
+        var hash = TokenService.Hash("synthetic-active-token");
+        await store.Commit([new(LegacyInvitation(id, trip, hash, future, null))], default);
+        Assert.AreEqual(trip, (await gateway.Query(Sql.InviteTarget, [hash, now], default)).First!.Value.Text("trip_id"));
+        Assert.IsNull(await store.Get(LegacyId("invite-id", id), default));
+        Assert.AreEqual(id, (await gateway.Query(Sql.CancelInvite, [id, trip, owner, now, id, trip, trip, owner], default)).First!.Value.Text("id"));
+        Assert.AreEqual(hash, (await store.Get(LegacyId("invite-id", id), default))!.Data.Text("token_hash"));
+        Assert.AreEqual(now, (await store.Get(LegacyId("invite", hash), default))!.Data.Text("consumed_at"));
+        Assert.AreEqual(0, (await gateway.Query(Sql.InviteTarget, [hash, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.Redeem, [TokenService.NewId(), TokenService.NewId(), TokenService.Hash("synthetic-session"), TokenService.NewId(),
+            TokenService.Hash("synthetic-csrf"), "Synthetic", now, future, hash, now, null], default)).Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Legacy_invitation_scan_resumes_after_overflow_and_preserves_cursor_on_page_failure()
+    {
+        var index = typeof(CosmosStore).GetNestedType("InvitationIndex", System.Reflection.BindingFlags.NonPublic)!;
+        var state = Activator.CreateInstance(typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.InvitationScanState", true)!, nonPublic: true)!;
+        var method = index.GetMethod("FindLegacy", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        Task<(CosmosItem? Item, string? Cursor, bool Complete)> Find(string id, Func<string?, CancellationToken, Task<(IReadOnlyList<CosmosItem>, string?)>> page) =>
+            (Task<(CosmosItem? Item, string? Cursor, bool Complete)>)method.Invoke(null, [id, state, page, CancellationToken.None])!;
+        var first = Enumerable.Range(0, 100).Select(number => LegacyInvitation("unused-" + number, "trip", "synthetic", "future", null)).ToArray();
+        var target = LegacyInvitation("target", "trip", "synthetic-token", "future", null);
+        var cursors = new List<string?>();
+        var page = 0;
+        Task<(IReadOnlyList<CosmosItem>, string?)> Pages(string? cursor, CancellationToken token)
+        {
+            cursors.Add(cursor);
+            page++;
+            return Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(page switch
+            {
+                1 => (first, "one"),
+                2 => ([], "two"),
+                3 => ([target], "unused"),
+                _ => ([], null)
+            });
+        }
+        var overflow = await Find("target", Pages);
+        Assert.IsNull(overflow.Item);
+        Assert.AreEqual("one", overflow.Cursor);
+        Assert.IsFalse(overflow.Complete);
+        var found = await Find("target", Pages);
+        Assert.AreEqual("target", found.Item!.Data.Text("id"));
+        Assert.IsTrue(found.Complete);
+        CollectionAssert.AreEqual(new[] { (string?)null, "one", "two" }, cursors);
+        var samePage = await Find("target", (_, _) => Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>((first.Append(target).ToArray(), "unused")));
+        Assert.AreEqual("target", samePage.Item!.Data.Text("id"));
+        Assert.IsTrue(samePage.Complete);
+        var missing = await Find("missing", (_, _) => Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([], null)));
+        Assert.IsNull(missing.Item);
+        Assert.IsTrue(missing.Complete);
+
+        var attempts = 0;
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(() => Find("target", (cursor, _) =>
+        {
+            attempts++;
+            if (attempts == 1) return Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([], "kept"));
+            Assert.AreEqual("kept", cursor);
+            throw new HttpRequestException("synthetic-outage");
+        }));
+        Assert.AreEqual("kept", state.GetType().GetProperty("Cursor", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(state));
+
+        var query = (QueryDefinition)index.GetMethod("Query", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, ["trip", "target"])!;
+        StringAssert.Contains(query.QueryText, "c.tripId = @trip AND c.inviteId = @id");
+        Assert.AreEqual("target", query.GetQueryParameters().Single(item => item.Name == "@id").Value);
+        var legacy = (QueryDefinition)index.GetMethod("LegacyQuery", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, ["trip"])!;
+        StringAssert.Contains(legacy.QueryText, "c.tripId = @trip AND NOT IS_DEFINED(c.inviteId)");
+        Assert.IsFalse(legacy.QueryText.Contains("TOP", StringComparison.Ordinal));
+        Assert.AreEqual("trip", legacy.GetQueryParameters().Single(item => item.Name == "@trip").Value);
+    }
+
+    private static CosmosItem LegacyInvitation(string id, string trip, string hash, string expiry, string? consumed) =>
+        new(LegacyId("invite", hash), "invite", trip, JsonSerializer.SerializeToElement(new
+        {
+            id, trip_id = trip, token_hash = hash, expires_at = expiry, consumed_at = consumed, target_user_id = (string?)null
+        }));
+
+    private static string LegacyId(string type, string key) =>
+        type + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
 
     [TestMethod]
     public async Task Transactions_retry_and_private_documents_preserve_limits()

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
@@ -188,6 +189,19 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (target is not null && principal!.UserId != target) return Denied("invite.redeem", InviteWrongAccount);
         if (body.Consent is false) return Http.Error(ConsentRequired);
         if (target is null && !Name(body.DisplayName)) return Http.Error(Http.Invalid);
+        if (target is not null)
+        {
+            var existing = await data.Query(Sql.RedeemTargeted, [TokenService.NewId(), principal!.SessionId, Http.Stamp(now), hash,
+                Http.Stamp(now), target, principal.SessionId, Http.Stamp(now)], token);
+            if (existing.First is not { } current) return Http.Error(InviteUnavailable);
+            if (invite.Value.Text("role") != "owner")
+                await TripItService.CleanupOwnership(data, current.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+            var expiry = DateTimeOffset.Parse(current.Text("expires_at"), CultureInfo.InvariantCulture);
+            var currentCsrf = Http.Cookie(context, Http.CsrfCookie) ?? context.Request.Headers[Http.CsrfHeader].ToString();
+            Http.SessionCookies(context, Http.Cookie(context, Http.SessionCookie)!, currentCsrf, expiry);
+            return Http.Json(new { userId = current.Text("user_id"), sessionId = current.Text("session_id"), csrfToken = currentCsrf,
+                expiresAt = expiry, tripId = current.Text("trip_id"), recoveryToken = (string?)null, recoveryExpiresAt = (DateTimeOffset?)null });
+        }
         var id = TokenService.NewId();
         var sessionId = TokenService.NewId();
         var sessionToken = TokenService.NewToken();
@@ -196,8 +210,6 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.Redeem, [TokenService.NewId(), id, TokenService.Hash(sessionToken), sessionId,
             TokenService.Hash(csrf), body.DisplayName?.Trim() ?? "Trip member", Http.Stamp(now), Http.Stamp(expires), hash, Http.Stamp(now), principal?.UserId], token);
         if (result.First is not { } row) return Http.Error(InviteUnavailable);
-        if (invite.Value.OptionalText("target_user_id") is { } target && invite.Value.Text("role") != "owner")
-            await TripItService.CleanupOwnership(data, invite.Value.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, row.Text("trip_id"));
     }
 

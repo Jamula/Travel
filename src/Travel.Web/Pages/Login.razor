@@ -192,7 +192,7 @@ else
         busy = true;
         message = null;
         await RememberAsync();
-        var result = await Api.AcceptInviteAsync(token, session?.Authenticated == true ? null : name);
+        var result = await Api.AcceptInviteAsync(token, session?.Authenticated == true || string.IsNullOrWhiteSpace(name) ? null : name);
         if (result.IsSuccess)
         {
             await Api.ForgetInvitationAsync();

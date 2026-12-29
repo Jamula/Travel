@@ -67,6 +67,51 @@ test("signed-in travelers can accept a targeted invitation without losing the to
   expect(requests).toHaveLength(2);
 });
 
+test("signed-out blank names reach targeted sign-in guidance and new accounts still require a display name", async ({ page }) => {
+  const origin = new URL(test.info().project.use.baseURL).origin;
+  await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: origin + "/" } } }));
+  await page.route("**/api/v1/auth/session", route => route.fulfill({ status: 401, json: { error: { code: "unauthorized" } } }));
+  await page.route("**/api/v1/auth/oidc", route => route.fulfill({ json: { enabled: false } }));
+  const requests = [];
+  await page.route("**/api/v1/auth/accept-invite", route => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    if (body.token === "synthetic-targeted") {
+      return body.displayName == null ?
+        route.fulfill({ status: 401, json: { error: { code: "unauthorized", message: "A valid session is required." } } }) :
+        route.fulfill({ status: 400, json: { error: { code: "invalid_request", message: "The request is invalid." } } });
+    }
+    return body.displayName == null ?
+      route.fulfill({ status: 400, json: { error: { code: "invalid_request", message: "The request is invalid." } } }) :
+      route.fulfill({ json: { userId: "synthetic-new", tripId: "trip" } });
+  });
+  await page.goto("/login#token=synthetic-targeted");
+  await expect(page.getByLabel("Invitation token")).toHaveValue("synthetic-targeted");
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await expect(page.getByRole("alert")).toContainText("Sign in to the Travel account this invitation was sent to");
+  await expect(page.getByLabel("Invitation token")).toHaveValue("synthetic-targeted");
+  await page.getByLabel("Display name", { exact: true }).fill("   ");
+  const whitespaceResponse = page.waitForResponse(response => response.url().endsWith("/api/v1/auth/accept-invite") && response.status() === 401);
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await whitespaceResponse;
+  await expect(page.getByRole("alert")).toContainText("Sign in to the Travel account this invitation was sent to");
+  await page.getByLabel("Display name", { exact: true }).fill("");
+  await page.getByLabel("Invitation token").fill("synthetic-new");
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await expect(page.getByRole("alert")).toContainText("Enter a display name if this invitation creates a new account");
+  await expect(page.getByLabel("Invitation token")).toHaveValue("synthetic-new");
+  await page.getByLabel("Display name", { exact: true }).fill("Synthetic traveler");
+  const accepted = page.waitForResponse(response => response.url().endsWith("/api/v1/auth/accept-invite") && response.status() === 200);
+  await page.getByRole("button", { name: "Accept invitation" }).click();
+  await accepted;
+  expect(requests).toEqual([
+    { token: "synthetic-targeted", displayName: null, consent: true },
+    { token: "synthetic-targeted", displayName: null, consent: true },
+    { token: "synthetic-new", displayName: null, consent: true },
+    { token: "synthetic-new", displayName: "Synthetic traveler", consent: true },
+  ]);
+});
+
 test("signed-in untargeted invitation explains sign-out and keeps its token for anonymous account creation", async ({ page }) => {
   const origin = new URL(test.info().project.use.baseURL).origin;
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: origin + "/" } } }));

@@ -224,6 +224,7 @@ public static class Observability
         "archive.read", "archive.restore", "auth.bootstrap", "auth.invite", "auth.logout", "auth.recovery", "auth.recovery.rotate",
         "auth.redeem", "auth.revoke", "auth.session", "auth.session.trips", "collaboration.conflicts", "collaboration.history", "collaboration.message.create",
         "collaboration.message.edit", "collaboration.message.read", "collaboration.messages", "collaboration.suggestions", "collaboration.trip.edit",
+        "collaboration.backfill", "collaboration.backfill.item", "collaboration.scan",
         "document", "document.read", "document.write", "edit", "feedback.availability", "feedback.submit", "freshness.list", "freshness.read",
         "freshness.update", "identity.link", "identity.list", "identity.oidc.availability", "identity.oidc.callback", "identity.oidc.complete", "identity.oidc.link",
         "identity.oidc.signin", "identity.unlink", "import", "integration.fallback", "integration.fetch", "integration.loyalty.plan",
@@ -246,7 +247,7 @@ public static class Observability
         "ok", "failure", "failed", "invalid", "unauthorized", "forbidden", "not_found", "conflict", "limited", "unavailable", "cancelled",
         "out_of_order", "duplicate", "imported", "explicit", "accepted", "attempted", "rejected", "interrupted", "provider_failure",
         "invalid_request", "invalid_signature", "revoked", "credential_unavailable", "provider_unavailable", "rate_limited", "timeout",
-        "server_error", "invalid_response", "sourced", "unverified", "superseded"
+        "server_error", "invalid_response", "sourced", "unverified", "superseded", "pending", "repaired"
     };
 
     public static bool AllowedTag(string key, object? value) => key switch

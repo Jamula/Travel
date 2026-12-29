@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -17,6 +18,7 @@ public sealed record CosmosItem(string Id, string Type, string? TripId, JsonElem
 public sealed record CosmosWrite(CosmosItem Item, bool Delete = false);
 public enum CosmosReminderQuery { Due, Interrupted }
 public enum CosmosCollaborationQuery { Commands, Remaining, Conflicts }
+public sealed class InvitationScanPendingException : DataUnavailableException;
 
 public interface ICosmosStore
 {
@@ -27,9 +29,7 @@ public interface ICosmosStore
     Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token);
     async Task<CosmosItem?> LegacyInvite(string trip, string id, CancellationToken token)
     {
-        var items = (await List("invite", trip, token)).Take(101).ToArray();
-        if (items.Length > 100) throw new DataUnavailableException();
-        return items.FirstOrDefault(item => item.Data.OptionalText("id") == id);
+        return (await List("invite", trip, token)).FirstOrDefault(item => item.Data.OptionalText("id") == id);
     }
     async Task<IReadOnlyList<CosmosItem>> TripItOlder(string type, string trip, string owner, long generation, int limit, CancellationToken token)
     {
@@ -82,7 +82,11 @@ public sealed class CosmosCollaborationIndexService(ICosmosStore store, ILogger<
         {
             do
             {
-                try { await store.BackfillCollaboration(40, stoppingToken); }
+                try
+                {
+                    var attempted = await store.BackfillCollaboration(40, stoppingToken);
+                    CosmosStore.CollaborationBackfillProgress.Add(attempted, new("operation", "collaboration.backfill"), new("outcome", "attempted"));
+                }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
                 catch (Exception exception) when (exception is DataUnavailableException or CosmosException or HttpRequestException)
                 { logger.LogWarning("Collaboration index backfill {Operation} {Outcome}", "collaboration.backfill", "unavailable"); }
@@ -99,11 +103,15 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
     public const string Partition = "travel";
     private const int LegacyPageSize = 10;
     private const int LegacyPageLimit = 4;
+    private const int LegacyInviteLimit = 100;
     private static readonly PartitionKey Key = new(Partition);
     private static readonly QueryRequestOptions Options = new() { PartitionKey = Key, MaxItemCount = 100 };
     private static readonly QueryRequestOptions LegacyOptions = new() { PartitionKey = Key, MaxItemCount = LegacyPageSize };
+    internal static readonly Counter<long> CollaborationBackfillProgress = Observability.Meter.CreateCounter<long>("travel.collaboration.backfill.progress");
+    private static readonly Counter<long> CollaborationScanResponses = Observability.Meter.CreateCounter<long>("travel.collaboration.scan.responses");
     private readonly ConcurrentDictionary<string, CollaborationScanState> collaborationScans = new(StringComparer.Ordinal);
     private readonly CollaborationBackfillState collaborationBackfill = new();
+    private readonly ConcurrentDictionary<string, InvitationScanState> invitationScans = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim reminderIndexLock = new(1, 1);
     private bool reminderIndexReady;
     private const int LegacyMembershipLimit = 100;
@@ -152,17 +160,62 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
 
     public async Task<CosmosItem?> LegacyInvite(string trip, string id, CancellationToken token)
     {
-        var query = new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.tripId = @trip AND NOT IS_DEFINED(c.inviteId)")
-            .WithParameter("@limit", 101).WithParameter("@type", "invite").WithParameter("@trip", trip);
-        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 101 });
-        var result = new List<CosmosItem>();
-        while (iterator.HasMoreResults)
+        var key = JsonSerializer.Serialize(new[] { trip, id });
+        using (var indexed = container.GetItemQueryIterator<Dictionary<string, string>>(InvitationIndex.Query(trip, id),
+            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 1 }))
         {
-            var page = await iterator.ReadNextAsync(token);
-            foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+            while (indexed.HasMoreResults)
+            {
+                var page = await indexed.ReadNextAsync(token);
+                foreach (var item in page)
+                    if (Decode(item, item.GetValueOrDefault("_etag")) is { } match && match.Data.OptionalText("id") == id)
+                    {
+                        invitationScans.TryRemove(key, out _);
+                        return match;
+                    }
+            }
         }
-        if (result.Count > 100) throw new DataUnavailableException();
-        return result.FirstOrDefault(item => item.Data.OptionalText("id") == id);
+        var state = await AcquireInvitationScan(key, token);
+        var complete = false;
+        try
+        {
+            state.LastUsed = DateTime.UtcNow;
+            var found = await InvitationIndex.FindLegacy(id, state, async (cursor, cancellation) =>
+            {
+                using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(InvitationIndex.LegacyQuery(trip), cursor,
+                    new QueryRequestOptions { PartitionKey = Key, MaxItemCount = LegacyInviteLimit });
+                if (!iterator.HasMoreResults) return ([], null);
+                var page = await iterator.ReadNextAsync(cancellation);
+                return (page.Select(item => Decode(item, item.GetValueOrDefault("_etag"))).ToArray(), page.ContinuationToken);
+            }, token);
+            state.Cursor = found.Cursor;
+            complete = found.Complete;
+            if (!complete) throw new InvitationScanPendingException();
+            return found.Item;
+        }
+        finally
+        {
+            if (complete) invitationScans.TryRemove(new(key, state));
+            state.Gate.Release();
+        }
+    }
+
+    private async Task<InvitationScanState> AcquireInvitationScan(string key, CancellationToken token)
+    {
+        while (true)
+        {
+            var state = invitationScans.GetOrAdd(key, _ => new());
+            if (invitationScans.Count > 64)
+                foreach (var entry in invitationScans)
+                {
+                    if (entry.Value == state || entry.Value.LastUsed > DateTime.UtcNow.AddMinutes(-5) || !entry.Value.Gate.Wait(0)) continue;
+                    try { invitationScans.TryRemove(new(entry.Key, entry.Value)); }
+                    finally { entry.Value.Gate.Release(); }
+                }
+            await state.Gate.WaitAsync(token);
+            if (invitationScans.TryGetValue(key, out var current) && ReferenceEquals(current, state)) return state;
+            state.Gate.Release();
+        }
     }
 
     public async Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token)
@@ -470,7 +523,7 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         await collaborationBackfill.Gate.WaitAsync(token);
         try
         {
-            return await CollaborationIndex.BackfillPages(limit, collaborationBackfill,
+            return await CollaborationIndex.BackfillPagesWithRepairs(limit, collaborationBackfill,
                 async (cursor, cancellation) =>
                 {
                     using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(CollaborationIndex.BackfillQuery(), cursor,
@@ -487,7 +540,7 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         finally { collaborationBackfill.Gate.Release(); }
     }
 
-    private async Task BackfillCollaborationItem(string id, CancellationToken token)
+    private async Task<bool> BackfillCollaborationItem(string id, CancellationToken token)
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
@@ -495,12 +548,16 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             {
                 var current = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, cancellationToken: token);
                 if (CollaborationIndex.Backfill(current.Resource))
+                {
+                    if (!CollaborationIndex.Indexed(current.Resource)) throw new InvalidOperationException();
                     await container.ReplaceItemAsync(current.Resource, id, Key, new ItemRequestOptions { IfMatchEtag = current.ETag }, token);
+                    return true;
+                }
                 if (!CollaborationIndex.Indexed(current.Resource)) throw new InvalidOperationException();
-                return;
+                return false;
             }
             catch (CosmosException exception) when (exception.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed) { }
-            catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return; }
+            catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return false; }
         }
         throw new DataUnavailableException();
     }
@@ -598,6 +655,38 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         return value;
     }
 
+    internal static class InvitationIndex
+    {
+        internal static QueryDefinition Query(string trip, string id) =>
+            new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.tripId = @trip AND c.inviteId = @id")
+                .WithParameter("@limit", 1).WithParameter("@type", "invite").WithParameter("@trip", trip).WithParameter("@id", id);
+
+        internal static QueryDefinition LegacyQuery(string trip) =>
+            new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.tripId = @trip AND NOT IS_DEFINED(c.inviteId)")
+                .WithParameter("@type", "invite").WithParameter("@trip", trip);
+
+        internal static async Task<(CosmosItem? Item, string? Cursor, bool Complete)> FindLegacy(string id, InvitationScanState state,
+            Func<string?, CancellationToken, Task<(IReadOnlyList<CosmosItem> Items, string? Continuation)>> page, CancellationToken token)
+        {
+            var scanned = 0;
+            for (var number = 0; number < LegacyPageLimit; number++)
+            {
+                var read = await page(state.Cursor, token);
+                foreach (var item in read.Items)
+                    if (item.Data.OptionalText("id") == id)
+                    {
+                        state.Cursor = null;
+                        return (item, null, true);
+                    }
+                scanned += read.Items.Count;
+                state.Cursor = read.Continuation;
+                if (state.Cursor is null) return (null, null, true);
+                if (scanned >= LegacyInviteLimit) break;
+            }
+            return (null, state.Cursor, false);
+        }
+    }
+
     internal static class CollaborationIndex
     {
         internal static readonly IReadOnlyDictionary<string, string> Commands = new Dictionary<string, string>
@@ -670,6 +759,29 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             IReadOnlyList<string>? ids, int limit, CollaborationScanState state, Func<CancellationToken, Task<IReadOnlyList<CosmosItem>>> indexed,
             Func<bool, string?, CancellationToken, Task<(IReadOnlyList<CosmosItem> Items, string? Continuation)>> legacy, CancellationToken token)
         {
+            try
+            {
+                var result = await DiscoverCore(query, trip, actor, ids, limit, state, indexed, legacy, token);
+                CollaborationScanResponses.Add(1, new("operation", "collaboration.scan"), new("outcome", "ok"));
+                return result;
+            }
+            catch (CollaborationScanPendingException)
+            {
+                CollaborationScanResponses.Add(1, new("operation", "collaboration.scan"), new("outcome", "pending"));
+                throw;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception)
+            {
+                CollaborationScanResponses.Add(1, new("operation", "collaboration.scan"), new("outcome", "failure"));
+                throw;
+            }
+        }
+
+        private static async Task<IReadOnlyList<CosmosItem>> DiscoverCore(CosmosCollaborationQuery query, string? trip, string? actor,
+            IReadOnlyList<string>? ids, int limit, CollaborationScanState state, Func<CancellationToken, Task<IReadOnlyList<CosmosItem>>> indexed,
+            Func<bool, string?, CancellationToken, Task<(IReadOnlyList<CosmosItem> Items, string? Continuation)>> legacy, CancellationToken token)
+        {
             if (state.Complete) state.Reset();
             var initial = await ReadIndexed();
             if (query == CosmosCollaborationQuery.Remaining && initial.Count > 0) { state.Complete = true; return initial; }
@@ -733,9 +845,14 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             }
         }
 
-        internal static async Task<int> BackfillPages(int limit, CollaborationBackfillState state,
+        internal static Task<int> BackfillPages(int limit, CollaborationBackfillState state,
             Func<string?, CancellationToken, Task<(IReadOnlyList<string> Items, string? Continuation)>> page,
-            Func<string, CancellationToken, Task> repair, Action<string, int> failed, CancellationToken token)
+            Func<string, CancellationToken, Task> repair, Action<string, int> failed, CancellationToken token) =>
+            BackfillPagesWithRepairs(limit, state, page, async (id, cancellation) => { await repair(id, cancellation); return true; }, failed, token);
+
+        internal static async Task<int> BackfillPagesWithRepairs(int limit, CollaborationBackfillState state,
+            Func<string?, CancellationToken, Task<(IReadOnlyList<string> Items, string? Continuation)>> page,
+            Func<string, CancellationToken, Task<bool>> repair, Action<string, int> failed, CancellationToken token)
         {
             var attempted = 0;
             var failures = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -764,13 +881,18 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             async Task Process(string id)
             {
                 token.ThrowIfCancellationRequested();
-                try { await repair(id, token); }
+                try
+                {
+                    if (await repair(id, token))
+                        CollaborationBackfillProgress.Add(1, new("operation", "collaboration.backfill"), new("outcome", "repaired"));
+                }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (Exception exception) when (!token.IsCancellationRequested)
                 {
                     var outcome = exception is DataUnavailableException or CosmosException or HttpRequestException or OperationCanceledException ? "unavailable" :
                         exception is JsonException or InvalidOperationException or KeyNotFoundException or FormatException ? "invalid" : "failed";
                     failures[outcome] = failures.GetValueOrDefault(outcome) + 1;
+                    CollaborationBackfillProgress.Add(1, new("operation", "collaboration.backfill"), new("outcome", outcome));
                 }
                 attempted++;
             }
@@ -829,6 +951,13 @@ internal sealed class CollaborationBackfillState
     internal SemaphoreSlim Gate { get; } = new(1, 1);
     internal string? Cursor { get; set; }
     internal Queue<string> Buffered { get; } = new();
+}
+
+internal sealed class InvitationScanState
+{
+    internal SemaphoreSlim Gate { get; } = new(1, 1);
+    internal DateTime LastUsed { get; set; } = DateTime.UtcNow;
+    internal string? Cursor { get; set; }
 }
 
 internal static class ReminderIndex
@@ -1002,6 +1131,11 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
         {
             Observability.DataResult(activity, "query", "failure");
             throw new DataUnavailableException();
+        }
+        catch (Exception exception) when (exception is CollaborationScanPendingException or InvitationScanPendingException)
+        {
+            Observability.DataResult(activity, "query", "pending");
+            throw;
         }
         catch (DataUnavailableException)
         {

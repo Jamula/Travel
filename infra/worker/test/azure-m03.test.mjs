@@ -128,7 +128,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       else {
         invitations.delete(data.token);
         invitation.trip.members.set(invitation.user, invitation.role);
-        result = ok({ userId: invitation.user, tripId: invitation.trip.id });
+        result = ok({ userId: invitation.user, tripId: invitation.trip.id, sessionId: session.sessionId, csrfToken: session.csrfToken });
       }
     }
     else if (dashboardPaths.includes(path) && method === "GET") {
@@ -569,7 +569,11 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.ok(fixture.calls.every(call => call.options.redirect === "manual"));
   assert.ok(fixture.calls.every(call => !("Authorization" in call.headers)));
   const add = fixture.calls.find(call => call.path === `/api/v1/trips/${tripA}/members` && call.method === "POST");
-  const accept = fixture.calls.find(call => call.path === "/api/v1/auth/accept-invite");
+  const accept = fixture.calls.find(call => call.path === "/api/v1/auth/accept-invite" && call.data.token === "i".repeat(43));
+  const cloneAccept = fixture.calls.find(call => call.path === "/api/v1/auth/accept-invite" && call.data.token === "j".repeat(43));
+  assert.deepEqual(cloneAccept.data, { token: "j".repeat(43), consent: true });
+  assert.equal(cloneAccept.headers["X-Travel-CSRF"], accountB.csrf);
+  assert.ok(cloneAccept.headers.Cookie.includes(accountB.session));
   assert.deepEqual(add.data, { userId: fixture.userB, role: "viewer" });
   assert.equal(add.headers["X-Travel-CSRF"], accountA.csrf);
   assert.deepEqual(accept.data, { token: "i".repeat(43), consent: true });
@@ -1239,4 +1243,18 @@ test("M03 cancels a known pending invitation when B acceptance fails without exp
   assert.equal(cancel.headers["X-Travel-CSRF"], accountA.csrf);
   assert.equal(fixture.invitations.size, 0);
   assert.equal(fixture.trips.get(tripA).members.size, 1);
+});
+
+test("M03 cancels a known clone invitation when B acceptance fails without exposing tokens", async () => {
+  const fixture = mock("clone-accept-fails");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+    assert.match(error.message, /B accepts clone viewer invitation/);
+    assert.doesNotMatch(error.message, /j{43}/);
+    return true;
+  });
+  const cancel = fixture.calls.find(call => call.path.includes("/invites/") && call.method === "DELETE");
+  assert.ok(cancel);
+  assert.equal(cancel.headers["X-Travel-CSRF"], accountA.csrf);
+  assert.equal(fixture.invitations.size, 0);
+  assert.ok([...fixture.trips.values()].filter(row => row.slug.endsWith("-one")).every(row => row.members.size === 1));
 });

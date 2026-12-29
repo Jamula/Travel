@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.Azure.Cosmos;
@@ -418,6 +419,119 @@ public sealed class CosmosCollaborationRolloutTests
         Assert.IsTrue((bool)indexed.Invoke(null, [new Dictionary<string, string> { ["type"] = "conflict", ["collaborationCommandId"] = "cmd" }])!);
     }
 
+    [TestMethod]
+    public async Task Backfill_progress_counts_attempts_and_actual_repairs_separately_with_safe_tags()
+    {
+        var progress = new ConcurrentQueue<(long Value, string? Operation, string? Outcome, int Tags)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, observer) =>
+        {
+            if (instrument.Meter == Observability.Meter && instrument.Name == "travel.collaboration.backfill.progress") observer.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            var attributes = tags.ToArray();
+            progress.Enqueue((value, attributes.SingleOrDefault(tag => tag.Key == "operation").Value as string,
+                attributes.SingleOrDefault(tag => tag.Key == "outcome").Value as string, attributes.Length));
+        });
+        listener.Start();
+        var index = typeof(CosmosStore).GetNestedType("CollaborationIndex", BindingFlags.NonPublic)!;
+        var method = index.GetMethod("BackfillPagesWithRepairs", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var state = BackfillState();
+        var failures = new List<(string Outcome, int Count)>();
+        Func<string?, CancellationToken, Task<(IReadOnlyList<string> Items, string? Continuation)>> page = (_, _) =>
+            Task.FromResult<(IReadOnlyList<string>, string?)>((["repair", "indexed", "missing", "bad", "outage"], null));
+        Func<string, CancellationToken, Task<bool>> repair = (id, _) => id switch
+        {
+            "repair" => Task.FromResult(true),
+            "bad" => throw new JsonException("private-sentinel"),
+            "outage" => throw new HttpRequestException("private-sentinel"),
+            _ => Task.FromResult(false)
+        };
+        var count = await (Task<int>)method.Invoke(null, [5, state, page, repair, (Action<string, int>)((outcome, value) => failures.Add((outcome, value))), CancellationToken.None])!;
+        Assert.AreEqual(5, count);
+        CollectionAssert.AreEquivalent(new[] { ("invalid", 1), ("unavailable", 1) }, failures);
+        var measurements = progress.ToArray().Where(item => item.Operation == "collaboration.backfill").ToArray();
+        Assert.IsFalse(measurements.Any(item => item.Outcome == "attempted"));
+        Assert.AreEqual(1L, measurements.Where(item => item.Outcome == "repaired").Sum(item => item.Value));
+        Assert.AreEqual(1L, measurements.Where(item => item.Outcome == "invalid").Sum(item => item.Value));
+        Assert.AreEqual(1L, measurements.Where(item => item.Outcome == "unavailable").Sum(item => item.Value));
+        Assert.IsTrue(measurements.All(item => item.Tags == 2));
+        Assert.IsTrue(Observability.AllowedTag("operation", "collaboration.backfill"));
+        Assert.IsTrue(Observability.AllowedTag("outcome", "repaired"));
+    }
+
+    [TestMethod]
+    public async Task Successful_backfill_pass_reports_attempted_count_without_calling_it_repairs()
+    {
+        var progress = new ConcurrentQueue<(long Value, string? Operation, string? Outcome, int Tags)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, observer) =>
+        {
+            if (instrument.Meter == Observability.Meter && instrument.Name == "travel.collaboration.backfill.progress") observer.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            var attributes = tags.ToArray();
+            progress.Enqueue((value, attributes.SingleOrDefault(tag => tag.Key == "operation").Value as string,
+                attributes.SingleOrDefault(tag => tag.Key == "outcome").Value as string, attributes.Length));
+        });
+        listener.Start();
+        var store = new BackfillStore { Backfill = _ => Task.FromResult(3) };
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.Backfill = _ => { complete.TrySetResult(); return Task.FromResult(3); };
+        using var service = Service(store, new BackfillLogger());
+        await service.StartAsync(default);
+        await complete.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await service.StopAsync(default);
+        await service.ExecuteTask!;
+        var measurements = progress.ToArray().Where(item => item.Operation == "collaboration.backfill").ToArray();
+        Assert.IsTrue(measurements.Any(item => item == (3L, "collaboration.backfill", "attempted", 2)));
+        Assert.IsFalse(measurements.Any(item => item.Outcome == "repaired"));
+        Assert.IsTrue(measurements.All(item => item.Tags == 2));
+    }
+
+    [TestMethod]
+    public async Task Pending_scan_is_measured_and_classified_separately_from_generic_failure()
+    {
+        var responses = new ConcurrentQueue<(string? Operation, string? Outcome, int Tags)>();
+        var data = new ConcurrentQueue<(string? Operation, string? Outcome)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, observer) =>
+        {
+            if (instrument.Meter == Observability.Meter && instrument.Name is "travel.collaboration.scan.responses" or "travel.data.count")
+                observer.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, _, tags, _) =>
+        {
+            var attributes = tags.ToArray();
+            var operation = attributes.SingleOrDefault(tag => tag.Key == "operation").Value as string;
+            var outcome = attributes.SingleOrDefault(tag => tag.Key == "outcome").Value as string;
+            if (instrument.Name == "travel.collaboration.scan.responses") responses.Enqueue((operation, outcome, attributes.Length));
+            else data.Enqueue((operation, outcome));
+        });
+        listener.Start();
+        var state = State();
+        await Assert.ThrowsExactlyAsync<CollaborationScanPendingException>(() => Discover(CosmosCollaborationQuery.Remaining, "trip", "actor", null, 1, state,
+            _ => Task.FromResult<IReadOnlyList<CosmosItem>>([]), (_, _, _) => Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([], "next"))));
+        await Discover(CosmosCollaborationQuery.Remaining, "trip", "actor", null, 1, State(),
+            _ => Task.FromResult<IReadOnlyList<CosmosItem>>([Command("indexed", "actor", "now")]), (_, _, _) =>
+                throw new InvalidOperationException("synthetic-unexpected-scan"));
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(() => Discover(CosmosCollaborationQuery.Remaining, "trip", "actor", null, 1, State(),
+            _ => throw new HttpRequestException("synthetic-outage"), (_, _, _) => Task.FromResult<(IReadOnlyList<CosmosItem>, string?)>(([], null))));
+        var gateway = new CosmosGateway(new BackfillStore { Scan = _ => throw new CollaborationScanPendingException() });
+        var sql = (string)typeof(CosmosGateway).Assembly.GetType("Travel.Api.M04Sql")!.GetField("Conflict", BindingFlags.Public | BindingFlags.Static)!.GetRawConstantValue()!;
+        await Assert.ThrowsExactlyAsync<CollaborationScanPendingException>(() => gateway.Query(sql, ["synthetic-command"], default));
+        Assert.IsTrue(responses.Any(item => item == ("collaboration.scan", "pending", 2)));
+        Assert.IsTrue(responses.Any(item => item == ("collaboration.scan", "ok", 2)));
+        Assert.IsTrue(responses.Any(item => item == ("collaboration.scan", "failure", 2)));
+        Assert.IsTrue(responses.All(item => item.Operation == "collaboration.scan" && item.Tags == 2));
+        Assert.IsTrue(data.Contains(("query", "pending")));
+        Assert.IsFalse(data.Contains(("query", "failure")));
+        Assert.IsTrue(Observability.AllowedTag("operation", "collaboration.scan"));
+        Assert.IsTrue(Observability.AllowedTag("outcome", "pending"));
+    }
+
     private static object State() => Activator.CreateInstance(typeof(CosmosStore).Assembly.GetType("Travel.Api.Data.CollaborationScanState", true)!,
         BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, ["test"], null)!;
 
@@ -466,6 +580,7 @@ public sealed class CosmosCollaborationRolloutTests
     private sealed class BackfillStore : ICosmosStore
     {
         public Func<CancellationToken, Task<int>> Backfill { get; set; } = _ => Task.FromResult(0);
+        public Func<CosmosCollaborationQuery, Task<IReadOnlyList<CosmosItem>>>? Scan { get; set; }
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
         public Task<CosmosItem?> Get(string id, CancellationToken token) => Task.FromResult<CosmosItem?>(null);
         public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(false);
@@ -473,6 +588,9 @@ public sealed class CosmosCollaborationRolloutTests
         public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) => Task.FromResult<IReadOnlyList<CosmosItem>>([]);
         public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token) => Task.FromResult(true);
         public Task<int> BackfillCollaboration(int limit, CancellationToken token) => Backfill(token);
+        public Task<IReadOnlyList<CosmosItem>> Collaboration(CosmosCollaborationQuery query, string? tripId, string? actorId,
+            IReadOnlyList<string>? commandIds, int limit, CancellationToken token) =>
+            Scan?.Invoke(query) ?? Task.FromResult<IReadOnlyList<CosmosItem>>([]);
     }
 
     private sealed class BackfillLogger : ILogger<CosmosCollaborationIndexService>

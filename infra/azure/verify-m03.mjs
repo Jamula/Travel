@@ -526,6 +526,8 @@ export async function verifyM03({
         { token: pending.token, consent: true });
       sameId(accepted?.userId, sessionB.userId, "B accepts clone viewer invitation");
       sameId(accepted?.tripId, first, "B accepts clone viewer invitation");
+      sameId(accepted?.sessionId, sessionB.sessionId, "B accepts clone viewer invitation");
+      check(accepted?.csrfToken === accountB.csrf, "B accepts clone viewer invitation: existing CSRF changed");
       pendingCloneInvitation = undefined;
     } catch (error) {
       if (!error.status || error.status >= 500) {
@@ -578,6 +580,8 @@ export async function verifyM03({
         { token: pending.token, consent: true });
       sameId(accepted?.userId, sessionB.userId, "B accepts viewer invitation");
       sameId(accepted?.tripId, tripA, "B accepts viewer invitation");
+      sameId(accepted?.sessionId, sessionB.sessionId, "B accepts viewer invitation");
+      check(accepted?.csrfToken === accountB.csrf, "B accepts viewer invitation: existing CSRF changed");
       pendingInvitation = undefined;
     } catch (error) {
       if (!error.status || error.status >= 500) {

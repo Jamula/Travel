@@ -5,4 +5,4 @@ CREATE TRIGGER IF NOT EXISTS m04_purge_conflicts BEFORE DELETE ON collaboration_
 BEGIN
   DELETE FROM collaboration_conflicts WHERE command_id=OLD.id;
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(13,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(20,strftime('%Y-%m-%dT%H:%M:%fZ','now'));

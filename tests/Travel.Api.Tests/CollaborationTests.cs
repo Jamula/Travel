@@ -258,6 +258,10 @@ public sealed class CollaborationTests
         var newSession = Host.SessionFrom(await Host.Body(accepted), accepted);
         Assert.AreEqual(target.UserId, newSession.UserId);
         Assert.AreEqual(second, newSession.Trip);
+        Assert.AreEqual(target.Token, newSession.Token);
+        Assert.AreEqual(target.Csrf, newSession.Csrf);
+        Assert.AreEqual(target.SessionId, newSession.SessionId);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", "/api/v1/auth/session", target)).StatusCode);
         Assert.AreEqual(3, (await host.Rows("users")).Length);
         var trips = (await Host.Body(await host.Send("GET", "/api/v1/trips", newSession))).GetProperty("trips");
         Assert.AreEqual(2, trips.GetArrayLength());

@@ -28,8 +28,16 @@ synthetic users, trips and message sentinels only.
   anonymous redemption returns `401`, and another user (including the
   inviter) returns `403`. Neither attempt consumes the invitation or issues
   a session. Untargeted invitations still support anonymous onboarding.
-  Successful redemption creates a session and returns the trip; replaying
-  the same invitation is denied.
+  Successful targeted redemption reuses the accepting session and CSRF,
+  preserves its expiry and returns the trip; it does not mint or revoke a
+  session. Untargeted onboarding creates a new session. Replaying the same
+  invitation is denied.
+- An existing non-owner account without a linked external identity cannot
+  independently recover after its last session expires. Targeted invitations
+  deliberately do not bypass authentication; the owner must enable and
+  configure an existing OIDC provider for independent non-owner sign-in and
+  renewal. Recovery remains owner-only. No live provider configuration is
+  claimed here.
 - An owner adding an existing account through `POST /api/v1/trips/{tripId}/members`
   receives `202 Accepted` and a privately shareable invitation token, not
   membership. The same flow applies when re-adding a removed member. The

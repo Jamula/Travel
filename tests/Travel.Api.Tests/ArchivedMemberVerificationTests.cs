@@ -109,9 +109,8 @@ public sealed class ArchivedMemberVerificationTests
         var member = await host.User("Synthetic member", "viewer", owner, owner.Trip);
         var memberOther = await host.Send("POST", $"{host.Path(other)}/members", owner, new { userId = member.UserId, role = "viewer" });
         Assert.AreEqual(HttpStatusCode.Accepted, memberOther.StatusCode, await memberOther.Content.ReadAsStringAsync());
-        var invitation = (await Body(memberOther)).GetProperty("token").GetString();
-        var accepted = await host.Send("POST", "/api/v1/auth/accept-invite", member, new { token = invitation, consent = true });
-        Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, await accepted.Content.ReadAsStringAsync());
+        var invitation = (await memberOther.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString();
+        member = await host.Accept(member, invitation!);
         var memory = await host.Entry(owner, owner.Trip, "memories", "Synthetic memory", "Shared memory fixture");
         var lesson = await host.Entry(owner, owner.Trip, "lessons", "Synthetic lesson", "Shared lesson fixture");
         var otherMemory = await host.Entry(owner, other, "memories", "Other memory", "Other memory fixture");
@@ -188,6 +187,14 @@ public sealed class ArchivedMemberVerificationTests
             var response = await Send("POST", "/api/v1/auth/accept-invite", null, new { token = invite.GetProperty("token").GetString(), displayName = name });
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
             return SessionFrom(await Body(response), response);
+        }
+
+        public async Task<Session> Accept(Session actor, string token)
+        {
+            var response = await Send("POST", "/api/v1/auth/accept-invite", actor, new { token, consent = true });
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+            var body = await Body(response);
+            return response.Headers.Contains("Set-Cookie") ? SessionFrom(body, response) : actor;
         }
 
         public async Task<string> Entry(Session actor, string trip, string kind, string title, string body)

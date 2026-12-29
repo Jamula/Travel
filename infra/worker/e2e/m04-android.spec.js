@@ -273,6 +273,7 @@ test("Android logout clears approved and queued private data before the request"
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: true, pending: 1, conflict: false });
   expect((await privateContents(page)).queue).toHaveLength(1);
   await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByLabel("Display name", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Accept invitation" })).toBeVisible();
   expect(state.logout).toBe(1);
   expect(state.privateAtLogout).toEqual({ state: [], itineraries: [], queue: [] });
