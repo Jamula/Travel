@@ -397,6 +397,11 @@ public sealed class ReliabilityTests
         Assert.IsFalse(privateMetadata.TryGetProperty("objectKey", out _));
         var fixtureMetadata = documents.Single(row => row.GetProperty("key").GetString() == "sg-test-itinerary");
         Assert.IsFalse(fixtureMetadata.GetProperty("contentAvailable").GetBoolean());
+        CollectionAssert.AreEquivalent(new[] { "private", "sg-test-itinerary" },
+            documentsBefore.EnumerateArray().Select(row => row.GetProperty("key").GetString()).ToArray());
+        Assert.IsTrue(documentsBefore.EnumerateArray().Any(row => row.GetProperty("key").GetString() == "private"));
+        CollectionAssert.AreEquivalent(new[] { "sg-test-itinerary", "private" },
+            documentsBefore.EnumerateArray().Select(row => row.Get("key")).ToArray());
         var hotel = reservationsBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "hotel");
         var arrival = itineraryBefore.EnumerateArray().Single(row => row.GetProperty("key").GetString() == "arrival");
         Assert.AreEqual(hotel.GetProperty("id").GetString(), arrival.GetProperty("reservationId").GetString());

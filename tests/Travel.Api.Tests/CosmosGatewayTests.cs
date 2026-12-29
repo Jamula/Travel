@@ -245,6 +245,39 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Import_review_commands_reject_unsupported_arities_before_dispatch()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var draft = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, "2027-01-01T00:00:00Z");
+        var command = SqlText("ImportSql", "Command", "Travel.Api.Data");
+        var reads = store.Reads;
+        var commits = store.Commits;
+        object?[] Args(string kind) => [TokenService.NewId(), trip, draft, owner, 2, kind, now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft];
+        foreach (var count in new[] { 13, 17, 20, 22 })
+        {
+            Assert.IsFalse(CosmosGateway.IsSupported(command, count), $"arity {count}");
+            foreach (var kind in new[] { "commit", "rollback" })
+            {
+                var args = Args(kind);
+                if (count > args.Length) args = [.. args, null];
+                await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(command, args.Take(count).ToArray(), default));
+            }
+        }
+        Assert.AreEqual(reads, store.Reads);
+        Assert.AreEqual(commits, store.Commits);
+        Assert.IsTrue(CosmosGateway.IsSupported(command));
+        Assert.IsTrue(CosmosGateway.IsSupported(command, 21));
+        Assert.AreEqual(0, (await gateway.Query(command, Args("commit"), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, Args("rollback"), default)).Rows.Count);
+        Assert.AreEqual(commits, store.Commits);
+    }
+
+    [TestMethod]
     public async Task Bootstrap_invite_recovery_and_membership_preserve_atomicity_and_privacy()
     {
         var store = new FakeCosmosStore();
@@ -455,6 +488,44 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual("pending", scheduled.Text("state"));
         Assert.AreEqual("submitting", (await gateway.Query(SqlText("M07Sql", "ClaimDue"), [now, now, now, reminder, trip, now], default)).First!.Value.Text("state"));
         Assert.AreEqual("accepted", (await gateway.Query(SqlText("M07Sql", "Finish"), ["accepted", null, now, trip, reminder, 1L], default)).First!.Value.Text("state"));
+    }
+
+    [TestMethod]
+    public async Task Import_review_commands_commit_once_and_rollback_without_changing_membership()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, "2027-01-01T00:00:00Z");
+        var draft = TokenService.NewId();
+        var preview = SqlText("ImportSql", "Preview", "Travel.Api.Data");
+        var read = SqlText("ImportSql", "Draft", "Travel.Api.Data");
+        var confirm = SqlText("ImportSql", "Confirm", "Travel.Api.Data");
+        var command = SqlText("ImportSql", "Command", "Travel.Api.Data");
+        var source = TokenService.NewId();
+        var payload = JsonSerializer.Serialize(new
+        {
+            sources = new[] { new { id = source, key = "icalendar", reference = "tripit-calendar", type = "TripItCalendar", status = "unverified", checkedAt = now } },
+            reservations = Array.Empty<object>(),
+            itinerary = new[] { new { id = TokenService.NewId(), key = "synthetic-key", title = "Synthetic entry", kind = "activity", status = "unverified", sourceId = source,
+                sourceReference = "tripit-calendar", localDate = "2027-04-02", dateOnly = true, position = 1 } },
+            documents = Array.Empty<object>(), conflicts = Array.Empty<object>(), transportation = Array.Empty<object>(), readiness = new { }
+        });
+        Assert.AreEqual(1, (await gateway.Query(preview, [draft, trip, owner, null, "icalendar", now, now, payload, trip, owner], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 1, "commit", now, draft, trip, 1, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(confirm, ["[]", now, payload, trip, draft, 1, trip, owner], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        var state = (await gateway.Query(read, [trip, draft], default)).First!.Value;
+        Assert.AreEqual("committed", state.Text("state"));
+        Assert.AreEqual(1L, state.Number("created_import"));
+        Assert.AreEqual(1, (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 2, "commit", now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        Assert.AreEqual(1, (await gateway.Query(command, [TokenService.NewId(), trip, draft, owner, 3, "rollback", now, draft, trip, 3, "committed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft], default)).Rows.Count);
+        Assert.AreEqual("rolled_back", (await gateway.Query(read, [trip, draft], default)).First!.Value.Text("state"));
+        Assert.AreEqual(0, (await gateway.Query(SqlText("ImportSql", "Itinerary", "Travel.Api.Data"), [trip], default)).Rows.Count);
+        Assert.AreEqual("owner", (await gateway.Query(Sql.Member, [trip, owner], default)).First!.Value.Text("role"));
     }
 
     [TestMethod]

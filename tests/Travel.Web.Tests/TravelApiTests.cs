@@ -3,9 +3,11 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.RenderTree;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Web;
@@ -199,6 +201,72 @@ public sealed class TravelApiTests
         Assert.AreEqual(403, forbidden.Status);
         Assert.AreEqual(403, forbidden.AccessStatus);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
+    [DataRow(404, 200, null)]
+    [DataRow(404, 503, null)]
+    [DataRow(404, 401, 401)]
+    [DataRow(404, 404, 404)]
+    [DataRow(401, 200, 401)]
+    [DataRow(403, 200, 403)]
+    [DataRow(503, 200, null)]
+    public async Task Dietary_transfer_readiness_distinguishes_endpoint_failure_from_trip_access(int readinessStatus, int tripStatus, int? expectedAccess)
+    {
+        var requests = new List<string>();
+        var accessDenied = new List<(string Trip, int Status)>();
+        var status = readinessStatus;
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            var readiness = path.EndsWith("/readiness", StringComparison.Ordinal);
+            var responseStatus = readiness ? status : tripStatus;
+            var body = readiness && responseStatus == 200 ? """{"tripId":"trip","dietaryRequirement":"Synthetic option"}""" : "{}";
+            return new HttpResponseMessage((HttpStatusCode)responseStatus) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (trip, access) =>
+            {
+                accessDenied.Add((trip, access));
+                return Task.CompletedTask;
+            });
+            return root;
+        });
+
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            const string accessMessage = "Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.";
+            const string errorMessage = "Dietary and transfer options could not be loaded. Try again.";
+            const string retry = "Retry dietary and transfer options";
+            Assert.AreEqual(expectedAccess is not null, renderer.HasText(page, accessMessage));
+            Assert.AreEqual(expectedAccess is null, renderer.HasText(page, errorMessage));
+            Assert.AreEqual(expectedAccess is null, renderer.HasText(page, retry));
+            if (expectedAccess is { } access) CollectionAssert.AreEqual(new[] { ("trip", access) }, accessDenied);
+            else Assert.AreEqual(0, accessDenied.Count);
+        });
+        var expectedPaths = readinessStatus == 404 ? new[] { "/api/v1/trips/trip/readiness", "/api/v1/trips/trip" } : new[] { "/api/v1/trips/trip/readiness" };
+        CollectionAssert.AreEqual(expectedPaths, requests);
+
+        if (expectedAccess is null)
+        {
+            status = 200;
+            await renderer.Dispatcher.InvokeAsync(() => renderer.Retry(page));
+            await renderer.Dispatcher.InvokeAsync(() =>
+            {
+                Assert.IsTrue(renderer.HasText(page, "Synthetic option"));
+                Assert.IsFalse(renderer.HasText(page, "Dietary and transfer options could not be loaded. Try again."));
+                Assert.IsFalse(renderer.HasText(page, "Retry dietary and transfer options"));
+                Assert.AreEqual(0, accessDenied.Count);
+            });
+            Assert.AreEqual(expectedPaths.Length + 1, requests.Count);
+            Assert.AreEqual("/api/v1/trips/trip/readiness", requests[^1]);
+        }
     }
 
     [TestMethod]
@@ -1674,6 +1742,41 @@ public sealed class TravelApiTests
             return ValueTask.FromResult(default(TValue)!);
         }
     }
+
+#pragma warning disable BL0006
+    private sealed class ReadinessRenderer(IServiceProvider services) : Renderer(services, NullLoggerFactory.Instance)
+    {
+        public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
+        protected override void HandleException(Exception exception) => throw exception;
+        protected override Task UpdateDisplayAsync(in RenderBatch renderBatch) => Task.CompletedTask;
+        public int Mount() => AssignRootComponentId(InstantiateComponent(typeof(DietaryTransferReadiness)));
+        public Task Render(int id, Func<string, int, Task> accessDenied) => RenderRootComponentAsync(id,
+            ParameterView.FromDictionary(new Dictionary<string, object?> { ["TripId"] = "trip", ["AccessDenied"] = accessDenied }));
+        public bool HasText(int id, string text) => Frames(id).Any(frame =>
+            frame.FrameType == RenderTreeFrameType.Text && frame.TextContent == text ||
+            frame.FrameType == RenderTreeFrameType.Markup && frame.MarkupContent.Contains(text, StringComparison.Ordinal));
+        public Task Retry(int id)
+        {
+            var frames = Frames(id);
+            for (var index = 0; index < frames.Length; index++)
+            {
+                var frame = frames[index];
+                if (frame.FrameType != RenderTreeFrameType.Element || frame.ElementName != "button") continue;
+                var contents = frames.Skip(index + 1).Take(frame.ElementSubtreeLength - 1).ToArray();
+                if (!contents.Any(item => item.FrameType == RenderTreeFrameType.Text && item.TextContent == "Retry dietary and transfer options" ||
+                    item.FrameType == RenderTreeFrameType.Markup && item.MarkupContent.Contains("Retry dietary and transfer options", StringComparison.Ordinal))) continue;
+                var handler = contents.TakeWhile(item => item.FrameType == RenderTreeFrameType.Attribute).Single(item => item.AttributeName == "onclick");
+                return DispatchEventAsync(handler.AttributeEventHandlerId, null, new MouseEventArgs());
+            }
+            throw new InvalidOperationException("No readiness retry button found.");
+        }
+        private RenderTreeFrame[] Frames(int id)
+        {
+            var frames = GetCurrentRenderTreeFrames(id);
+            return frames.Array.Take(frames.Count).ToArray();
+        }
+    }
+#pragma warning restore BL0006
 
     private sealed class StubHandler : HttpMessageHandler
     {

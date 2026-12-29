@@ -14,7 +14,7 @@ internal static class CosmosTemplateItinerary
             return state?.Values.GetValueOrDefault("source") is Dictionary<string, object?> source ? [CosmosRow.Map(("id", source.GetValueOrDefault("id")))] : [];
         var imported = await c.Read("import", trip);
         var manual = await c.Read("manual-itinerary", trip);
-        return Items(imported, "itinerary").Concat(Items(state, "entries")).Concat(Items(manual, "entries"))
+        return Items(imported, "itinerary").Concat(await CosmosCalendar.Entries(c, trip)).Concat(Items(state, "entries")).Concat(Items(manual, "entries"))
             .OrderBy(item => CosmosRow.OptionalNumber(item.GetValueOrDefault("position")) ?? 0)
             .ThenBy(item => item.GetValueOrDefault("id") as string, StringComparer.Ordinal)
             .Select(item => (object?)CosmosRow.Map(("title", item.GetValueOrDefault("title")), ("position", item.GetValueOrDefault("position")),
