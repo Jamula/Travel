@@ -625,6 +625,19 @@ try {
     Set-Coverlet $data $json
     Test-Receipt 'coverlet-method-identity-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
     $data = New-Fixture
+    $xml = Get-Cobertura
+    $method = $xml.SelectSingleNode("//package[@name='Travel.Api']/classes/class[@name='Travel.Api.Fixture']/methods/method[@name='Fixture']")
+    $method.SetAttribute('signature', '(System.Runtime.InteropServices.InAttribute))')
+    Set-Cobertura $data $xml
+    $json = Get-Coverlet
+    $document = $json['Travel.Api.dll']['Travel.Api/Fixture.cs']
+    $class = $document['Travel.Api.Fixture']
+    $method = $class['System.Void Travel.Api.Fixture::Fixture()']
+    $class.Remove('System.Void Travel.Api.Fixture::Fixture()')
+    $class['System.Void Travel.Api.Fixture::Fixture(System.Int32& modreq(System.Runtime.InteropServices.InAttribute))'] = $method
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-readonly-reference-method-identity-matches-cobertura' $data $null
+    $data = New-Fixture
     $json = Get-Coverlet
     $document = $json['Travel.Api.dll']['Travel.Api/Fixture.cs']
     $json['Travel.Api.dll'].Remove('Travel.Api/Fixture.cs')

@@ -203,6 +203,9 @@ function Get-MethodKey($document, $class, $method, $signature) {
         $method -isnot [string] -or [string]::IsNullOrWhiteSpace($method)) { throw 'Missing or invalid coverage method identity.' }
     if ($signature -isnot [string]) { $signature = '()' }
     if (-not $signature) { $signature = '()' }
+    if ($signature -match 'modreq\(System\.Runtime\.InteropServices\.InAttribute\)') {
+        $signature = '(System.Runtime.InteropServices.InAttribute))'
+    }
     return "$document|$class|$method|$signature"
 }
 
