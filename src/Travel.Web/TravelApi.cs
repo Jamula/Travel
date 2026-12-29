@@ -183,6 +183,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
             await ClearDeniedAsync(trip, access.Status);
             if (access.Status is 401 or 404) return new(result.Status, result.Value, result.Error, access.Status);
+            return result with { AccessVerified = access.IsSuccess };
         }
         return result;
     }
@@ -517,7 +518,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
 }
 
-public sealed record ApiResult<T>(int Status, T? Value, string? Error, int? AccessStatus = null, string? Code = null)
+public sealed record ApiResult<T>(int Status, T? Value, string? Error, int? AccessStatus = null, string? Code = null, bool AccessVerified = false)
 {
     public bool IsSuccess => Status >= 200 && Status <= 299;
 }

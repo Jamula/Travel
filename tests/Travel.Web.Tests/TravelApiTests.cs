@@ -185,17 +185,25 @@ public sealed class TravelApiTests
         var endpointOnly = await api.ReadinessAsync("missing");
         Assert.AreEqual(404, endpointOnly.Status);
         Assert.IsNull(endpointOnly.AccessStatus);
+        Assert.IsTrue(endpointOnly.AccessVerified);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
         tripStatus = HttpStatusCode.NotFound;
         var denied = await api.ReadinessAsync("missing");
         Assert.AreEqual(404, denied.Status);
         Assert.AreEqual(404, denied.AccessStatus);
+        Assert.IsFalse(denied.AccessVerified);
         Assert.AreEqual("missing", js.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
+        tripStatus = HttpStatusCode.Unauthorized;
+        var deniedSession = await api.ReadinessAsync("denied-session");
+        Assert.AreEqual(404, deniedSession.Status);
+        Assert.AreEqual(401, deniedSession.AccessStatus);
+        Assert.IsFalse(deniedSession.AccessVerified);
+        Assert.IsTrue(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
         response = HttpStatusCode.Unauthorized;
         var revoked = await api.ReadinessAsync("revoked");
         Assert.AreEqual(401, revoked.Status);
         Assert.AreEqual(401, revoked.AccessStatus);
-        Assert.IsTrue(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual(2, js.Calls.Count(call => call.Identifier == "Travel.clearPrivate"));
         response = HttpStatusCode.Forbidden;
         var forbidden = await api.ReadinessAsync("forbidden");
         Assert.AreEqual(403, forbidden.Status);
@@ -205,6 +213,7 @@ public sealed class TravelApiTests
 
     [TestMethod]
     [DataRow(404, 200, null)]
+    [DataRow(404, 403, null)]
     [DataRow(404, 503, null)]
     [DataRow(404, 401, 401)]
     [DataRow(404, 404, 404)]
@@ -243,9 +252,13 @@ public sealed class TravelApiTests
         {
             const string accessMessage = "Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.";
             const string errorMessage = "Dietary and transfer options could not be loaded. Try again.";
+            const string unchangedMessage = "Dietary and transfer options are unavailable for this session. Your trip access is unchanged; try again.";
+            const string unverifiedMessage = "Dietary and transfer options are unavailable, and trip access could not be verified. Try again.";
             const string retry = "Retry dietary and transfer options";
             Assert.AreEqual(expectedAccess is not null, renderer.HasText(page, accessMessage));
-            Assert.AreEqual(expectedAccess is null, renderer.HasText(page, errorMessage));
+            Assert.AreEqual(readinessStatus != 404 && expectedAccess is null, renderer.HasText(page, errorMessage));
+            Assert.AreEqual(readinessStatus == 404 && tripStatus == 200, renderer.HasText(page, unchangedMessage));
+            Assert.AreEqual(readinessStatus == 404 && tripStatus is 403 or 503, renderer.HasText(page, unverifiedMessage));
             Assert.AreEqual(expectedAccess is null, renderer.HasText(page, retry));
             if (expectedAccess is { } access) CollectionAssert.AreEqual(new[] { ("trip", access) }, accessDenied);
             else Assert.AreEqual(0, accessDenied.Count);
@@ -267,6 +280,27 @@ public sealed class TravelApiTests
             Assert.AreEqual(expectedPaths.Length + 1, requests.Count);
             Assert.AreEqual("/api/v1/trips/trip/readiness", requests[^1]);
         }
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(403)]
+    [DataRow(503)]
+    public async Task Readiness_endpoint_404_does_not_verify_failed_trip_access(int access)
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness")) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (access == 0) throw new HttpRequestException("synthetic network failure");
+            return new HttpResponseMessage((HttpStatusCode)access);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.ReadinessAsync("trip");
+        Assert.AreEqual(404, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(result.AccessVerified);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
     }
 
     [TestMethod]

@@ -27,6 +27,12 @@
     {
         <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
     }
+    else if (status == 404)
+    {
+        @if (accessVerified) { <p role="alert">Dietary and transfer options are unavailable for this session. Your trip access is unchanged; try again.</p> }
+        else { <p role="alert">Dietary and transfer options are unavailable, and trip access could not be verified. Try again.</p> }
+        <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
+    }
     else if (error is not null)
     {
         <p role="alert">Dietary and transfer options could not be loaded. Try again.</p>
@@ -90,6 +96,7 @@
     private CancellationTokenSource? expiry;
     private bool unavailable;
     private bool retrying;
+    private bool accessVerified;
     private DateTimeOffset serverAtReceipt;
     private long received;
 
@@ -123,6 +130,7 @@
         if (trip != TripId || current != request || Unavailable) return;
         status = result.Status;
         accessStatus = result.AccessStatus;
+        accessVerified = result.AccessVerified;
         readiness = result.Value;
         error = result.Error;
         received = Stopwatch.GetTimestamp();
