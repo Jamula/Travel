@@ -1231,6 +1231,29 @@ public sealed class TripImportTests
         Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, (await factory.Send("POST", path, owner, Content(new string(' ', TripItCalendarParser.MaximumBytes + 1)))).StatusCode);
     }
 
+    [TestMethod]
+    public async Task Calendar_preview_rejects_invalid_envelopes_and_non_utf8_without_echoing_content()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/icalendar/preview";
+        const string calendar = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:synthetic-calendar\nDTSTART:20270402T093000Z\nEND:VEVENT\nEND:VCALENDAR";
+        foreach (var body in new[] { "{", """{"content":null,"knownKeys":[]}""", """{"content":"private-sentinel"}""" })
+        {
+            var invalid = await factory.Send("POST", path, owner, new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
+            Assert.AreEqual(HttpStatusCode.BadRequest, invalid.StatusCode);
+            var error = await invalid.Content.ReadAsStringAsync();
+            StringAssert.Contains(error, body == "{" ? "malformed_calendar" : "invalid_calendar_envelope");
+            Assert.IsFalse(error.Contains("private-sentinel", StringComparison.Ordinal));
+        }
+        var conflict = await factory.Send("POST", path + "?knownKey=synthetic", owner, new { content = calendar, knownKeys = Array.Empty<string>() });
+        Assert.AreEqual(HttpStatusCode.BadRequest, conflict.StatusCode);
+        StringAssert.Contains(await conflict.Content.ReadAsStringAsync(), "invalid_calendar_envelope");
+        var malformed = await factory.Send("POST", path, owner, new ByteArrayContent([0xff, 0xfe]));
+        Assert.AreEqual(HttpStatusCode.BadRequest, malformed.StatusCode);
+        StringAssert.Contains(await malformed.Content.ReadAsStringAsync(), "malformed_calendar");
+    }
+
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 
     private sealed record Session(string Trip, string SessionId, string UserId, string Token, string Csrf);

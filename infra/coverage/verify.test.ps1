@@ -205,6 +205,19 @@ function Get-FixtureAssemblyBranches($json) {
     return $counts
 }
 
+function Set-FixtureInSignature($data, $signature = 'OpenTelemetry.Batch`1<System.Diagnostics.Activity>& modreq(System.Runtime.InteropServices.InAttribute)') {
+    $xml = Get-Cobertura
+    $method = $xml.SelectSingleNode('//package[@name="Travel.Api"]/classes/class/methods/method')
+    $method.SetAttribute('signature', '(System.Runtime.InteropServices.InAttribute))')
+    Set-Cobertura $data $xml
+    $json = Get-Coverlet
+    $class = $json['Travel.Api.dll']['Travel.Api/Fixture.cs']['Travel.Api.Fixture']
+    $fixture = $class['System.Void Travel.Api.Fixture::Fixture()']
+    $class.Remove('System.Void Travel.Api.Fixture::Fixture()')
+    $class["System.Void Travel.Api.Fixture::Fixture($signature)"] = $fixture
+    Set-Coverlet $data $json
+}
+
 function Add-FixtureBranches($data, $assembly, $covered, $total, $className = $null) {
     $json = Get-Coverlet
     $document = $json["$assembly.dll"].Values | Select-Object -First 1
@@ -644,6 +657,19 @@ try {
     $json['Travel.Api.dll']['Travel.Api/Other.cs'] = $document
     Set-Coverlet $data $json
     Test-Receipt 'coverlet-document-identity-mismatch-fails' $data 'Missing or invalid Cobertura coverage detail: Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|().'
+    $data = New-Fixture
+    Set-FixtureInSignature $data
+    Test-Receipt 'coverlet-cobertura-in-parameter-signature-passes' $data $null
+    $data = New-Fixture
+    Set-FixtureInSignature $data 'System.Int32& modreq(System.Runtime.InteropServices.OtherAttribute)'
+    Test-Receipt 'coverlet-cobertura-unrelated-modifier-fails' $data 'Missing or invalid Cobertura coverage detail: Missing Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|(System.Runtime.InteropServices.InAttribute)).'
+    $data = New-Fixture
+    Set-FixtureInSignature $data
+    $json = Get-Coverlet
+    $class = $json['Travel.Api.dll']['Travel.Api/Fixture.cs']['Travel.Api.Fixture']
+    $class['System.Void Travel.Api.Fixture::Fixture(System.Int32& modreq(System.Runtime.InteropServices.InAttribute))'] = @{ Lines = @{}; Branches = @() }
+    Set-Coverlet $data $json
+    Test-Receipt 'coverlet-cobertura-ambiguous-in-parameter-fails' $data 'Missing or invalid Cobertura coverage detail: Ambiguous Coverlet coverage method: Travel.Api|Travel.Api/Fixture.cs|Travel.Api.Fixture|Fixture|(System.Runtime.InteropServices.InAttribute)).'
     $data = New-Fixture
     Add-Content -LiteralPath $raw ' '
     Test-Receipt 'stale-cobertura-fails' $data 'Stale Cobertura coverage report: SHA-256 does not match the receipt.'

@@ -5,7 +5,6 @@ import { test } from "node:test";
 
 const script = fileURLToPath(new URL("../../azure/configure-mcp-oauth.ps1", import.meta.url));
 const quote = value => `'${value.replaceAll("'", "''")}'`;
-const normalizeError = value => value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r?\n\s*\|\s*/g, " ").replace(/\s+/g, " ");
 const origin = "https://travel.test";
 const issuer = "https://issuer.test/tenant";
 const jwks = "https://keys.test/jwks";
@@ -42,9 +41,15 @@ function Invoke-RestMethod {
   $global:calls += 'rest'
   $global:written = ($Body | ConvertFrom-Json -AsHashtable).properties
 }
-try { & ${quote(script)} ${args} } finally {
+$failed = $false
+try { & ${quote(script)} ${args} } catch {
+  # Report the actual exception without PowerShell's potentially truncated, colored source snippets.
+  [Console]::Error.WriteLine($_.Exception.Message)
+  $failed = $true
+} finally {
   @{ calls=$global:calls; written=$global:written } | ConvertTo-Json -Depth 5 -Compress
 }
+if ($failed) { exit 1 }
 `;
   const result = spawnSync("pwsh", ["-NoProfile", "-Command", mock], { encoding: "utf8" });
   assert.ifError(result.error);
@@ -59,13 +64,15 @@ test("Azure MCP read failures containing ETag are sanitized but its own missing 
     const result = invoke(parameters, { failure: "list", failureMessage });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Azure app settings could not be read for travel-web\./);
+    assert.equal(result.stderr.trim(), "Azure app settings could not be read for travel-web.");
     assert.doesNotMatch(result.stderr, /ETag|synthetic-sensitive-value/);
     assert.doesNotMatch(result.stdout, /synthetic-sensitive-value/);
     assert.deepEqual(result.summary.calls, ["show", "cloud", "token", "list"]);
   }
   const missing = invoke(parameters, { failure: "etag" });
   assert.equal(missing.status, 1);
-  assert.match(normalizeError(missing.stderr), /Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot\./);
+  assert.match(missing.stderr, /Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot\./);
+  assert.equal(missing.stderr.trim(), "Azure did not return an ETag for app settings; refusing to overwrite a stale snapshot.");
   assert.deepEqual(missing.summary.calls, ["show", "cloud", "token", "list"]);
   assert.deepEqual(missing.summary.written, {});
 });

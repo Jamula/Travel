@@ -203,10 +203,21 @@ function Get-MethodKey($document, $class, $method, $signature) {
         $method -isnot [string] -or [string]::IsNullOrWhiteSpace($method)) { throw 'Missing or invalid coverage method identity.' }
     if ($signature -isnot [string]) { $signature = '()' }
     if (-not $signature) { $signature = '()' }
-    if ($signature -match 'modreq\(System\.Runtime\.InteropServices\.InAttribute\)') {
-        $signature = '(System.Runtime.InteropServices.InAttribute))'
-    }
     return "$document|$class|$method|$signature"
+}
+
+function Get-CoberturaMethodKey($key, $rawMethods) {
+    if ($rawMethods.ContainsKey($key)) { return $key }
+    $suffix = '|(System.Runtime.InteropServices.InAttribute))'
+    if (-not $key.EndsWith($suffix, [StringComparison]::Ordinal)) { return $key }
+    $prefix = $key.Substring(0, $key.Length - $suffix.Length) + '|'
+    $candidates = @($rawMethods.Keys | Where-Object {
+        $_.StartsWith($prefix, [StringComparison]::Ordinal) -and
+        $_.Substring($prefix.Length) -cmatch '^\([^,()]+& modreq\(System\.Runtime\.InteropServices\.InAttribute\)\)$'
+    })
+    if ($candidates.Count -gt 1) { throw "Ambiguous Coverlet coverage method: $key." }
+    if ($candidates.Count -eq 1) { return $candidates[0] }
+    return $key
 }
 
 function Get-RawMethodIdentity($key) {
@@ -260,6 +271,8 @@ function Get-CoberturaDetail($report, $raw) {
                 $methodDetail = Get-LineDetail @($method.SelectNodes('lines/line'))
                 $key = Get-MethodKey $document $class.GetAttribute('name') $method.GetAttribute('name') $method.GetAttribute('signature')
                 $key = "$($package.name)|$key"
+                # Coverlet 6.0.4 truncates a single in-parameter signature in Cobertura but preserves it in JSON.
+                $key = Get-CoberturaMethodKey $key $raw.methods
                 if ($detail.methods.ContainsKey($key)) { throw 'Duplicate Cobertura coverage method identity.' }
                 $detail.methods[$key] = @{ lines = $methodDetail.byNumber; hidden = @{ covered = 0L; total = 0L } }
                 if (-not $raw.methods.ContainsKey($key)) { throw "Missing Coverlet coverage method: $key." }
