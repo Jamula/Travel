@@ -11,4 +11,4 @@ BEGIN
       json_extract(NEW.result,'$.startsAtUtc'),json_extract(NEW.result,'$.endsAtUtc'),json_extract(NEW.result,'$.timeZone'),
       json_extract(NEW.result,'$.sourceId'),0,NEW.created_at);
 END;
-INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(16,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(22,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
