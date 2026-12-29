@@ -59,6 +59,7 @@ The separate public `GET /healthz` readiness route checks D1 and returns `200` o
 | `POST /trips/{tripId}/imports/icalendar/preview` | Trip owner; raw `text/calendar`, optional repeated `knownKey` query | `200`: stateless normalized draft, in-file/caller-known duplicate keys and explicit limitations; never commits |
 | `GET /trips/{tripId}/itinerary` | Member | `200`: itinerary entries and provenance |
 | `GET /trips/{tripId}/reservations` | Member | `200`: reservations and explicit source status |
+| `GET /trips/{tripId}/reservation-editor` | Member | `200`: redacted editor projection with revision and freshness; excludes imported booking references |
 | `GET /trips/{tripId}/sources` | Member | `200`: source inventory; owner-only mutations are available |
 | `GET /trips/{tripId}/readiness` | Member | `200`: dietary options, transfer buffers and sourced entry readiness |
 | `POST /trips/{tripId}/integrations/tripit/authorization` | Trip owner | `201`: `{authorizationUrl,expiresAt}`; the owner opens this TripIt-hosted URL |

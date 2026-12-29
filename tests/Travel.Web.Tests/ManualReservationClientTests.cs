@@ -1,0 +1,180 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.JSInterop;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Web;
+
+namespace Travel.Web.Tests;
+
+[TestClass]
+public sealed class ManualReservationClientTests
+{
+    [TestMethod]
+    public void Source_links_reject_credentials_queries_and_fragments()
+    {
+        Assert.AreEqual("https://example.test/source", ManualReservation.SafeSourceUrl("https://example.test/source"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://user:secret@example.test/source"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source?token=private"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source#access_token=private"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/password=private"));
+    }
+
+    [TestMethod]
+    public async Task Reservation_list_rejects_successful_but_incomplete_payloads()
+    {
+        foreach (var body in new[] { "{}", """{"reservations":[]}""", """{"conflicts":[]}""" })
+        {
+            var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+            var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+            var result = await api.ReservationsAsync("trip");
+            Assert.AreEqual(200, result.Status);
+            Assert.IsNull(result.Value);
+            Assert.AreEqual("The service returned an unreadable response.", result.Error);
+        }
+    }
+
+    [TestMethod]
+    public async Task Reservation_mutations_reject_successful_but_unreadable_payloads()
+    {
+        foreach (var body in new[] { "null", "{}", """{"id":"id","key":"key","title":"Synthetic"}""", "invalid" })
+        {
+            var handler = new Handler((request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(request.RequestUri!.AbsolutePath == "/api/v1/auth/session"
+                    ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" : body, Encoding.UTF8, "application/json")
+            }));
+            var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+            var add = await api.AddReservationAsync("trip", new("Synthetic", "hotel"));
+            var edit = await api.EditReservationAsync("trip", "key", new("Synthetic edit", "hotel", Revision: 1));
+            foreach (var result in new[] { add, edit })
+            {
+                Assert.AreEqual(200, result.Status);
+                Assert.IsNull(result.Value);
+                Assert.AreEqual("The service returned an unreadable response.", result.Error);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task Reservation_routes_preserve_revisions_safe_payload_and_source_status()
+    {
+        var requests = new List<(string Path, string Method, string? Body, string? Csrf)>();
+        var handler = new Handler(async (request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = request.Content is null ? null : await request.Content.ReadAsStringAsync();
+            var csrf = request.Headers.TryGetValues("X-Travel-CSRF", out var values) ? values.Single() : null;
+            requests.Add((path, request.Method.Method, body, csrf));
+            var output = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" :
+                request.Method == HttpMethod.Get ? """{"reservations":[{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","sourceCheckedAt":null,"sourceStale":false,"revision":2,"editableStatus":true,"confirmed":false}],"conflicts":[]}""" :
+                """{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","revision":2}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(output, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var list = await api.ReservationsAsync("trip");
+        Assert.AreEqual("unverified", list.Value!.Reservations[0].SourceStatus);
+        Assert.IsFalse(list.Value.Reservations[0].Confirmed);
+        await api.AddReservationAsync("trip", new("Synthetic", "hotel"));
+        await api.EditReservationAsync("trip", "key", new("Synthetic edit", "hotel", Status: "optional", Revision: 2));
+        CollectionAssert.AreEqual(new[] { "GET", "GET", "POST", "PATCH" }, requests.Select(request => request.Method).ToArray());
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/reservation-editor", "/api/v1/auth/session", "/api/v1/trips/trip/reservations",
+            "/api/v1/trips/trip/reservations/key" }, requests.Select(request => request.Path).ToArray());
+        using var edit = JsonDocument.Parse(requests[3].Body!);
+        Assert.AreEqual(2, edit.RootElement.GetProperty("revision").GetInt32());
+        Assert.AreEqual("optional", edit.RootElement.GetProperty("status").GetString());
+        Assert.IsFalse(edit.RootElement.TryGetProperty("reference", out _));
+        Assert.AreEqual("synthetic-csrf", requests[3].Csrf);
+    }
+
+    [TestMethod]
+    public async Task Reservation_create_serializes_explicit_retry_token_but_edit_omits_it()
+    {
+        var payloads = new List<string>();
+        var handler = new Handler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return new(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"synthetic","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            payloads.Add(await request.Content!.ReadAsStringAsync());
+            return new(HttpStatusCode.OK) { Content = new StringContent("""{"id":"id","key":"manual-opaque","title":"Synthetic","category":"hotel","revision":1}""", Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"));
+        await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"));
+        await api.EditReservationAsync("trip", "manual-opaque", new("Synthetic", "hotel", Revision: 1));
+        using var first = JsonDocument.Parse(payloads[0]);
+        using var second = JsonDocument.Parse(payloads[1]);
+        using var edit = JsonDocument.Parse(payloads[2]);
+        Assert.AreEqual("retry-token", first.RootElement.GetProperty("idempotencyKey").GetString());
+        Assert.IsFalse(first.RootElement.TryGetProperty("key", out _));
+        Assert.AreEqual(first.RootElement.GetRawText(), second.RootElement.GetRawText());
+        Assert.IsFalse(edit.RootElement.TryGetProperty("idempotencyKey", out _));
+    }
+
+    [TestMethod]
+    [DataRow(401, "Travel.clearPrivate")]
+    [DataRow(404, "Travel.forgetTrip")]
+    public async Task Reservation_list_guards_delayed_denial_after_an_account_switch(int status, string cleanup)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var user = "previous-user";
+        var runtime = new Runtime();
+        var handler = new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return Task.FromResult(JsonResponse(JsonSerializer.Serialize(new { userId = user, csrfToken = "synthetic-csrf" })));
+            started.TrySetResult();
+            return pending.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync(false);
+        var generation = api.AuthorizationGeneration;
+        var list = api.ReservationsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        user = "new-user";
+        await api.SessionAsync(false);
+        Assert.AreEqual(generation + 1, api.AuthorizationGeneration);
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)status));
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(status, result.Status);
+        Assert.IsNull(result.Value);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == cleanup));
+        CollectionAssert.AreEqual(new[] { "previous-user", "new-user" },
+            runtime.Calls.Where(call => call.Identifier == "Travel.setUser").Select(call => (string)call.Arguments[0]!).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(401, "Travel.clearPrivate")]
+    [DataRow(404, "Travel.forgetTrip")]
+    public async Task Reservation_list_cleans_current_denials_only_when_owned_by_the_client(int status, string cleanup)
+    {
+        var runtime = new Runtime();
+        var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        Assert.AreEqual(status, (await api.ReservationsAsync("trip", false)).Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+        Assert.AreEqual(status, (await api.ReservationsAsync("trip")).Status);
+        var call = runtime.Calls.Single(call => call.Identifier == cleanup);
+        if (status == 404) Assert.AreEqual("trip", call.Arguments[0]);
+    }
+
+    private static HttpResponseMessage JsonResponse(string value) => new(HttpStatusCode.OK) { Content = new StringContent(value, Encoding.UTF8, "application/json") };
+
+    private sealed class Runtime : IJSRuntime
+    {
+        public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
+        public ValueTask<T> InvokeAsync<T>(string identifier, object?[]? args) => InvokeAsync<T>(identifier, default, args);
+        public ValueTask<T> InvokeAsync<T>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            Calls.Add((identifier, args ?? []));
+            return ValueTask.FromResult(default(T)!);
+        }
+    }
+
+    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request, cancellationToken);
+    }
+}

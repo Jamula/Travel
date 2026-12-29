@@ -1669,6 +1669,7 @@ public sealed class TravelApiTests
                     path.EndsWith("/messages") ? """{"messages":[],"suggestions":[]}""" :
                     path.EndsWith("/history") ? JsonSerializer.Serialize(new { history = new[] { new { id = "history", action = HistoryAction, createdAt = "2026-12-01" } } }) :
                     path.EndsWith("/conflicts") ? """{"conflicts":[]}""" :
+                    path.EndsWith("/reservation-editor") ? """{"reservations":[],"conflicts":[]}""" :
                     path.EndsWith("/preview") ? ImportDraftResponse("draft", PreviewRevision, candidates: candidates, tripId: tripId,
                         draftId: PreviewDraftId, includeCalendar: IncludePreviewCalendar, includeSource: IncludePreviewSource) :
                     path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2, candidates: candidates, tripId: tripId) : ImportDraftResponse("committed", 2, imported, candidates, tripId);
