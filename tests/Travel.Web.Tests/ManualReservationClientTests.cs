@@ -87,6 +87,30 @@ public sealed class ManualReservationClientTests
         Assert.AreEqual("synthetic-csrf", requests[3].Csrf);
     }
 
+    [TestMethod]
+    public async Task Reservation_create_serializes_explicit_retry_token_but_edit_omits_it()
+    {
+        var payloads = new List<string>();
+        var handler = new Handler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return new(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"synthetic","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            payloads.Add(await request.Content!.ReadAsStringAsync());
+            return new(HttpStatusCode.OK) { Content = new StringContent("""{"id":"id","key":"manual-opaque","title":"Synthetic","category":"hotel","revision":1}""", Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"));
+        await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"));
+        await api.EditReservationAsync("trip", "manual-opaque", new("Synthetic", "hotel", Revision: 1));
+        using var first = JsonDocument.Parse(payloads[0]);
+        using var second = JsonDocument.Parse(payloads[1]);
+        using var edit = JsonDocument.Parse(payloads[2]);
+        Assert.AreEqual("retry-token", first.RootElement.GetProperty("idempotencyKey").GetString());
+        Assert.IsFalse(first.RootElement.TryGetProperty("key", out _));
+        Assert.AreEqual(first.RootElement.GetRawText(), second.RootElement.GetRawText());
+        Assert.IsFalse(edit.RootElement.TryGetProperty("idempotencyKey", out _));
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request, cancellationToken);

@@ -11,7 +11,7 @@ const imported = { ...row, id: "imported", key: "hotel", title: "Synthetic impor
   original: { title: "Synthetic imported original", category: "hotel", status: "confirmed" } };
 
 async function setup(page, role) {
-  const state = { revision: 1 };
+  const state = { revision: 1, requests: [], creates: [], createdRows: [] };
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${new URL(route.request().url()).origin}/` } } }));
   await page.route("**/api/v1/**", async route => {
     const request = route.request();
@@ -21,10 +21,20 @@ async function setup(page, role) {
     if (path === `/api/v1/trips/${id}`) return json({ id, title: "Synthetic trip", role });
     if (path === `/api/v1/trips/${id}/reservation-editor` && request.method() === "GET") {
       if (state.unreadableList) return json({ reservations: [] });
-      return json({ reservations: [{ ...row, revision: state.revision }, imported], conflicts: [] });
+      return json({ reservations: [{ ...row, revision: state.revision }, imported, ...state.createdRows], conflicts: [] });
     }
-    if (path === `/api/v1/trips/${id}/reservations` && request.method() === "POST")
-      return json({ ...row, revision: ++state.revision }, 201);
+    if (path === `/api/v1/trips/${id}/reservations` && request.method() === "POST") {
+      const body = request.postDataJSON();
+      state.requests.push(body);
+      const prior = state.creates.find(item => item.token === body.idempotencyKey);
+      if (prior) return prior.result.title === body.title && prior.result.category === body.category ? json(prior.result, 201) : json({ error: { message: "Conflict" } }, 409);
+      const result = { ...row, id: "added", key: "manual-added", title: body.title, category: body.category, revision: 1 };
+      state.creates.push({ token: body.idempotencyKey, result });
+      state.createdRows.push(result);
+      ++state.revision;
+      if (state.unreadableCreate) { state.unreadableCreate = false; return route.fulfill({ status: 201, contentType: "application/json", body: "invalid" }); }
+      return json(result, 201);
+    }
     if (path === `/api/v1/trips/${id}/reservations/manual-synthetic` && request.method() === "PATCH") {
       if (request.postDataJSON().revision !== state.revision) return json({ error: { message: "Conflict" } }, 409);
       if (state.holdPatch) { state.patchStarted?.(); await state.patchGate; }
@@ -105,7 +115,7 @@ test("unreadable reservation data keeps the draft and displays an alert", async 
   await expect(page.getByRole("button", { name: "Edit Synthetic hotel" })).toBeVisible();
   state.unreadableList = true;
   await page.getByRole("button", { name: "Refresh reservations" }).click();
-  await expect(page.getByRole("alert")).toHaveText("The service returned an unreadable response.");
+  await expect(page.getByRole("region", { name: "Reservations" }).getByRole("alert")).toHaveText("The service returned an unreadable response.");
   state.unreadableList = false;
   await page.getByRole("button", { name: "Refresh reservations" }).click();
   await page.getByRole("button", { name: "Edit Synthetic hotel" }).click();
@@ -118,4 +128,38 @@ test("unreadable reservation data keeps the draft and displays an alert", async 
   state.unreadablePatch = false;
   await page.getByRole("button", { name: "Save reservation" }).click();
   await expect(page.getByText("Reservation metadata saved; the external booking was not changed.")).toBeVisible();
+});
+
+test("an unreadable committed create retains its token through refresh and retries without a duplicate", async ({ page }) => {
+  const state = await setup(page, "editor");
+  state.unreadableCreate = true;
+  await page.getByText("Add a reservation", { exact: true }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic retry");
+  await page.getByLabel("Category", { exact: true }).fill("hotel");
+  await page.getByRole("button", { name: "Add reservation" }).click();
+  await expect(page.getByRole("status")).toHaveText("The service returned an unreadable response.");
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Synthetic retry");
+  expect(state.requests).toHaveLength(1);
+  expect(state.requests[0].idempotencyKey).toMatch(/^[a-f0-9-]{36}$/);
+  expect(state.requests[0]).not.toHaveProperty("key");
+  await page.getByRole("button", { name: "Refresh reservations" }).click();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Synthetic retry");
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic changed after uncertainty");
+  await page.getByRole("button", { name: "Add reservation" }).click();
+  await expect(page.getByText("Conflict: no reservation was added by this retry. Restore the original draft to retry, or cancel this add to start another reservation.")).toBeVisible();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Synthetic changed after uncertainty");
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic retry");
+  await page.getByRole("button", { name: "Add reservation" }).click();
+  await expect(page.getByText("Reservation metadata added; it is not a booking.")).toBeVisible();
+  expect(state.requests).toHaveLength(3);
+  expect(state.requests[1].idempotencyKey).toBe(state.requests[0].idempotencyKey);
+  expect(state.requests[2].idempotencyKey).toBe(state.requests[0].idempotencyKey);
+  expect(state.creates).toHaveLength(1);
+  expect(state.createdRows).toHaveLength(1);
+  await expect(page.getByRole("button", { name: "Cancel add" })).toHaveCount(0);
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic next");
+  await page.getByLabel("Category", { exact: true }).fill("hotel");
+  await page.getByRole("button", { name: "Add reservation" }).click();
+  await expect(page.getByText("Reservation metadata added; it is not a booking.")).toBeVisible();
+  expect(state.requests[3].idempotencyKey).not.toBe(state.requests[0].idempotencyKey);
 });

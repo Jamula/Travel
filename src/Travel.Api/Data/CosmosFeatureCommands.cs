@@ -65,7 +65,7 @@ internal static class CosmosFeatureCommands
                 return await CosmosImportCommands.Read(n, a, c);
             case "import-draft" or "import-existing" or "import-known":
                 return await CosmosImportReviewCommands.Read(n, a, c);
-            case "manual-reservations" or "manual-reservation":
+            case "manual-reservations" or "manual-reservation" or "manual-reservation-create-command":
                 return await CosmosManualReservations.Read(n, a, c);
             default: return await CosmosCollaborationCommands.Read(n, a, c);
         }
@@ -81,6 +81,8 @@ internal static class CosmosFeatureCommands
                 return await CosmosTripIt.Write(n, a, c);
             case "manual-reservation-command":
                 return await CosmosManualReservations.Write(a, c);
+            case "manual-reservation-create":
+                return await CosmosManualReservations.Create(a, c);
             case "m03-create" or "clone":
                 var clone = n == "clone";
                 var template = clone ? await c.Read("template", S(a[3])!) : null;

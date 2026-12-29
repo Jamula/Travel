@@ -58,6 +58,7 @@
                 <p class="muted">Do not enter booking references, confirmation codes, passport details or private documents.</p>
                 <button type="submit" disabled="@busy">@(selected is null ? "Add reservation" : "Save reservation")</button>
                 @if (selected is not null) { <button type="button" @onclick="Cancel">Cancel edit</button> }
+                else if (createToken is not null) { <button type="button" @onclick="Cancel">Cancel add</button> }
                 </fieldset>
             </form>
         </details>
@@ -74,19 +75,20 @@
     private ManualReservationList? data;
     private ManualReservation? selected;
     private string? error, notice, title, category, start, end, zone;
-    private string? loadedTrip, loadedRole;
+    private string? loadedTrip, loadedRole, createToken;
     private string status = "unverified";
 
     protected override async Task OnParametersSetAsync()
     {
         if (loadedTrip == Trip && loadedRole == Role) return;
         loadedTrip = Trip; loadedRole = Role;
+        Clear();
         await Refresh();
     }
 
     private async Task Refresh()
     {
-        loading = true; error = null; notice = null; Clear();
+        loading = true; error = null; notice = null;
         var result = await Api.ReservationsAsync(Trip);
         data = result.Value; error = result.Error ?? (result.IsSuccess && data is not null ? null : "Reservations could not be loaded. Refresh to retry."); loading = false;
     }
@@ -94,11 +96,12 @@
     private void Select(ManualReservation item)
     {
         if (busy) return;
+        createToken = null;
         selected = item; title = item.Title; category = item.Category; start = item.StartsAtUtc; end = item.EndsAtUtc;
         zone = item.TimeZone; status = item.EditableStatus ? item.Status : "unverified"; notice = null;
     }
 
-    private void Clear() { selected = null; title = null; category = null; start = null; end = null; zone = null; status = "unverified"; }
+    private void Clear() { selected = null; title = null; category = null; start = null; end = null; zone = null; status = "unverified"; createToken = null; }
     private void Cancel() { if (!busy) Clear(); }
 
     private async Task Save()
@@ -106,8 +109,9 @@
         if (busy || !CanEdit || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(category)) return;
         busy = true; notice = null;
         var current = selected;
+        if (current is null) createToken ??= Guid.NewGuid().ToString("D");
         var request = new ManualReservationEdit(title, category, Status: current is null || current.EditableStatus ? status : null,
-            StartsAtUtc: Blank(start), EndsAtUtc: Blank(end), TimeZone: Blank(zone), Revision: current?.Revision);
+            StartsAtUtc: Blank(start), EndsAtUtc: Blank(end), TimeZone: Blank(zone), Revision: current?.Revision, IdempotencyKey: current is null ? createToken : null);
         var result = current is null ? await Api.AddReservationAsync(Trip, request) : await Api.EditReservationAsync(Trip, current.Key, request);
         if (result.IsSuccess && result.Error is null && result.Value is not null)
         {
@@ -115,7 +119,9 @@
             Clear(); await Refresh();
             notice = created ? "Reservation metadata added; it is not a booking." : "Reservation metadata saved; the external booking was not changed.";
         }
-        else if (result.Status == 409) notice = "Conflict: refresh to see the latest revision before editing again. No change was overwritten.";
+        else if (result.Status == 409) notice = current is null
+            ? "Conflict: no reservation was added by this retry. Restore the original draft to retry, or cancel this add to start another reservation."
+            : "Conflict: refresh to see the latest revision before editing again. No change was overwritten.";
         else notice = result.Error ?? "The service returned an unreadable response.";
         busy = false;
     }

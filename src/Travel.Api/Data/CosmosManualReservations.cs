@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 
 namespace Travel.Api.Data;
 
@@ -7,6 +8,11 @@ internal static class CosmosManualReservations
     internal static async Task<IReadOnlyList<object?>> Read(string n, object?[] a, CosmosContext c)
     {
         var trip = S(a[0])!;
+        if (n == "manual-reservation-create-command")
+        {
+            var prior = await c.Read("manual-reservation-create", trip, S(a[1])!, S(a[2])!);
+            return prior is null ? [] : [CosmosRow.Map(("id", prior.Text("id")), ("fingerprint", prior.Text("fingerprint")), ("result", prior.Text("result")))];
+        }
         var key = n == "manual-reservation" ? S(a[1]) : null;
         var imported = await CosmosImportCommands.Read("reservations", [trip], c);
         var sources = (await CosmosImportCommands.Read("sources", [trip], c)).Cast<Dictionary<string, object?>>().ToArray();
@@ -50,6 +56,23 @@ internal static class CosmosManualReservations
         var names = new[] { "id", "key", "title", "category", "status", "source_reference", "starts_at_utc", "ends_at_utc", "time_zone" };
         var rows = await Read("manual-reservations", [trip], c);
         return rows.Cast<Dictionary<string, object?>>().Select(row => (object?)names.ToDictionary(name => name, name => row.GetValueOrDefault(name))).ToArray();
+    }
+
+    internal static async Task<IReadOnlyList<object?>> Create(object?[] a, CosmosContext c)
+    {
+        var trip = S(a[1])!; var actor = S(a[2])!; var token = S(a[3])!; var key = S(a[10])!;
+        if (S(a[7]) != trip || S(a[8]) != actor || S(a[9]) != trip || S(a[11]) != trip || S(a[12]) != actor || S(a[13]) != token ||
+            !await c.Editor(trip, actor) || await c.Read("manual-reservation-create", trip, actor, token) is not null) return [];
+        using var payload = JsonDocument.Parse(S(a[5])!);
+        var result = CosmosRow.ValuesOf(payload.RootElement);
+        if (S(result.GetValueOrDefault("key")) != key) return [];
+        var id = result.GetValueOrDefault("id");
+        var command = await Write([a[0], "create", trip, actor, id, key, result.GetValueOrDefault("title"), result.GetValueOrDefault("category"),
+            result.GetValueOrDefault("status"), result.GetValueOrDefault("startsAtUtc"), result.GetValueOrDefault("endsAtUtc"),
+            result.GetValueOrDefault("timeZone"), result.GetValueOrDefault("sourceId"), 0, a[6], trip, actor, "create", trip, key, "create", trip, key, 0], c);
+        if (command.Count == 0) return [];
+        c.New("manual-reservation-create", [trip, actor, token], CosmosRow.Map(("id", a[0]), ("fingerprint", a[4]), ("result", a[5])), trip);
+        return command;
     }
 
     internal static async Task<IReadOnlyList<object?>> Write(object?[] a, CosmosContext c)

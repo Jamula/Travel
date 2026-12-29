@@ -18,6 +18,7 @@ async function setup(page, role = "editor") {
       ? json({ userId: "synthetic", csrfToken: "synthetic-csrf" }) : json(failure("unauthorized", "A valid session is required."), state.sessionStatus);
     if (path === `/api/v1/trips/${trip}`) return state.tripStatus === 200
       ? json({ id: trip, title: "Synthetic itinerary trip", revision: 1, role: state.role }) : json(failure("not_found", "This trip is unavailable."), state.tripStatus);
+    if (path === `/api/v1/trips/${trip}/reservation-editor`) return json({ reservations: [], conflicts: [] });
     if (path === `/api/v1/trips/${trip}/itinerary` && method === "GET") {
       state.itineraryReads++;
       if (state.itineraryUnavailable) return route.abort("internetdisconnected");
@@ -238,7 +239,7 @@ test("timed itinerary controls preserve offsets and the explicit time zone", asy
   await page.getByLabel("Itinerary timing").selectOption("timed");
   await page.getByLabel("Starts at (with offset)").fill("2027-04-04T09:30:00+08:00");
   await page.getByLabel("Ends at (with offset, optional)").fill("2027-04-04T10:30:00+08:00");
-  await page.getByLabel("IANA time zone").fill("Asia/Singapore");
+  await page.getByLabel("IANA time zone", { exact: true }).fill("Asia/Singapore");
   await page.getByRole("button", { name: "Add itinerary entry" }).click();
   await expect(page.getByText("Itinerary entry added.")).toBeVisible();
   expect(state.requests[0]).toMatchObject({ body: { dateOnly: false, startsAtUtc: "2027-04-04T09:30:00+08:00",

@@ -13,7 +13,7 @@ public static class ManualReservations
     internal const string SourceKey = "manual-reservation";
     internal const string SourceReference = "manual:reservation";
     private static readonly Regex KeyPattern = new("^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant);
-    private static readonly Regex Private = new(@"\b(?:passport|booking[_ -]*(?:reference|number|code)|confirmation[_ -]*(?:number|code)|record[_ -]*locator|private[_ -]*document)\b|\bconfirmation\s*[:=]\s*\S+|\b(?:passenger|traveler|traveller)[_ -]+(?:name|data|information|details|first[_ -]+name|last[_ -]+name|full[_ -]+name|dob|date[_ -]+of[_ -]+birth|passport)\b|\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|session[_ -]?token|private[_ -]?token|bearer|authorization|booking[_ -]?(?:reference|number|code)|private[_ -]?document)\s*[:=]\s*\S+|\bBearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
+    private static readonly Regex Private = new(@"\b(?:passport|booking[_ -]*(?:reference|number|code)|confirmation[_ -]*(?:number|code)|record[_ -]*locator|private[_ -]*document)\b|\b(?:confirmation|pnr|(?:booking|reservation|ticket)[_ -]*(?:ref(?:erence)?|number|code))\s*[:=]\s*\S+|\b(?:passenger|traveler|traveller)[_ -]+(?:name|data|information|details|first[_ -]+name|last[_ -]+name|full[_ -]+name|dob|date[_ -]+of[_ -]+birth|passport)\b|\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|session[_ -]?token|private[_ -]?token|bearer|authorization|booking[_ -]?(?:reference|number|code)|private[_ -]?document)\s*[:=]\s*\S+|\bBearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static RouteGroupBuilder MapManualReservations(this RouteGroupBuilder api)
@@ -60,18 +60,28 @@ public static class ManualReservations
         if (role == "viewer") { Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "reservation")); return Http.Error(Http.Forbidden); }
         var create = key is null;
         if (create && body.Key is not null) return Http.Error(Http.Invalid);
+        if (!TryToken(body.IdempotencyKey, context, out var commandKey)) return Http.Error(Http.Invalid);
+        if (!create && (body.IdempotencyKey is not null || context.Request.Headers.ContainsKey("Idempotency-Key") ||
+            context.Request.Headers.ContainsKey("X-Idempotency-Key"))) return Http.Error(Http.Invalid);
         if (create) key = "manual-" + Guid.NewGuid().ToString("N")[..12];
         if (!KeyPattern.IsMatch(key!) || body.Extra is { Count: > 0 } ||
             !Text(body.Title, 120) || !Text(body.Category, 40) || body.Status is not (null or "optional" or "unverified") ||
             body.Revision is < 1 || !create && body.Revision is null || !Times(body.StartsAtUtc, body.EndsAtUtc, body.TimeZone))
             return Http.Error(Http.Invalid);
+        if (create && body.Revision is not (null or 1)) return Http.Error(Http.Invalid);
+        var actor = Http.Principal(context).UserId;
+        var fingerprint = create ? Fingerprint(body) : null;
+        if (create)
+        {
+            var prior = (await data.Query(ManualReservationSql.CreateCommand, [tripId, actor, commandKey], token)).First;
+            if (prior is { } committed) return Replay(committed, fingerprint!);
+        }
         var current = (await data.Query(ManualReservationSql.Read, [tripId, key!], token)).First;
         if (create && current is not null) return Http.Error(Http.Conflict);
         if (!create && current is null) return Http.Error(Http.NotFound);
         if (!create && body.Status is not null && current!.Value.OptionalText("source_key") != SourceKey &&
             body.Status != current.Value.Text("status") && (current.Value.Text("status") != "confirmed" || body.Status != "unverified")) return Http.Error(Http.Invalid);
         if (body.Key is not null && body.Key != key) return Http.Error(Http.Invalid);
-        if (create && body.Revision is not (null or 1)) return Http.Error(Http.Invalid);
         var id = current?.Text("id") ?? TokenService.NewId();
         var revision = current is { } existing ? existing.Number("revision") : 0;
         if (!create && revision != body.Revision) return Http.Error(Http.Conflict);
@@ -79,14 +89,50 @@ public static class ManualReservations
         var source = SourceId(tripId);
         var status = body.Status ?? (create ? "unverified" : null);
         var now = Http.Stamp(context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow());
-        var command = await data.Query(ManualReservationSql.Command, [TokenService.NewId(), create ? "create" : "edit", tripId,
-            Http.Principal(context).UserId, id, key, body.Title!.Trim(), body.Category!.Trim(), status, Utc(body.StartsAtUtc),
-            Utc(body.EndsAtUtc), body.TimeZone, source, expected, now, tripId, Http.Principal(context).UserId, create ? "create" : "edit",
-            tripId, key, create ? "create" : "edit", tripId, key, expected], token);
-        if (command.First is null) return Http.Error(Http.Conflict);
+        if (create)
+        {
+            var sourceRow = (await data.Query(ImportSql.Source, [tripId, SourceKey], token)).First;
+            var snapshot = JsonSerializer.SerializeToElement(View(JsonSerializer.SerializeToElement(new
+            {
+                id, key, title = body.Title!.Trim(), category = body.Category!.Trim(), status, source_id = source, source_reference = SourceReference,
+                source_key = SourceKey, source_status = sourceRow?.OptionalText("status") ?? "unverified",
+                source_checked_at = sourceRow?.OptionalText("checked_at"), source_url = sourceRow?.OptionalText("url"),
+                source_stale = sourceRow?.GetProperty("freshness_stale"), source_max_age_seconds = sourceRow?.GetProperty("freshness_max_age_seconds"),
+                starts_at_utc = Utc(body.StartsAtUtc), ends_at_utc = Utc(body.EndsAtUtc), time_zone = body.TimeZone, revision = 1
+            }), context), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            var command = await data.Query(ManualReservationSql.Create, [TokenService.NewId(), tripId, actor, commandKey, fingerprint,
+                snapshot.GetRawText(), now, tripId, actor, tripId, key, tripId, actor, commandKey], token);
+            if (command.First is not null) return Http.Json(snapshot, 201);
+            var raced = (await data.Query(ManualReservationSql.CreateCommand, [tripId, actor, commandKey], token)).First;
+            return raced is { } winner ? Replay(winner, fingerprint!) : Http.Error(Http.Conflict);
+        }
+        var edit = await data.Query(ManualReservationSql.Command, [TokenService.NewId(), "edit", tripId,
+            actor, id, key, body.Title!.Trim(), body.Category!.Trim(), status, Utc(body.StartsAtUtc),
+            Utc(body.EndsAtUtc), body.TimeZone, source, expected, now, tripId, actor, "edit",
+            tripId, key, "edit", tripId, key, expected], token);
+        if (edit.First is null) return Http.Error(Http.Conflict);
         var updated = (await data.Query(ManualReservationSql.Read, [tripId, key!], token)).First;
-        return updated is { } result ? Http.Json(View(result, context), create ? 201 : 200) : Http.Error(Http.NotFound);
+        return updated is { } result ? Http.Json(View(result, context)) : Http.Error(Http.NotFound);
     }
+
+    private static bool TryToken(string? body, HttpContext context, out string key)
+    {
+        var header = context.Request.Headers["Idempotency-Key"];
+        if (header.Count == 0) header = context.Request.Headers["X-Idempotency-Key"];
+        key = header.Count > 0 ? header.ToString() : body ?? TokenService.NewId();
+        return header.Count <= 1 && (header.Count == 0 || body is null || body == key) &&
+            Regex.IsMatch(key, "^[A-Za-z0-9_-]{1,100}$", RegexOptions.CultureInvariant) && !Private.IsMatch(key);
+    }
+
+    private static string Fingerprint(ManualReservationRequest body) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            title = body.Title!.Trim(), category = body.Category!.Trim(), status = body.Status ?? "unverified",
+            startsAtUtc = Utc(body.StartsAtUtc), endsAtUtc = Utc(body.EndsAtUtc), timeZone = body.TimeZone, revision = 1
+        })))).ToLowerInvariant();
+
+    private static IResult Replay(JsonElement command, string fingerprint) =>
+        command.Text("fingerprint") == fingerprint ? Http.Json(JsonSerializer.Deserialize<JsonElement>(command.Text("result")), 201) : Http.Error(Http.Conflict);
 
     private static async Task<string?> Role(string trip, HttpContext context, IWorkerGateway data, CancellationToken token) =>
         Guid.TryParseExact(trip, "D", out _) ? (await data.Query(Sql.Member, [trip, Http.Principal(context).UserId], token)).First?.Text("role") : null;
@@ -145,7 +191,7 @@ public static class ManualReservations
 }
 
 public sealed record ManualReservationRequest(string? Title, string? Category, string? Key = null, string? Status = null,
-    string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, long? Revision = null)
+    string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, long? Revision = null, string? IdempotencyKey = null)
 {
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }

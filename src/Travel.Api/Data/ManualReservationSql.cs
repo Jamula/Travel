@@ -41,4 +41,16 @@ internal static class ManualReservationSql
               AND COALESCE((SELECT revision FROM m02_reservation_revisions v WHERE v.trip_id=r.trip_id AND v.reservation_id=r.id),1)=?)))
         RETURNING id
         """;
+    internal const string CreateCommand = """
+        SELECT id,fingerprint,result FROM m02_reservation_create_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?
+        """;
+    internal const string Create = """
+        INSERT INTO m02_reservation_create_commands(id,trip_id,actor_id,idempotency_key,fingerprint,result,created_at)
+        SELECT ?,?,?,?,?,?,?
+        WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
+          AND NOT EXISTS(SELECT 1 FROM reservations WHERE trip_id=? AND key=?)
+          AND NOT EXISTS(SELECT 1 FROM m02_reservation_create_commands WHERE trip_id=? AND actor_id=? AND idempotency_key=?)
+        ON CONFLICT(trip_id,actor_id,idempotency_key) DO NOTHING
+        RETURNING id
+        """;
 }

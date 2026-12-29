@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using System.Text.Json.Serialization;
 
 namespace Travel.Web;
 
@@ -38,5 +39,6 @@ public sealed record ManualReservation(string Id, string Key, string Title, stri
 }
 public sealed record ManualReservationOriginal(string? Title, string? Category, string? Status, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone);
 public sealed record ManualReservationConflict(string Id, string TargetType, string TargetId, string SourceId, string OtherSourceId, string Detail);
-public sealed record ManualReservationEdit(string Title, string Category, string? Key = null, string? Status = null,
-    string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, long? Revision = null);
+public sealed record ManualReservationEdit(string Title, string Category, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Key = null, string? Status = null,
+    string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, long? Revision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? IdempotencyKey = null);
