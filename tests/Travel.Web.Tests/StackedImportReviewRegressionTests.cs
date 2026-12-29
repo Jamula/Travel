@@ -80,6 +80,18 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task Itinerary_client_preserves_source_timezone_separately_from_editable_timezone()
+    {
+        var api = new TravelApi(new HttpClient(new StubHandler((_, _) => Response(
+            """{"itinerary":[{"id":"entry","key":"entry","title":"Custom","kind":"activity","status":"unverified","timeZone":"UTC","sourceTimeZone":"Synthetic/Zone","position":1,"revision":1}]}""")))
+            { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.ItineraryDetailsAsync("trip");
+        Assert.IsTrue(result.IsSuccess);
+        Assert.AreEqual("UTC", result.Value!.Itinerary[0].TimeZone);
+        Assert.AreEqual("Synthetic/Zone", result.Value.Itinerary[0].SourceTimeZone);
+    }
+
+    [TestMethod]
     public async Task Review_only_draft_keeps_restart_available_and_old_trip_responses_are_discarded()
     {
         await using var host = new PageHost();

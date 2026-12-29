@@ -649,7 +649,7 @@ public sealed record McpRevocation(string? Id, bool Revoked);
 public sealed record ItineraryResult(ItineraryEntry[] Itinerary);
 public sealed record ItineraryEntry(string Id, string Key, string Title, string Kind, string Status, string? SourceId, string? SourceReference,
     string? ReservationId, string? SourceStatus, bool DateOnly, string? Day, string? LocalDate, string? StartsAtUtc, string? EndsAtUtc,
-    string? TimeZone, int Position, long Revision);
+    string? TimeZone, int Position, long Revision, string? SourceTimeZone = null);
 public sealed record OfflineEntry(string Title, string? Kind, string? Status, string? Day, int Position);
 public sealed record OfflineItinerary(string Trip, OfflineEntry[] Entries);
 public sealed record OfflineState(bool Enabled, int Pending, bool Conflict);

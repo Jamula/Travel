@@ -245,6 +245,39 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Import_review_commands_reject_unsupported_arities_before_dispatch()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var draft = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("recovery"), now, "2027-01-01T00:00:00Z");
+        var command = SqlText("ImportSql", "Command", "Travel.Api.Data");
+        var reads = store.Reads;
+        var commits = store.Commits;
+        object?[] Args(string kind) => [TokenService.NewId(), trip, draft, owner, 2, kind, now, draft, trip, 2, "confirmed", trip, owner, draft, trip, draft, trip, trip, draft, trip, draft];
+        foreach (var count in new[] { 13, 17, 20, 22 })
+        {
+            Assert.IsFalse(CosmosGateway.IsSupported(command, count), $"arity {count}");
+            foreach (var kind in new[] { "commit", "rollback" })
+            {
+                var args = Args(kind);
+                if (count > args.Length) args = [.. args, null];
+                await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(command, args.Take(count).ToArray(), default));
+            }
+        }
+        Assert.AreEqual(reads, store.Reads);
+        Assert.AreEqual(commits, store.Commits);
+        Assert.IsTrue(CosmosGateway.IsSupported(command));
+        Assert.IsTrue(CosmosGateway.IsSupported(command, 21));
+        Assert.AreEqual(0, (await gateway.Query(command, Args("commit"), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(command, Args("rollback"), default)).Rows.Count);
+        Assert.AreEqual(commits, store.Commits);
+    }
+
+    [TestMethod]
     public async Task Bootstrap_invite_recovery_and_membership_preserve_atomicity_and_privacy()
     {
         var store = new FakeCosmosStore();

@@ -160,11 +160,80 @@ public sealed class StackedImportReviewRegressionTests
             var entry = itinerary.EnumerateArray().Single(item => Has(item, "Custom timezone activity"));
             Assert.AreEqual("2027-04-02", entry.GetProperty("day").GetString());
             Assert.AreEqual("2027-04-01T20:00:00Z", entry.GetProperty("startsAtUtc").GetString());
-            Assert.AreEqual("Synthetic/Zone", entry.GetProperty("timeZone").GetString());
+            Assert.AreEqual("UTC", entry.GetProperty("timeZone").GetString());
+            Assert.AreEqual("Synthetic/Zone", entry.GetProperty("sourceTimeZone").GetString());
+            Assert.AreEqual("2027-04-02", entry.GetProperty("localDate").GetString());
+            if (cosmos)
+            {
+                var stored = host.Store!.Snapshot().Where(item => item.Type == "import-calendar-page")
+                    .SelectMany(item => item.Data.GetProperty("records").EnumerateObject()).Single();
+                Assert.AreEqual("UTC", stored.Value.GetProperty("entry").GetProperty("time_zone").GetString());
+            }
+            else
+            {
+                var stored = await host.Gateway.Query("SELECT time_zone FROM itinerary_entries WHERE trip_id=?", [owner.Trip], CancellationToken.None);
+                Assert.AreEqual("UTC", stored.First!.Value.GetProperty("time_zone").GetString());
+            }
             var edit = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
-                new { title = "Edited custom timezone", revision = entry.GetProperty("revision").GetInt64() });
+                new { title = "Edited custom timezone activity", timeZone = entry.GetProperty("timeZone").GetString(), revision = entry.GetProperty("revision").GetInt64() });
             Assert.IsTrue(edit.IsSuccessStatusCode, await edit.Content.ReadAsStringAsync());
-            Assert.AreEqual("Synthetic/Zone", (await host.Itinerary(owner))[0].GetProperty("timeZone").GetString());
+            var edited = (await host.Itinerary(owner))[0];
+            Assert.AreEqual("UTC", edited.GetProperty("timeZone").GetString());
+            Assert.AreEqual("Synthetic/Zone", edited.GetProperty("sourceTimeZone").GetString());
+            Assert.AreEqual("2027-04-02", edited.GetProperty("localDate").GetString());
+            var title = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { title = "Title only", revision = edited.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(title.IsSuccessStatusCode, await title.Content.ReadAsStringAsync());
+            var titled = (await host.Itinerary(owner))[0];
+            Assert.AreEqual("2027-04-02", titled.GetProperty("day").GetString());
+            Assert.AreEqual("2027-04-02", titled.GetProperty("localDate").GetString());
+            Assert.AreEqual("2027-04-01T20:00:00Z", titled.GetProperty("startsAtUtc").GetString());
+            var end = await host.Send("PATCH", $"/api/v1/trips/{owner.Trip}/itinerary/{entry.GetProperty("id").GetString()}", owner,
+                new { endsAtUtc = "2027-04-01T21:00:00Z", revision = titled.GetProperty("revision").GetInt64() });
+            Assert.IsTrue(end.IsSuccessStatusCode, await end.Content.ReadAsStringAsync());
+            var ended = (await host.Itinerary(owner))[0];
+            Assert.AreEqual("2027-04-02", ended.GetProperty("localDate").GetString());
+            Assert.AreEqual("2027-04-01T21:00:00Z", ended.GetProperty("endsAtUtc").GetString());
+        }
+    }
+
+    [TestMethod]
+    public async Task Calendar_timed_end_without_an_instant_is_review_only()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(
+                Event("floating-end", "Floating end", "20270402T093000Z", extra: "DTEND:20270402T113000"),
+                Event("unknown-end", "Unknown end", "20270402T093000Z", extra: "DTEND;TZID=Unknown/Stacked:20270402T113000")));
+            var candidates = Candidates(preview);
+            Assert.AreEqual(2, candidates.Length);
+            foreach (var candidate in candidates)
+            {
+                Assert.IsTrue(candidate.GetProperty("reviewOnly").GetBoolean(), candidate.GetRawText());
+                Assert.AreEqual("2027-04-02T11:30:00", candidate.GetProperty("localEnd").GetString());
+                Assert.IsTrue(Get(candidate, "endsAtUtc") is null || Get(candidate, "endsAtUtc")!.Value.ValueKind == JsonValueKind.Null);
+            }
+            Assert.IsTrue((await host.Confirm(owner, preview)).IsSuccessStatusCode);
+            Assert.AreEqual(HttpStatusCode.Conflict, (await host.Commit(owner, preview)).StatusCode);
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
+        }
+    }
+
+    [TestMethod]
+    public async Task Calendar_unknown_kind_is_preserved_as_review_only()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(Event("unknown", "Unclassified activity", "20270402T093000Z").Replace("X-TRIPIT-TYPE:activity", "X-TRIPIT-TYPE:unsupported")));
+            Assert.AreEqual("unknown", preview.GetProperty("candidates")[0].GetProperty("itemKind").GetString());
+            Assert.IsTrue(preview.GetProperty("candidates")[0].GetProperty("reviewOnly").GetBoolean());
+            Assert.IsTrue((await host.Confirm(owner, preview)).IsSuccessStatusCode);
+            Assert.AreEqual(HttpStatusCode.Conflict, (await host.Commit(owner, preview)).StatusCode);
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
         }
     }
 
@@ -401,6 +470,76 @@ public sealed class StackedImportReviewRegressionTests
         await host.Gateway.Query("UPDATE itinerary_entries SET title='Owned activity' WHERE trip_id=?", [owner.Trip], default);
         Assert.IsTrue((await host.Rollback(owner, preview)).IsSuccessStatusCode);
         Assert.AreEqual(1, (await host.Gateway.Query("SELECT id FROM sources WHERE trip_id=? AND key='icalendar'", [owner.Trip], default)).Rows.Count);
+    }
+
+    [TestMethod]
+    public async Task Calendar_commit_reuses_an_existing_source_identity_on_both_backends()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            await using var host = await Host.Start(cosmos);
+            var owner = await host.Bootstrap();
+            var preview = await host.Preview(owner, Calendar(Event("existing-source", "Existing source", "20270402T093000Z")));
+            var proposed = Text(Get(preview, "source")!.Value, "id")!;
+            var existing = Guid.NewGuid().ToString();
+            if (cosmos)
+            {
+                var data = new { sources = new[] { new { id = existing, key = "icalendar", reference = "tripit-calendar", type = "TripItCalendar",
+                    status = "unverified", checked_at = (string?)null, url = (string?)null } } };
+                var physical = "import-calendar-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(owner.Trip))).ToLowerInvariant();
+                Assert.IsTrue(await host.Store!.Commit([new(new CosmosItem(physical, "import-calendar", owner.Trip, JsonSerializer.SerializeToElement(data)))], default));
+            }
+            else
+                await host.Gateway.Query("INSERT INTO sources(id,trip_id,key,reference,type,status) VALUES(?,?,'icalendar','tripit-calendar','TripItCalendar','unverified')",
+                    [existing, owner.Trip], default);
+            Assert.IsTrue((await host.Confirm(owner, preview)).IsSuccessStatusCode);
+            var committed = await host.Commit(owner, preview);
+            Assert.AreEqual(HttpStatusCode.OK, committed.StatusCode, await committed.Content.ReadAsStringAsync());
+            var entry = (await host.Itinerary(owner)).EnumerateArray().Single();
+            Assert.AreEqual(existing, Text(entry, "sourceId"));
+            Assert.AreEqual("tripit-calendar", Text(entry, "sourceReference"));
+            var source = await host.Json("GET", $"/api/v1/trips/{owner.Trip}/sources/icalendar", owner);
+            Assert.AreEqual(existing, Text(source, "id"));
+            if (!cosmos)
+                Assert.AreEqual(0, (await host.Gateway.Query("SELECT source_id FROM m08_source_owners WHERE trip_id=?", [owner.Trip], default)).Rows.Count);
+            var rollback = await host.Rollback(owner, preview);
+            Assert.AreEqual(HttpStatusCode.OK, rollback.StatusCode, await rollback.Content.ReadAsStringAsync());
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
+            source = await host.Json("GET", $"/api/v1/trips/{owner.Trip}/sources/icalendar", owner);
+            Assert.AreEqual(existing, Text(source, "id"));
+            Assert.AreNotEqual(proposed, existing);
+        }
+    }
+
+    [TestMethod]
+    public async Task Rollback_rejects_synthetic_snapshot_changes_without_modifying_any_imported_rows()
+    {
+        var mutations = new (string Table, string Key, string Column, string Value)[]
+        {
+            ("itinerary_entries", "arrival", "title", "Independent itinerary"),
+            ("reservations", "hotel", "title", "Independent reservation"),
+            ("travel_readiness", "", "dietary_requirement", "Independent readiness")
+        };
+        foreach (var mutation in mutations)
+        {
+            await using var host = await Host.Start(false);
+            var owner = await host.Bootstrap();
+            var draft = await host.Preview(owner, null);
+            var conflict = Get(draft, "conflicts")!.Value[0];
+            Assert.IsTrue((await host.Confirm(owner, draft, [new { conflictId = Text(conflict, "id"), choice = "keep-existing" }])).IsSuccessStatusCode);
+            Assert.IsTrue((await host.Commit(owner, draft)).IsSuccessStatusCode);
+            var where = mutation.Key.Length == 0 ? "" : " AND key=?";
+            var parameters = mutation.Key.Length == 0 ? new object?[] { mutation.Value, owner.Trip } : [mutation.Value, owner.Trip, mutation.Key];
+            await host.Gateway.Query($"UPDATE {mutation.Table} SET {mutation.Column}=? WHERE trip_id=?{where}", parameters, default);
+            var rollback = await host.Rollback(owner, draft);
+            Assert.AreEqual(HttpStatusCode.Conflict, rollback.StatusCode, $"{mutation.Table}: {await rollback.Content.ReadAsStringAsync()}");
+            Assert.AreEqual("committed", Text(await host.Draft(owner, draft), "state"));
+            Assert.AreEqual(0, (await host.Gateway.Query("SELECT id FROM m08_import_commands WHERE trip_id=? AND kind='rollback'", [owner.Trip], default)).Rows.Count);
+            Assert.AreEqual(mutation.Value, (await host.Gateway.Query($"SELECT {mutation.Column} FROM {mutation.Table} WHERE trip_id=?{where}",
+                mutation.Key.Length == 0 ? [owner.Trip] : [owner.Trip, mutation.Key], default)).First!.Value.Text(mutation.Column));
+            foreach (var table in new[] { "trip_imports", "sources", "reservations", "itinerary_entries", "travel_documents", "documents", "conflicts", "transportation_legs", "travel_readiness" })
+                Assert.IsTrue((await host.Gateway.Query($"SELECT COUNT(*) AS n FROM {table} WHERE trip_id=?", [owner.Trip], default)).First!.Value.Number("n") > 0, table);
+        }
     }
 
     [TestMethod]
@@ -700,6 +839,10 @@ public sealed class StackedImportReviewRegressionTests
         if (response.StatusCode == HttpStatusCode.BadRequest)
             Assert.IsTrue(body.Contains("bounded", StringComparison.OrdinalIgnoreCase) || body.Contains("limit", StringComparison.OrdinalIgnoreCase) ||
                 body.Contains("large", StringComparison.OrdinalIgnoreCase) || body.Contains("invalid_calendar", StringComparison.OrdinalIgnoreCase), body);
+        var unknown = new ChunkedContent("{\"source\":\"synthetic\",\"fixture\":\"SG-TEST\",\"unknown\":\"" + new string('x', 2 * 1024 * 1024) + "\"}");
+        unknown.Headers.ContentType = new("application/json");
+        var rejected = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/preview", owner, unknown);
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, rejected.StatusCode, await rejected.Content.ReadAsStringAsync());
     }
 
     [TestMethod]

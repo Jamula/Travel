@@ -107,6 +107,20 @@ internal static class CosmosImportReviewCommands
                 var manual = await c.Read("manual-itinerary", trip);
                 var template = await c.Read("template-itinerary", trip);
                 var synthetic = await c.Read("import", trip);
+                var calendar = await c.Read("import-calendar", trip);
+                var sources = CosmosCalendar.Items(calendar, "sources").ToList();
+                var knownSources = sources.Concat(CosmosCalendar.Items(synthetic, "sources")).Concat(CosmosTemplateItinerary.Sources(template)).ToArray();
+                var sourceIds = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var raw in (object?[])fields["sources"]!)
+                {
+                    var source = (Dictionary<string, object?>)raw!;
+                    var key = (string)source["key"]!;
+                    var existingSource = knownSources.FirstOrDefault(item => (string)item["key"]! == key);
+                    if (existingSource is not null) sourceIds[(string)source["id"]!] = (string)existingSource["id"]!;
+                }
+                foreach (var item in items.Concat(candidates))
+                    if (item.GetValueOrDefault("sourceId") is string proposed && sourceIds.TryGetValue(proposed, out var resolved))
+                        item["sourceId"] = resolved;
                 var manualEntries = CosmosTemplateItinerary.Items(manual, "entries").Concat(CosmosTemplateItinerary.Items(template, "entries")).Concat(CosmosCalendar.Items(synthetic, "itinerary")).ToArray();
                 if (items.Any(item => manualEntries.Any(entry => (string?)entry.GetValueOrDefault("key") == (string)item["key"]! ||
                     (string?)entry.GetValueOrDefault("id") == (string)item["key"]! || (string?)item.GetValueOrDefault("id") is { } id &&
@@ -146,12 +160,11 @@ internal static class CosmosImportReviewCommands
                 }
                 if (added)
                 {
-                    var calendar = await c.Read("import-calendar", trip) ?? c.New("import-calendar", [trip], CosmosRow.Map(("sources", Array.Empty<object?>())), trip);
-                    var sources = CosmosCalendar.Items(calendar, "sources").ToList();
+                    calendar ??= c.New("import-calendar", [trip], CosmosRow.Map(("sources", Array.Empty<object?>())), trip);
                     foreach (var raw in (object?[])fields["sources"]!)
                     {
                         var source = (Dictionary<string, object?>)raw!;
-                        if (!sources.Any(item => (string)item["key"]! == (string)source["key"]!))
+                        if (!knownSources.Any(item => (string)item["key"]! == (string)source["key"]!))
                         {
                             sources.Add(Normalize(source));
                             ownedSources.Add((string)source["id"]!);

@@ -44,6 +44,7 @@ BEGIN
   INSERT INTO m08_document_versions(trip_id,key,revision) VALUES(NEW.trip_id,NEW.key,2)
     ON CONFLICT(trip_id,key) DO UPDATE SET revision=revision+1;
 END;
+DROP TRIGGER IF EXISTS m08_import_commit;
 CREATE TRIGGER IF NOT EXISTS m08_import_commit AFTER INSERT ON m08_import_commands WHEN NEW.kind='commit'
 BEGIN
   SELECT CASE WHEN (SELECT state FROM m08_import_drafts WHERE id=NEW.draft_id)='confirmed' THEN 1 ELSE RAISE(ABORT,'import not confirmed') END;
@@ -59,14 +60,6 @@ BEGIN
     WHERE d.id=NEW.draft_id AND d.source='synthetic' AND d.created_import=1;
   SELECT CASE WHEN EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=NEW.draft_id AND d.source='synthetic' AND d.created_import=1
     AND NOT EXISTS(SELECT 1 FROM trip_imports i WHERE i.id=d.import_id AND i.trip_id=d.trip_id)) THEN RAISE(ABORT,'synthetic import collision') END;
-  INSERT OR IGNORE INTO m08_readiness_owners(trip_id,draft_id,snapshot)
-    SELECT NEW.trip_id,NEW.draft_id,json_object('display',display_time_zone,'dietary',dietary_requirement,'options',json(suitable_options),'entry',entry_requirement,'status',entry_status,'source',source_id,'reference',source_reference,'url',source_url,'checked',checked_at)
-    FROM travel_readiness WHERE trip_id=NEW.trip_id AND EXISTS(SELECT 1 FROM m08_import_drafts WHERE id=NEW.draft_id AND source='synthetic' AND created_import=1);
-  INSERT OR IGNORE INTO m08_reservation_owners(trip_id,reservation_id,draft_id,snapshot)
-    SELECT NEW.trip_id,r.id,NEW.draft_id,json_object('key',r.key,'title',r.title,'category',r.category,'reference',r.reference,'status',r.status,
-      'source',r.source_id,'sourceReference',r.source_reference,'start',r.starts_at_utc,'end',r.ends_at_utc,'zone',r.time_zone)
-    FROM reservations r JOIN m08_import_drafts d ON d.id=NEW.draft_id JOIN json_each(d.payload,'$.reservations') i ON json_extract(i.value,'$.id')=r.id
-    WHERE r.trip_id=NEW.trip_id AND d.source='synthetic' AND d.created_import=1;
   UPDATE m08_import_drafts SET import_id=NEW.id WHERE id=NEW.draft_id AND source='icalendar';
   INSERT INTO m08_import_versions(trip_id,record_key,draft_id,prior_record,prior_entry,prior_revision)
     SELECT NEW.trip_id,json_extract(i.value,'$.key'),NEW.draft_id,
@@ -87,7 +80,7 @@ BEGIN
     SELECT NEW.trip_id,json_extract(value,'$.id'),NEW.draft_id FROM m08_import_drafts d,json_each(d.payload,'$.sources')
     WHERE d.id=NEW.draft_id AND d.source='icalendar' AND
       EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.draft_id=NEW.draft_id) AND
-      NOT EXISTS(SELECT 1 FROM sources s WHERE s.trip_id=NEW.trip_id AND s.id=json_extract(value,'$.id'));
+      NOT EXISTS(SELECT 1 FROM sources s WHERE s.trip_id=NEW.trip_id AND (s.id=json_extract(value,'$.id') OR s.key=json_extract(value,'$.key')));
   INSERT INTO sources(id,trip_id,key,reference,type,status,checked_at,url)
     SELECT json_extract(value,'$.id'),NEW.trip_id,json_extract(value,'$.key'),json_extract(value,'$.reference'),
       json_extract(value,'$.type'),json_extract(value,'$.status'),json_extract(value,'$.checkedAt'),json_extract(value,'$.url')
@@ -101,13 +94,15 @@ BEGIN
     WHERE d.id=NEW.draft_id AND d.source='icalendar' AND EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.record_key=json_extract(i.value,'$.key') AND v.draft_id=NEW.draft_id)
     ON CONFLICT(trip_id,record_key) DO UPDATE SET draft_id=excluded.draft_id,import_id=excluded.import_id,candidate_id=excluded.candidate_id,payload=excluded.payload;
   INSERT INTO itinerary_entries(id,trip_id,key,title,kind,status,source_id,source_reference,reservation_id,local_date,starts_at_utc,ends_at_utc,time_zone,date_only,position)
-    SELECT json_extract(value,'$.id'),NEW.trip_id,json_extract(value,'$.key'),json_extract(value,'$.title'),
-      json_extract(value,'$.kind'),json_extract(value,'$.status'),json_extract(value,'$.sourceId'),json_extract(value,'$.sourceReference'),
-      json_extract(value,'$.reservationId'),json_extract(value,'$.localDate'),json_extract(value,'$.startsAtUtc'),
-      json_extract(value,'$.endsAtUtc'),json_extract(value,'$.timeZone'),json_extract(value,'$.dateOnly'),json_extract(value,'$.position')
-    FROM m08_import_drafts d,json_each(d.payload,'$.itinerary')
+    SELECT json_extract(i.value,'$.id'),NEW.trip_id,json_extract(i.value,'$.key'),json_extract(i.value,'$.title'),
+      json_extract(i.value,'$.kind'),json_extract(i.value,'$.status'),
+      COALESCE((SELECT s.id FROM sources s JOIN json_each(d.payload,'$.sources') p ON s.key=json_extract(p.value,'$.key')
+        WHERE s.trip_id=NEW.trip_id AND json_extract(p.value,'$.id')=json_extract(i.value,'$.sourceId')),json_extract(i.value,'$.sourceId')),
+      json_extract(i.value,'$.sourceReference'),json_extract(i.value,'$.reservationId'),json_extract(i.value,'$.localDate'),json_extract(i.value,'$.startsAtUtc'),
+      json_extract(i.value,'$.endsAtUtc'),json_extract(i.value,'$.timeZone'),json_extract(i.value,'$.dateOnly'),json_extract(i.value,'$.position')
+    FROM m08_import_drafts d,json_each(d.payload,'$.itinerary') i
     WHERE d.id=NEW.draft_id AND d.source='icalendar'
-      AND EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.record_key=json_extract(value,'$.key') AND v.draft_id=NEW.draft_id)
+      AND EXISTS(SELECT 1 FROM m08_import_versions v WHERE v.trip_id=NEW.trip_id AND v.record_key=json_extract(i.value,'$.key') AND v.draft_id=NEW.draft_id)
     ON CONFLICT(trip_id,key) DO UPDATE SET title=excluded.title,kind=excluded.kind,status=excluded.status,source_id=excluded.source_id,source_reference=excluded.source_reference,
       reservation_id=excluded.reservation_id,local_date=excluded.local_date,starts_at_utc=excluded.starts_at_utc,ends_at_utc=excluded.ends_at_utc,time_zone=excluded.time_zone,date_only=excluded.date_only,position=excluded.position;
   UPDATE m02_itinerary_revisions SET revision=revision+1 WHERE trip_id=NEW.trip_id AND entry_id IN
@@ -124,14 +119,41 @@ BEGIN
     JOIN json_each(d.payload,'$.itinerary') i ON json_extract(i.value,'$.key')=e.key
     WHERE e.trip_id=NEW.trip_id AND (d.source='synthetic' AND d.created_import=1 OR d.source='icalendar' AND
       EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=NEW.trip_id AND r.record_key=e.key AND r.draft_id=NEW.draft_id));
+  INSERT OR IGNORE INTO m08_readiness_owners(trip_id,draft_id,snapshot)
+    SELECT NEW.trip_id,NEW.draft_id,json_object('display',display_time_zone,'dietary',dietary_requirement,'options',json(suitable_options),'entry',entry_requirement,'status',entry_status,'source',source_id,'reference',source_reference,'url',source_url,'checked',checked_at)
+    FROM travel_readiness WHERE trip_id=NEW.trip_id AND EXISTS(SELECT 1 FROM m08_import_drafts WHERE id=NEW.draft_id AND source='synthetic' AND created_import=1);
+  INSERT OR IGNORE INTO m08_reservation_owners(trip_id,reservation_id,draft_id,snapshot)
+    SELECT NEW.trip_id,r.id,NEW.draft_id,json_object('key',r.key,'title',r.title,'category',r.category,'reference',r.reference,'status',r.status,
+      'source',r.source_id,'sourceReference',r.source_reference,'start',r.starts_at_utc,'end',r.ends_at_utc,'zone',r.time_zone)
+    FROM reservations r JOIN m08_import_drafts d ON d.id=NEW.draft_id JOIN json_each(d.payload,'$.reservations') i ON json_extract(i.value,'$.id')=r.id
+    WHERE r.trip_id=NEW.trip_id AND d.source='synthetic' AND d.created_import=1;
   UPDATE m08_import_drafts SET state='committed',revision=revision+1,updated_at=NEW.created_at WHERE id=NEW.draft_id;
   INSERT INTO audit_events(id,actor_id,trip_id,action,revision,created_at)
     VALUES(lower(hex(randomblob(16))),NEW.actor_id,NEW.trip_id,'import.commit',(SELECT revision FROM m08_import_drafts WHERE id=NEW.draft_id),NEW.created_at);
 END;
-CREATE TRIGGER IF NOT EXISTS m08_import_rollback AFTER INSERT ON m08_import_commands WHEN NEW.kind='rollback'
+DROP TRIGGER IF EXISTS m08_import_rollback;
+CREATE TRIGGER IF NOT EXISTS m08_import_rollback BEFORE INSERT ON m08_import_commands WHEN NEW.kind='rollback'
 BEGIN
   SELECT CASE WHEN (SELECT state FROM m08_import_drafts WHERE id=NEW.draft_id)='committed' AND
     (SELECT created_import FROM m08_import_drafts WHERE id=NEW.draft_id)=1 THEN 1 ELSE RAISE(ABORT,'import cannot roll back') END;
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM m08_import_versions v LEFT JOIN m08_import_records r ON r.trip_id=v.trip_id AND r.record_key=v.record_key
+    WHERE v.trip_id=NEW.trip_id AND v.draft_id=NEW.draft_id AND (r.draft_id IS NULL OR r.draft_id<>NEW.draft_id)) THEN 1 ELSE RAISE(IGNORE) END;
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM m08_itinerary_owners o LEFT JOIN itinerary_entries e ON e.trip_id=o.trip_id AND e.id=o.entry_id
+    WHERE o.trip_id=NEW.trip_id AND o.draft_id=NEW.draft_id AND (e.id IS NULL OR o.snapshot<>json_object('title',e.title,'kind',e.kind,'status',e.status,
+      'source',e.source_id,'reference',e.source_reference,'reservation',e.reservation_id,'date',e.local_date,'start',e.starts_at_utc,'end',e.ends_at_utc,
+      'zone',e.time_zone,'dateOnly',e.date_only,'position',e.position))) THEN 1 ELSE RAISE(IGNORE) END;
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM m08_reservation_owners o LEFT JOIN reservations r ON r.trip_id=o.trip_id AND r.id=o.reservation_id
+    WHERE o.trip_id=NEW.trip_id AND o.draft_id=NEW.draft_id AND (r.id IS NULL OR o.snapshot<>json_object('key',r.key,'title',r.title,'category',r.category,
+      'reference',r.reference,'status',r.status,'source',r.source_id,'sourceReference',r.source_reference,'start',r.starts_at_utc,'end',r.ends_at_utc,
+      'zone',r.time_zone))) THEN 1 ELSE RAISE(IGNORE) END;
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM m08_readiness_owners o LEFT JOIN travel_readiness r ON r.trip_id=o.trip_id
+    WHERE o.trip_id=NEW.trip_id AND o.draft_id=NEW.draft_id AND (r.trip_id IS NULL OR o.snapshot<>json_object('display',r.display_time_zone,
+      'dietary',r.dietary_requirement,'options',json(r.suitable_options),'entry',r.entry_requirement,'status',r.entry_status,'source',r.source_id,
+      'reference',r.source_reference,'url',r.source_url,'checked',r.checked_at))) THEN 1 ELSE RAISE(IGNORE) END;
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM m08_import_drafts d,json_each(d.payload,'$.documents') i
+    LEFT JOIN m08_document_versions v ON v.trip_id=d.trip_id AND v.key=json_extract(i.value,'$.key')
+    WHERE d.id=NEW.draft_id AND d.trip_id=NEW.trip_id AND d.source='synthetic' AND COALESCE(v.revision,1)>1)
+    THEN 1 ELSE RAISE(IGNORE) END;
   DELETE FROM conflicts WHERE trip_id=NEW.trip_id AND id IN
     (SELECT json_extract(value,'$.id') FROM m08_import_drafts d,json_each(d.payload,'$.conflicts') WHERE d.id=NEW.draft_id AND d.source='synthetic');
   DELETE FROM transportation_legs WHERE trip_id=NEW.trip_id AND id IN

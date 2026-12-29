@@ -87,13 +87,12 @@ internal static class CosmosCommands
     ];
 
     public static bool IsSupported(string sql) => Commands.Any(command => command.Sql == sql);
-    public static bool IsSupported(string sql, int parameterCount) => Commands.Any(command => command.Sql == sql &&
-        (command.Command.Count == parameterCount || command.Sql == ImportSql.Command && parameterCount is 13 or 17));
+    public static bool IsSupported(string sql, int parameterCount) => Commands.Any(command => command.Sql == sql && command.Command.Count == parameterCount);
 
     internal static bool TryResolve(string sql, object?[] args, out CosmosCommand command)
     {
         foreach (var candidate in Commands)
-            if (candidate.Sql == sql && (candidate.Command.Count == args.Length || candidate.Sql == ImportSql.Command && args.Length is 13 or 17))
+            if (candidate.Sql == sql && candidate.Command.Count == args.Length)
             {
                 command = candidate.Command;
                 return true;
