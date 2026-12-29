@@ -57,7 +57,7 @@ function Invoke-RestMethod {
   $global:bodyUri=$Uri
   $global:bodyHeaders=@{}; foreach ($entry in $Headers.GetEnumerator()) { $global:bodyHeaders[$entry.Key]=$entry.Value }
   $global:rawBody=$Body
-  $global:payload=$Body | ConvertFrom-Json -AsHashtable -DateKind String
+  $global:payload=$Body | ConvertFrom-Json -AsHashtable
   $global:written=@($global:payload.properties.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
   if (${quote(failure)} -eq 'rest') { throw 'synthetic private failure' }
 }
