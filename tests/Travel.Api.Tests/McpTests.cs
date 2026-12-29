@@ -1353,6 +1353,30 @@ public sealed class McpTests
         Assert.IsTrue(page.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip_order (trip_id=? AND (position,key)>(?,?))", StringComparison.Ordinal)),
             string.Join(Environment.NewLine, page.Rows.Select(row => row.Text("detail"))));
         Assert.IsFalse(page.Rows.Any(row => row.Text("detail").Contains("TEMP B-TREE", StringComparison.Ordinal)));
+        var snapshot = await host.Gateway.Query("EXPLAIN QUERY PLAN " + McpSqlText("SuggestionsSnapshot"), [owner.Trip, null, null], default);
+        Assert.IsTrue(snapshot.Rows.Any(row => row.Text("detail").Contains("SEARCH i USING INDEX itinerary_by_trip_order (trip_id=?)", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, snapshot.Rows.Select(row => row.Text("detail"))));
+        Assert.IsFalse(snapshot.Rows.Any(row => row.Text("detail").Contains("TEMP B-TREE", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Suggestion_single_page_avoids_redundant_version_reads(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos: cosmos);
+        var owner = await host.Bootstrap();
+        var read = await host.Grant(owner, owner.Trip, "read");
+        var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip });
+        Assert.AreEqual(HttpStatusCode.OK, result.Status);
+        Assert.AreEqual("unverified", result.Structured.GetProperty("status").GetString());
+        if (cosmos)
+            Assert.AreEqual(1, host.Cosmos!.EtagReads);
+        else
+        {
+            Assert.AreEqual(1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot")));
+            Assert.AreEqual(0, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionVersion")));
+        }
     }
 
     [TestMethod]
@@ -1493,7 +1517,7 @@ public sealed class McpTests
             Assert.AreEqual(50, page.Count);
             Assert.AreEqual("Match 21", page[0].Text("title"));
         }
-        var initialCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions"));
+        var initialCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot"));
         var pageCalls = host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage"));
         var result = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "mAtCh" });
         var suggestions = result.Structured.GetProperty("suggestions").EnumerateArray().ToArray();
@@ -1502,7 +1526,7 @@ public sealed class McpTests
         Assert.AreEqual("Match 40", suggestions[^1].GetProperty("title").GetString());
         if (!cosmos)
         {
-            Assert.AreEqual(initialCalls + 1, host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions")));
+            Assert.AreEqual(initialCalls + 1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot")));
             Assert.AreEqual(pageCalls, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
         }
         var absent = await host.Tool(read, "travel.suggest_itinerary", new { tripId = owner.Trip, sourceKey = "template", prompt = "absent" });
@@ -1530,7 +1554,7 @@ public sealed class McpTests
         Assert.AreEqual(0, absent.Structured.GetProperty("suggestions").GetArrayLength());
         if (!cosmos)
         {
-            Assert.AreEqual(1, host.Gateway.Statements.Count(sql => sql == McpSqlText("Suggestions")));
+            Assert.AreEqual(1, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionsSnapshot")));
             Assert.AreEqual(0, host.Gateway.Statements.Count(sql => sql == McpSqlText("SuggestionPage")));
         }
     }
@@ -1961,7 +1985,7 @@ public sealed class McpTests
             public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token)
             {
                 var result = await inner.Query(sql, parameters, token);
-                if (sql == McpSqlText("Suggestions")) await AfterPage();
+                if (sql == McpSqlText("SuggestionsSnapshot")) await AfterPage();
                 if (sql == TemplateCopy) await AfterCopy();
                 return result;
             }

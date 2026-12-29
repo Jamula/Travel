@@ -53,6 +53,7 @@ internal static class CosmosCommands
         (McpSql.ExternalAuthenticate, new("mcp-external-authenticate", true, 4)),
         (McpSql.Command, new("mcp-command", false, 27)), (McpSql.Suggestions, new("suggestions", true, 3)),
         (McpSql.SuggestionPage, new("suggestions", true, 5)),
+        (McpSql.SuggestionsSnapshot, new("suggestions-snapshot", true, 3)),
         (McpSql.SuggestionVersion, new("suggestion-version", true, 1)),
         (IntegrationSql.Trip, new("integration-trip", true, 1)), (IntegrationSql.Revoked, new("integration-revoked", true, 3)),
         (IntegrationSql.Revoke, new("integration-revoke", false, 5)), (IntegrationSql.Event, new("integration-event", false, 10)),

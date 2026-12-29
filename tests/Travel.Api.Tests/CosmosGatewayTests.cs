@@ -1025,6 +1025,7 @@ public sealed class CosmosGatewayTests
         public bool FailMemberships { get; set; }
         public bool FailMembershipArgument { get; set; }
         public int Reads { get; private set; }
+        public int EtagReads { get; private set; }
         public int GrantListReads { get; private set; }
         public int MembershipReads { get; private set; }
         public int MembershipListReads { get; private set; }
@@ -1043,6 +1044,13 @@ public sealed class CosmosGatewayTests
         public Func<IReadOnlyList<CosmosWrite>, Task>? BeforeCommit { get; set; }
 
         public Task<bool> Health(CancellationToken token) => Task.FromResult(Available);
+        public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
+        {
+            if (!Available) throw new DataUnavailableException();
+            EtagReads++;
+            return Task.FromResult<IReadOnlyList<CosmosItem>>(ids.Where(items.ContainsKey)
+                .Select(id => items[id]).Select(item => new CosmosItem(item.Id, item.Type, item.TripId, JsonSerializer.SerializeToElement(new { }), item.ETag)).ToArray());
+        }
         public async Task<CosmosItem?> Get(string id, CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();

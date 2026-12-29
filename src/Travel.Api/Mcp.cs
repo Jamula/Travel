@@ -435,17 +435,25 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
             const int limit = 20;
             for (var attempt = 0; attempt < 3; attempt++)
             {
-                var version = (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version");
-                if (version is null) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+                string? version = null;
+                var atomic = false;
                 var items = new List<JsonElement>();
                 long? position = null;
                 string? cursor = null;
                 while (items.Count < limit)
                 {
-                    var page = (await data.Query(position is null ? McpSql.Suggestions : McpSql.SuggestionPage,
+                    var page = (await data.Query(position is null ? McpSql.SuggestionsSnapshot : McpSql.SuggestionPage,
                         position is null ? [trip, source, matching] : [trip, source, matching, position, cursor], token)).Rows;
+                    if (position is null)
+                    {
+                        if (page.Count == 0) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+                        version = page[0].OptionalText("snapshot_version");
+                        atomic = page[0].TryGetProperty("atomic_snapshot", out var atomicValue) &&
+                            (atomicValue.ValueKind == JsonValueKind.True || atomicValue.ValueKind == JsonValueKind.Number && atomicValue.GetInt32() == 1);
+                        if (version is null) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+                    }
                     foreach (var item in page)
-                        if (MatchesSuggestion(item.Text("title"), matching))
+                        if (item.OptionalText("title") is { } suggestionTitle && MatchesSuggestion(suggestionTitle, matching))
                         {
                             items.Add(item);
                             if (items.Count == limit) break;
@@ -454,7 +462,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                     var last = page[^1];
                     position = last.Number("position"); cursor = last.Text("key");
                 }
-                if ((await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version") != version) continue;
+                if ((!atomic || position is not null) && (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version") != version) continue;
                 var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),
                     sourceReference = item.Text("source_reference"), sourceStatus = ReliabilityService.SourceState(item.Text("source_status"),
                         item.OptionalText("source_checked_at"), item, "source_stale", "source_max_age_seconds", clock).Status,
@@ -859,6 +867,18 @@ internal static class McpSql
         """;
     internal const string Suggestions = "WITH filters(trip,source,prompt) AS (VALUES(?,?,?)) " + SuggestionColumns +
         " ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)";
+    internal const string SuggestionsSnapshot = """
+        WITH filters(trip,source,prompt) AS (VALUES(?,?,?)),
+        snapshot AS (SELECT CAST(COALESCE(v.revision,0) AS TEXT) AS version FROM trips t
+          LEFT JOIN m05_suggestion_versions v ON v.trip_id=t.id WHERE t.id=(SELECT trip FROM filters)),
+        candidates AS (
+        """ + SuggestionColumns + """
+          ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)
+        )
+        SELECT c.*,s.version AS snapshot_version,1 AS atomic_snapshot FROM candidates c CROSS JOIN snapshot s
+        UNION ALL SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,s.version,1 FROM snapshot s
+        WHERE NOT EXISTS(SELECT 1 FROM candidates)
+        """;
     internal const string SuggestionPage = "WITH filters(trip,source,prompt,cursor_position,cursor_key) AS (VALUES(?,?,?,?,?)) " + SuggestionColumns +
         " AND (i.position,i.key)>((SELECT cursor_position FROM filters),(SELECT cursor_key FROM filters)) ORDER BY i.position,i.key LIMIT (SELECT CASE WHEN prompt IS NULL THEN 20 ELSE 256 END FROM filters)";
 }

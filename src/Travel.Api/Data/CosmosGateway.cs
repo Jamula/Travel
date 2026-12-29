@@ -20,6 +20,13 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
+    async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
+    {
+        var items = new List<CosmosItem>();
+        foreach (var id in ids)
+            if (await Get(id, token) is { } item) items.Add(item);
+        return items;
+    }
     Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token);
@@ -81,6 +88,19 @@ public sealed class CosmosStore(Container container) : ICosmosStore
             return Decode(result.Resource, result.ETag);
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+    }
+
+    public async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
+    {
+        var query = new QueryDefinition("SELECT c.id,c._etag FROM c WHERE ARRAY_CONTAINS(@ids,c.id)")
+            .WithParameter("@ids", ids.ToArray());
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: Options);
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults)
+            foreach (var item in await iterator.ReadNextAsync(token))
+                if (item.TryGetValue("id", out var id) && item.TryGetValue("_etag", out var etag))
+                    result.Add(new(id, "", null, CosmosRow.Json(new { }), etag));
+        return result;
     }
 
     public async Task<bool> Exists(string id, CancellationToken token)
@@ -757,6 +777,7 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     private readonly Dictionary<string, CosmosRow?> items = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CosmosWrite> writes = new(StringComparer.Ordinal);
     public IReadOnlyList<CosmosWrite> Writes => writes.Values.ToArray();
+    public async Task<IReadOnlyList<CosmosItem>> Etags(params string[] ids) => await store.Etags(ids, token);
 
     public async Task<CosmosRow?> Read(string type, params string[] keys)
     {
