@@ -1,0 +1,165 @@
+@inject TravelApi Api
+@implements IDisposable
+
+<section aria-labelledby="reservations-heading">
+    <h2 id="reservations-heading">Reservations</h2>
+    <p>Review safe reservation metadata and source evidence. Editing here does not book, cancel or confirm an external service.</p>
+    @if (loading) { <p role="status">Loading reservations…</p> }
+    else if (error is not null) { <p role="alert">@error</p> }
+    else if (data is not null)
+    {
+        @if (data.Reservations.Length == 0) { <p>No reservations are recorded. Owners and editors can add safe planning metadata.</p> }
+        else
+        {
+            <ul>
+                @foreach (var item in data.Reservations)
+                {
+                    <li>
+                        <strong>@item.Title</strong> — @item.Category
+                        <span> · @(item.Confirmed ? "Confirmed" : item.Status switch { "conflicted" => "Conflicted", "optional" => "Optional", "unverified" => "Unverified", _ => "Not confirmed" })</span>
+                        @if (item.StartsAtUtc is not null) { <span> · @item.StartsAtUtc @(item.EndsAtUtc is null ? "" : "to " + item.EndsAtUtc) (@item.TimeZone)</span> }
+                        <p class="muted">Source: @item.SourceReference · @(item.SourceStale ? "Stale" : item.SourceStatus) · @(item.SourceCheckedAt is null ? "Freshness not recorded" : "Checked " + item.SourceCheckedAt)</p>
+                        @if (ManualReservation.SafeSourceUrl(item.SourceUrl) is { } url)
+                        { <a href="@url" target="_blank" rel="noopener noreferrer">Open source (new tab)</a> }
+                        @if (item.Original is { } original)
+                        {
+                            <details><summary>Original imported metadata for @item.Title</summary>
+                                <p>@original.Title — @original.Category — @original.Status</p>
+                                @if (original.StartsAtUtc is not null) { <p>@original.StartsAtUtc @(original.EndsAtUtc is null ? "" : "to " + original.EndsAtUtc) (@original.TimeZone)</p> }
+                            </details>
+                        }
+                        @if (CanEdit) { <button type="button" @onclick="() => Select(item)" disabled="@busy">Edit @item.Title</button> }
+                    </li>
+                }
+            </ul>
+        }
+        @if (data.Conflicts.Length > 0)
+        {
+            <h3>Reservation conflicts</h3>
+            <ul>@foreach (var conflict in data.Conflicts) { <li>@conflict.Detail</li> }</ul>
+        }
+    }
+    @if (CanEdit)
+    {
+        <details open="@(selected is not null)">
+            <summary>Add a reservation</summary>
+            <form @onsubmit="Save" @onsubmit:preventDefault>
+                <fieldset class="reservation-fields" disabled="@busy">
+                @if (selected is not null) { <p>Editing @selected.Title (revision @selected.Revision).</p> }
+                <label for="reservation-title">Title</label><input id="reservation-title" @bind="title" maxlength="120" required />
+                <label for="reservation-category">Category</label><input id="reservation-category" @bind="category" maxlength="40" list="reservation-categories" required />
+                <datalist id="reservation-categories"><option value="flight"></option><option value="hotel"></option><option value="transport"></option><option value="activity"></option><option value="meal"></option><option value="other"></option></datalist>
+                @if (selected is null || selected.EditableStatus)
+                {
+                    <label for="reservation-status">Planning status</label><select id="reservation-status" @bind="status"><option value="unverified">Unverified</option><option value="optional">Optional</option></select>
+                }
+                <label for="reservation-start">Start (UTC or explicit offset, optional)</label><input id="reservation-start" @bind="start" placeholder="2027-04-02T09:30+08:00" />
+                <label for="reservation-end">End (UTC or explicit offset, optional)</label><input id="reservation-end" @bind="end" placeholder="2027-04-02T10:30+08:00" />
+                <label for="reservation-zone">IANA time zone (required for timed entries)</label><input id="reservation-zone" @bind="zone" placeholder="Asia/Singapore" />
+                <p class="muted">Do not enter booking references, confirmation codes, passport details or private documents.</p>
+                <button type="submit" disabled="@busy">@(selected is null ? "Add reservation" : "Save reservation")</button>
+                @if (selected is not null) { <button type="button" @onclick="Cancel">Cancel edit</button> }
+                else if (createToken is not null) { <button type="button" @onclick="Cancel">Cancel add</button> }
+                </fieldset>
+            </form>
+        </details>
+    }
+    <button type="button" @onclick="Refresh" disabled="@busy">Refresh reservations</button>
+    @if (notice is not null) { <p role="status">@notice</p> }
+</section>
+
+@code {
+    [Parameter] public string Trip { get; set; } = "";
+    [Parameter] public string? Role { get; set; }
+    [Parameter] public Func<string, int, Task>? AccessDenied { get; set; }
+    private bool CanEdit => Role is "owner" or "editor";
+    private bool loading = true, busy;
+    private ManualReservationList? data;
+    private ManualReservation? selected;
+    private string? error, notice, title, category, start, end, zone;
+    private string? loadedTrip, loadedRole, createToken;
+    private string status = "unverified";
+    private int stateGeneration, refreshGeneration;
+    private bool disposed;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (loadedTrip == Trip && loadedRole == Role) return;
+        loadedTrip = Trip; loadedRole = Role;
+        stateGeneration++;
+        refreshGeneration++;
+        data = null; error = null; notice = null; busy = false;
+        Clear();
+        await Refresh();
+    }
+
+    private async Task<bool> Refresh()
+    {
+        var trip = Trip;
+        var state = stateGeneration;
+        var request = ++refreshGeneration;
+        var authorization = Api.AuthorizationGeneration;
+        loading = true; error = null; notice = null;
+        var result = await Api.ReservationsAsync(trip, false);
+        if (trip != Trip || state != stateGeneration || request != refreshGeneration) return false;
+        if (authorization != Api.AuthorizationGeneration) { data = null; Clear(); loading = false; return false; }
+        loading = false;
+        if (await Denied(trip, result.Status)) return false;
+        data = result.Value; error = result.Error ?? (result.IsSuccess && data is not null ? null : "Reservations could not be loaded. Refresh to retry.");
+        if (result.IsSuccess && result.Error is null && data is not null && selected is not null) Clear();
+        return true;
+    }
+
+    private void Select(ManualReservation item)
+    {
+        if (busy) return;
+        createToken = null;
+        selected = item; title = item.Title; category = item.Category; start = item.StartsAtUtc; end = item.EndsAtUtc;
+        zone = item.TimeZone; status = item.EditableStatus ? item.Status : "unverified"; notice = null;
+    }
+
+    private void Clear() { selected = null; title = null; category = null; start = null; end = null; zone = null; status = "unverified"; createToken = null; }
+    private void Cancel() { if (!busy) Clear(); }
+    private bool Current(string trip, int state, int authorization) =>
+        !disposed && trip == Trip && state == stateGeneration && authorization == Api.AuthorizationGeneration;
+    private async Task<bool> Denied(string trip, int access)
+    {
+        if (access is not (401 or 403 or 404)) return false;
+        data = null; error = null; notice = null; loading = false; busy = false;
+        Clear();
+        if (AccessDenied is not null) await AccessDenied(trip, access);
+        return true;
+    }
+
+    private async Task Save()
+    {
+        if (busy || !CanEdit || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(category)) return;
+        var trip = Trip;
+        var state = stateGeneration;
+        var authorization = Api.AuthorizationGeneration;
+        busy = true; notice = null;
+        var current = selected;
+        if (current is null) createToken ??= Guid.NewGuid().ToString("D");
+        var request = new ManualReservationEdit(title, category, Status: current is null || current.EditableStatus ? status : null,
+            StartsAtUtc: Blank(start), EndsAtUtc: Blank(end), TimeZone: Blank(zone), Revision: current?.Revision, IdempotencyKey: current is null ? createToken : null);
+        var result = current is null ? await Api.AddReservationAsync(trip, request) : await Api.EditReservationAsync(trip, current.Key, request);
+        if (trip != Trip || state != stateGeneration) return;
+        if (authorization != Api.AuthorizationGeneration) { data = null; Clear(); busy = false; return; }
+        if (await Denied(trip, result.Status)) return;
+        if (result.IsSuccess && result.Error is null && result.Value is not null)
+        {
+            var created = current is null;
+            Clear();
+            if (!await Refresh() || !Current(trip, state, authorization)) return;
+            notice = created ? "Reservation metadata added; it is not a booking." : "Reservation metadata saved; the external booking was not changed.";
+        }
+        else if (result.Status == 409) notice = current is null
+            ? "Conflict: no reservation was added by this retry. Restore the original draft to retry, or cancel this add to start another reservation."
+            : "Conflict: refresh to see the latest revision before editing again. No change was overwritten.";
+        else notice = result.Error ?? "The service returned an unreadable response.";
+        busy = false;
+    }
+
+    private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    public void Dispose() { disposed = true; stateGeneration++; refreshGeneration++; }
+}

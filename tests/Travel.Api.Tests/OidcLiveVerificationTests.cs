@@ -167,19 +167,21 @@ public sealed class OidcLiveVerificationTests
         var owner = await host.Bootstrap();
         var member = await host.Invite(owner, "viewer");
         var another = await host.Invite(owner, "viewer");
+        var initiallyUnlinked = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        Assert.AreEqual(0, initiallyUnlinked.GetProperty("identities").GetArrayLength());
+        var microsoft = await host.StartFlow("microsoft", true, member);
+        Assert.AreEqual("linked", await host.Complete(microsoft, "microsoft", "fixture-second-session"));
+        var independent = await host.SignIn("microsoft", "fixture-second-session");
+        Assert.AreEqual(member.UserId, independent.UserId);
+        Assert.AreNotEqual(member.Token, independent.Token);
         var sameUser = await host.Invite(owner, "viewer", member.UserId, member);
         Assert.AreEqual(member.UserId, sameUser.UserId);
         Assert.AreEqual(member.Token, sameUser.Token);
         var originalSession = await Host.Body(await host.Send("GET", "/api/v1/auth/session", member));
         var otherSession = await Host.Body(await host.Send("GET", "/api/v1/auth/session", sameUser));
         Assert.AreEqual(originalSession.GetProperty("sessionId").GetString(), otherSession.GetProperty("sessionId").GetString());
-        var initiallyUnlinked = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
-        Assert.AreEqual(0, initiallyUnlinked.GetProperty("identities").GetArrayLength());
-        var microsoft = await host.StartFlow("microsoft", true, member);
-        Assert.AreEqual("linked", await host.Complete(microsoft, "microsoft", Subject));
-        var independent = await host.SignIn("microsoft", Subject);
-        Assert.AreEqual(member.UserId, independent.UserId);
-        Assert.AreNotEqual(member.Token, independent.Token);
+        var independentSession = await Host.Body(await host.Send("GET", "/api/v1/auth/session", independent));
+        Assert.AreNotEqual(originalSession.GetProperty("sessionId").GetString(), independentSession.GetProperty("sessionId").GetString());
 
         Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("POST", "/api/v1/auth/oidc/complete/google", member)).StatusCode);
         var missingFlow = await host.StartFlow("google", true, member);

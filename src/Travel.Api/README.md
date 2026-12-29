@@ -59,6 +59,7 @@ The separate public `GET /healthz` readiness route checks D1 and returns `200` o
 | `POST /trips/{tripId}/imports/icalendar/preview` | Trip owner; raw `text/calendar`, optional repeated `knownKey` query | `200`: stateless normalized draft, in-file/caller-known duplicate keys and explicit limitations; never commits |
 | `GET /trips/{tripId}/itinerary` | Member | `200`: itinerary entries and provenance |
 | `GET /trips/{tripId}/reservations` | Member | `200`: reservations and explicit source status |
+| `GET /trips/{tripId}/reservation-editor` | Member | `200`: redacted editor projection with revision and freshness; excludes imported booking references |
 | `GET /trips/{tripId}/sources` | Member | `200`: source inventory; owner-only mutations are available |
 | `GET /trips/{tripId}/readiness` | Member | `200`: dietary options, transfer buffers and sourced entry readiness |
 | `POST /trips/{tripId}/integrations/tripit/authorization` | Trip owner | `201`: `{authorizationUrl,expiresAt}`; the owner opens this TripIt-hosted URL |
@@ -101,5 +102,7 @@ Membership and invite cleanup is best-effort after the committed access change; 
 When remote revocation is configured, transient failures retry up to five times with exponential delays from 30 seconds to 15 minutes; terminal provider denials are retired immediately. Local-only revocation rows are purged without decryption or provider calls.
 
 Draft previews and selection accept at most 100 object pages, 2,500 provider objects and 2,000,000 aggregate UTF-8 bytes. Selection also checks the escaped Cosmos envelope before saving; excess data returns `502 tripit_draft_too_large`. The legacy D1 TripIt migration is `0014_m08_tripit.sql` (version 14); M07 freshness owns 11, M02 itinerary editing owns 12, and M08 import owns 13 on its stacked branch. Wrangler tracks complete filenames: an existing D1 database that applied `0011_m08_tripit.sql` will reapply the idempotent renamed file and gain version 14 without deleting version 11 or existing TripIt data. Cosmos does not use these migrations.
+
+M05 suggestion snapshots own D1 version 21 and the itinerary ordering index owns version 22; these do not overlap M08 import version 13 or the M04 consent migrations at 15-20.
 
 Reservations map air to `Flight`, lodging to `Lodging`, car/parking/rail/transport to `GroundTransport`, and cruise/restaurant/activity to `Itinerary`, preserving `providerType`. Directions, map, notes and weather are read-only `Unknown` items with explicit warnings when fields are missing; no unrecognized provider fields are committed. A `Warning` from TripIt is surfaced as `provider_warning`, without reflecting provider text. Throttling returns `429` and a sanitized `retryAfter` when supplied; denied or expired provider access returns `403` with `tripit_authorization_denied` for provider `401`, preserving the valid Travel session. Provider failures never reflect raw bodies. OpenTelemetry emits only fixed TripIt operations/outcomes and coarse request duration; no provider IDs, tokens, private fields or URLs are telemetry tags.

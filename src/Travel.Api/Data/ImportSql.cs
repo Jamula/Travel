@@ -40,8 +40,12 @@ internal static class ImportSql
               AND (e.key=json_extract(i.value,'$.key') OR e.id=json_extract(i.value,'$.id') OR e.id=json_extract(i.value,'$.key') OR e.key=json_extract(i.value,'$.id'))
               WHERE NOT EXISTS(SELECT 1 FROM m08_import_records r WHERE r.trip_id=d.trip_id AND r.record_key=e.key AND r.record_key=json_extract(i.value,'$.key') AND e.id=json_extract(i.value,'$.id')))))
           AND NOT EXISTS(SELECT 1 FROM m08_import_drafts d WHERE d.id=? AND d.trip_id=? AND d.state='committed' AND
-            ((d.source='synthetic' AND EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
-              WHERE v.trip_id=d.trip_id AND v.revision>1)) OR
+            ((d.source='synthetic' AND (EXISTS(SELECT 1 FROM m08_document_versions v JOIN json_each(d.payload,'$.documents') i ON v.key=json_extract(i.value,'$.key')
+              WHERE v.trip_id=d.trip_id AND v.revision>1) OR
+              EXISTS(SELECT 1 FROM m08_reservation_owners o JOIN m02_reservation_revisions v ON v.trip_id=o.trip_id AND v.reservation_id=o.reservation_id
+                WHERE o.trip_id=d.trip_id AND o.draft_id=d.id AND v.revision>1) OR
+              EXISTS(SELECT 1 FROM m08_reservation_owners o JOIN m02_reservation_edits e ON e.trip_id=o.trip_id AND e.reservation_id=o.reservation_id
+                WHERE o.trip_id=d.trip_id AND o.draft_id=d.id))) OR
              (d.source='icalendar' AND EXISTS(SELECT 1 FROM m08_import_versions v LEFT JOIN m08_import_records r ON r.trip_id=v.trip_id AND r.record_key=v.record_key
               WHERE v.trip_id=d.trip_id AND v.draft_id=d.id AND (r.draft_id IS NULL OR r.draft_id<>d.id)))))
           AND NOT EXISTS(SELECT 1 FROM (SELECT o.trip_id,o.draft_id,o.snapshot,json_object('title',e.title,'kind',e.kind,'status',e.status,'source',e.source_id,'reference',e.source_reference,
@@ -135,11 +139,16 @@ internal static class ImportSql
         """;
 
     internal const string Reservations = """
-        SELECT r.id,r.key,r.title,r.category,r.reference,r.status,r.source_id,r.source_reference,r.starts_at_utc,
-          r.ends_at_utc,r.time_zone,s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
+        SELECT r.id,r.key,COALESCE(v.title,r.title) AS title,COALESCE(v.category,r.category) AS category,r.reference,
+          COALESCE(v.status,r.status) AS status,r.source_id,r.source_reference,
+          CASE WHEN v.revision>1 THEN v.starts_at_utc ELSE r.starts_at_utc END AS starts_at_utc,
+          CASE WHEN v.revision>1 THEN v.ends_at_utc ELSE r.ends_at_utc END AS ends_at_utc,
+          CASE WHEN v.revision>1 THEN v.time_zone ELSE r.time_zone END AS time_zone,
+          s.status AS source_status,s.type AS source_type,s.checked_at AS source_checked_at,
           f.stale AS source_stale,f.max_age_seconds AS source_max_age_seconds
         FROM reservations r JOIN sources s ON s.trip_id=r.trip_id AND s.id=r.source_id
         LEFT JOIN m07_source_freshness f ON f.trip_id=s.trip_id AND f.source_id=s.id
+        LEFT JOIN m02_reservation_revisions v ON v.trip_id=r.trip_id AND v.reservation_id=r.id AND s.key='manual-reservation'
         WHERE r.trip_id=? ORDER BY r.key
         """;
 

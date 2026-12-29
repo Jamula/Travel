@@ -54,6 +54,7 @@ a:hover { text-decoration-thickness: .15em; }
 .state-panel p { color: var(--muted); }
 .state-mark { display: grid; place-items: center; width: 3rem; height: 3rem; border-radius: 50%; background: #e5eff2; color: var(--link); font-size: 1.5rem; }
 form { display: grid; gap: .6rem; max-width: 29rem; margin-block: 1.25rem; }
+.reservation-fields { display: grid; gap: .6rem; min-width: 0; margin: 0; padding: 0; border: 0; }
 .form-panel { padding: 1.5rem; border: 1px solid var(--line); border-radius: 1rem; background: var(--paper); }
 label { font-weight: 650; }
 input, button, textarea, select { font: inherit; border-radius: .55rem; min-height: 2.75rem; padding: .55rem .8rem; }
