@@ -167,7 +167,9 @@ public sealed class OidcLiveVerificationTests
         var owner = await host.Bootstrap();
         var member = await host.Invite(owner, "viewer");
         var another = await host.Invite(owner, "viewer");
-        var sameUser = await host.Invite(owner, "viewer", member.UserId, member);
+        var microsoft = await host.StartFlow("microsoft", true, member);
+        Assert.AreEqual("linked", await host.Complete(microsoft, "microsoft", "fixture-second-session"));
+        var sameUser = await host.SignIn("microsoft", "fixture-second-session");
         Assert.AreEqual(member.UserId, sameUser.UserId);
         Assert.AreNotEqual(member.Token, sameUser.Token);
         var originalSession = await Host.Body(await host.Send("GET", "/api/v1/auth/session", member));
@@ -190,7 +192,7 @@ public sealed class OidcLiveVerificationTests
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Finish(anonymousCallback, "google")).StatusCode);
 
         var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
-        Assert.AreEqual(0, identities.GetProperty("identities").GetArrayLength());
+        Assert.IsFalse(identities.GetProperty("identities").EnumerateArray().Any(identity => identity.GetProperty("provider").GetString() == "google"));
         var correct = await host.StartFlow("google", true, member);
         Assert.AreEqual("linked", await host.Complete(correct, "google", Subject));
         await host.Role(member, owner.Trip, "viewer");

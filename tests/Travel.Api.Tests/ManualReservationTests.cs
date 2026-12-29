@@ -192,8 +192,8 @@ public sealed class ManualReservationTests
         await gateway.Query(Sql.Bootstrap, [owner, owner, trip, TokenService.Hash("recovery"), TokenService.Hash("session"), TokenService.NewId(),
             TokenService.Hash("csrf"), "Synthetic", "2027-01-01T00:00:00Z", "2027-01-01T00:00:00Z", "Synthetic", "synthetic", TokenService.Hash("recovery"), now], default);
         var editor = TokenService.NewId();
-        await gateway.Query(Sql.Invite, [TokenService.NewId(), trip, owner, null, "editor", TokenService.Hash("invite"), "2027-01-01T00:00:00Z", now, trip, owner, null, null, null, "editor", trip, null, trip], default);
-        await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), TokenService.NewId(), TokenService.Hash("editor-csrf"), "Synthetic editor", now, "2027-01-01T00:00:00Z", TokenService.Hash("invite"), now], default);
+        await gateway.Query(Sql.Invite, [TokenService.NewId(), trip, owner, null, "editor", TokenService.Hash("invite"), "2027-01-01T00:00:00Z", now, trip, owner, null, null, null, "editor", trip, null, trip, null, trip, null, now], default);
+        await gateway.Query(Sql.Redeem, [TokenService.NewId(), editor, TokenService.Hash("editor-session"), TokenService.NewId(), TokenService.Hash("editor-csrf"), "Synthetic editor", now, "2027-01-01T00:00:00Z", TokenService.Hash("invite"), now, null], default);
         var key = "manual-synthetic"; var id = TokenService.NewId();
         var result = await gateway.Query(SqlText("ManualReservationSql", "Command"), Arguments("create", trip, editor, key, id, 0,
             starts: "2027-04-02T01:30:00Z", ends: "2027-04-02T02:30:00Z", zone: "Asia/Singapore"), default);
