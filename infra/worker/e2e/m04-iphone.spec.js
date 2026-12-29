@@ -275,6 +275,7 @@ test("iPhone logout purges the opted-in itinerary and queued private data but ke
   expect(before.queue).toEqual([expect.objectContaining({ user, trip: tripId, operation: "message", payload: { kind: "message", body: queuedMessage } })]);
   expect(await privateCacheNames(page)).toEqual(["travel-private-synthetic"]);
   await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByLabel("Display name", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Accept invitation" })).toBeVisible();
   expect(state.logout).toBe(1);
   expect(state.privateAtLogout).toEqual({ state: [], itineraries: [], queue: [] });

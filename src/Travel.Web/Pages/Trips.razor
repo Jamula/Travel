@@ -96,8 +96,14 @@ else
                 <label for="member">Existing user ID</label><input id="member" @bind="memberId" required />
                 <label for="member-role">Role</label>
                 <select id="member-role" @bind="memberRole"><option value="viewer">Viewer</option><option value="editor">Editor</option><option value="owner">Owner</option></select>
-                <button type="submit" disabled="@busy">Add member</button>
+                <button type="submit" disabled="@busy">Invite member</button>
             </form>
+            @if (memberInvite is not null)
+            {
+                <p role="status">Share this invitation privately with the intended traveler. They must accept it while signed in to their Travel account.</p>
+                <code>@memberInvite</code>
+                <p><a href="@($"/login#token={Uri.EscapeDataString(memberInvite)}")">Invitation link</a></p>
+            }
         }
     }
 }
@@ -110,7 +116,7 @@ else
     private bool loading = true, busy;
     private int status;
     private long selectionVersion;
-    private string? message, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, templateName;
+    private string? message, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, memberInvite, templateName;
     private string memberRole = "viewer";
     private DateOnly? start, end, editStart, editEnd;
     private decimal? budget;
@@ -152,6 +158,7 @@ else
     private async Task Select(string id)
     {
         var generation = ++selectionVersion;
+        if (selected?.Id != id) { selected = null; members = null; memberInvite = null; memberId = null; }
         var trip = await Client.TripAsync(id);
         if (generation != selectionVersion) return;
         selected = trip.Value;
@@ -246,13 +253,20 @@ else
     private async Task Add()
     {
         if (selected is null || string.IsNullOrWhiteSpace(memberId)) return;
+        var id = selected.Id;
         var generation = selectionVersion;
+        memberInvite = null;
         busy = true;
-        var result = await Client.AddMemberAsync(selected.Id, memberId, memberRole);
-        if (generation != selectionVersion) { busy = false; return; }
+        var result = await Client.AddMemberAsync(id, memberId, memberRole);
+        if (generation != selectionVersion || selected?.Id != id) { busy = false; return; }
         message = result.Error;
         if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
-        if (result.IsSuccess) { memberId = ""; await Select(selected.Id); }
+        if (result.IsSuccess)
+        {
+            memberInvite = result.Value is { ValueKind: System.Text.Json.JsonValueKind.Object } value && value.TryGetProperty("token", out var token) ? token.GetString() : null;
+            memberId = "";
+            await Load();
+        }
         busy = false;
     }
 

@@ -31,6 +31,14 @@ else if (session?.Authenticated == true)
             }
         }
     }
+    <h2>Accept a trip invitation</h2>
+    <p>Use the invitation shared privately with you. An invitation for an existing account must be accepted while signed in to that account.</p>
+    <p>If this invitation creates a new account, sign out and enter a display name. If it belongs to another existing account, sign out and sign in to that account before accepting.</p>
+    <form class="form-panel" @onsubmit="AcceptAsync" @onsubmit:preventDefault>
+        <label for="invite">Invitation token</label>
+        <input id="invite" @bind="token" @bind:after="RememberAsync" required autocomplete="off" />
+        <button type="submit" disabled="@busy">Accept invitation</button>
+    </form>
     @if (session.IsOwner && trips is { Length: > 0 })
     {
         <h2>Invite a traveler</h2>
@@ -58,15 +66,16 @@ else
     {
         @foreach (var provider in Providers)
         {
-            <p><a class="button" href="@Api.OidcSignInEndpointFor(provider.Id)">@(Providers.Length == 1 ? "Sign in with an external account" : $"Sign in with {provider.Name}")</a></p>
+            <p><a class="button" href="@Api.OidcSignInEndpointFor(provider.Id)" @onclick="() => ExternalSignInAsync(provider.Id)" @onclick:preventDefault>@(Providers.Length == 1 ? "Sign in with an external account" : $"Sign in with {provider.Name}")</a></p>
         }
         <p>Only previously linked Travel accounts can sign in this way. Use an invitation for first access.</p>
     }
     <form class="form-panel" @onsubmit="AcceptAsync" @onsubmit:preventDefault>
         <label for="invite">Invitation token</label>
-        <input id="invite" @bind="token" required autocomplete="off" />
+        <input id="invite" @bind="token" @bind:after="RememberAsync" required autocomplete="off" />
         <label for="name">Display name</label>
         <input id="name" @bind="name" maxlength="80" autocomplete="nickname" />
+        <p>Enter a display name for a new account. It is not needed when the invitation belongs to an existing account; sign in to that account first.</p>
         <button type="submit" disabled="@busy">Accept invitation</button>
     </form>
     <details>
@@ -165,16 +174,40 @@ else
                     token = Uri.UnescapeDataString(pair[1].Replace('+', ' '));
             }
         }
+        if (!string.IsNullOrWhiteSpace(token)) await RememberAsync();
+        else token = await Api.InvitationTokenAsync() ?? "";
         loading = false;
+    }
+
+    private Task RememberAsync() => Api.RememberInvitationAsync(token);
+
+    private async Task ExternalSignInAsync(string provider)
+    {
+        await RememberAsync();
+        Navigation.NavigateTo(Api.OidcSignInEndpointFor(provider), forceLoad: true);
     }
 
     private async Task AcceptAsync()
     {
         busy = true;
-        var result = await Api.AcceptInviteAsync(token, name);
-        if (result.IsSuccess) Navigation.NavigateTo(result.Value?.TripId is { } id ? $"/trips/{Uri.EscapeDataString(id)}" : "/trips", forceLoad: true);
-        else message = result.Error;
-        token = "";
+        message = null;
+        await RememberAsync();
+        var result = await Api.AcceptInviteAsync(token, session?.Authenticated == true || string.IsNullOrWhiteSpace(name) ? null : name);
+        if (result.IsSuccess)
+        {
+            await Api.ForgetInvitationAsync();
+            token = "";
+            Navigation.NavigateTo(result.Value?.TripId is { } id ? $"/trips/{Uri.EscapeDataString(id)}" : "/trips", forceLoad: true);
+        }
+        else message = result.Status switch
+        {
+            400 when session?.Authenticated == true => "If this invitation creates a new account, sign out and enter a display name. Otherwise, check the invitation token and sign in to the intended Travel account.",
+            400 when string.IsNullOrWhiteSpace(name) => "Enter a display name if this invitation creates a new account, or check the token and sign in if it belongs to an existing account.",
+            401 => "Sign in to the Travel account this invitation was sent to before accepting it. If your session expired and external sign-in is unavailable, ask the trip owner for an approved recovery path.",
+            403 when result.Code == "invite_wrong_account" => "This invitation belongs to another Travel account. Sign in to the intended account and try again.",
+            403 => "This invitation is unavailable, expired, already accepted or revoked, or belongs to another Travel account. Check the token and intended account, or ask the trip owner for a new invitation.",
+            _ => result.Error
+        };
         busy = false;
     }
 
@@ -234,7 +267,13 @@ else
     {
         busy = true;
         var result = await Api.LogoutAsync();
-        if (result.IsSuccess) Navigation.NavigateTo("/login", forceLoad: true);
+        if (result.IsSuccess)
+        {
+            session = null;
+            identities = null;
+            await RememberAsync();
+            Navigation.NavigateTo(string.IsNullOrWhiteSpace(token) ? "/login" : $"/login?logout=true#token={Uri.EscapeDataString(token)}", forceLoad: true);
+        }
         else message = result.Error;
         busy = false;
     }
@@ -242,6 +281,7 @@ else
     private async Task LinkOidcAsync(string provider)
     {
         busy = true;
+        await RememberAsync();
         var result = await Api.LinkOidcAsync(provider);
         if (result.IsSuccess && result.Value?.Url is { } url) Navigation.NavigateTo(url, forceLoad: true);
         else message = result.Error;

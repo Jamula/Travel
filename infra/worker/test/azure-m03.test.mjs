@@ -75,6 +75,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   if (fault === "cross-dashboard-short-title-own" || fault === "cross-dashboard-short-title-own-leak") a.title = "M03 Rome itinerary";
   a.members.set(userA, "owner"); b.members.set(userB, "owner");
   const trips = new Map([[tripA, a], [tripB, b]]); const templates = new Map();
+  const invitations = new Map();
   const c = trip(tripC, "m03-synthetic-c", "M03 synthetic C");
   c.members.set(userA, "viewer");
   if (fault?.startsWith("multi-")) {
@@ -121,6 +122,15 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
     if (path === "/api/live") result = ok({ status: "alive", buildId: fault === "wrong-build" ? "b".repeat(64) : sha.toUpperCase() });
     else if (path === "/api/v1/health") result = fault === "health" ? { status: 503, body: { error: "private-diagnostic" } } : ok({ status: "ok" });
     else if (path === "/api/v1/auth/session") result = ok(session && fault === "global-owner" && user === userA ? { ...session, isOwner: true } : session);
+    else if (path === "/api/v1/auth/accept-invite" && method === "POST") {
+      const invitation = invitations.get(data.token);
+      if (!invitation || user !== invitation.user || options.headers["X-Travel-CSRF"] !== accountB.csrf || data.consent !== true) result = forbidden();
+      else {
+        invitations.delete(data.token);
+        invitation.trip.members.set(invitation.user, invitation.role);
+        result = ok({ userId: invitation.user, tripId: invitation.trip.id, sessionId: session.sessionId, csrfToken: session.csrfToken });
+      }
+    }
     else if (dashboardPaths.includes(path) && method === "GET") {
       const visible = [...trips.values()].filter(item => role(item, user));
       if (fault === "cross-dashboard" && user === userA) visible.push(b);
@@ -218,10 +228,14 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       }
     } else if (pathParts[2] === "trips" && pathParts[3]) {
       const target = trips.get(pathParts[3]); const access = role(target, user);
-      if (fault === "multi-denied" && target === c && user === userA && !pathParts[4]) {
+      if (pathParts[4] === "invites" && pathParts[5] && method === "DELETE") {
+        const invitation = [...invitations.values()].find(item => item.id === pathParts[5] && item.trip === target);
+        if (access !== "owner") result = forbidden();
+        else if (!invitation) result = notFound();
+        else { invitations.delete(invitation.token); result = ok({ id: invitation.id, revoked: true }); }
+      } else if (fault === "multi-denied" && target === c && user === userA && !pathParts[4]) {
         return new Response(JSON.stringify(notFound().body), { status: 404 });
-      }
-      if (!access) {
+      } else if (!access) {
         result = fault === "cross-trip" && target === b && user === userA ? ok({ secret: privateValues[0] }) : notFound();
         if (fault === "denied-extra" && target === a && user === userB) result.body.trip = view(a, user);
         if (fault === "denied-unknown-extra" && !target && user === userB) result.body.details = { id: pathParts[3] };
@@ -254,7 +268,11 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       } else if (pathParts[4] === "members" && !pathParts[5] && method === "POST") {
         if (access !== "owner") result = forbidden();
         else if (target.members.has(data.userId)) result = conflict();
-        else { target.members.set(data.userId, data.role); result = ok({ userId: data.userId, role: data.role }); }
+        else {
+          const token = (target === a ? "i" : "j").repeat(43); const id = randomUUID();
+          invitations.set(token, { id, token, trip: target, user: data.userId, role: data.role });
+          result = ok({ id, token, tripId: target.id, role: data.role }, 202);
+        }
       } else if (pathParts[4] === "members" && pathParts[5]) {
         const member = pathParts[5];
         if (access !== "owner") result = forbidden();
@@ -463,6 +481,9 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
     if (fault === "invalid-itinerary" && pathParts[4] === "itinerary" && method === "GET") {
       result.body.itinerary[0].reservationId = "unexpected";
     }
+    if ((fault === "accept-fails" && data?.token === "i".repeat(43) ||
+      fault === "clone-accept-fails" && data?.token === "j".repeat(43)) && path === "/api/v1/auth/accept-invite" && method === "POST")
+      result = { status: 403, body: { error: privateValues[0] } };
     const cloneTrip = trips.get(pathParts[3]);
     const editedClone = () => calls.some(call => call.method === "PATCH" && call.path.endsWith("/settings") &&
       call.data.title === "M03 synthetic changed");
@@ -509,7 +530,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
     }
     return new Response(JSON.stringify((result ?? notFound()).body), { status: (result ?? notFound()).status });
   };
-  return { fetchImpl, calls, trips, templates };
+  return { fetchImpl, calls, trips, templates, invitations, userB };
 }
 
 test("M03 read-only verifies deployed revision, Cosmos readiness and distinct synthetic dashboards without mutations", async () => {
@@ -547,6 +568,19 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
     call.headers.Origin === origin && (call.headers["X-Travel-CSRF"] === accountA.csrf || call.headers["X-Travel-CSRF"] === accountB.csrf)));
   assert.ok(fixture.calls.every(call => call.options.redirect === "manual"));
   assert.ok(fixture.calls.every(call => !("Authorization" in call.headers)));
+  const add = fixture.calls.find(call => call.path === `/api/v1/trips/${tripA}/members` && call.method === "POST");
+  const accept = fixture.calls.find(call => call.path === "/api/v1/auth/accept-invite" && call.data.token === "i".repeat(43));
+  const cloneAccept = fixture.calls.find(call => call.path === "/api/v1/auth/accept-invite" && call.data.token === "j".repeat(43));
+  assert.deepEqual(cloneAccept.data, { token: "j".repeat(43), consent: true });
+  assert.equal(cloneAccept.headers["X-Travel-CSRF"], accountB.csrf);
+  assert.ok(cloneAccept.headers.Cookie.includes(accountB.session));
+  assert.deepEqual(add.data, { userId: fixture.userB, role: "viewer" });
+  assert.equal(add.headers["X-Travel-CSRF"], accountA.csrf);
+  assert.deepEqual(accept.data, { token: "i".repeat(43), consent: true });
+  assert.equal(accept.headers["X-Travel-CSRF"], accountB.csrf);
+  assert.ok(accept.headers.Cookie.includes(accountB.session));
+  assert.ok(fixture.calls.indexOf(add) < fixture.calls.indexOf(accept));
+  assert.doesNotMatch(JSON.stringify(result), /i{43}/);
   const template = fixture.calls.find(call => call.path === "/api/v1/templates" && call.method === "POST");
   assert.deepEqual([template.data.entries[0].bookingReference, template.data.entries[0].privateDocument, template.data.travelerName], privateValues);
   assert.doesNotMatch(JSON.stringify(result), new RegExp(privateValues.join("|")));
@@ -1176,11 +1210,16 @@ test("M03 recovers only its own synthetic writes when a mutation result is ambig
   for (const [fault, label] of [
     ["template-ambiguous", /Create template: expected HTTP 201, got 503/],
     ["clone-ambiguous", /Clone template: expected HTTP 201, got 503/],
-    ["member-ambiguous", /Add B as viewer: expected HTTP 200, got 503/],
-    ["clone-member-ambiguous", /Add B to clone as viewer: expected HTTP 200, got 503/],
+    ["member-ambiguous", /Add B as viewer: expected HTTP 202, got 503/],
+    ["clone-member-ambiguous", /Add B to clone as viewer: expected HTTP 202, got 503/],
   ]) {
     const fixture = mock(fault);
-    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl, sleep: noDelay }), label);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl, sleep: noDelay }), error => {
+      assert.match(error.message, label);
+      if (fault === "member-ambiguous") assert.match(error.message, /unresolved pending B invitation/);
+      if (fault === "clone-member-ambiguous") assert.match(error.message, /unresolved pending B clone invitation/);
+      return true;
+    });
     assert.equal(fixture.templates.size, 0);
     assert.equal(fixture.trips.get(tripA).members.size, 1);
     if (fault === "clone-ambiguous" || fault === "member-ambiguous")
@@ -1190,4 +1229,32 @@ test("M03 recovers only its own synthetic writes when a mutation result is ambig
     if (fault === "clone-member-ambiguous") assert.ok([...fixture.trips.values()].filter(row => row.slug !== "m03-synthetic-a" && row.slug !== "m03-synthetic-b")
       .every(row => row.members.size === 1));
   }
+});
+
+test("M03 cancels a known pending invitation when B acceptance fails without exposing tokens", async () => {
+  const fixture = mock("accept-fails");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+    assert.match(error.message, /B accepts viewer invitation/);
+    assert.doesNotMatch(error.message, /i{43}/);
+    return true;
+  });
+  const cancel = fixture.calls.find(call => call.path.includes("/invites/") && call.method === "DELETE");
+  assert.ok(cancel);
+  assert.equal(cancel.headers["X-Travel-CSRF"], accountA.csrf);
+  assert.equal(fixture.invitations.size, 0);
+  assert.equal(fixture.trips.get(tripA).members.size, 1);
+});
+
+test("M03 cancels a known clone invitation when B acceptance fails without exposing tokens", async () => {
+  const fixture = mock("clone-accept-fails");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+    assert.match(error.message, /B accepts clone viewer invitation/);
+    assert.doesNotMatch(error.message, /j{43}/);
+    return true;
+  });
+  const cancel = fixture.calls.find(call => call.path.includes("/invites/") && call.method === "DELETE");
+  assert.ok(cancel);
+  assert.equal(cancel.headers["X-Travel-CSRF"], accountA.csrf);
+  assert.equal(fixture.invitations.size, 0);
+  assert.ok([...fixture.trips.values()].filter(row => row.slug.endsWith("-one")).every(row => row.members.size === 1));
 });

@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -19,6 +20,7 @@ public static class TravelAzureHosting
     public static IServiceCollection AddTravelApiPipeline(this IServiceCollection services)
     {
         services.TryAddSingleton<TravelApiPipeline>();
+        services.AddHostedService<TravelCollaborationIndex>();
         services.AddHostedService<TravelBackgroundServices>();
         return services;
     }
@@ -28,6 +30,12 @@ public static class TravelAzureHosting
         public Task StartAsync(CancellationToken token) => pipeline.StartBackgroundServicesAsync(token);
         public Task StopAsync(CancellationToken token) => pipeline.StopBackgroundServicesAsync(token);
     }
+
+    private sealed class TravelCollaborationIndex(TravelApiPipeline pipeline) : IHostedService
+    {
+        public Task StartAsync(CancellationToken token) => pipeline.StartCollaborationIndexAsync(token);
+        public Task StopAsync(CancellationToken token) => pipeline.StopCollaborationIndexAsync(token);
+    }
 }
 
 /// <summary>Runs the shared API pipeline without starting a second HTTP server.</summary>
@@ -36,6 +44,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     private readonly WebApplication app;
     private readonly RequestDelegate pipeline;
     private bool schedulerStarted;
+    private bool collaborationIndexStarted;
     private bool cleanupStarted;
 
     public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
@@ -105,7 +114,32 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         }
     }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
-    private TripItCleanupService Cleanup => app.Services.GetServices<IHostedService>().OfType<TripItCleanupService>().Single();
+    private TripItCleanupService Cleanup => app.Services.GetRequiredService<TripItCleanupService>();
+
+    internal async Task StartCollaborationIndexAsync(CancellationToken token)
+    {
+        if (collaborationIndexStarted) return;
+        try
+        {
+            var service = app.Services.GetServices<IHostedService>().OfType<CosmosCollaborationIndexService>().SingleOrDefault();
+            if (service is null) return;
+            await service.StartAsync(token);
+            collaborationIndexStarted = true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            app.Services.GetRequiredService<ILogger<TravelApiPipeline>>().LogWarning("Collaboration index maintenance unavailable; API liveness is unchanged.");
+        }
+    }
+
+    internal async Task StopCollaborationIndexAsync(CancellationToken token)
+    {
+        if (!collaborationIndexStarted) return;
+        var service = app.Services.GetServices<IHostedService>().OfType<CosmosCollaborationIndexService>().Single();
+        await service.StopAsync(token);
+        collaborationIndexStarted = false;
+    }
 
     public Task Invoke(HttpContext outer) => Observability.AzureRequest(outer, () => InvokePipeline(outer));
 
@@ -128,6 +162,12 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         {
             await pipeline(context);
         }
+        catch (Exception exception) when (exception is CollaborationScanPendingException or InvitationScanPendingException && !context.Response.HasStarted)
+        {
+            context.Response.Headers.Remove("Set-Cookie");
+            context.Response.Headers.RetryAfter = "1";
+            await Http.Error(Http.Unavailable).ExecuteAsync(context);
+        }
         catch (DataUnavailableException) when (!context.Response.HasStarted)
         {
             context.Response.Headers.Remove("Set-Cookie");
@@ -135,7 +175,11 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync() => app.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        try { await StopCollaborationIndexAsync(CancellationToken.None); }
+        finally { await app.DisposeAsync(); }
+    }
 
     private sealed class EndpointFeature : IEndpointFeature
     {

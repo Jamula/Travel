@@ -192,12 +192,20 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
         var access = await Access(tripId, context, token);
         if (access is null) return Http.Error(Http.NotFound);
         if (access != "owner") return Denied("membership");
-        var result = await data.Query(M03Sql.Member, [TokenService.NewId(), operation == "add" ? "member_add" : operation == "change" ? "member_change" : "member_remove",
+        if (operation == "add")
+        {
+            if ((await data.Query(Sql.Member, [tripId, userId], token)).First is not null) return Http.Error(Http.Conflict);
+            var accessService = context.RequestServices.GetRequiredService<AccessService>();
+            return await accessService.Invite(new(tripId, role!, userId), context, token, 202, requireNonmember: true);
+        }
+        if (operation == "remove")
+            return await context.RequestServices.GetRequiredService<AccessService>().RemoveMember(tripId, userId!, context, token);
+        var result = await data.Query(M03Sql.Member, [TokenService.NewId(), operation == "change" ? "member_change" : "member_remove",
             Actor(context), tripId, userId, role, Now, tripId, Actor(context), userId, operation, tripId, userId, operation, tripId, userId,
             operation, role, tripId, userId, tripId], token);
         if (result.First is not null && operation != "add" && role != "owner")
             await TripItService.CleanupOwnership(data, tripId, userId!, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
-        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role, removed = operation == "remove" });
+        return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role, removed = false });
     }
 
     public async Task<IResult> Templates(HttpContext context, CancellationToken token)
