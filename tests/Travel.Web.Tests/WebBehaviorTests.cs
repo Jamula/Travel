@@ -366,9 +366,9 @@ public sealed class WebBehaviorTests
         await host.Invoke<ReservationEditor>("Save");
         Assert.AreEqual(first.Body.GetProperty("idempotencyKey").GetString(), host.Mutations[1].Body.GetProperty("idempotencyKey").GetString());
         Assert.AreEqual("Reservation metadata added; it is not a booking.", host.Field<ReservationEditor, string>("notice"));
+        await host.Render<ReservationEditor>(("Trip", "trip"), ("Role", "viewer"));
         host.Set<ReservationEditor>("title", "Viewer must not write");
         host.Set<ReservationEditor>("category", "hotel");
-        await host.Render<ReservationEditor>(("Trip", "trip"), ("Role", "viewer"));
         await host.Invoke<ReservationEditor>("Save");
         Assert.AreEqual(2, host.Mutations.Count);
         Assert.DoesNotContain("Add a reservation", await host.Html<ReservationEditor>());
