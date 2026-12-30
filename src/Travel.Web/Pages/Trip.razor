@@ -218,11 +218,11 @@ else if (trip is not null)
         <p>Private data is not cached by default. Opt in to save only itinerary titles, dates and status on this device and queue your changes while offline. Protected documents and shared messages are never cached.</p>
         @if (offline?.Enabled == true)
         {
-            <button type="button" @onclick="OptOut">Remove offline data and queued changes</button>
+            <button type="button" @ref="optOutButton" @onclick="OptOut">Remove offline data and queued changes</button>
             <button type="button" @onclick="Replay" disabled="@busy">Replay queued changes (@offline.Pending)</button>
             @if (offline.Conflict) { <p role="alert">A queued edit conflicts. Refresh, discard the queued change and submit a new edit with the latest revision.</p><button type="button" @onclick="DiscardConflicts">Discard conflicting queue</button> }
         }
-        else { <button type="button" @onclick="OptIn" disabled="@busy">Save approved itinerary for offline use</button> }
+        else { <button type="button" @ref="optInButton" @onclick="OptIn" disabled="@busy">Save approved itinerary for offline use</button> }
         @Itinerary
     </section>
     <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" />
@@ -282,7 +282,7 @@ else if (trip is not null)
                 @foreach (var item in messages.Messages)
                 {
                     <li><strong>@item.Kind</strong>: @item.Body
-                        @if (trip.Role is "owner" or "editor") { <button type="button" @onclick="() => SelectMessage(item)">Edit</button> }
+                        @if (trip.Role is "owner" or "editor") { <button type="button" @key="item.Id" @ref="messageEditButtons[item.Id]" aria-label="@MessageEditLabel(item)" @onclick="() => SelectMessage(item)">Edit</button> }
                     </li>
                 }
             </ul>
@@ -291,9 +291,9 @@ else if (trip is not null)
         {
             <form @onsubmit="Send" @onsubmit:preventDefault>
                 <label for="kind">Kind</label><select id="kind" @bind="kind"><option value="message">Message</option><option value="suggestion">Suggestion</option></select>
-                <label for="message">Message</label><textarea id="message" @bind="body" maxlength="2000" required></textarea>
+                <label for="message">Message</label><textarea id="message" @ref="messageInput" @bind="body" maxlength="2000" required></textarea>
                 <button type="submit" disabled="@busy">@(editing is null ? "Send" : "Save edit")</button>
-                @if (editing is not null) { <button type="button" @onclick="CancelEdit">Cancel edit</button> }
+                @if (editing is not null) { <button type="button" @onclick="CancelMessageEdit">Cancel edit</button> }
             </form>
             <details><summary>Edit trip title with revision protection</summary>
                 <form @onsubmit="EditTrip" @onsubmit:preventDefault>
@@ -362,6 +362,10 @@ else if (trip is not null)
     private string? activeTrip, editingTrip;
     private bool disposed;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> offlineGates = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ElementReference> messageEditButtons = new(StringComparer.Ordinal);
+    private ElementReference optInButton, optOutButton, messageInput;
+    private string? focusTarget, focusTrip, focusMessage;
+    private int focusNavigation;
     private DotNetObjectReference<Trip>? reference;
     private RenderFragment Itinerary => @<div>
         @if (itineraryDetails is not null)
@@ -427,6 +431,7 @@ else if (trip is not null)
             navigationVersion++;
             busy = false;
             CancelEdit();
+            messageEditButtons.Clear();
         }
         loading = true;
         notice = null;
@@ -508,6 +513,29 @@ else if (trip is not null)
             reference = DotNetObjectReference.Create(this);
             try { await JS.InvokeVoidAsync("Travel.listenReconnect", reference); } catch (JSException) { }
         }
+        if (focusTarget is not { } target) return;
+        if (focusTrip != Id || focusNavigation != navigationVersion) { focusTarget = null; return; }
+        focusTarget = null;
+        ElementReference? element = target switch
+        {
+            "opt-in" => optInButton,
+            "opt-out" => optOutButton,
+            "message" => messageInput,
+            "edit" when focusMessage is { } id && messages?.Messages.Any(item => item.Id == id) == true && messageEditButtons.TryGetValue(id, out var button) => button,
+            "edit" => messageInput,
+            _ => null
+        };
+        if (element is { } current)
+        {
+            try { await current.FocusAsync(); } catch (JSException) { }
+        }
+    }
+    private void FocusAfterRender(string target, string? messageId = null)
+    {
+        focusTarget = target;
+        focusTrip = Id;
+        focusNavigation = navigationVersion;
+        focusMessage = messageId;
     }
     [JSInvokable] public async Task Reconnect()
     {
@@ -985,6 +1013,7 @@ else if (trip is not null)
             if (!CurrentRequest(tripId, navigation, version, authorization)) return;
             itinerary = current.Value;
             notice = current.IsSuccess ? "Itinerary saved for offline use." : "Offline storage is unavailable or the itinerary could not be loaded.";
+            if (current.IsSuccess) FocusAfterRender("opt-out");
         }
         else notice = "Offline storage is unavailable or the itinerary could not be loaded.";
         busy = false;
@@ -1010,6 +1039,7 @@ else if (trip is not null)
         itineraryDetails = null;
         await Refresh();
         notice = "Offline data and queued changes were removed.";
+        FocusAfterRender("opt-in");
     }
     private void SelectItinerary(ItineraryEntry entry)
     {
@@ -1141,7 +1171,7 @@ else if (trip is not null)
             if (!Current(tripId, navigation)) return;
             if (parent.IsSuccess)
             {
-                if (editing == messageId && editingTrip == tripId) CancelEdit();
+                if (editing == messageId && editingTrip == tripId) { CancelEdit(); FocusAfterRender("message"); }
                 notice = "This message is no longer available. Refresh before editing.";
             }
             else notice = result.Error;
@@ -1158,12 +1188,13 @@ else if (trip is not null)
             if (!CurrentRequest(tripId, navigation, null, authorization)) return;
             notice = queued.Queued ? "Queued while offline; it will replay when connected." : queued.Consented
                 ? "The change could not be queued." : "Offline data was removed; this change was not queued.";
+            if (queued.Queued && messageId is null) FocusAfterRender("message");
         }
         else if (!Current(tripId, navigation)) return;
         else if (result.IsSuccess)
         {
-            if (messageId is not null && editing == messageId && editingTrip == tripId) CancelEdit();
-            else if (messageId is null && editing is null) body = null;
+            if (messageId is not null && editing == messageId && editingTrip == tripId) { CancelEdit(); FocusAfterRender("edit", messageId); }
+            else if (messageId is null && editing is null) { body = null; FocusAfterRender("message"); }
             notice = "Shared change saved.";
             await Refresh();
         }
@@ -1268,7 +1299,22 @@ else if (trip is not null)
         offline = current;
         notice = "Conflicting changes discarded. Refresh before submitting a new edit.";
     }
-    private void SelectMessage(CollaborationMessageView item) { editing = item.Id; editingTrip = Id; editRevision = item.Revision; kind = item.Kind; body = item.Body; }
+    private static string MessageEditLabel(CollaborationMessageView item)
+    {
+        var body = item.Body.Length > 60 ? item.Body[..60] + "…" : item.Body;
+        return $"Edit {item.Kind}: {body}";
+    }
+    private void SelectMessage(CollaborationMessageView item)
+    {
+        editing = item.Id; editingTrip = Id; editRevision = item.Revision; kind = item.Kind; body = item.Body;
+        FocusAfterRender("message");
+    }
+    private void CancelMessageEdit()
+    {
+        var messageId = editing;
+        CancelEdit();
+        FocusAfterRender("edit", messageId);
+    }
     private void CancelEdit() { editing = null; editingTrip = null; editRevision = 0; body = null; kind = "message"; }
     private int ImportDuplicateCount => importDraft?.State == "committed" ? importDraft.Duplicates ?? importDraft.Counts.Duplicates :
         importDraft?.Counts.Duplicates ?? importDraft?.Duplicates ?? 0;

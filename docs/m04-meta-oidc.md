@@ -4,10 +4,11 @@ Issue [#60](https://github.com/Jamula/Travel/issues/60) covers Meta traveler sig
 
 ## Direct configuration
 
-Keep `Travel__Oidc__Enabled=false` until the owner approves a direct Meta registration and callback. The ID `meta` is a stable namespace; it must not be changed for an already-linked account. Configure `Travel__Oidc__Providers__meta__*` independently for each environment:
+Keep `Travel__Oidc__Enabled=false` until the owner approves OIDC in that environment. To keep Meta off while another provider is enabled, explicitly set `Travel__Oidc__Providers__meta__Enabled=false`; named provider entries default to enabled. The ID `meta` is a stable namespace; it must not be changed for an already-linked account. Configure `Travel__Oidc__Providers__meta__*` independently for each environment:
 
 | Key (after `Travel__Oidc__Providers__meta__`) | Value |
 | --- | --- |
+| `Enabled` | `false` until the owner approves a direct Meta registration and callback; `true` only for approved environments |
 | `DisplayName` | `Meta / Facebook` |
 | `Authority` and `Issuer` | `https://www.facebook.com` (exact issuer; do not substitute `facebook.com` or `graph.facebook.com`) |
 | `AuthorizationEndpoint` | `https://www.facebook.com/v27.0/dialog/oauth` |
@@ -21,7 +22,7 @@ Keep `Travel__Oidc__Enabled=false` until the owner approves a direct Meta regist
 | `ClientSecret` | The Meta app secret, supplied through protected runtime configuration when used; never place it in Git, chat, browser configuration or evidence |
 | `RedirectUri` | The exact Travel API URL: `https://<api-host>/api/v1/auth/oidc/callback/meta` (use separate exact registrations for preview and production) |
 
-Also configure `Travel__Oidc__UiOrigin` as an exact allowed browser origin and `Travel__AllowedOrigins__0` (or the next available index) with that origin. In production the browser and API must share the same public origin, with `/api/v1/*` routed to the API; credentialed cross-origin CORS is development-only. Separate localhost ports are supported only for same-site development. The Meta redirect is the API callback, not the UI login page. If a different API version is approved, change the authorization and token endpoints together and reverify them; v27.0 is an example, not evidence that Meta's testing OIDC feature supports that version. The explicit protocol is intentional: Meta's public discovery advertises an issuer, authorization and JWKS but omits a token endpoint and `code` response type. Do not replace this adapter with generic discovery-only configuration. The GET exchange is rewritten only for the exact configured token endpoint, is not followed through redirects, and does not send an Authorization header or a token body. The PKCE verifier is sent on every exchange. With `SendClientSecret=false`, `ClientSecret` may be omitted for the explicit Meta GET exchange; a configured secret is not sent in that mode.
+Also configure `Travel__Oidc__UiOrigin` as an exact allowed browser origin and `Travel__AllowedOrigins__0` (or the next available index) with that origin. In production the browser and API must share the same public origin, with `/api/v1/*` routed to the API; credentialed cross-origin CORS is development-only. Separate localhost ports are supported only for same-site development. The Meta redirect is the API callback, not the UI login page. If a different API version is approved, change the authorization and token endpoints together and reverify them; v27.0 is an example, not evidence that Meta's testing OIDC feature supports that version. The explicit protocol is intentional: Meta's public discovery advertises an issuer, authorization and JWKS but omits a token endpoint and `code` response type. Do not replace this adapter with generic discovery-only configuration. The configured JWKS is fetched through the authentication backchannel; it must use HTTPS except for an explicitly configured development loopback. The GET exchange is rewritten only for the exact configured token endpoint, is not followed through redirects, and does not send an Authorization header or a token body. The PKCE verifier is sent on every exchange. With `SendClientSecret=false`, `ClientSecret` may be omitted for the explicit Meta GET exchange; a configured secret is not sent in that mode.
 
 ## Synthetic fixture
 
@@ -36,7 +37,7 @@ dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifi
 - GET callback with correlation, `state`, `nonce`, authorization code and S256; GET token exchange with code/verifier, exact redirect and optional protected secret; no HTTP body, Basic header or redirect following.
 - An invited viewer links the `sub` subject, then signs in as the same Travel user with a changed email and no new trip role; an unrelated subject with the same email remains unlinked, and another account cannot reassign the linked subject. Unlinking preserves the existing invite session and viewer access.
 - Invalid nonce, issuer, audience, signature, expiry and missing subject fail closed. An access token without an ID token and token-endpoint errors cannot create a Travel session or link.
-- The explicit configuration retriever only fetches the configured JWKS, not Meta discovery; invalid JWKS data fails rather than silently falling back.
+- The explicit configuration retriever only fetches the configured JWKS, not Meta discovery; invalid JWKS data fails rather than silently falling back. The real middleware also fetches synthetic development-loopback JWKS through its configured backchannel and uses it to validate the callback. The named Meta provider can be independently disabled while another provider remains available.
 
 These are synthetic fixtures only; they prove neither Meta registration nor live behavior. No real data or credentials are used.
 

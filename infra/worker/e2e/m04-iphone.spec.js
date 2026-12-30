@@ -47,6 +47,7 @@ async function fixture(context) {
       state.authenticated = false;
       return route.fulfill({ status: 204, headers });
     }
+    if (path.startsWith("/api/v1/trips/") && !state.authenticated) return denied();
     if (path === `/api/v1/trips/${tripId}`) return state.tripOffline
       ? route.abort("internetdisconnected")
       : json({ id: tripId, slug: "synthetic-iphone", title: tripTitle, revision: 1, role: "editor" });
@@ -60,7 +61,16 @@ async function fixture(context) {
       return json({ error: { code: "unexpected", message: "This fixture does not commit messages." } }, 500);
     }
     if (path === `/api/v1/trips/${tripId}/readiness`) return json({ tripId });
-    if (path === `/api/v1/trips/${tripId}/documents`) return json({ documents: [] });
+    if (path === `/api/v1/trips/${tripId}/documents`) return json({
+      documents: [{ id: "synthetic-iphone-document", key: "synthetic-iphone-document", title: documentSentinel, status: "unverified", contentAvailable: true }],
+    });
+    if (path === `/api/v1/trips/${tripId}/documents/synthetic-iphone-document`) {
+      state.documents++;
+      return route.fulfill({ contentType: "text/plain", body: documentSentinel });
+    }
+    if (path === `/api/v1/trips/${tripId}/reservation-editor`) return json({ reservations: [], conflicts: [] });
+    if (path === `/api/v1/trips/${tripId}/memories`) return json({ memories: [] });
+    if (path === `/api/v1/trips/${tripId}/lessons`) return json({ lessons: [] });
     if (path === `/api/v1/trips/${tripId}/history`) return json({ history: [] });
     if (path === `/api/v1/trips/${tripId}/conflicts`) return json({ conflicts: [] });
     return json({ error: { code: "not_found", message: "Synthetic route unavailable." } }, 404);
@@ -76,6 +86,7 @@ async function openTrip(page) {
   await page.goto(`/trips/${tripId}`, { waitUntil: "domcontentloaded" });
   await expect(page.getByRole("heading", { name: tripTitle })).toBeVisible();
   await expect(page.getByText(sharedMessage, { exact: false })).toBeVisible();
+  await expect(page.getByRole("link", { name: documentSentinel })).toHaveAttribute("href", new URL(`/api/v1/trips/${tripId}/documents/synthetic-iphone-document`, test.info().project.use.baseURL).href);
 }
 
 async function optIn(page) {
@@ -83,6 +94,17 @@ async function optIn(page) {
   await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId))
     .toEqual({ enabled: true, pending: 0, conflict: false });
+}
+
+async function reopenOffline(context, page) {
+  await page.close();
+  const reopened = await context.newPage();
+  const navigation = reopened.waitForResponse(response => response.request().isNavigationRequest() && new URL(response.url()).pathname === `/trips/${tripId}`);
+  await reopened.goto(`/trips/${tripId}`, { waitUntil: "domcontentloaded" });
+  expect((await navigation).fromServiceWorker()).toBe(true);
+  await expect.poll(() => reopened.evaluate(async () => (await navigator.serviceWorker.ready).active?.state)).toBe("activated");
+  await expect.poll(() => reopened.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
+  return reopened;
 }
 
 async function publicCaches(page) {
@@ -195,18 +217,21 @@ test("iPhone install metadata and the real service worker expose only a public s
     });
   });
   const apiPath = `/api/v1/trips/${tripId}`;
-  const documentPath = "/documents/synthetic-iphone-document";
+  const documentPath = `/api/v1/trips/${tripId}/documents/synthetic-iphone-document`;
+  const publicDocumentPath = "/documents/synthetic-iphone-document";
   const apiResponse = page.waitForResponse(response => new URL(response.url()).pathname === apiPath);
   const documentResponse = page.waitForResponse(response => new URL(response.url()).pathname === documentPath);
-  const native = await page.evaluate(async ({ apiPath, documentPath }) => {
-    const [api, document] = await Promise.all([fetch(apiPath), fetch(documentPath)]);
-    return { api: { status: api.status, body: await api.json() }, document: { status: document.status, body: await document.text() } };
-  }, { apiPath, documentPath });
-  expect(native).toEqual({ api: { status: 200, body: expect.objectContaining({ title: tripTitle }) }, document: { status: 200, body: documentSentinel } });
+  const publicDocumentResponse = page.waitForResponse(response => new URL(response.url()).pathname === publicDocumentPath);
+  const native = await page.evaluate(async ({ apiPath, documentPath, publicDocumentPath }) => {
+    const [api, document, publicDocument] = await Promise.all([fetch(apiPath), fetch(documentPath), fetch(publicDocumentPath)]);
+    return { api: { status: api.status, body: await api.json() }, document: { status: document.status, body: await document.text() }, publicDocument: { status: publicDocument.status, body: await publicDocument.text() } };
+  }, { apiPath, documentPath, publicDocumentPath });
+  expect(native).toEqual({ api: { status: 200, body: expect.objectContaining({ title: tripTitle }) }, document: { status: 200, body: documentSentinel }, publicDocument: { status: 200, body: documentSentinel } });
   expect((await apiResponse).fromServiceWorker()).toBe(false);
   expect((await documentResponse).fromServiceWorker()).toBe(false);
-  await expect.poll(() => worker.evaluate(() => globalThis.iphoneFetches)).toEqual(expect.arrayContaining([apiPath, documentPath]));
-  expect(state.documents).toBe(1);
+  expect((await publicDocumentResponse).fromServiceWorker()).toBe(false);
+  await expect.poll(() => worker.evaluate(() => globalThis.iphoneFetches)).toEqual(expect.arrayContaining([apiPath, documentPath, publicDocumentPath]));
+  expect(state.documents).toBe(2);
   await expectPublicOnly(page);
   await expectCacheProbe(page);
   await page.getByRole("link", { name: "Help", exact: true }).tap();
@@ -228,6 +253,7 @@ test("iPhone offline reopen shows only the explicitly saved itinerary and no sha
   await expect(page.getByRole("alert")).toHaveText("Travel is unavailable. Please try again.");
   await expect(page.getByText(itineraryTitle, { exact: false })).toHaveCount(0);
   await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(documentSentinel, { exact: false })).toHaveCount(0);
   expect(await page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
   state.tripOffline = false;
   await openTrip(page);
@@ -238,16 +264,19 @@ test("iPhone offline reopen shows only the explicitly saved itinerary and no sha
   const stored = await privateContents(page);
   expect(stored.itineraries).toEqual([{ user, trip: tripId, entries: itinerary }]);
   expect(JSON.stringify(stored)).not.toContain(sharedMessage);
+  expect(JSON.stringify(stored)).not.toContain(documentSentinel);
   await expectPublicOnly(page);
 
   state.offline = true;
   await context.setOffline(true);
-  await page.reload({ waitUntil: "domcontentloaded" });
+  page = await reopenOffline(context, page);
   await expect(page.getByText("You are offline. Only your opted-in itinerary is shown; shared messages and protected documents are not cached.")).toBeVisible();
   await expect(page.getByText(itineraryTitle, { exact: false })).toBeVisible();
   await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(documentSentinel, { exact: false })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Trip messages and suggestions" })).toHaveCount(0);
   expect(JSON.stringify(await privateContents(page))).not.toContain(sharedMessage);
+  expect(JSON.stringify(await privateContents(page))).not.toContain(documentSentinel);
   await expectPublicOnly(page);
 });
 
@@ -289,5 +318,17 @@ test("iPhone logout purges the opted-in itinerary and queued private data but ke
   await expect(page.getByText(itineraryTitle, { exact: false })).toHaveCount(0);
   await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
   await expect(page.getByText(queuedMessage, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(documentSentinel, { exact: false })).toHaveCount(0);
   expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+
+  state.offline = true;
+  await context.setOffline(true);
+  page = await reopenOffline(context, page);
+  await expect(page.getByRole("alert")).toHaveText("Travel is unavailable. Please try again.");
+  await expect(page.getByText(itineraryTitle, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(queuedMessage, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(documentSentinel, { exact: false })).toHaveCount(0);
+  expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+  await expectPublicOnly(page);
 });

@@ -129,7 +129,9 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception)
         {
-            app.Services.GetRequiredService<ILogger<TravelApiPipeline>>().LogWarning("Collaboration index maintenance unavailable; API liveness is unchanged.");
+            app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Travel.Api.Observability")
+                .LogWarning("Collaboration index maintenance unavailable; API liveness is unchanged. {Operation} {Outcome}",
+                    "collaboration.backfill", "unavailable");
         }
     }
 

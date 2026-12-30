@@ -271,6 +271,36 @@ public sealed class CollaborationTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task Targeted_invitation_reissues_the_validated_csrf_header_even_when_the_cookie_is_stale_or_absent(bool cosmos, bool staleCookie)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var target = await host.User("Target", "viewer", owner, owner.Trip);
+        var trip = await host.Create(owner, "consent-csrf");
+        var invitation = await host.Invite(owner, trip, "editor", target.UserId);
+        var token = invitation.GetProperty("token").GetString()!;
+        var response = await host.Send("POST", "/api/v1/auth/accept-invite", target, new { token, consent = true },
+            csrfCookie: staleCookie ? TokenService.NewToken() : null, includeCsrfCookie: staleCookie);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+        var body = await Host.Body(response);
+        Assert.AreEqual(target.UserId, body.GetProperty("userId").GetString());
+        Assert.AreEqual(target.SessionId, body.GetProperty("sessionId").GetString());
+        Assert.AreEqual(target.Csrf, body.GetProperty("csrfToken").GetString());
+        var cookie = response.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(Http.CsrfCookie + "=", StringComparison.Ordinal));
+        Assert.AreEqual(target.Csrf, cookie.Split(';')[0].Split('=', 2)[1]);
+        var sessionCookie = response.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
+        Assert.AreEqual(target.Token, sessionCookie.Split(';')[0].Split('=', 2)[1]);
+        var write = await host.Send("POST", $"/api/v1/trips/{trip}/messages", target, new { body = "synthetic-after-consent", idempotencyKey = "after-consent" });
+        Assert.AreEqual(HttpStatusCode.Created, write.StatusCode, await write.Content.ReadAsStringAsync());
+        Assert.AreEqual("viewer", (await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}", target))).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{Guid.NewGuid():D}", target)).StatusCode);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Member_add_and_existing_account_role_updates_wait_for_target_acceptance(bool cosmos)
@@ -526,6 +556,56 @@ public sealed class CollaborationTests
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", $"/api/v1/trips/{other}/conflicts", editor)).StatusCode);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("PATCH", $"/api/v1/trips/{other}/collaboration", editor, new { title = "after revoke", revision = 2 })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}/messages/{id}", viewer)).StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Removed_and_unrelated_users_receive_sanitized_denials_without_modifying_derived_data(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var editor = await host.User("Editor", "editor", owner, owner.Trip);
+        var viewer = await host.User("Viewer", "viewer", owner, owner.Trip);
+        var outsider = await host.User("Outsider", "viewer", owner, await host.Create(owner, "other-trip"));
+        const string shared = "synthetic-shared-sentinel";
+        const string derived = "synthetic-derived-sentinel";
+        const string key = "synthetic-replay-sentinel";
+        var sent = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/suggestions", editor, new { body = shared, idempotencyKey = key });
+        Assert.AreEqual(HttpStatusCode.Created, sent.StatusCode);
+        var message = (await Host.Body(sent)).GetProperty("id").GetString()!;
+        var conflict = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/messages", editor, new { body = derived, revision = 99, idempotencyKey = "derived" });
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{editor.UserId}", owner)).StatusCode);
+        var audit = (await host.Rows("audit_events", owner.Trip)).Select(row => row.GetRawText()).Order(StringComparer.Ordinal).ToArray();
+        var paths = new[] { "messages", "suggestions", "history", "conflicts", $"messages/{message}",
+            "collaboration/messages", "collaboration/history", "collaboration/conflicts" };
+        foreach (var caller in new Session?[] { editor, outsider, null })
+        {
+            var expected = caller is null ? HttpStatusCode.Unauthorized : HttpStatusCode.NotFound;
+            foreach (var path in paths)
+            {
+                var denied = await host.Send("GET", $"/api/v1/trips/{owner.Trip}/{path}", caller);
+                Assert.AreEqual(expected, denied.StatusCode, path);
+                var body = await denied.Content.ReadAsStringAsync();
+                StringAssert.Contains(body, caller is null ? "unauthorized" : "not_found");
+                foreach (var sentinel in new[] { shared, derived, key, message, editor.UserId, owner.Trip })
+                    Assert.IsFalse(body.Contains(sentinel, StringComparison.Ordinal), path);
+            }
+            var purge = await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/collaboration/derived-data/{editor.UserId}", caller);
+            Assert.AreEqual(expected, purge.StatusCode);
+            Assert.IsFalse((await purge.Content.ReadAsStringAsync()).Contains(editor.UserId, StringComparison.Ordinal));
+        }
+        var currentOwner = await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/collaboration/derived-data/{owner.UserId}", owner);
+        Assert.AreEqual(HttpStatusCode.Conflict, currentOwner.StatusCode);
+        Assert.AreEqual(2, (await host.Rows("collaboration_commands", owner.Trip, editor.UserId)).Length);
+        Assert.AreEqual(1, (await host.Rows("collaboration_conflicts", owner.Trip, editor.UserId)).Length);
+        CollectionAssert.AreEqual(audit, (await host.Rows("audit_events", owner.Trip)).Select(row => row.GetRawText()).Order(StringComparer.Ordinal).ToArray());
+        var visible = await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/suggestions", viewer));
+        Assert.AreEqual(shared, visible.GetProperty("suggestions")[0].GetProperty("body").GetString());
+        var conflicts = await Host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/conflicts", owner));
+        Assert.AreEqual(editor.UserId, conflicts.GetProperty("conflicts")[0].GetProperty("actorId").GetString());
+        Assert.IsFalse(conflicts.GetRawText().Contains(derived, StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -899,13 +979,15 @@ public sealed class CollaborationTests
             var changedItem = conflict with { TripId = trip ?? conflict.TripId, Data = JsonSerializer.SerializeToElement(fields) };
             Assert.IsTrue(await Cosmos.Commit([new(changedItem)], default));
         }
-        public async Task<HttpResponseMessage> Send(string method, string path, Session? viewer = null, object? body = null, string? key = null, bool bootstrap = false)
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? viewer = null, object? body = null, string? key = null, bool bootstrap = false,
+            string? csrfCookie = null, bool includeCsrfCookie = true)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
             if (body is not null) request.Content = JsonContent.Create(body);
             if (viewer is not null)
             {
-                request.Headers.Add("Cookie", $"{Http.SessionCookie}={viewer.Token}; {Http.CsrfCookie}={viewer.Csrf}");
+                request.Headers.Add("Cookie", $"{Http.SessionCookie}={viewer.Token}" +
+                    (includeCsrfCookie ? $"; {Http.CsrfCookie}={csrfCookie ?? viewer.Csrf}" : ""));
                 request.Headers.Add(Http.CsrfHeader, viewer.Csrf);
             }
             if (key is not null) request.Headers.Add("Idempotency-Key", key);

@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Api.Data;
 
@@ -57,15 +58,23 @@ public sealed class TravelCollaborationIndexTests
     [TestMethod]
     public async Task Maintenance_resolution_failure_does_not_block_functions_host_startup()
     {
-        using var host = BuildHost(new(), new(), "cosmos", "https://cosmos.test", null, "1", true);
+        var logs = new CaptureLogs();
+        using var host = BuildHost(new(), new(), "cosmos", "https://cosmos.test", null, "1", true, logs);
         await host.StartAsync();
         await host.StopAsync();
+        var log = logs.Entries.Single();
+        Assert.AreEqual("Travel.Api.Observability", log.Category);
+        Assert.AreEqual(LogLevel.Warning, log.Level);
+        Assert.AreEqual("collaboration.backfill", log.Fields["Operation"]);
+        Assert.AreEqual("unavailable", log.Fields["Outcome"]);
+        Assert.IsNull(log.Exception);
+        Assert.IsFalse(log.Message.Contains("private maintenance sentinel", StringComparison.Ordinal));
     }
 
     [TestMethod]
     public async Task Collaboration_index_start_propagates_cancellation_during_service_resolution()
     {
-        using var host = BuildHost(new(), new(), "cosmos", "https://cosmos.test", null, "1", true, true);
+        using var host = BuildHost(new(), new(), "cosmos", "https://cosmos.test", null,         "1", true, cancellationFailure: true);
         var pipeline = host.Services.GetRequiredService<TravelApiPipeline>();
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
@@ -95,7 +104,8 @@ public sealed class TravelCollaborationIndexTests
         (Task)typeof(TravelApiPipeline).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!
             .Invoke(pipeline, [token])!;
 
-    private static IHost BuildHost(IndexStore store, OtherService other, string provider, string? endpoint, string? enabled, string seconds, bool fail = false, bool cancellationFailure = false)
+    private static IHost BuildHost(IndexStore store, OtherService other, string provider, string? endpoint, string? enabled, string seconds, bool fail = false,
+        ILoggerProvider? logs = null, bool cancellationFailure = false)
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -117,9 +127,30 @@ public sealed class TravelCollaborationIndexTests
                     if (cancellationFailure) throw new OperationCanceledException("synthetic cancellation sentinel");
                     throw new InvalidOperationException("private maintenance sentinel");
                 });
+                if (logs is not null) services.AddLogging(logging => logging.AddProvider(logs));
             }));
         builder.Services.AddTravelApiPipeline();
         return builder.Build();
+    }
+
+    private sealed class CaptureLogs : ILoggerProvider
+    {
+        public List<(string Category, LogLevel Level, Dictionary<string, object?> Fields, Exception? Exception, string Message)> Entries { get; } = [];
+        public ILogger CreateLogger(string categoryName) => new Logger(categoryName, this);
+        public void Dispose() { }
+
+        private sealed class Logger(string category, CaptureLogs logs) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel level) => true;
+            public void Log<TState>(LogLevel level, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (state is not IEnumerable<KeyValuePair<string, object?>> fields) return;
+                var values = fields.ToDictionary(field => field.Key, field => field.Value);
+                if (values.ContainsKey("Operation"))
+                    logs.Entries.Add((category, level, values, exception, formatter(state, exception)));
+            }
+        }
     }
 
     private sealed class OtherService : IHostedService

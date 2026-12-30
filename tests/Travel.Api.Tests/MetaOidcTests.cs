@@ -129,6 +129,20 @@ public sealed class MetaOidcTests
     }
 
     [TestMethod]
+    public async Task Meta_can_be_disabled_independently_when_another_provider_is_enabled()
+    {
+        await using var host = await Host.Start(metaEnabled: false, otherProvider: true);
+        var availability = await Host.Body(await host.Send("GET", "/api/v1/auth/oidc"));
+        Assert.IsTrue(availability.GetProperty("enabled").GetBoolean());
+        Assert.AreEqual("other", availability.GetProperty("provider").GetString());
+        var advertised = availability.GetProperty("providers").EnumerateArray().Single();
+        Assert.AreEqual("other", advertised.GetProperty("id").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", "/api/v1/auth/oidc/signin/meta")).StatusCode);
+        Assert.AreEqual(0, host.Tokens.Calls);
+        Assert.AreEqual(0, host.Tokens.MetadataCalls.Count);
+    }
+
+    [TestMethod]
     public async Task Direct_callback_rejects_invalid_claims_and_access_tokens_without_an_id_token()
     {
         await using var host = await Host.Start();
@@ -208,6 +222,26 @@ public sealed class MetaOidcTests
         CollectionAssert.AreEqual(new[] { Jwks }, failed.Calls);
     }
 
+    [TestMethod]
+    public async Task Explicit_protocol_uses_the_configured_backchannel_for_development_JWKS_and_callback_validation()
+    {
+        const string local = "http://127.0.0.1:12345";
+        const string jwks = local + "/jwks";
+        await using var host = await Host.Start(fetchJwks: true, authority: local, jwks: jwks);
+        var owner = await host.Bootstrap();
+        var member = await host.Invite(owner);
+        var start = await host.Send("POST", "/api/v1/auth/oidc/link/meta", member);
+        Assert.AreEqual(HttpStatusCode.OK, start.StatusCode);
+        var query = QueryHelpers.ParseQuery(new Uri((await Host.Body(start)).GetProperty("url").GetString()!).Query);
+        host.Tokens.Response = host.Token(query["nonce"].ToString(), issuer: local);
+        var linked = await host.Callback(start, query["state"].ToString(), member);
+        Assert.AreEqual(Origin + "/login?oidc=linked", linked.Headers.Location?.AbsoluteUri);
+        CollectionAssert.AreEqual(new[] { jwks }, host.Tokens.MetadataCalls);
+        Assert.AreEqual(HttpMethod.Get, host.Tokens.Exchange!.Method);
+        Assert.AreEqual(TokenEndpoint, host.Tokens.Exchange.Endpoint);
+        Assert.IsTrue(host.Tokens.Exchange.Fields.ContainsKey("code_verifier"));
+    }
+
     private sealed class Host : IAsyncDisposable
     {
         private readonly WebApplication app;
@@ -216,30 +250,46 @@ public sealed class MetaOidcTests
         public MetaTransport Tokens { get; }
         private Host(WebApplication app, RSA signing, MetaTransport tokens) { this.app = app; this.signing = signing; Tokens = tokens; client = app.GetTestClient(); client.BaseAddress = new Uri(Api); }
 
-        public static async Task<Host> Start(bool sendSecret = true, bool enabled = true)
+        public static async Task<Host> Start(bool sendSecret = true, bool enabled = true, bool fetchJwks = false, string authority = Authority, string jwks = Jwks,
+            bool metaEnabled = true, bool otherProvider = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Travel.Api.Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
             const string prefix = "Travel:Oidc:Providers:meta:";
-            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            var settings = new Dictionary<string, string?>
             {
                 ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001", ["Travel:AllowedOrigins:0"] = Origin,
                 ["Travel:Oidc:Enabled"] = enabled.ToString(), ["Travel:Oidc:UiOrigin"] = Origin, [prefix + "DisplayName"] = "Meta / Facebook",
-                [prefix + "Authority"] = Authority, [prefix + "Issuer"] = Authority, [prefix + "ClientId"] = Client, [prefix + "ClientSecret"] = Secret,
+                [prefix + "Enabled"] = metaEnabled.ToString(),
+                [prefix + "Authority"] = authority, [prefix + "Issuer"] = authority, [prefix + "ClientId"] = Client, [prefix + "ClientSecret"] = Secret,
                 [prefix + "RedirectUri"] = Api + CallbackPath, [prefix + "AuthorizationEndpoint"] = Authorization, [prefix + "TokenEndpoint"] = TokenEndpoint,
-                [prefix + "JwksUri"] = Jwks, [prefix + "ResponseMode"] = "query", [prefix + "TokenEndpointMethod"] = "get",
+                [prefix + "JwksUri"] = jwks, [prefix + "ResponseMode"] = "query", [prefix + "TokenEndpointMethod"] = "get",
                 [prefix + "ClientAuthenticationMethod"] = sendSecret ? "query" : "client_secret_post", [prefix + "SendClientSecret"] = sendSecret.ToString()
-            });
+            };
+            if (otherProvider)
+            {
+                const string other = "Travel:Oidc:Providers:other:";
+                settings[other + "Authority"] = "https://other.fixture.test";
+                settings[other + "ClientId"] = "synthetic-other";
+                settings[other + "ClientSecret"] = "synthetic-other-secret";
+                settings[other + "RedirectUri"] = Api + OidcService.ProviderCallback("other");
+            }
+            builder.Configuration.AddInMemoryCollection(settings);
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             var signing = RSA.Create(2048);
             var tokens = new MetaTransport();
+            var publicKey = JsonWebKeyConverter.ConvertFromRSASecurityKey(new RsaSecurityKey(signing.ExportParameters(false)) { KeyId = "synthetic" });
+            tokens.Jwks = JsonSerializer.Serialize(new { keys = new[] { publicKey } });
             builder.Services.RemoveAll<IWorkerGateway>();
             builder.Services.AddSingleton<IWorkerGateway>(new TestGateway());
             builder.Services.PostConfigure<OpenIdConnectOptions>(OidcRegistration.SchemeName("meta"), oidc =>
             {
-                oidc.Configuration = new OpenIdConnectConfiguration { Issuer = Authority, AuthorizationEndpoint = Authorization, TokenEndpoint = TokenEndpoint, JwksUri = Jwks };
-                oidc.Configuration.SigningKeys.Add(new RsaSecurityKey(signing.ExportParameters(false)) { KeyId = "synthetic" });
-                oidc.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(oidc.Configuration);
+                if (!fetchJwks)
+                {
+                    oidc.Configuration = new OpenIdConnectConfiguration { Issuer = authority, AuthorizationEndpoint = Authorization, TokenEndpoint = TokenEndpoint, JwksUri = jwks };
+                    oidc.Configuration.SigningKeys.Add(new RsaSecurityKey(signing.ExportParameters(false)) { KeyId = "synthetic" });
+                    oidc.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(oidc.Configuration);
+                }
                 var handler = (DelegatingHandler)oidc.BackchannelHttpHandler!;
                 handler.InnerHandler!.Dispose();
                 handler.InnerHandler = tokens;
@@ -324,11 +374,18 @@ public sealed class MetaOidcTests
     {
         public object? Response { get; set; }
         public bool Failure { get; set; }
+        public string? Jwks { get; set; }
+        public List<string> MetadataCalls { get; } = [];
         public Exchange? Exchange { get; private set; }
         public int Calls { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Method == HttpMethod.Get && Jwks is not null && request.RequestUri?.AbsolutePath == "/jwks")
+            {
+                MetadataCalls.Add(request.RequestUri.AbsoluteUri);
+                return new(HttpStatusCode.OK) { Content = new StringContent(Jwks, Encoding.UTF8, "application/json") };
+            }
             Calls++;
             var fields = QueryHelpers.ParseQuery(request.RequestUri!.Query).ToDictionary(item => item.Key, item => item.Value.ToString());
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);

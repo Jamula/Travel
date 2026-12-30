@@ -215,7 +215,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             if (invite.Value.Text("role") != "owner")
                 await TripItService.CleanupOwnership(data, current.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
             var expiry = DateTimeOffset.Parse(current.Text("expires_at"), CultureInfo.InvariantCulture);
-            var currentCsrf = Http.Cookie(context, Http.CsrfCookie) ?? context.Request.Headers[Http.CsrfHeader].ToString();
+            var currentCsrf = context.Request.Headers[Http.CsrfHeader].ToString();
             Http.SessionCookies(context, Http.Cookie(context, Http.SessionCookie)!, currentCsrf, expiry);
             return Http.Json(new { userId = current.Text("user_id"), sessionId = current.Text("session_id"), csrfToken = currentCsrf,
                 expiresAt = expiry, tripId = current.Text("trip_id"), recoveryToken = (string?)null, recoveryExpiresAt = (DateTimeOffset?)null });

@@ -130,10 +130,14 @@ else
         var generation = selectionVersion;
         var result = await Client.DashboardAsync();
         if (generation != selectionVersion && !refreshSelection) { loading = false; return; }
-        status = result.Status;
-        dashboard = result.Value;
+        if (dashboard is not null && (result.Status == 0 || result.Status >= 500))
+            status = 200;
+        else
+            status = result.Status;
+        if (result.IsSuccess) dashboard = result.Value;
+        else if (status is 401 or 403 or 404) dashboard = null;
         message = result.Error;
-        if (!result.IsSuccess) { selected = null; members = null; }
+        if (!result.IsSuccess && status is 401 or 403 or 404) { selected = null; members = null; memberInvite = null; }
         loading = false;
         if (refreshSelection && generation == selectionVersion && selected is not null) await Select(selected.Id);
     }
@@ -161,11 +165,13 @@ else
         if (selected?.Id != id) { selected = null; members = null; memberInvite = null; memberId = null; }
         var trip = await Client.TripAsync(id);
         if (generation != selectionVersion) return;
-        selected = trip.Value;
+        if (trip.IsSuccess) selected = trip.Value;
+        else if (trip.Status is 401 or 403 or 404) selected = null;
         preferenceError = null;
-        members = null;
         message = trip.Status == 404 ? "This trip is unavailable or is no longer shared with you." : trip.Error;
-        if (selected is null) { await ClearUnavailable(trip.Status, generation); return; }
+        if (selected is null) { members = null; await ClearUnavailable(trip.Status, generation); return; }
+        if (!trip.IsSuccess) return;
+        members = null;
         editTitle = selected.Title; editStart = selected.StartDate; editEnd = selected.EndDate;
         budget = selected.Budget; currency = selected.Currency; zone = selected.TimeZone;
         preferences = TripPreferences.Format(selected.Preferences);
@@ -183,11 +189,12 @@ else
         if (generation != selectionVersion) return true;
         if (code == 401)
         {
-            status = 401; dashboard = null; selected = null; members = null; message = null;
+            status = 401; dashboard = null; selected = null; members = null; memberInvite = null; message = null;
             return true;
         }
+        if (code == 403) { memberInvite = null; return false; }
         if (code != 404) return false;
-        selected = null; members = null;
+        selected = null; members = null; memberInvite = null;
         await Load(false);
         if (generation == selectionVersion && status is >= 200 and <= 299) message = "This trip is unavailable or is no longer shared with you.";
         return true;
@@ -255,7 +262,6 @@ else
         if (selected is null || string.IsNullOrWhiteSpace(memberId)) return;
         var id = selected.Id;
         var generation = selectionVersion;
-        memberInvite = null;
         busy = true;
         var result = await Client.AddMemberAsync(id, memberId, memberRole);
         if (generation != selectionVersion || selected?.Id != id) { busy = false; return; }
@@ -263,7 +269,8 @@ else
         if (await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess)
         {
-            memberInvite = result.Value is { ValueKind: System.Text.Json.JsonValueKind.Object } value && value.TryGetProperty("token", out var token) ? token.GetString() : null;
+            if (result.Value is { ValueKind: System.Text.Json.JsonValueKind.Object } value && value.TryGetProperty("token", out var token))
+                memberInvite = token.GetString();
             memberId = "";
             await Load();
         }

@@ -60,8 +60,6 @@ public static class OidcRegistration
             {
                 oidc.Configuration = new OpenIdConnectConfiguration { Issuer = provider.Issuer ?? provider.Authority,
                     AuthorizationEndpoint = provider.AuthorizationEndpoint, TokenEndpoint = provider.TokenEndpoint, JwksUri = provider.JwksUri };
-                oidc.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
-                    provider.Authority! + "/.well-known/openid-configuration", new OidcConfigurationRetriever(oidc.Configuration));
             }
             oidc.Scope.Clear();
             foreach (var scope in provider.Scopes ?? ["openid"]) oidc.Scope.Add(scope);
@@ -120,6 +118,16 @@ public static class OidcRegistration
                 OnRemoteFailure = context => context.HttpContext.RequestServices.GetRequiredService<OidcService>().Failure(context)
             };
             });
+            if (provider.AuthorizationEndpoint is not null && provider.TokenEndpoint is not null && provider.JwksUri is not null)
+            {
+                // The remote handler initializes Backchannel before this post-configure step.
+                services.PostConfigure<OpenIdConnectOptions>(SchemeName(id), oidc =>
+                {
+                    oidc.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+                        provider.JwksUri!, new OidcConfigurationRetriever(oidc.Configuration!),
+                        new HttpDocumentRetriever(oidc.Backchannel) { RequireHttps = oidc.RequireHttpsMetadata });
+                });
+            }
         }
         return services;
     }
@@ -142,9 +150,9 @@ public static class OidcRegistration
             .WithMetadata(new OperationName("identity.oidc.complete")).RequireRateLimiting("public-auth");
         api.MapPost("/auth/oidc/complete/{provider}", (string provider, HttpContext context, OidcService service) => service.Complete(context, provider))
             .WithMetadata(new OperationName("identity.oidc.complete")).RequireRateLimiting("public-auth");
-        api.MapMethods("/auth/oidc/callback", ["GET", "POST"], (OidcService service) => service.Callback())
+        api.MapMethods("/auth/oidc/callback", ["GET", "POST"], (HttpContext context, OidcService service) => service.Callback(context))
             .WithMetadata(new OperationName("identity.oidc.callback"));
-        api.MapMethods("/auth/oidc/callback/{provider}", ["GET", "POST"], (string provider, OidcService service) => service.Callback(provider))
+        api.MapMethods("/auth/oidc/callback/{provider}", ["GET", "POST"], (string provider, HttpContext context, OidcService service) => service.Callback(context, provider))
             .WithMetadata(new OperationName("identity.oidc.callback"));
     }
 }
@@ -221,7 +229,13 @@ public sealed class OidcService(IOptions<TravelOptions> options, IWorkerGateway 
             Settings.ConfiguredProviders().First(provider => provider.Value.Enabled).Key : null,
         providers = Settings.Enabled ? Settings.ConfiguredProviders().Where(provider => provider.Value.Enabled).OrderBy(provider => provider.Key, StringComparer.Ordinal)
             .Select(provider => new { id = provider.Key, name = provider.Value.DisplayName ?? provider.Key }).ToArray() : [] });
-    public IResult Callback(string? provider = null) => Http.Error(Http.Unavailable);
+    public IResult Callback(HttpContext context, string? provider = null)
+    {
+        if (!Settings.Enabled) return Http.Error(Http.Unavailable);
+        // Configured handlers run before this fallback; unknown or disabled providers must not reflect callback input.
+        Redirect(context, "failed");
+        return Results.Empty;
+    }
 
     public async Task<IResult> Start(HttpContext context, bool link, string? provider = null)
     {

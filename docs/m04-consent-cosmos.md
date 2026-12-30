@@ -19,6 +19,8 @@ az deployment group create --resource-group rg-travel --template-file infra/azur
 
 The existing Bicep Free Tier and 1,000 RU/s hard cap are unchanged. Do not switch Free Tier off or introduce another metered resource. Confirm the subscription's Free Tier allowance before provisioning; a budget is not a hard stop. The gate is required even for an initial-bootstrap release; it checks infrastructure, not release-account credentials. The preview gate precedes preview deployment, and the independent production gate precedes production deployment (and any rollback); a failed gate prevents that upload.
 
+The owner must also confirm that every serving and automatic-rollback artifact understands invitation fences and purge replay markers. An older writer can ignore those protections, so the owner must fence incompatible versions or disable that rollback path before enabling group revocation/purge mutations. This is a protected deployment decision, not a local test or a reason to provision paid resources. See the [linked rollout review](https://github.com/Jamula/Travel/pull/144#discussion_r5080427870).
+
 Configure these GitHub environment/repository variables (environment values take precedence; do not share production credentials with preview):
 
 | Variable | Purpose |

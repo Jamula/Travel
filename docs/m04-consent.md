@@ -1,9 +1,32 @@
 # M04: Group consent, revocation and derived-data purge
 
-This is the backend contract for [#65](https://github.com/Jamula/Travel/issues/65).
+This is the backend contract for [#65](https://github.com/Jamula/Travel/issues/65),
+the implementation child of the [#13 group-trip tracking issue](https://github.com/Jamula/Travel/issues/13).
 It covers group-trip access and derived collaboration replay data. It does not
 claim production, physical-device or PWA/offline verification. The fixtures use
 synthetic users, trips and message sentinels only.
+
+## Umbrella tracking and evidence boundaries
+
+[#13](https://github.com/Jamula/Travel/issues/13) tracks the group-travel work
+deferred from [Jamula/Andreja#335](https://github.com/Jamula/Andreja/issues/335)
+under [#2](https://github.com/Jamula/Travel/issues/2). Travel owns its access
+model and data; this does not transfer Andreja content or decide Andreja D1.
+The tracker is not a single implementation PR; keep the following lanes distinct:
+
+| Lane | Evidence and remaining gate |
+| --- | --- |
+| [#65](https://github.com/Jamula/Travel/issues/65): consent, revocation and purge | [PR #144](https://github.com/Jamula/Travel/pull/144) merged on 2026-12-29; it explicitly references but does not close #65 or #13. Synthetic API, Web, Azure adapter and Worker checks are recorded there. The GitHub issues remain open; a merge is not authenticated Cosmos, deployed group-access or participant evidence. |
+| [#22](https://github.com/Jamula/Travel/issues/22): physical PWA and accessibility | [#62 iPhone](https://github.com/Jamula/Travel/issues/62), [#63 Android](https://github.com/Jamula/Travel/issues/63) and [#64 desktop](https://github.com/Jamula/Travel/issues/64) own physical install/reopen, offline/privacy and accessibility receipts; #64 also owns cross-client conflicts/reconnect and revocation. Browser automation is supplementary; owner-run sanitized evidence remains required. Shared browser CI failures are separately tracked in [#179](https://github.com/Jamula/Travel/issues/179); they are not physical-device evidence or a substitute for #65. |
+| [#21](https://github.com/Jamula/Travel/issues/21): external sign-in | [#58 Microsoft/Hotmail](https://github.com/Jamula/Travel/issues/58), [#59 Google/Gmail](https://github.com/Jamula/Travel/issues/59), [#60 Meta](https://github.com/Jamula/Travel/issues/60) and [#61 live verification](https://github.com/Jamula/Travel/issues/61) own provider registrations and live evidence. An existing account without a linked provider cannot independently renew after its last session expires; external sign-in never grants trip membership. |
+| [#50](https://github.com/Jamula/Travel/issues/50): authenticated release access | This M01-owned gate is a dependency for live collaboration checks, not a duplicate M04 task. Public routing or liveness is not authenticated access, and the [Cosmos index/readiness gate](m04-consent-cosmos.md) verifies infrastructure only, not consent or purge behavior. |
+
+For the tracker to advance, review the child gates and link sanitized evidence
+against the exact deployed revision; do not infer closure from local tests, a
+merged PR, public liveness or provider configuration alone. Any separately
+authorized live check must use synthetic participants and trips only. Keep
+tokens, cookies, recovery material, private messages and real participant data
+out of Git and GitHub.
 
 ## Invitation and explicit consent
 
@@ -30,8 +53,9 @@ synthetic users, trips and message sentinels only.
   a session. Untargeted invitations still support anonymous onboarding.
   Successful targeted redemption reuses the accepting session and CSRF,
   preserves its expiry and returns the trip; it does not mint or revoke a
-  session. Untargeted onboarding creates a new session. Replaying the same
-  invitation is denied.
+  session. The validated CSRF header is reissued in the body and cookie even
+  when the old CSRF cookie is stale or absent. Untargeted onboarding creates
+  a new session. Replaying the same invitation is denied.
 - An existing non-owner account without a linked external identity cannot
   independently recover after its last session expires. Targeted invitations
   deliberately do not bypass authentication; the owner must enable and
@@ -42,7 +66,9 @@ synthetic users, trips and message sentinels only.
   receives `202 Accepted` and a privately shareable invitation token, not
   membership. The same flow applies when re-adding a removed member. The
   traveler can accept from the signed-in `/login` page; duplicate additions
-  for current members return `409`.
+  for current members return `409`. The owner UI retains the token when a
+  follow-up dashboard, trip or member-list refresh is transiently unavailable;
+  a confirmed access loss or selection of another trip clears it.
 
 ## Revocation and isolation
 
@@ -111,21 +137,46 @@ fields.
 
 ## Synthetic verification
 
-The scenarios exercise owner/editor/viewer and a second trip: invitation
-creation versus rejection/acceptance, a targeted existing account, immediate
-revocation and replay denial, owner and removed-member purge guards, 40/41/42
-command boundaries, repeat/empty batches, atomic audit, remove/purge/rejoin
-replay rejection, other-user/trip preservation, and legacy conflict actor/trip
-mismatches. They use SQLite migrations and an in-memory fake Cosmos store;
-no real accounts, tokens or trip data are used.
+Use separate owner, editor and viewer sessions on trip A and an unrelated owner
+on trip B. The scenarios exercise invitation creation versus
+rejection/acceptance, a targeted existing account, immediate revocation and
+replay denial, owner and removed-member purge guards, 40/41/42 command
+boundaries, repeat/empty batches, atomic audit, remove/purge/rejoin replay
+rejection, other-user/trip preservation, and legacy conflict actor/trip
+mismatches. The follow-up also verifies stale or absent CSRF cookies on targeted
+acceptance, sanitized anonymous/removed/outsider denials without derived-data
+mutations, shareable invitation state across transient UI refresh failures, and
+allowlisted consent/purge telemetry. They use SQLite migrations and an in-memory
+fake Cosmos store; no real accounts, tokens or trip data are used.
 
-| Command | Result |
-| --- | --- |
-| `dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~CollaborationTests` | 22 passed, 0 failed, 0 skipped |
-| `dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --no-restore` | 185 passed, 0 failed, 1 skipped (Cosmos emulator test) |
-| `git diff --check` | Passed |
+Run the focused group-consent suite with:
 
-The skipped test is `Retained_default_container_gets_indexes_and_serves_all_reminder_queries`;
-the local suite does not claim live Cosmos, deployed data, or physical-device
-evidence. The exact scenarios are in
+```powershell
+dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter FullyQualifiedName~CollaborationTests
+dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter 'FullyQualifiedName~CollaborationTests|FullyQualifiedName~ObservabilityTests' --no-restore
+dotnet test tests/Travel.Web.Tests/Travel.Web.Tests.csproj --filter FullyQualifiedName~InvitationUiTests
+dotnet test src/Travel.Azure/Tests/Travel.Azure.Tests.csproj --filter FullyQualifiedName~TravelCollaborationIndexTests
+```
+
+For broader regression coverage, use
+`dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --no-restore`.
+[PR #144](https://github.com/Jamula/Travel/pull/144) recorded 360 API tests
+passed, none failed and two emulator-only tests skipped; that is published PR
+evidence, not a claim about a different revision or live Cosmos. The skipped
+checks require `TRAVEL_TEST_COSMOS` and a disposable localhost emulator. The
+local suite does not claim deployed data or physical-device evidence. The exact
+scenarios are in
 [`CollaborationTests.cs`](../tests/Travel.Api.Tests/CollaborationTests.cs).
+The [#65 follow-up](https://github.com/Jamula/Travel/issues/65) also adds
+[`InvitationUiTests.cs`](../tests/Travel.Web.Tests/InvitationUiTests.cs) and
+checks the maintenance warning against the allowlisted operation/outcome.
+
+## Protected deployment gate
+
+The owner must confirm that any serving and rollback artifact is compatible
+with invitation fences and purge replay markers before enabling these mutations
+in an environment. Older writers may ignore these protections; the
+[linked review](https://github.com/Jamula/Travel/pull/144#discussion_r5080427870)
+identifies the rollback concern. No live environment, paid service or real
+participant is used for this contract. The [Cosmos rollout guide](m04-consent-cosmos.md)
+records the index/readiness prerequisites; local fixtures do not satisfy them.

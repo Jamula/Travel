@@ -43,6 +43,7 @@ public sealed class OidcTests
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (await host.Send("GET", "/api/v1/auth/oidc/signin")).StatusCode);
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (await host.Send("POST", "/api/v1/auth/oidc/link", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (await host.Send("POST", "/api/v1/auth/oidc/callback")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (await host.Send("POST", "/api/v1/auth/oidc/callback/google")).StatusCode);
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, (await host.Send("POST", "/api/v1/auth/external-identities/link", owner,
             new { provider = "oidc", proof = "arbitrary" })).StatusCode);
         Assert.AreEqual(0, host.Tokens.Calls);

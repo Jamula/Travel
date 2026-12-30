@@ -40,10 +40,52 @@ public sealed class MicrosoftOidcTests
     private const string Subject = "synthetic-microsoft-subject";
 
     [TestMethod]
-    public async Task Microsoft_personal_discovery_address_is_generated_from_consumers_authority()
+    [DataRow(Authority)]
+    [DataRow(Authority + "/")]
+    public async Task Microsoft_personal_discovery_address_is_generated_from_consumers_authority(string authority)
     {
-        await using var host = await Host.Start("https://api.travel.test", "https://travel.test");
+        await using var host = await Host.Start("https://api.travel.test", "https://travel.test", authority);
         Assert.AreEqual(Discovery, host.MetadataAddress);
+    }
+
+    [TestMethod]
+    public void Microsoft_personal_configuration_requires_the_concrete_issuer_at_startup()
+    {
+        var environment = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" }).Environment;
+        var validator = new TravelOptionsValidator(environment, new ConfigurationBuilder().Build());
+        var options = new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001" };
+        options.Oidc = new() { Enabled = true, UiOrigin = options.AllowedOrigins[0], Providers = new(StringComparer.Ordinal)
+        {
+            ["microsoft"] = new() { Authority = Authority, Issuer = Issuer, ClientId = Client, ClientSecret = Secret,
+                RedirectUri = options.AllowedOrigins[0] + CallbackPath }
+        } };
+        var provider = options.Oidc.Providers["microsoft"];
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Authority = Authority + "/";
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Authority = Authority;
+        foreach (var invalid in new string?[] { null, "", Authority, "https://login.microsoftonline.com/{tenantid}/v2.0",
+            "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0", "https://login.live.com", Issuer + "/" })
+        {
+            provider.Issuer = invalid;
+            var errors = validator.Validate(null, options).Failures!;
+            Assert.IsTrue(errors.Any(error => error.Contains("exact Microsoft personal-account issuer", StringComparison.Ordinal)), invalid);
+            Assert.IsFalse(errors.Any(error => error.Contains(Client, StringComparison.Ordinal) || error.Contains(Secret, StringComparison.Ordinal)));
+        }
+        provider.Issuer = Issuer;
+        provider.Authority = "https://login.microsoftonline.com/common/v2.0";
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Issuer = "https://login.microsoftonline.com/{tenantid}/v2.0";
+        Assert.IsTrue(validator.Validate(null, options).Failures!.Any(error => error.Contains("concrete Microsoft tenant issuer", StringComparison.Ordinal)));
+        provider.Enabled = false;
+        options.Oidc.Providers["broker"] = new() { Authority = "https://broker.travel.test", Issuer = "https://login.live.com",
+            ClientId = Client, ClientSecret = Secret, RedirectUri = options.AllowedOrigins[0] + OidcService.ProviderCallback("broker") };
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Authority = Authority;
+        provider.Issuer = null;
+        options.Oidc.Providers["other"] = new() { Authority = "https://id.travel.test", ClientId = Client, ClientSecret = Secret,
+            RedirectUri = options.AllowedOrigins[0] + OidcService.ProviderCallback("other") };
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
     }
 
     [TestMethod]
@@ -289,7 +331,7 @@ public sealed class MicrosoftOidcTests
         public TokenHandler Tokens { get; } = tokens;
         public string? MetadataAddress => app.Services.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>().Get(OidcRegistration.SchemeName("microsoft")).MetadataAddress;
 
-        public static async Task<Host> Start(string api, string ui)
+        public static async Task<Host> Start(string api, string ui, string authority = Authority)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Travel.Api.Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -298,7 +340,7 @@ public sealed class MicrosoftOidcTests
                 ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
                 ["Travel:AllowedOrigins:0"] = ui, ["Travel:Oidc:Enabled"] = "true", ["Travel:Oidc:UiOrigin"] = ui,
                 ["Travel:Oidc:Providers:microsoft:DisplayName"] = "Microsoft / Hotmail",
-                ["Travel:Oidc:Providers:microsoft:Authority"] = Authority, ["Travel:Oidc:Providers:microsoft:Issuer"] = Issuer,
+                ["Travel:Oidc:Providers:microsoft:Authority"] = authority, ["Travel:Oidc:Providers:microsoft:Issuer"] = Issuer,
                 ["Travel:Oidc:Providers:microsoft:ClientId"] = Client, ["Travel:Oidc:Providers:microsoft:ClientSecret"] = Secret,
                 ["Travel:Oidc:Providers:microsoft:ClientAuthenticationMethod"] = "client_secret_post",
                 ["Travel:Oidc:Providers:microsoft:RedirectUri"] = api + CallbackPath

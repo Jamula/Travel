@@ -76,6 +76,40 @@ public sealed class ObservabilityTests
     }
 
     [TestMethod]
+    public void Group_consent_and_purge_operation_labels_are_preserved_in_traces_and_logs()
+    {
+        var operations = new[] { "auth.invite.cancel", "collaboration.purge", "invite.cancel", "invite.redeem" };
+        var sanitizer = new SafeActivityProcessor();
+        var logs = new ConcurrentQueue<string>();
+        foreach (var operation in operations)
+        {
+            using var activity = new Activity("http.request");
+            activity.SetTag("operation", operation);
+            activity.SetTag("outcome", "forbidden");
+            sanitizer.OnEnd(activity);
+            Assert.AreEqual(operation, activity.GetTagItem("operation"), operation);
+            Assert.AreEqual("forbidden", activity.GetTagItem("outcome"), operation);
+        }
+        using (var factory = LoggerFactory.Create(logging => logging.AddOpenTelemetry(options =>
+        {
+            options.IncludeFormattedMessage = true;
+            options.AddProcessor(new SafeLogProcessor());
+            options.AddProcessor(new CaptureLogs(logs));
+        })))
+        {
+            var logger = factory.CreateLogger("Travel.Api.Observability");
+            foreach (var operation in operations)
+                logger.LogInformation("Raw {Operation} {Outcome} {Token}", operation, "forbidden", Private);
+        }
+        foreach (var operation in operations)
+        {
+            Assert.IsTrue(logs.Any(log => log.Contains("Operation=" + operation, StringComparison.Ordinal) &&
+                log.Contains("Outcome=forbidden", StringComparison.Ordinal)), operation);
+        }
+        Assert.IsFalse(logs.Any(log => log.Contains(Private, StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public async Task Otlp_named_clients_do_not_redirect_or_send_cookies()
     {
         var services = new ServiceCollection();

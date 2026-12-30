@@ -209,6 +209,13 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                     errors.Add("Travel:Oidc:Providers display names must contain 1-64 printable characters.");
                 if (!Https(provider.Authority, environment) || provider.Issuer is not null && !Https(provider.Issuer, environment))
                     errors.Add("Travel:Oidc:Providers Authority and optional Issuer must be absolute HTTPS URLs without credentials, query or fragment (development localhost may use HTTP).");
+                if (key == "microsoft" && MicrosoftAuthority(provider.Authority) is { } microsoftAuthority)
+                {
+                    if (microsoftAuthority == "consumers" && provider.Issuer != MicrosoftPersonalIssuer)
+                        errors.Add("Travel:Oidc:Providers:microsoft:Issuer must be the exact Microsoft personal-account issuer for the consumers authority: " + MicrosoftPersonalIssuer + ".");
+                    if (provider.Issuer?.Contains("{tenantid}", StringComparison.OrdinalIgnoreCase) == true)
+                        errors.Add("Travel:Oidc:Providers:microsoft:Issuer must be a concrete Microsoft tenant issuer; the {tenantid} template is not accepted.");
+                }
                 if (provider.AuthorizationEndpoint is not null && !Https(provider.AuthorizationEndpoint, environment) ||
                     provider.TokenEndpoint is not null && !Https(provider.TokenEndpoint, environment) || provider.JwksUri is not null && !Https(provider.JwksUri, environment))
                     errors.Add("Travel:Oidc:Providers explicit endpoints must be absolute HTTPS URLs without credentials, query or fragment.");
@@ -227,6 +234,10 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
                         !System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) ||
                     provider.Scopes.Distinct(StringComparer.Ordinal).Count() != provider.Scopes.Length))
                     errors.Add("Travel:Oidc:Providers Scopes must contain 1-32 distinct OAuth scope tokens, start with openid, and be at most 256 characters each.");
+                if ((IsGoogle(provider.Authority) || IsGoogle(provider.Issuer)) &&
+                    (provider.Scopes is null || provider.Scopes.Length > 0 && provider.Scopes[0] == "openid" &&
+                        !provider.Scopes.Contains("email", StringComparer.Ordinal) && !provider.Scopes.Contains("profile", StringComparer.Ordinal)))
+                    errors.Add("Travel:Oidc:Providers Google requires explicit Scopes: openid plus email or profile (use openid and email for identity only).");
                 if (provider.AuthorizationEndpoint is not null || provider.TokenEndpoint is not null || provider.JwksUri is not null)
                 {
                     if (provider.AuthorizationEndpoint is null || provider.TokenEndpoint is null || provider.JwksUri is null)
@@ -298,6 +309,16 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
 
+    private const string MicrosoftPersonalIssuer = "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0";
+
+    private static string? MicrosoftAuthority(string? authority)
+    {
+        if (!Uri.TryCreate(authority, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.IdnHost != "login.microsoftonline.com" ||
+            !uri.IsDefaultPort || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0) return null;
+        var path = uri.AbsolutePath.TrimEnd('/');
+        return path.EndsWith("/v2.0", StringComparison.Ordinal) ? path[..^5].TrimStart('/') : null;
+    }
+
     private static bool McpScope(string? scope) => scope is { Length: > 0 and <= 256 } &&
         System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
@@ -317,6 +338,10 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
         }
         return true;
     }
+
+    private static bool IsGoogle(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && uri.UserInfo.Length == 0 &&
+        string.Equals(uri.Host, "accounts.google.com", StringComparison.OrdinalIgnoreCase);
 
     private static bool Https(string? value, IHostEnvironment environment) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Host.Length != 0 && uri.UserInfo.Length == 0 &&

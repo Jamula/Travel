@@ -3853,10 +3853,10 @@ public sealed class WebBehaviorTests
         });
         await host.Rerender<Trip>();
         var page = TripPage(host);
-        InvokeGeneratedHandler(page, "b__15", null);
-        InvokeGeneratedHandler(page, "b__15", "accept-import");
-        InvokeGeneratedHandler(page, "b__16", null);
-        InvokeGeneratedHandler(page, "b__16", "candidate-b");
+        InvokeConflictHandler(page, 0, null);
+        InvokeConflictHandler(page, 0, "accept-import");
+        InvokeConflictHandler(page, 1, null);
+        InvokeConflictHandler(page, 1, "candidate-b");
         Assert.AreEqual("accept-import", host.Field<Trip, Dictionary<string, string>>("importSelections").GetValueOrDefault("conflict"));
         Assert.AreEqual("candidate-b", host.Field<Trip, Dictionary<string, string>>("importCandidates").GetValueOrDefault("conflict"));
 
@@ -3891,10 +3891,13 @@ public sealed class WebBehaviorTests
         return (Trip)instances[typeof(Trip)];
     }
 
-    private static void InvokeGeneratedHandler(Trip page, string method, object? value)
+    // The conflict selects use loop lambdas; their generated ordinals shift whenever Trip.razor gains another lambda.
+    private static void InvokeConflictHandler(Trip page, int index, object? value)
     {
+        static bool Handles(MethodInfo method) => method.GetParameters() is [{ ParameterType: var type }] && type == typeof(ChangeEventArgs);
+        const BindingFlags members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         var display = typeof(Trip).GetNestedTypes(BindingFlags.NonPublic | BindingFlags.Public)
-            .First(item => item.GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).Any(candidate => candidate.Name.EndsWith(method, StringComparison.Ordinal)));
+            .Single(item => item.GetFields(members).Any(field => field.FieldType == typeof(ImportConflict)) && item.GetMethods(members).Any(Handles));
         var instance = System.Activator.CreateInstance(display, true)!;
         foreach (var field in display.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
         {
@@ -3904,8 +3907,8 @@ public sealed class WebBehaviorTests
                 Candidates = [new("candidate-b", "Other candidate", CandidateId: "candidate-b")]
             });
         }
-        var handler = display.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-            .Single(candidate => candidate.Name.EndsWith(method, StringComparison.Ordinal) && candidate.GetParameters().Length == 1);
+        var handler = display.GetMethods(members).Where(Handles)
+            .OrderBy(candidate => candidate.MetadataToken).ElementAt(index);
         handler.Invoke(instance, [new ChangeEventArgs { Value = value }]);
     }
 
