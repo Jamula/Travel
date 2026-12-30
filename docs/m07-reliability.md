@@ -1,6 +1,6 @@
 # M07 local reliability and archive groundwork
 
-This is a local API/service foundation, not a live notification integration or rollout. It uses the existing M01/M03 trip membership and M03 archive/restore state; M02 source and itinerary records are read only. No PWA, live provider calls or deployment configuration are included.
+This is a local API/service foundation, not a live notification integration or rollout. It uses the existing M01/M03 trip membership and M03 archive/restore state; M02 source and itinerary records are read only. The original foundation did not include a PWA, live provider calls or deployment configuration; archived-entry PWA access is covered separately below.
 
 ## Parent wiring
 
@@ -47,6 +47,19 @@ Travel owns scheduling, recipient policy, delivery and retry. Register an owner-
 Travel claims a due reminder atomically, records attempts, and records `pending`, `submitting`, `accepted` or `failed`. The owner can explicitly retry failed handoff. A submitting claim older than five minutes is surfaced as `interrupted` at the next dispatch/retry; subsequent handoff uses the same key. The remaining gate is owner verification of Travel's notification transport, recipient policy, delivery/retry/idempotency semantics and a live contract test. No live calls were made here.
 
 OTel emits `travel.reminder.count`, `travel.freshness.count` and `travel.archive.count` with only safe operation/outcome tags; the M03 archive endpoints continue to use the existing request instrumentation. Notification content, trip IDs and exported data are never OTel tags.
+
+## Archived memories and lessons access
+
+The trip PWA shows memories and lessons to authorized members, including viewers and editors, for archived trips. Viewers cannot create entries; editors can create them but cannot archive, export or restore a trip. The archive snapshot and entry routes are trip-scoped; unknown or inaccessible trips return `404`, and a revoked member is denied on the next request without losing access to a different trip. The PWA does not show owner actions to members, does not cache entries in offline itinerary data, and clears unavailable entry data rather than showing a partial successful response. A restore conflict rechecks the parent and retries the active entry routes once.
+
+Run the focused local verification on SQLite and fake Cosmos for API membership, outsider, cross-trip and revocation boundaries, and the synthetic PWA tests for rendering, empty states, denial and offline behavior:
+
+```powershell
+dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter "FullyQualifiedName~ArchivedMemberVerificationTests"
+dotnet test tests/Travel.Web.Tests/Travel.Web.Tests.csproj --filter "FullyQualifiedName~ArchivedMemberUiTests"
+```
+
+These are local checks, not authenticated deployment evidence. [#94](https://github.com/Jamula/Travel/issues/94) tracks verification; [#149](https://github.com/Jamula/Travel/pull/149) merged the implementation. Deployed authenticated viewer/editor and outsider accounts, and revocation on the next request, still need sanitized verification at an exact release revision without real trip data. [#50](https://github.com/Jamula/Travel/issues/50) tracks the protected release-account gate; no live checks are claimed here.
 
 ## Verification boundary
 

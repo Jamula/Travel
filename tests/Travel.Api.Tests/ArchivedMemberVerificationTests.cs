@@ -99,19 +99,21 @@ public sealed class ArchivedMemberVerificationTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task Revoked_members_are_denied_on_the_next_request_without_losing_another_trip(bool cosmos)
+    [DataRow(false, "viewer")]
+    [DataRow(true, "viewer")]
+    [DataRow(false, "editor")]
+    [DataRow(true, "editor")]
+    public async Task Revoked_members_are_denied_on_the_next_request_without_losing_another_trip(bool cosmos, string role)
     {
         await using var host = await Host.Start(cosmos);
         var owner = await host.Bootstrap();
         var other = await host.Create(owner, "other-trip");
-        var member = await host.User("Synthetic member", "viewer", owner, owner.Trip);
-        var memberOther = await host.Send("POST", $"{host.Path(other)}/members", owner, new { userId = member.UserId, role = "viewer" });
+        var member = await host.User("Synthetic member", role, owner, owner.Trip);
+        var memberOther = await host.Send("POST", $"{host.Path(other)}/members", owner, new { userId = member.UserId, role });
         Assert.AreEqual(HttpStatusCode.Accepted, memberOther.StatusCode, await memberOther.Content.ReadAsStringAsync());
         var invitation = (await memberOther.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString();
         member = await host.Accept(member, invitation!);
-        var memory = await host.Entry(owner, owner.Trip, "memories", "Synthetic memory", "Shared memory fixture");
+        var memory = await host.Entry(role == "editor" ? member : owner, owner.Trip, "memories", "Synthetic memory", "Shared memory fixture");
         var lesson = await host.Entry(owner, owner.Trip, "lessons", "Synthetic lesson", "Shared lesson fixture");
         var otherMemory = await host.Entry(owner, other, "memories", "Other memory", "Other memory fixture");
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{host.Path(owner.Trip)}/archive", owner)).StatusCode);
@@ -128,8 +130,10 @@ public sealed class ArchivedMemberVerificationTests
         await host.Denied("GET", $"{host.Path(owner.Trip)}/archive/export", member, HttpStatusCode.NotFound);
         await host.Denied("GET", $"{host.Path(owner.Trip)}/memories", member, HttpStatusCode.NotFound);
         await host.Denied("GET", $"{host.Path(owner.Trip)}/lessons", member, HttpStatusCode.NotFound);
+        await host.Denied("POST", $"{host.Path(owner.Trip)}/archive", member, HttpStatusCode.NotFound);
         await host.Denied("POST", $"{host.Path(owner.Trip)}/archive/restore", member, HttpStatusCode.NotFound);
         await host.Denied("POST", $"{host.Path(owner.Trip)}/restore", member, HttpStatusCode.NotFound);
+        await host.Denied("POST", $"{host.Path(owner.Trip)}/memories", member, HttpStatusCode.NotFound, new { title = "Denied", body = "Denied" });
         await host.Denied("POST", $"{host.Path(owner.Trip)}/lessons", member, HttpStatusCode.NotFound, new { title = "Denied", body = "Denied" });
         await host.AssertEntries(member, other, "memories", otherMemory);
         await host.AssertEntries(owner, owner.Trip, "memories", memory);

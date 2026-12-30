@@ -54,6 +54,24 @@ public sealed class ArchivedMemberUiTests
     }
 
     [TestMethod]
+    [DataRow("viewer")]
+    [DataRow("editor")]
+    public async Task Archived_members_see_empty_states_without_owner_actions_or_offline_caching(string role)
+    {
+        var fixture = new Fixture { Role = role, Archived = true };
+        var html = await Render(fixture);
+        StringAssert.Contains(html, "This trip is archived.");
+        StringAssert.Contains(html, "No memories yet.");
+        StringAssert.Contains(html, "No lessons yet.");
+        Assert.IsFalse(html.Contains("Memories and lessons could not be loaded", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("Archive trip", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("Restore trip", StringComparison.Ordinal));
+        Assert.IsFalse(html.Contains("Export", StringComparison.Ordinal));
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/archive/memories", "/api/v1/trips/trip/archive/lessons" }, fixture.ArchiveRequests);
+        Assert.IsFalse(fixture.Runtime.Calls.Any(call => call.Identifier is "Travel.saveItinerary" or "Travel.enqueue"));
+    }
+
+    [TestMethod]
     [DataRow(401)]
     [DataRow(403)]
     [DataRow(404)]
