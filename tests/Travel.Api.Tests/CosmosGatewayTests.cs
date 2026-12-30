@@ -830,6 +830,95 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Mcp_external_subject_index_survives_hidden_grant_lists_and_fences_rebinding()
+    {
+        var store = new FakeCosmosStore { HideGrantList = true };
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId(); var trip = TokenService.NewId(); var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z"; var expiry = "2027-01-01T00:00:00Z";
+        var issuer = "https://issuer.test/tenant"; var otherIssuer = "https://other.test/tenant"; var subject = TokenService.Hash("subject");
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var first = TokenService.NewId(); var second = TokenService.NewId(); var third = TokenService.NewId();
+        object?[] Static(string id) => [id, owner, trip, session, TokenService.Hash(id), "read", now, expiry, owner, trip, session, owner, now];
+        object?[] Bound(string id) => [id, owner, trip, session, TokenService.Hash(id), "read", now, expiry, owner, trip, session, owner, now,
+            issuer, subject, issuer, subject, now, now];
+        object?[] Bind(string id, string selectedIssuer = "https://issuer.test/tenant") =>
+            [selectedIssuer, subject, now, id, owner, session, now, now, selectedIssuer, subject, now, now];
+        var external = SqlText("McpSql", "ExternalAuthenticate"); var boundGrant = SqlText("McpSql", "BoundGrant");
+        Assert.AreEqual(first, (await gateway.Query(SqlText("McpSql", "GrantBound"), Bound(first), default)).First!.Value.Text("id"));
+        var index = store.Snapshot().Single(item => item.Type == "grant-subject");
+        Assert.AreEqual(first, index.Data.Text("grant_id"));
+        Assert.IsFalse(index.Data.GetRawText().Contains("subject", StringComparison.Ordinal));
+        var lists = store.GrantListReads;
+        Assert.AreEqual(trip, (await gateway.Query(external, [issuer, subject, now, now], default)).First!.Value.Text("trip_id"));
+        Assert.AreEqual(first, (await gateway.Query(boundGrant, [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
+        Assert.AreEqual(0, (await gateway.Query(external, [otherIssuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(boundGrant, [issuer, subject, TokenService.NewId(), now, now], default)).Rows.Count);
+        Assert.AreEqual(lists + 1, store.GrantListReads);
+        Assert.AreEqual(second, (await gateway.Query(SqlText("McpSql", "Grant"), Static(second), default)).First!.Value.Text("id"));
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Bind"), Bind(second), default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "GrantBound"), Bound(third), default)).Rows.Count);
+        Assert.AreEqual(second, (await gateway.Query(SqlText("McpSql", "Bind"), Bind(second, otherIssuer), default)).First!.Value.Text("id"));
+        Assert.AreEqual(owner, (await gateway.Query(external, [otherIssuer, subject, now, now], default)).First!.Value.Text("actor_id"));
+        Assert.AreEqual(first, store.Snapshot().Single(item => item.Id == index.Id).Data.Text("grant_id"));
+        Assert.AreEqual(first, (await gateway.Query(SqlText("McpSql", "Unbind"), [first, owner, session, now, now], default)).First!.Value.Text("id"));
+        var tombstone = store.Snapshot().Single(item => item.Id == index.Id);
+        Assert.IsNull(tombstone.Data.OptionalText("grant_id"));
+        Assert.AreEqual(0, (await gateway.Query(external, [issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(boundGrant, [issuer, subject, owner, now, now], default)).Rows.Count);
+        Assert.AreEqual(second, (await gateway.Query(SqlText("McpSql", "Bind"), Bind(second), default)).First!.Value.Text("id"));
+        Assert.AreEqual(second, store.Snapshot().Single(item => item.Id == index.Id).Data.Text("grant_id"));
+        Assert.AreEqual(second, (await gateway.Query(boundGrant, [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
+        Assert.AreEqual(0, (await gateway.Query(external, [otherIssuer, subject, now, now], default)).Rows.Count);
+        var otherIndex = store.Snapshot().Single(item => item.Type == "grant-subject" && item.Id != index.Id);
+        Assert.IsNull(otherIndex.Data.OptionalText("grant_id"));
+        Assert.AreEqual(second, (await gateway.Query(SqlText("McpSql", "Revoke"), [now, second, owner], default)).First!.Value.Text("id"));
+        Assert.IsNull(store.Snapshot().Single(item => item.Id == index.Id).Data.OptionalText("grant_id"));
+        Assert.AreEqual(0, (await gateway.Query(external, [issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(third, (await gateway.Query(SqlText("McpSql", "GrantBound"), Bound(third), default)).First!.Value.Text("id"));
+        Assert.AreEqual(third, (await gateway.Query(boundGrant, [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
+    }
+
+    [TestMethod]
+    public async Task Mcp_external_legacy_subjects_recheck_point_grants_and_fence_stale_lists()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId(); var trip = TokenService.NewId(); var session = TokenService.NewId();
+        var now = "2026-12-21T00:00:00Z"; var expiry = "2027-01-01T00:00:00Z";
+        var issuer = "https://issuer.test/tenant"; var subject = TokenService.Hash("subject");
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var grant = TokenService.NewId();
+        await gateway.Query(SqlText("McpSql", "Grant"), [grant, owner, trip, session, TokenService.Hash("static"), "read", now, expiry,
+            owner, trip, session, owner, now], default);
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, grant, owner, session, now, now,
+            issuer, subject, now, now], default)).First!.Value.Text("id"));
+        var index = store.Snapshot().Single(item => item.Type == "grant-subject");
+        var staleGrant = store.Snapshot().Single(item => item.Type == "grant");
+        Assert.IsTrue(await store.Commit([new(index, true)], default));
+        var lists = store.GrantListReads;
+        var external = SqlText("McpSql", "ExternalAuthenticate");
+        Assert.AreEqual(owner, (await gateway.Query(external, [issuer, subject, now, now], default)).First!.Value.Text("actor_id"));
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
+        Assert.AreEqual(lists + 2, store.GrantListReads);
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Unbind"), [grant, owner, session, now, now], default)).First!.Value.Text("id"));
+        var tombstone = store.Snapshot().Single(item => item.Id == index.Id);
+        Assert.IsNull(tombstone.Data.OptionalText("grant_id"));
+        lists = store.GrantListReads;
+        Assert.AreEqual(0, (await gateway.Query(external, [issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).Rows.Count);
+        Assert.AreEqual(lists, store.GrantListReads);
+        Assert.IsTrue(await store.Commit([new(tombstone, true)], default));
+        store.StaleGrantList = [staleGrant];
+        Assert.AreEqual(0, (await gateway.Query(external, [issuer, subject, now, now], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).Rows.Count);
+        store.StaleGrantList = null;
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, grant, owner, session, now, now,
+            issuer, subject, now, now], default)).First!.Value.Text("id"));
+        Assert.AreEqual(owner, (await gateway.Query(external, [issuer, subject, now, now], default)).First!.Value.Text("actor_id"));
+    }
+
+    [TestMethod]
     public async Task Mcp_static_bearer_point_reads_survive_stale_grant_lists_and_revoke_atomically()
     {
         var store = new FakeCosmosStore { HideGrantList = true };
@@ -1207,6 +1296,7 @@ public sealed class CosmosGatewayTests
         public int Conflicts { get; set; }
         public bool FailTemplateCopy { get; set; }
         public bool HideGrantList { get; set; }
+        public IReadOnlyList<CosmosItem>? StaleGrantList { get; set; }
         public bool FailMemberships { get; set; }
         public bool FailMembershipArgument { get; set; }
         public int Reads { get; private set; }
@@ -1269,6 +1359,7 @@ public sealed class CosmosGatewayTests
             if (type is "tripit-state" or "tripit-draft") TripItListReads++;
             if (type == "import-calendar-page") CalendarPageListReads++;
             if (type == "oidc-continuation") ContinuationListReads++;
+            if (type == "grant" && StaleGrantList is { } stale) return Task.FromResult(stale);
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
         }

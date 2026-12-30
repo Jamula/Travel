@@ -1,11 +1,77 @@
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Api;
 
 namespace Travel.Api.Tests;
 
 [TestClass]
 public sealed class TripItCalendarFixtureTests
 {
+    private static readonly DateTimeOffset Checked = new(2026, 12, 30, 0, 0, 0, TimeSpan.Zero);
+
+    [TestMethod]
+    public void Published_fixtures_parse_into_explicit_temporal_recurrence_and_cancellation_evidence()
+    {
+        var checkedAt = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+        static ImportDraft Parse(string name, DateTimeOffset checkedAt, IReadOnlySet<string>? known = null) =>
+            TripItCalendarParser.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "TripIt", $"tripit-style-{name}.ics")), checkedAt, known);
+
+        var mixed = Parse("mixed", checkedAt);
+        Assert.AreEqual(4, mixed.Items.Count);
+        Assert.AreEqual(ImportSourceType.TripItCalendar, mixed.Source.Type);
+        Assert.AreEqual(checkedAt, mixed.Source.CheckedAt);
+        Assert.IsNull(mixed.CalendarTimeZone);
+        CollectionAssert.AreEqual(new[] { ImportItemKind.Flight, ImportItemKind.Lodging, ImportItemKind.Unknown, ImportItemKind.Unknown },
+            mixed.Items.Select(item => item.Kind).ToArray());
+        Assert.AreEqual("2027-04-02T09:30:00Z", TripImport.UtcText(mixed.Items[0].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-04-02T07:00:00Z", TripImport.UtcText(mixed.Items[1].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-04-04T03:00:00Z", TripImport.UtcText(mixed.Items[1].Time!.EndsAtUtc!.Value));
+        Assert.AreEqual("Asia/Singapore", mixed.Items[1].Time!.TimeZone);
+        Assert.IsTrue(mixed.Items[2].Time!.AllDay);
+        Assert.AreEqual("2027-04-03", mixed.Items[2].Time!.LocalDate);
+        Assert.AreEqual("2027-04-04", mixed.Items[2].Time!.LocalEnd);
+        Assert.IsNull(mixed.Items[2].Time!.StartsAtUtc);
+        Assert.IsNull(mixed.Items[2].Time!.EndsAtUtc);
+        Assert.IsTrue(mixed.Items[3].Time!.Floating);
+        Assert.IsNull(mixed.Items[3].Time!.TimeZone);
+        Assert.IsNull(mixed.Items[3].Time!.StartsAtUtc);
+        CollectionAssert.Contains(mixed.Warnings.ToArray(), "calendar-booking-details-may-be-missing");
+        CollectionAssert.Contains(mixed.Warnings.ToArray(), "unknown-event-type");
+        Assert.AreEqual("opaque-field", mixed.Items[0].UnknownValues!["X-TRAVEL-SYNTHETIC-EXTRA"][0]);
+
+        var boundaries = Parse("date-boundaries", checkedAt);
+        Assert.AreEqual(4, boundaries.Items.Count);
+        Assert.AreEqual("2027-03-14T06:30:00Z", TripImport.UtcText(boundaries.Items[0].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-03-14T07:30:00Z", TripImport.UtcText(boundaries.Items[0].Time!.EndsAtUtc!.Value));
+        Assert.AreEqual("2027-11-07T05:30:00Z", TripImport.UtcText(boundaries.Items[1].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-11-07T07:30:00Z", TripImport.UtcText(boundaries.Items[1].Time!.EndsAtUtc!.Value));
+        Assert.AreEqual("2027-04-02T16:15:00Z", TripImport.UtcText(boundaries.Items[2].Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-04-03", boundaries.Items[2].Time!.LocalStart![..10]);
+        Assert.IsNull(boundaries.Items[3].Time!.StartsAtUtc);
+        Assert.IsTrue(boundaries.Items[3].Time!.Floating);
+
+        var recurrence = Parse("recurrence", checkedAt);
+        Assert.AreEqual(2, recurrence.Items.Count);
+        var master = recurrence.Items[0];
+        var moved = recurrence.Items[1];
+        Assert.AreEqual(master.Reference.Value, moved.Reference.Value);
+        Assert.AreNotEqual(master.Key, moved.Key);
+        Assert.AreEqual("FREQ=DAILY;COUNT=3", master.RecurrenceRule);
+        CollectionAssert.AreEqual(new[] { "20270406T090000" }, master.ExcludedDates!.ToArray());
+        CollectionAssert.AreEqual(new[] { "20270408T090000" }, master.RecurrenceDates!.ToArray());
+        Assert.AreEqual("20270407T090000", moved.RecurrenceId);
+        Assert.AreEqual("America/New_York", moved.RecurrenceTimeZone);
+        Assert.AreEqual("2027-04-07T15:00:00Z", TripImport.UtcText(moved.Time!.StartsAtUtc!.Value));
+
+        var cancellation = Parse("cancellation", checkedAt, new HashSet<string> { mixed.Items[0].Key, moved.Key });
+        Assert.AreEqual(2, cancellation.Items.Count);
+        CollectionAssert.AreEqual(new[] { mixed.Items[0].Key, moved.Key }, cancellation.KnownDuplicates!.ToArray());
+        Assert.IsTrue(cancellation.Items.All(item => item.Cancelled && item.Time is null && item.Status.Status == ImportFieldStatus.Cancelled));
+        Assert.AreEqual(moved.RecurrenceId, cancellation.Items[1].RecurrenceId);
+        Assert.AreEqual(3, cancellation.Items[1].Sequence);
+        Assert.AreEqual(0, cancellation.Duplicates!.Count);
+    }
+
     [TestMethod]
     public void Calendars_use_crlf_unfolded_content_and_synthetic_provenance()
     {
@@ -169,6 +235,134 @@ public sealed class TripItCalendarFixtureTests
             Assert.IsNull(Field(evt, "DTEND"));
         }
     }
+
+    [TestMethod]
+    public void Mixed_fixture_parses_supported_fields_and_keeps_booking_details_unverified()
+    {
+        var draft = Parse("mixed");
+        Assert.AreEqual(ImportSourceType.TripItCalendar, draft.Source.Type);
+        Assert.AreEqual("tripit-calendar", draft.Source.Reference);
+        Assert.AreEqual(Checked, draft.Source.CheckedAt);
+        Assert.IsNull(draft.CalendarTimeZone);
+        Assert.HasCount(4, draft.Items);
+        Assert.IsEmpty(draft.Duplicates!);
+        CollectionAssert.Contains(draft.Warnings.ToArray(), "calendar-snapshot-one-time");
+        CollectionAssert.Contains(draft.Warnings.ToArray(), "calendar-booking-details-may-be-missing");
+        CollectionAssert.Contains(draft.Warnings.ToArray(), "unknown-event-type");
+        CollectionAssert.Contains(draft.Warnings.ToArray(), "unknown-event-fields");
+        var flight = draft.Items[0];
+        Assert.AreEqual(ImportItemKind.Flight, flight.Kind);
+        Assert.AreEqual("Synthetic flight: AAA to BBB", flight.Title.Value);
+        Assert.AreEqual("AAA to BBB", flight.Location.Value);
+        Assert.AreEqual("This synthetic description is deliberately folded to exercise" +
+            " a continuation with escaped punctuation, a semicolon; and a newline\n followed by a final line.", flight.Description.Value);
+        Assert.AreEqual("confirmed", flight.Status.Value);
+        Assert.AreEqual(ImportFieldStatus.Suggested, flight.Status.Status);
+        Assert.AreEqual("2027-04-02T09:30:00Z", TripImport.UtcText(flight.Time!.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-04-02T12:30:00Z", TripImport.UtcText(flight.Time.EndsAtUtc!.Value));
+        Assert.AreEqual(1, flight.Sequence);
+        CollectionAssert.Contains(flight.UnknownFields.ToArray(), "X-TRAVEL-SYNTHETIC-EXTRA");
+        Assert.AreEqual("opaque-field", flight.UnknownValues!["X-TRAVEL-SYNTHETIC-EXTRA"][0]);
+        var lodging = draft.Items[1];
+        Assert.AreEqual(ImportItemKind.Lodging, lodging.Kind);
+        Assert.AreEqual("Asia/Singapore", lodging.Time!.TimeZone);
+        Assert.AreEqual("2027-04-02T07:00:00Z", TripImport.UtcText(lodging.Time.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-04-04T03:00:00Z", TripImport.UtcText(lodging.Time.EndsAtUtc!.Value));
+        Assert.IsNull(lodging.Status.Value);
+        Assert.AreEqual(ImportFieldStatus.Unverified, lodging.Status.Status);
+        Assert.AreEqual("Synthetic stay without booking details.", lodging.Description.Value);
+        var allDay = draft.Items[2];
+        Assert.AreEqual(ImportItemKind.Unknown, allDay.Kind);
+        Assert.IsTrue(allDay.Time!.AllDay);
+        Assert.AreEqual("2027-04-03", allDay.Time.LocalDate);
+        Assert.AreEqual("2027-04-04", allDay.Time.LocalEnd);
+        Assert.IsNull(allDay.Time.StartsAtUtc);
+        Assert.IsNull(allDay.Time.EndsAtUtc);
+        var minimal = draft.Items[3];
+        Assert.AreEqual(ImportItemKind.Unknown, minimal.Kind);
+        Assert.IsTrue(minimal.Time!.Floating);
+        Assert.IsNull(minimal.Time.TimeZone);
+        Assert.IsNull(minimal.Time.StartsAtUtc);
+        Assert.IsNull(minimal.Time.EndsAtUtc);
+        Assert.AreEqual("2027-04-04T09:00:00", minimal.Time.LocalStart);
+        Assert.AreEqual("2027-04-04T10:00:00", minimal.Time.LocalEnd);
+        Assert.AreEqual(ImportFieldStatus.Unverified, minimal.Location.Status);
+        Assert.AreEqual(ImportFieldStatus.Unverified, minimal.Description.Status);
+        CollectionAssert.AreEquivalent(new[] { "DTSTAMP", "ORGANIZER" }, minimal.UnknownFields.ToArray());
+        Assert.IsFalse(draft.Warnings.Contains("unresolved-timezone"));
+    }
+
+    [TestMethod]
+    public void Date_boundaries_fixture_parses_embedded_dst_midnight_and_floating_time()
+    {
+        var draft = Parse("date-boundaries");
+        Assert.HasCount(4, draft.Items);
+        var spring = draft.Items[0].Time!;
+        Assert.AreEqual("America/New_York", spring.TimeZone);
+        Assert.AreEqual("2027-03-14T06:30:00Z", TripImport.UtcText(spring.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-03-14T07:30:00Z", TripImport.UtcText(spring.EndsAtUtc!.Value));
+        var fall = draft.Items[1].Time!;
+        Assert.AreEqual("America/New_York", fall.TimeZone);
+        Assert.AreEqual("2027-11-07T05:30:00Z", TripImport.UtcText(fall.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-11-07T07:30:00Z", TripImport.UtcText(fall.EndsAtUtc!.Value));
+        CollectionAssert.Contains(draft.Warnings.ToArray(), "ambiguous-local-time");
+        var midnight = draft.Items[2].Time!;
+        Assert.AreEqual("Asia/Singapore", midnight.TimeZone);
+        Assert.AreEqual("2027-04-03T00:15:00", midnight.LocalStart);
+        Assert.AreEqual("2027-04-02T16:15:00Z", TripImport.UtcText(midnight.StartsAtUtc!.Value));
+        Assert.AreEqual("2027-04-02T17:15:00Z", TripImport.UtcText(midnight.EndsAtUtc!.Value));
+        var floating = draft.Items[3].Time!;
+        Assert.IsTrue(floating.Floating);
+        Assert.IsNull(floating.TimeZone);
+        Assert.IsNull(floating.StartsAtUtc);
+        Assert.IsNull(floating.EndsAtUtc);
+        Assert.IsFalse(draft.Warnings.Contains("unresolved-timezone"));
+    }
+
+    [TestMethod]
+    public void Recurrence_and_cancellation_fixtures_parse_as_distinct_known_candidates()
+    {
+        var mixed = Parse("mixed");
+        var recurrence = Parse("recurrence");
+        Assert.HasCount(2, recurrence.Items);
+        var master = recurrence.Items[0];
+        var moved = recurrence.Items[1];
+        Assert.AreEqual(master.Reference.Value, moved.Reference.Value);
+        Assert.AreNotEqual(master.Key, moved.Key);
+        Assert.AreEqual("FREQ=DAILY;COUNT=3", master.RecurrenceRule);
+        Assert.AreEqual("20270406T090000", master.ExcludedDates![0]);
+        Assert.AreEqual("20270408T090000", master.RecurrenceDates![0]);
+        var dateDetails = master.RecurrenceDateDetails!;
+        Assert.AreEqual("America/New_York", dateDetails.Single(detail => detail.Field == "EXDATE").Parameters["TZID"]);
+        Assert.AreEqual("America/New_York", dateDetails.Single(detail => detail.Field == "RDATE").Parameters["TZID"]);
+        Assert.AreEqual("20270407T090000", moved.RecurrenceId);
+        Assert.AreEqual("America/New_York", moved.RecurrenceTimeZone);
+        Assert.AreEqual(2, moved.Sequence);
+        Assert.AreEqual("2027-04-07T15:00:00Z", TripImport.UtcText(moved.Time!.StartsAtUtc!.Value));
+        var cancellation = Parse("cancellation");
+        Assert.HasCount(2, cancellation.Items);
+        var flight = cancellation.Items[0];
+        var occurrence = cancellation.Items[1];
+        Assert.AreEqual(mixed.Items[0].Key, flight.Key);
+        Assert.AreEqual(moved.Key, occurrence.Key);
+        Assert.AreEqual("20270407T090000", occurrence.RecurrenceId);
+        Assert.AreEqual("America/New_York", occurrence.RecurrenceTimeZone);
+        Assert.AreEqual(2, flight.Sequence);
+        Assert.AreEqual(3, occurrence.Sequence);
+        foreach (var item in cancellation.Items)
+        {
+            Assert.IsTrue(item.Cancelled);
+            Assert.AreEqual("cancelled", item.Status.Value);
+            Assert.AreEqual(ImportFieldStatus.Cancelled, item.Status.Status);
+            Assert.IsNull(item.Time);
+        }
+        var known = Parse("cancellation", new HashSet<string> { mixed.Items[0].Key, moved.Key, master.Key });
+        CollectionAssert.AreEquivalent(new[] { flight.Key, occurrence.Key }, known.KnownDuplicates!.ToArray());
+        Assert.IsEmpty(known.Duplicates!);
+    }
+
+    private static ImportDraft Parse(string name, IReadOnlySet<string>? known = null) =>
+        TripItCalendarParser.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "TripIt", $"tripit-style-{name}.ics")), Checked, known);
 
     private static string[] Calendar(string name)
     {

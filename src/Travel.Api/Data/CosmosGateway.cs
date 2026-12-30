@@ -40,6 +40,7 @@ public interface ICosmosStore
     }
     Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
+    Task<IReadOnlyList<CosmosItem>> SubjectGrants(CancellationToken token) => List("grant", null, token);
     Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token);
     async Task<CosmosItem?> LegacyInvite(string trip, string id, CancellationToken token)
     {
@@ -190,6 +191,16 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             var page = await iterator.ReadNextAsync(token);
             foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
         }
+        return result;
+    }
+
+    public async Task<IReadOnlyList<CosmosItem>> SubjectGrants(CancellationToken token)
+    {
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(new QueryDefinition("SELECT * FROM c WHERE c.type = @type")
+            .WithParameter("@type", "grant"), requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 100, ConsistencyLevel = ConsistencyLevel.Strong });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults)
+            foreach (var item in await iterator.ReadNextAsync(token)) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
         return result;
     }
 
@@ -1341,6 +1352,17 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
         return row;
     }
 
+    public async Task<CosmosRow?> Fresh(string type, params string[] keys)
+    {
+        var id = CosmosRow.Id(type, keys);
+        if (writes.TryGetValue(id, out var change)) return change.Delete ? null : items[id];
+        // A legacy list can be stale; point-read again rather than trusting the cached list item.
+        var item = await store.Get(id, token);
+        var row = item is null ? null : new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
+        items[id] = row;
+        return row;
+    }
+
     public async Task<IReadOnlyList<CosmosRow>> List(string type, string? trip = null)
     {
         var result = new List<CosmosRow>();
@@ -1350,6 +1372,14 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
             if (result.All(row => row.Key != change.Item.Id))
                 result.Add(items[change.Item.Id]!);
         return result.Where(row => !writes.TryGetValue(row.Key, out var change) || !change.Delete).ToArray();
+    }
+
+    public async Task<IReadOnlyList<CosmosRow>> SubjectGrants()
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.SubjectGrants(token))
+            if (Cache(item) is { } row) result.Add(row);
+        return result;
     }
 
     public async Task<IReadOnlyList<CosmosRow>> TripItOlder(string type, string trip, string owner, long generation, int limit)

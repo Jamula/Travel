@@ -22,9 +22,12 @@ actual event taxonomy. The mixed asset has `UID`, `DTSTAMP`, `DTSTART`,
 and an intentionally unknown `X-TRAVEL-SYNTHETIC-EXTRA` property. The
 recurrence and cancellation assets demonstrate `RRULE`, `EXDATE`, `RDATE`,
 `RECURRENCE-ID`, `SEQUENCE`, `METHOD` and `STATUS`. The field-presence tests
-assert these shapes independently of production parser code; they do not claim
-the parser has been exercised. The `DTSTAMP` is a synthetic property, not an
-import checked time.
+assert these shapes independently of production parser code; separate tests
+parse the same four files through `TripItCalendarParser` to check field
+classification, UTC conversion, floating/all-day behavior, recurrence identity,
+cancellation and known-key comparison. This verifies local integration only,
+not actual TripIt export behavior. The `DTSTAMP` is a synthetic property, not
+an import checked time.
 
 The all-day event starts `20270403` and has exclusive end `20270404`. The mixed
 UTC event is `2027-04-02T09:30:00Z` to `2027-04-02T12:30:00Z`. The Singapore
@@ -45,13 +48,24 @@ not as evidence that a booking is confirmed or that a real TripIt export never
 has it. The opaque extension is fixture-defined and must not be presented as a
 TripIt vendor property.
 
+The parser exposes UID, summary, time, location, description and calendar
+status when present; `CONFIRMED` is suggested evidence, not a confirmed
+booking. It retains unrecognized fields without interpreting them, and reports
+unknown event types and missing booking details explicitly. These fixtures
+contain no booking/confirmation number, ticket/fare, passenger or document
+fields; their absence here does **not** establish which of those fields a
+real TripIt export supplies.
+
 **External gate remains open:** An owner-provided, sanitized `.ics` is required
 to inspect actual TripIt export shape, event types, timezone behavior, and
 missing booking fields. No real trip data is requested in chat or stored here.
 After the owner provides an approved sanitized sample through a protected path,
 compare those properties to the implementation and record supported versus
-unavailable fields and the exact verification evidence. Do not claim live
-compatibility from these synthetic fixtures or from parser tests alone.
+unavailable fields and the exact verification evidence. An owner decision on
+how to provide the sanitized sample (or approval of a protected path) is still
+required; no TripIt credentials or live API access are needed for this lane.
+Do not claim live compatibility from these synthetic fixtures or from parser
+tests alone.
 
 Focused verification (from the repository root):
 

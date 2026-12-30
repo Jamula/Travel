@@ -67,6 +67,44 @@ public sealed class StackedImportReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task Concurrent_commit_and_rollback_retries_return_the_same_result_on_both_backends()
+    {
+        foreach (var cosmos in new[] { false, true })
+        {
+            var barrier = new CommandBarrier();
+            await using var host = await Host.Start(cosmos, gateway => barrier.Wrap(gateway));
+            var owner = await host.Bootstrap();
+            var draft = await host.Preview(owner, Calendar(Event("shared", "Synthetic activity", "20270402T093000Z")));
+            Assert.IsTrue((await host.Confirm(owner, draft)).IsSuccessStatusCode);
+
+            var commits = await Task.WhenAll(host.Commit(owner, draft), host.Commit(owner, draft));
+            foreach (var response in commits)
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, $"commit ({cosmos}): {await response.Content.ReadAsStringAsync()}");
+            var committed = await Task.WhenAll(commits.Select(response => response.Content.ReadFromJsonAsync<JsonElement>()));
+            Assert.AreEqual(1, committed.Count(result => result.GetProperty("imported").GetBoolean()));
+            Assert.AreEqual(1, committed.Count(result => !result.GetProperty("imported").GetBoolean() && result.GetProperty("duplicates").GetInt32() == 1));
+            Assert.AreEqual(3L, committed[0].GetProperty("revision").GetInt64());
+            Assert.AreEqual(committed[0].GetProperty("importId").GetString(), committed[1].GetProperty("importId").GetString());
+            Assert.AreEqual(1, (await host.Itinerary(owner)).GetArrayLength());
+
+            var rollbacks = await Task.WhenAll(host.Rollback(owner, draft), host.Rollback(owner, draft));
+            foreach (var response in rollbacks)
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, $"rollback ({cosmos}): {await response.Content.ReadAsStringAsync()}");
+            var rolledBack = await Task.WhenAll(rollbacks.Select(response => response.Content.ReadFromJsonAsync<JsonElement>()));
+            Assert.IsTrue(rolledBack.All(result => Text(result, "state") == "rolled_back" && result.GetProperty("revision").GetInt64() == 4));
+            Assert.AreEqual(rolledBack[0].GetProperty("importId").GetString(), rolledBack[1].GetProperty("importId").GetString());
+            Assert.AreEqual(0, (await host.Itinerary(owner)).GetArrayLength());
+            var audit = cosmos
+                ? host.Store!.Snapshot().Where(item => item.Type == "audit" && item.TripId == owner.Trip && Text(item.Data, "action") is "import.commit" or "import.rollback")
+                    .Select(item => (Text(item.Data, "action"), Get(item.Data, "revision")?.GetInt64())).ToArray()
+                : (await host.Gateway.Query("SELECT action,revision FROM audit_events WHERE trip_id=? AND action IN ('import.commit','import.rollback')", [owner.Trip], default)).Rows
+                    .Select(item => (Text(item, "action"), Get(item, "revision")?.GetInt64())).ToArray();
+            Assert.AreEqual(1, audit.Count(item => item.Item1 == "import.commit" && item.Item2 == 3));
+            Assert.AreEqual(1, audit.Count(item => item.Item1 == "import.rollback" && item.Item2 == 4));
+        }
+    }
+
+    [TestMethod]
     public async Task Calendar_review_exposes_floating_unresolved_startless_and_cancelled_candidates_without_active_persistence()
     {
         foreach (var cosmos in new[] { false, true })
@@ -656,6 +694,8 @@ public sealed class StackedImportReviewRegressionTests
             var live = await host.Draft(owner, preview);
             var conflict = Get(live, "conflicts")!.Value.EnumerateArray().Single(item => Text(item, "id") == "duplicate:" + key);
             Assert.AreEqual("manual", Text(conflict, "existingDraftId"));
+            Assert.IsTrue(conflict.GetProperty("canKeepExisting").GetBoolean());
+            Assert.IsFalse(conflict.GetProperty("canAcceptImport").GetBoolean());
             var accept = await host.Confirm(owner, preview, [new { conflictId = Text(conflict, "id"), choice = "accept-import" }]);
             Assert.AreEqual(HttpStatusCode.BadRequest, accept.StatusCode, await accept.Content.ReadAsStringAsync());
             var keep = await host.Confirm(owner, preview, [new { conflictId = Text(conflict, "id"), choice = "keep-existing" }]);
@@ -906,15 +946,50 @@ public sealed class StackedImportReviewRegressionTests
     private static string Sql(string type, string field, string space) =>
         (string)typeof(TripImport).Assembly.GetType(space + "." + type)!.GetField(field, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
 
+    private sealed class CommandBarrier
+    {
+        private readonly Gate commit = new();
+        private readonly Gate rollback = new();
+        public IWorkerGateway Wrap(IWorkerGateway gateway) => new Gateway(gateway, this);
+        private sealed class Gate
+        {
+            private int count;
+            private readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public async Task Enter(CancellationToken token)
+            {
+                if (Interlocked.Increment(ref count) == 2) entered.SetResult();
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            }
+        }
+        private sealed class Gateway(IWorkerGateway inner, CommandBarrier barrier) : IWorkerGateway, IDisposable
+        {
+            public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token)
+            {
+                if (sql == Sql("ImportSql", "Command", "Travel.Api.Data") && parameters.Length > 5)
+                {
+                    if (parameters[5] as string == "commit") await barrier.commit.Enter(token);
+                    if (parameters[5] as string == "rollback") await barrier.rollback.Enter(token);
+                }
+                return await inner.Query(sql, parameters, token);
+            }
+            public Task<bool> Health(CancellationToken token) => inner.Health(token);
+            public Task<bool> DocumentExists(string key, CancellationToken token) => inner.DocumentExists(key, token);
+            public Task<byte[]?> GetDocument(string key, CancellationToken token) => inner.GetDocument(key, token);
+            public Task PutDocument(string key, byte[] content, CancellationToken token) => inner.PutDocument(key, content, token);
+            public void Dispose() => (inner as IDisposable)?.Dispose();
+        }
+    }
+
     private sealed record Session(string Trip, string User, string Token, string Csrf);
     private sealed class Host(WebApplication app, IWorkerGateway gateway, CosmosGatewayTests.FakeCosmosStore? store, HttpClient client) : IAsyncDisposable
     {
         public IWorkerGateway Gateway => gateway;
         public CosmosGatewayTests.FakeCosmosStore? Store => store;
-        public static async Task<Host> Start(bool cosmos)
+        public static async Task<Host> Start(bool cosmos, Func<IWorkerGateway, IWorkerGateway>? wrap = null)
         {
             CosmosGatewayTests.FakeCosmosStore? store = cosmos ? new() : null;
             IWorkerGateway gateway = store is null ? new TestGateway() : new CosmosGateway(store);
+            if (wrap is not null) gateway = wrap(gateway);
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = Secret, ["Travel:AllowedOrigins:0"] = Origin });

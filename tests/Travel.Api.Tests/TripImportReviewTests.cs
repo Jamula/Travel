@@ -39,6 +39,9 @@ public sealed class TripImportReviewTests
         Assert.AreEqual("draft", draft.Get("state"));
         Assert.AreEqual(1L, draft.GetProperty("revision").GetInt64());
         Assert.AreEqual(1, draft.GetProperty("conflicts").GetArrayLength());
+        Assert.IsTrue(draft.GetProperty("conflicts")[0].GetProperty("canKeepExisting").GetBoolean());
+        Assert.IsFalse(draft.GetProperty("conflicts")[0].GetProperty("canAcceptImport").GetBoolean());
+        Assert.AreEqual("reservations", draft.GetProperty("changes")[0].Get("kind"));
         Assert.AreEqual("SG-TEST:hotel", draft.GetProperty("sources").EnumerateArray().First(source => source.Get("key") == "hotel").Get("reference"));
         Assert.AreEqual(0, await host.Count("trip_imports"));
         Assert.AreEqual(0, await host.Count("sources"));
@@ -139,6 +142,8 @@ public sealed class TripImportReviewTests
         Assert.AreEqual(1, second.GetProperty("duplicates").GetInt32());
         var secondId = second.Get("draftId");
         var duplicateConflict = second.GetProperty("conflicts")[0].Get("id");
+        Assert.IsTrue(second.GetProperty("conflicts")[0].GetProperty("canKeepExisting").GetBoolean());
+        Assert.IsTrue(second.GetProperty("conflicts")[0].GetProperty("canAcceptImport").GetBoolean());
         var confirmDuplicate = await host.Send("POST", path + "/" + secondId + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = duplicateConflict, choice = "keep-existing" } } });
         Assert.AreEqual(HttpStatusCode.OK, confirmDuplicate.StatusCode, await confirmDuplicate.Content.ReadAsStringAsync());
         var duplicate = await Body(await host.Send("POST", path + "/" + secondId + "/commit", owner, new { revision = 2 }));
@@ -188,8 +193,12 @@ public sealed class TripImportReviewTests
         var draft = await Body(await host.Send("POST", path + "/preview", owner, new { source = "icalendar", content = calendar }));
         var id = draft.Get("draftId");
         var conflict = draft.GetProperty("conflicts")[0].Get("id");
+        Assert.IsFalse(draft.GetProperty("conflicts")[0].GetProperty("canKeepExisting").GetBoolean());
+        Assert.IsTrue(draft.GetProperty("conflicts")[0].GetProperty("canAcceptImport").GetBoolean());
         Assert.AreEqual("First candidate", draft.GetProperty("changes")[0].Get("title"));
         var candidateId = draft.GetProperty("candidates")[1].Get("candidateId");
+        var keep = await host.Send("POST", path + "/" + id + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "keep-existing" } } });
+        Assert.AreEqual(HttpStatusCode.BadRequest, keep.StatusCode, await keep.Content.ReadAsStringAsync());
         var confirm = await host.Send("POST", path + "/" + id + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "accept-import", candidateId } } });
         Assert.AreEqual(HttpStatusCode.OK, confirm.StatusCode, await confirm.Content.ReadAsStringAsync());
         Assert.AreEqual("Selected candidate", (await Body(confirm)).GetProperty("changes")[0].Get("title"));
@@ -219,13 +228,20 @@ public sealed class TripImportReviewTests
         var preview = await Body(await host.Send("POST", path + "/preview", owner, new { fixture = "SG-TEST" }));
         var id = preview.Get("draftId");
         var conflict = preview.GetProperty("conflicts")[0].Get("id");
+        await host.Send("GET", path + "/" + id, owner);
+        await host.Send("GET", path + "/" + id, owner);
         await host.Send("POST", path + "/" + id + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "keep-existing" } } });
         await host.Send("POST", path + "/" + id + "/commit", owner, new { revision = 2 });
         await host.Send("POST", path + "/" + id + "/commit", owner, new { revision = 2 });
+        await host.Send("GET", path + "/" + id, owner);
+        var duplicate = await Body(await host.Send("POST", path + "/preview", owner, new { fixture = "SG-TEST" }));
+        await host.Send("GET", path + "/" + duplicate.Get("draftId"), owner);
+        await host.Send("GET", path + "/" + duplicate.Get("draftId"), owner);
         Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.review.count" && item.Tags.Contains("outcome=confirmed")));
         Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.review.count" && item.Tags.Contains("outcome=committed")));
-        Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.review.duplicates" && item.Value == 1));
-        Assert.IsTrue(measurements.Any(item => item.Name == "travel.import.review.conflicts" && item.Value == 1));
+        Assert.AreEqual(1L, measurements.Where(item => item.Name == "travel.import.review.duplicates" && item.Tags.Contains("outcome=duplicate")).Sum(item => item.Value));
+        Assert.AreEqual(1L, measurements.Where(item => item.Name == "travel.import.review.duplicates" && item.Tags.Contains("outcome=visible")).Sum(item => item.Value));
+        Assert.AreEqual(2L, measurements.Where(item => item.Name == "travel.import.review.conflicts" && item.Tags.Contains("outcome=visible")).Sum(item => item.Value));
         Assert.IsTrue(measurements.All(item => item.Tags.All(tag => tag.StartsWith("outcome=", StringComparison.Ordinal))));
     }
 

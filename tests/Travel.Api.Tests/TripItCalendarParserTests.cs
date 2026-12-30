@@ -107,6 +107,60 @@ public sealed class TripItCalendarParserTests
     }
 
     [TestMethod]
+    public void All_day_without_an_end_defaults_to_the_next_exclusive_date()
+    {
+        var draft = TripItCalendarParser.Parse(Calendar("""
+            BEGIN:VEVENT
+            UID:leap
+            DTSTART;VALUE=DATE:20280229
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:year-end
+            DTSTART:20271231
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:timed
+            DTSTART:20271231T230000
+            END:VEVENT
+            """), Checked);
+        var leap = draft.Items[0].Time!;
+        Assert.AreEqual("2028-02-29", leap.LocalDate);
+        Assert.AreEqual("2028-03-01", leap.LocalEnd);
+        Assert.AreEqual(ImportFieldStatus.Suggested, leap.LocalEndConfidence);
+        Assert.IsNull(leap.StartsAtUtc);
+        Assert.IsNull(leap.EndsAtUtc);
+        var yearEnd = draft.Items[1].Time!;
+        Assert.AreEqual("2028-01-01", yearEnd.LocalEnd);
+        Assert.AreEqual(ImportFieldStatus.Suggested, yearEnd.LocalEndConfidence);
+        Assert.IsNull(draft.Items[2].Time!.LocalEnd);
+        Assert.IsNull(draft.Items[2].Time!.LocalEndConfidence);
+        var overflow = Calendar("BEGIN:VEVENT\nUID:overflow\nDTSTART;VALUE=DATE:99991231\nEND:VEVENT");
+        var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(overflow, Checked));
+        Assert.AreEqual("invalid_event_time", error.Code);
+    }
+
+    [TestMethod]
+    public void Unknown_event_type_and_status_preserve_decoded_text()
+    {
+        var draft = TripItCalendarParser.Parse(Calendar("""
+            BEGIN:VEVENT
+            UID:unknown
+            DTSTART:20270401T090000Z
+            X-TRIPIT-TYPE:Unmapped\, kind\; detail\nnext\\line
+            STATUS:On\, hold
+            END:VEVENT
+            """), Checked);
+        var item = draft.Items[0];
+        Assert.AreEqual(ImportItemKind.Unknown, item.Kind);
+        Assert.IsNull(item.Status.Value);
+        Assert.AreEqual(ImportFieldStatus.Unverified, item.Status.Status);
+        CollectionAssert.AreEqual(new[] { "Unmapped, kind; detail\nnext\\line" }, item.UnknownValues!["X-TRIPIT-TYPE"]);
+        CollectionAssert.AreEqual(new[] { "On, hold" }, item.UnknownValues!["STATUS"]);
+        CollectionAssert.Contains(draft.Warnings.ToArray(), "unknown-event-type");
+        CollectionAssert.Contains(draft.Warnings.ToArray(), "unknown-event-status");
+    }
+
+    [TestMethod]
     public void Preserves_recurrence_exceptions_cancellation_duplicate_uids_and_unknown_fields()
     {
         var draft = TripItCalendarParser.Parse(Calendar("""

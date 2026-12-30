@@ -235,8 +235,8 @@ internal static class CosmosFeatureCommands
             var rows = new List<object?>();
             foreach (var item in await c.Reminders(CosmosReminderQuery.Interrupted, S(a[1])!, S(a[2]), M07Sql.InterruptedBatchSize))
             {
-                item.Values["state"] = "failed"; item.Values["last_failure"] = "interrupted"; item.Values["claimed_at"] = null; item.Values["updated_at"] = a[0];
                 var history = ReminderAttempts(item);
+                item.Values["state"] = "failed"; item.Values["last_failure"] = "interrupted"; item.Values["claimed_at"] = null; item.Values["updated_at"] = a[0];
                 if (history.GetValueOrDefault(item.Number("attempts").ToString()) is Dictionary<string, object?> failed)
                 { failed["state"] = "failed"; failed["failure"] = "interrupted"; failed["finished_at"] = a[0]; }
                 c.Put(item); rows.Add(CosmosRow.Map(("id", item.Text("id"))));
@@ -247,11 +247,10 @@ internal static class CosmosFeatureCommands
         var id = S(a[n == "finish" ? 4 : 3]);
         var row = await c.Read("reminder", trip!, id!);
         if (row is null) return [];
-        var attempts = row.Values.GetValueOrDefault("attempt_history") as Dictionary<string, object?> ?? new();
         if (n == "finish")
         {
             if (row.Text("state") != "submitting" || row.Number("attempts") != N(a[5])) return [];
-            ReminderAttempts(row);
+            var attempts = ReminderAttempts(row);
             row.Values["state"] = a[0]; row.Values["last_failure"] = a[1]; row.Values["claimed_at"] = null; row.Values["updated_at"] = a[2];
             if (attempts.GetValueOrDefault(row.Number("attempts").ToString()) is Dictionary<string, object?> finished)
             { finished["state"] = a[0]; finished["failure"] = a[1]; finished["finished_at"] = a[2]; }
@@ -260,22 +259,31 @@ internal static class CosmosFeatureCommands
         {
             if (row.Text("state") != (n == "claim" ? "pending" : "failed") || Compare(row.Text("due_at"), S(a[5])) > 0 ||
                 n == "retry" && (a[6] is not null && row.Number("attempts") != N(a[6]) || !await c.Owner(S(a[8]), S(a[9])))) return [];
-            ReminderAttempts(row);
+            var attempts = ReminderAttempts(row);
             row.Values["state"] = "submitting"; row.Values["attempts"] = row.Number("attempts") + 1;
             row.Values["claimed_at"] = a[0]; row.Values["last_attempt_at"] = a[1]; row.Values["updated_at"] = a[2];
             attempts[row.Number("attempts").ToString()] = CosmosRow.Map(("idempotency_key", row.Text("idempotency_key")),
                 ("state", "submitting"), ("started_at", a[0]), ("finished_at", null), ("failure", null));
         }
-        row.Values["attempt_history"] = attempts;
         c.Put(row);
         return [ReminderOutput(row)];
     }
 
     private static Dictionary<string, object?> ReminderAttempts(CosmosRow row)
     {
-        if (row.Values.GetValueOrDefault("attempt_history") is not Dictionary<string, object?> attempts) return new();
+        if (row.Values.GetValueOrDefault("attempt_history") is not Dictionary<string, object?> attempts)
+            row.Values["attempt_history"] = attempts = new();
         foreach (var attempt in attempts.Values.OfType<Dictionary<string, object?>>())
             attempt["idempotency_key"] = row.Text("idempotency_key");
+        var current = row.Number("attempts").ToString();
+        var state = row.Text("state");
+        if (row.Number("attempts") > 0 && state is "submitting" or "accepted" or "failed" && attempts.GetValueOrDefault(current) is not Dictionary<string, object?>)
+        {
+            attempts[current] = CosmosRow.Map(("idempotency_key", row.Text("idempotency_key")), ("state", state),
+                ("started_at", row.Text("claimed_at") ?? row.Text("last_attempt_at")),
+                ("finished_at", state == "submitting" ? null : row.Text("updated_at")),
+                ("failure", state == "failed" ? row.Text("last_failure") : null));
+        }
         return attempts;
     }
 

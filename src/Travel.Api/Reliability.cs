@@ -48,8 +48,8 @@ public static class Reliability
             service.Archive(tripId, context, token)).WithMetadata(new OperationName("archive.read"));
         api.MapGet("/trips/{tripId}/archive/export", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
             service.Export(tripId, context, token)).WithMetadata(new OperationName("archive.export"));
-        api.MapPost("/trips/{tripId}/archive/restore", async (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
-            await service.Restore(tripId, await ReadOptional<LifecycleRequest>(context, token), context, token)).WithMetadata(new OperationName("archive.restore"));
+        api.MapPost("/trips/{tripId}/archive/restore", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
+            service.Restore(tripId, context, token)).WithMetadata(new OperationName("archive.restore"));
         api.MapGet("/trips/{tripId}/archive/memories", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
             service.Entries(tripId, "memory", true, context, token)).WithMetadata(new OperationName("archive.memories"));
         api.MapGet("/trips/{tripId}/archive/lessons", (string tripId, HttpContext context, ReliabilityService service, CancellationToken token) =>
@@ -298,14 +298,19 @@ public sealed class ReliabilityService(IWorkerGateway data, TimeProvider clock, 
             lessons = snapshot.Lessons, itinerary = snapshot.Itinerary, reservations = snapshot.Reservations, sources = snapshot.Sources });
     }
 
-    public async Task<IResult> Restore(string tripId, LifecycleRequest? body, HttpContext context, CancellationToken token)
+    public async Task<IResult> Restore(string tripId, LifecycleRequest? body, HttpContext context, CancellationToken token) =>
+        RestoreResult(await new MultiTripService(data, clock).Lifecycle(tripId, body, false, context, token, "archive.restore"));
+
+    public async Task<IResult> Restore(string tripId, HttpContext context, CancellationToken token) =>
+        RestoreResult(await new MultiTripService(data, clock).Lifecycle(tripId, false, context, token, "archive.restore"));
+
+    private static IResult RestoreResult(IResult result)
     {
-        var role = await Access(tripId, context, token);
-        if (role is null) return Http.Error(Http.NotFound);
-        if (role != "owner") return Denied("archive.restore");
-        if (!await Archived(tripId, context, token)) return Http.Error(Http.Conflict);
-        var result = await new MultiTripService(data, clock).Lifecycle(tripId, body, false, context, token);
-        Record(ArchiveCount, "restore", result is IStatusCodeHttpResult status && status.StatusCode == 200 ? "ok" : "conflict");
+        if (result is IStatusCodeHttpResult status)
+        {
+            var outcome = status.StatusCode switch { 200 => "ok", 400 => "invalid", 409 => "conflict", _ => null };
+            if (outcome is not null) Record(ArchiveCount, "restore", outcome);
+        }
         return result;
     }
 

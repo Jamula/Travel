@@ -14,7 +14,7 @@ internal static class CosmosImportCommands
             var ids = SnapshotIds(trip);
             var items = await c.Etags(trip, ids);
             if (!items.Any(item => item.Id == ids[0])) return [];
-            return [CosmosRow.Map(("version", SnapshotVersion(trip, items)))];
+            return [CosmosRow.Map(("version", SnapshotVersion(trip, items.Select(item => (item.Id, item.ETag)))))];
         }
         if (n == "itinerary-command")
         {
@@ -216,7 +216,7 @@ internal static class CosmosImportCommands
             if (current is null) return [];
             var legacy = await c.Read("import-records", trip);
             var version = SnapshotVersion(trip, new[] { current, import, state, manual, calendar, legacy }.Where(item => item is not null)
-                .Select(item => item!.Item).Concat(pages!.Select(item => item.Item)));
+                .Select(item => (item!.Key, item.ETag)).Concat(pages!.Select(item => (item.Key, item.ETag))));
             if (list.Length == 0) return [CosmosRow.Map(("title", null), ("snapshot_version", version))];
             return list.Select(item =>
             {
@@ -431,7 +431,7 @@ internal static class CosmosImportCommands
     private static string[] SnapshotIds(string trip) => [CosmosRow.Id("trip", trip), CosmosRow.Id("import", trip),
         CosmosRow.Id("template-itinerary", trip), CosmosRow.Id("manual-itinerary", trip),
         CosmosRow.Id("import-calendar", trip), CosmosRow.Id("import-records", trip)];
-    private static string SnapshotVersion(string trip, IEnumerable<CosmosItem> items) =>
+    private static string SnapshotVersion(string trip, IEnumerable<(string Id, string? ETag)> items) =>
         string.Join("|", items.Where(item => item.Id != CosmosRow.Id("trip", trip)).OrderBy(item => item.Id, StringComparer.Ordinal)
             .Select(item => item.Id + "=" + item.ETag));
 

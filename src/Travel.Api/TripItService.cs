@@ -380,8 +380,9 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     public async Task<IResult> Preview(string trip, string user, string providerTripId, CancellationToken token) => await Run(async () =>
     {
         if (!await Owner(trip, user, token)) return Http.Error(Http.Forbidden);
-        var access = await RequireCredential(trip, user, token);
-        return Http.Json(await ReadDraft(providerTripId, access, token));
+        var generation = await Generation(trip, user, token);
+        var access = await RequireCredential(trip, user, token, generation);
+        return Http.Json(await ReadDraft(trip, user, generation, providerTripId, access, token));
     });
 
     public async Task<IResult> Select(string trip, string user, string? providerTripId, CancellationToken token) => await Run(async () =>
@@ -390,7 +391,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         if (string.IsNullOrWhiteSpace(providerTripId)) return Http.Error(Http.Invalid);
         var generation = await Generation(trip, user, token);
         var access = await RequireCredential(trip, user, token, generation);
-        var draft = await ReadDraft(providerTripId, access, token);
+        var draft = await ReadDraft(trip, user, generation, providerTripId, access, token);
         var now = Http.Stamp(clock.GetUtcNow());
         var id = TokenService.Hash(trip + "\0" + user + "\0" + providerTripId);
         var payload = TripItDrafts.Serialize(draft);
@@ -418,7 +419,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         return Http.Json(new { discarded = true, committed = false });
     });
 
-    private async Task<TripItDraft> ReadDraft(string providerTripId, TripItToken access, CancellationToken token)
+    private async Task<TripItDraft> ReadDraft(string trip, string user, long generation, string providerTripId, TripItToken access, CancellationToken token)
     {
         var root = await client.GetTrip(providerTripId, access, token);
         var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -426,14 +427,13 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         var warnings = new HashSet<string>(StringComparer.Ordinal);
         var bytes = 0;
         var items = 0;
-        if (!root.TryGetProperty("Trip", out var trip) || trip.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array))
-            throw new TripItException(HttpStatusCode.NotFound, "tripit_not_found", "The selected TripIt trip was not returned.");
-        fields["Trip"] = trip.Clone();
+        fields["Trip"] = TripItDrafts.SelectedTrip(root, providerTripId).Clone();
         ReadPage(root);
         var page = 1;
         int? maxPage = null;
         while (true)
         {
+            await ValidateDraftAccess(trip, user, generation, access, token);
             var objects = await client.ListObjects(providerTripId, page, access, token);
             var maximum = TripItDrafts.MaxPage(objects);
             if (maximum > MaxObjectPages) throw new TripItException(HttpStatusCode.BadGateway, "tripit_invalid_response", "TripIt returned too many object pages.");
@@ -447,6 +447,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
             if (maxPage is null || page >= maxPage) break;
             page++;
         }
+        await ValidateDraftAccess(trip, user, generation, access, token);
         var result = TripItDrafts.Map(providerTripId, JsonSerializer.SerializeToElement(fields), clock.GetUtcNow());
         return warnings.Count == 0 ? result : result with { Warnings = result.Warnings.Concat(warnings).Distinct().ToArray() };
 
@@ -469,6 +470,8 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
                 if (!indexes.TryGetValue(pair.Name, out var ids)) indexes[pair.Name] = ids = new(StringComparer.Ordinal);
                 foreach (var item in Objects(pair.Value))
                 {
+                    if (TripItDrafts.ObjectTripWarning(pair.Name, item, providerTripId) is { } mismatch)
+                    { warnings.Add(mismatch); continue; }
                     var count = ItemCount(item, MaxDraftItems - items);
                     if (count > MaxDraftItems - items) throw DraftTooLarge("The TripIt draft has too many items to process safely.");
                     items += count;
@@ -488,6 +491,17 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
                 }
             }
         }
+    }
+
+    private async Task ValidateDraftAccess(string trip, string user, long generation, TripItToken access, CancellationToken token)
+    {
+        if (!await Owner(trip, user, token))
+            throw new TripItException(HttpStatusCode.Forbidden, Http.Forbidden.Code, Http.Forbidden.Message);
+        if (await Generation(trip, user, token) != generation)
+            throw new TripItException(HttpStatusCode.Conflict, Http.Conflict.Code, Http.Conflict.Message);
+        var current = await RequireCredential(trip, user, token, generation);
+        if (!TokenService.Equal(current.Token, access.Token) || !TokenService.Equal(current.Secret, access.Secret))
+            throw new TripItException(HttpStatusCode.Conflict, Http.Conflict.Code, Http.Conflict.Message);
     }
 
     private static IEnumerable<JsonElement> Objects(JsonElement value)
@@ -557,8 +571,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     {
         var id = AccessId(trip, user);
         var row = (await data.Query(TripItSql.State, [id], token)).First;
-        return row is { } current && current.Text("kind") == "access" && current.Number("generation") == await Generation(trip, user, token) &&
-            (expectedGeneration is null || current.Number("generation") == expectedGeneration) ?
+        return row is { } current && current.Text("kind") == "access" && current.Number("generation") == (expectedGeneration ?? await Generation(trip, user, token)) ?
             Unprotect(current, id) : null;
     }
 

@@ -27,10 +27,10 @@ public static class MultiTrip
             new MultiTripService(data, clock).Settings(tripId, body, context, token)).WithMetadata(new OperationName("trip.settings"));
         api.MapPatch("/trips/{tripId}/settings", (string tripId, TripSettings body, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
             new MultiTripService(data, clock).Settings(tripId, body, context, token)).WithMetadata(new OperationName("trip.settings"));
-        api.MapPost("/trips/{tripId}/archive", async (string tripId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
-            await new MultiTripService(data, clock).Lifecycle(tripId, await ReadLifecycle(context, token), true, context, token)).WithMetadata(new OperationName("trip.archive"));
-        api.MapPost("/trips/{tripId}/restore", async (string tripId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
-            await new MultiTripService(data, clock).Lifecycle(tripId, await ReadLifecycle(context, token), false, context, token)).WithMetadata(new OperationName("trip.restore"));
+        api.MapPost("/trips/{tripId}/archive", (string tripId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
+            new MultiTripService(data, clock).Lifecycle(tripId, true, context, token)).WithMetadata(new OperationName("trip.archive"));
+        api.MapPost("/trips/{tripId}/restore", (string tripId, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
+            new MultiTripService(data, clock).Lifecycle(tripId, false, context, token)).WithMetadata(new OperationName("trip.restore"));
         api.MapPost("/trips/{tripId}/members", (string tripId, AddMember body, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
             new MultiTripService(data, clock).Member(tripId, body.UserId, body.Role, "add", context, token)).WithMetadata(new OperationName("member.add"));
         api.MapPut("/trips/{tripId}/members/{userId}", (string tripId, string userId, MemberRequest body, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token) =>
@@ -59,10 +59,6 @@ public static class MultiTrip
             new MultiTripService(data, clock).ClonedEntries(tripId, context, token)).WithMetadata(new OperationName("trip.template_entries"));
         return routes;
     }
-
-    private static async Task<LifecycleRequest?> ReadLifecycle(HttpContext context, CancellationToken token) =>
-        context.Request.ContentLength is null or 0 && !context.Request.Headers.ContainsKey("Transfer-Encoding") ? null :
-        await context.Request.ReadFromJsonAsync<LifecycleRequest>(token);
 }
 
 public sealed record TripCreate(string Title, string Slug, DateOnly? StartDate = null, DateOnly? EndDate = null);
@@ -89,7 +85,11 @@ public sealed class TripSettings
     [JsonIgnore] public bool HasPreferences { get; private set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }
-public sealed record LifecycleRequest(long? Revision = null);
+public sealed record LifecycleRequest(long? Revision = null)
+{
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+    internal bool Valid => (Revision is null or >= 1) && Extra is not { Count: > 0 };
+}
 public sealed record AddMember(string UserId, string Role);
 public sealed record TemplateRequest(string? Name, List<TemplateEntry>? Entries = null)
 {
@@ -173,16 +173,45 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
         return result.First is null ? Http.Error(Http.Conflict) : await Trip(tripId, context, token);
     }
 
-    public async Task<IResult> Lifecycle(string tripId, LifecycleRequest? body, bool archive, HttpContext context, CancellationToken token)
+    public async Task<IResult> Lifecycle(string tripId, LifecycleRequest? body, bool archive, HttpContext context, CancellationToken token, string? deniedOperation = null)
+    {
+        if (await LifecycleDenied(tripId, archive, context, token, deniedOperation) is { } denied) return denied;
+        return body?.Valid == false ? Http.Error(Http.Invalid) : await ChangeLifecycle(tripId, body, archive, context, token);
+    }
+
+    public async Task<IResult> Lifecycle(string tripId, bool archive, HttpContext context, CancellationToken token, string? deniedOperation = null)
+    {
+        if (await LifecycleDenied(tripId, archive, context, token, deniedOperation) is { } denied) return denied;
+        var body = await ReadLifecycle(context, token);
+        return body?.Valid == false ? Http.Error(Http.Invalid) : await ChangeLifecycle(tripId, body, archive, context, token);
+    }
+
+    private async Task<IResult?> LifecycleDenied(string tripId, bool archive, HttpContext context, CancellationToken token, string? deniedOperation)
     {
         if (!Id(tripId)) return Http.Error(Http.NotFound);
         var access = await Access(tripId, context, token);
         if (access is null) return Http.Error(Http.NotFound);
-        if (access != "owner") return Denied(archive ? "trip.archive" : "trip.restore");
-        if (body?.Revision is < 1) return Http.Error(Http.Invalid);
+        return access == "owner" ? null : Denied(deniedOperation ?? (archive ? "trip.archive" : "trip.restore"));
+    }
+
+    private async Task<IResult> ChangeLifecycle(string tripId, LifecycleRequest? body, bool archive, HttpContext context, CancellationToken token)
+    {
         var result = await data.Query(M03Sql.Lifecycle, [TokenService.NewId(), archive ? "trip_archive" : "trip_restore", Actor(context),
             tripId, body?.Revision, Now, tripId, Actor(context), body?.Revision, tripId, body?.Revision, tripId, archive ? 1 : 0, archive ? 1 : 0], token);
         return result.First is null ? Http.Error(Http.Conflict) : await Trip(tripId, context, token);
+    }
+
+    private static async Task<LifecycleRequest?> ReadLifecycle(HttpContext context, CancellationToken token)
+    {
+        if (context.Request.ContentLength is null or 0 && !context.Request.Headers.ContainsKey("Transfer-Encoding")) return null;
+        try
+        {
+            return await context.Request.ReadFromJsonAsync<LifecycleRequest>(token) ?? throw new BadHttpRequestException("A lifecycle request must be an object.");
+        }
+        catch (JsonException)
+        {
+            throw new BadHttpRequestException("A lifecycle request must be an object.");
+        }
     }
 
     public async Task<IResult> Member(string tripId, string? userId, string? role, string operation, HttpContext context, CancellationToken token)

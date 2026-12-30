@@ -46,6 +46,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     private bool schedulerStarted;
     private bool collaborationIndexStarted;
     private bool cleanupStarted;
+    private bool pdfSweepStarted;
 
     public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
 
@@ -89,6 +90,11 @@ public sealed class TravelApiPipeline : IAsyncDisposable
             await Cleanup.StartAsync(token);
             cleanupStarted = true;
         }
+        if (!pdfSweepStarted)
+        {
+            await PdfSweep.StartAsync(token);
+            pdfSweepStarted = true;
+        }
         if (options.UnattendedRemindersEnabled != true) return;
         if (options.ReminderSchedulingSeconds == 0 || schedulerStarted) return;
         await Scheduler.StartAsync(token);
@@ -106,15 +112,27 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         }
         finally
         {
-            if (cleanupStarted)
+            try
             {
-                await Cleanup.StopAsync(token);
-                cleanupStarted = false;
+                if (pdfSweepStarted)
+                {
+                    await PdfSweep.StopAsync(token);
+                    pdfSweepStarted = false;
+                }
+            }
+            finally
+            {
+                if (cleanupStarted)
+                {
+                    await Cleanup.StopAsync(token);
+                    cleanupStarted = false;
+                }
             }
         }
     }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
     private TripItCleanupService Cleanup => app.Services.GetRequiredService<TripItCleanupService>();
+    private PdfDraftSweeper PdfSweep => app.Services.GetServices<IHostedService>().OfType<PdfDraftSweeper>().Single();
 
     internal async Task StartCollaborationIndexAsync(CancellationToken token)
     {
@@ -177,8 +195,12 @@ public sealed class TravelApiPipeline : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try { await StopCollaborationIndexAsync(CancellationToken.None); }
-        finally { await app.DisposeAsync(); }
+        try { await StopBackgroundServicesAsync(CancellationToken.None); }
+        finally
+        {
+            try { await StopCollaborationIndexAsync(CancellationToken.None); }
+            finally { await app.DisposeAsync(); }
+        }
     }
 
     private sealed class EndpointFeature : IEndpointFeature

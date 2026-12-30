@@ -11,6 +11,7 @@ const wrangler = join(dirname(require.resolve("wrangler/package.json")), "bin", 
 const cwd = fileURLToPath(new URL("..", import.meta.url));
 const legacy = "0011_m08_tripit.sql";
 const renamed = "0014_m08_tripit.sql";
+const freshness = "0011_m07_freshness.sql";
 const timestamp = "2026-01-01T00:00:00.000Z";
 
 function d1(state, ...args) {
@@ -36,7 +37,7 @@ function execute(state, ...args) {
   return JSON.parse(result.stdout);
 }
 
-test("Wrangler reapplies the renamed TripIt migration once for a legacy D1 database", t => {
+function verifyLegacyUpgrade(freshnessFirst, t) {
   const stateRoot = join(cwd, ".wrangler");
   mkdirSync(stateRoot, { recursive: true });
   const state = mkdtempSync(join(stateRoot, "travel-d1-"));
@@ -48,6 +49,14 @@ test("Wrangler reapplies the renamed TripIt migration once for a legacy D1 datab
     UPDATE d1_migrations SET name='${legacy}' WHERE name='${renamed}';
     DELETE FROM schema_migrations WHERE version=14;
     UPDATE schema_migrations SET applied_at='${timestamp}' WHERE version IN (11,12);
+    ${freshnessFirst ? "" : `
+      DELETE FROM d1_migrations WHERE name='${freshness}';
+      DROP TRIGGER m07_reminder_source_schedule;
+      DROP TABLE m07_reminder_source_commands;
+      DROP TABLE m07_reminder_sources;
+      DELETE FROM schema_migrations WHERE version=11;
+      INSERT INTO schema_migrations(version,applied_at) VALUES(11,'${timestamp}');
+    `}
     INSERT INTO users(id,display_name,created_at) VALUES('owner','Synthetic owner','2026-01-01');
     INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES('trip','synthetic','Synthetic trip','2026-01-01','2026-01-01');
     INSERT INTO tripit_state(id,trip_id,owner_id,kind,token,secret,expires_at,created_at,generation)
@@ -57,17 +66,45 @@ test("Wrangler reapplies the renamed TripIt migration once for a legacy D1 datab
     INSERT INTO tripit_generation(trip_id,owner_id,generation) VALUES('trip','owner',3);
   `);
   assert.equal(execute(state, "--file", seed).every(result => result.success), true);
+  const before = execute(state, "--command", `
+    SELECT
+      (SELECT COUNT(*) FROM d1_migrations WHERE name='${freshness}') AS freshnessCount,
+      (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='m07_reminder_sources') AS freshnessTable,
+      (SELECT COUNT(*) FROM d1_migrations WHERE name='${legacy}') AS legacyCount,
+      (SELECT COUNT(*) FROM d1_migrations WHERE name='${renamed}') AS renamedCount,
+      (SELECT applied_at FROM schema_migrations WHERE version=11) AS freshnessAt,
+      (SELECT COUNT(*) FROM schema_migrations WHERE version=14) AS renamedVersion
+  `);
+  assert.equal(before[0].success, true);
+  assert.deepEqual(before[0].results, [{
+    freshnessCount: Number(freshnessFirst),
+    freshnessTable: Number(freshnessFirst),
+    legacyCount: 1,
+    renamedCount: 0,
+    freshnessAt: timestamp,
+    renamedVersion: 0
+  }]);
 
   const pending = apply(state);
   assert.match(pending, /0014_m08_tripit\.sql/);
-  assert.match(pending, /applying 1 migration\(s\)/);
-  assert.doesNotMatch(pending, /0011_m07_freshness\.sql|0012_m02_itinerary_editor\.sql/);
+  assert.match(pending, freshnessFirst ? /applying 1 migration\(s\)/ : /applying 2 migration\(s\)/);
+  if (freshnessFirst) {
+    assert.doesNotMatch(pending, /0011_m07_freshness\.sql/);
+  } else {
+    assert.match(pending, /0011_m07_freshness\.sql/);
+    assert.ok(pending.indexOf(freshness) < pending.indexOf(renamed));
+  }
+  assert.doesNotMatch(pending, /0012_m02_itinerary_editor\.sql/);
   assert.match(apply(state), /No migrations to apply/);
 
   const results = execute(state, "--command", `
     SELECT
       (SELECT COUNT(*) FROM d1_migrations WHERE name='${legacy}') AS legacyCount,
       (SELECT COUNT(*) FROM d1_migrations WHERE name='${renamed}') AS renamedCount,
+      (SELECT COUNT(*) FROM d1_migrations WHERE name='${freshness}') AS freshnessCount,
+      (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='m07_reminder_sources') AS freshnessTable,
+      (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='m07_reminder_source_commands') AS freshnessCommands,
+      (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='m07_reminder_source_schedule') AS freshnessTrigger,
       (SELECT COUNT(*) FROM schema_migrations WHERE version IN (11,12,14)) AS versionCount,
       (SELECT applied_at FROM schema_migrations WHERE version=11) AS freshnessAt,
       (SELECT applied_at FROM schema_migrations WHERE version=12) AS itineraryAt,
@@ -82,6 +119,10 @@ test("Wrangler reapplies the renamed TripIt migration once for a legacy D1 datab
   assert.deepEqual(results[0].results, [{
     legacyCount: 1,
     renamedCount: 1,
+    freshnessCount: 1,
+    freshnessTable: 1,
+    freshnessCommands: 1,
+    freshnessTrigger: 1,
     versionCount: 3,
     freshnessAt: timestamp,
     itineraryAt: timestamp,
@@ -91,4 +132,7 @@ test("Wrangler reapplies the renamed TripIt migration once for a legacy D1 datab
     payload: '{"id":"synthetic"}',
     generation: 3
   }]);
-});
+}
+
+test("Wrangler reapplies the renamed TripIt migration once when M07 is present", t => verifyLegacyUpgrade(true, t));
+test("Wrangler reapplies the renamed TripIt migration once when M07 is absent", t => verifyLegacyUpgrade(false, t));

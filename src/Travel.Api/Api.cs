@@ -29,7 +29,9 @@ public static class Api
         services.AddReliability();
         services.AddPdfImport();
         services.AddTravelOidc(options.Oidc, environment);
-        services.AddHostedService<ReminderScheduler>();
+        services.AddHostedService(provider => new ReminderScheduler(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<IOptions<TravelOptions>>(), provider.GetRequiredService<ILogger<ReminderScheduler>>(),
+            provider.GetService<TimeProvider>(), azureFunctions));
         if (environment.IsDevelopment())
             services.AddCors(cors => cors.AddPolicy("local-pwa", policy => policy.WithOrigins(options.AllowedOrigins)
                 .AllowAnyHeader().AllowAnyMethod().AllowCredentials()));

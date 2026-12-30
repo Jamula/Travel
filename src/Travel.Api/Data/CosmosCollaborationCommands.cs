@@ -56,21 +56,14 @@ internal static class CosmosCollaborationCommands
                 return [CosmosRow.Map(("actor_id", grant.Text("actor_id")), ("trip_id", grant.Text("trip_id")), ("scope", grant.Text("scope")),
                     ("session_id", session.Text("id")), ("csrf_hash", session.Text("csrf_hash")), ("is_owner", user.Number("is_owner")))];
             case "mcp-external-authenticate":
-                var bound = (await c.List("grant")).FirstOrDefault(row => row.Text("external_issuer") == S(a[0]) &&
-                    row.Text("external_subject_hash") == S(a[1]) && row.Text("revoked_at") is null &&
-                    CosmosCommands.Active(row.Text("expires_at"), S(a[2])));
-                if (bound is null || await c.Session(bound.Text("session_id")) is not { } externalSession || externalSession.Text("user_id") != bound.Text("actor_id") ||
-                    externalSession.Text("revoked_at") is not null || !CosmosCommands.Active(externalSession.Text("expires_at"), S(a[3])) ||
-                    await c.User(bound.Text("actor_id")) is not { } externalUser || await c.Member(bound.Text("trip_id"), bound.Text("actor_id")) is null) return [];
+                var bound = await SubjectGrant(c, S(a[0]), S(a[1]), S(a[2]), S(a[3]), null, true);
+                if (bound is null || await c.Session(bound.Text("session_id")) is not { } externalSession ||
+                    await c.User(bound.Text("actor_id")) is not { } externalUser) return [];
                 return [CosmosRow.Map(("actor_id", bound.Text("actor_id")), ("trip_id", bound.Text("trip_id")), ("scope", bound.Text("scope")),
                     ("session_id", externalSession.Text("id")), ("csrf_hash", externalSession.Text("csrf_hash")), ("is_owner", externalUser.Number("is_owner")))];
             case "mcp-bound-grant":
-                var owned = (await c.List("grant")).FirstOrDefault(row => row.Text("external_issuer") == S(a[0]) &&
-                    row.Text("external_subject_hash") == S(a[1]) && row.Text("actor_id") == S(a[2]) &&
-                    row.Text("revoked_at") is null && CosmosCommands.Active(row.Text("expires_at"), S(a[3])));
-                if (owned is null || await c.Session(owned.Text("session_id")) is not { } ownedSession ||
-                    ownedSession.Text("user_id") != owned.Text("actor_id") || ownedSession.Text("revoked_at") is not null ||
-                    !CosmosCommands.Active(ownedSession.Text("expires_at"), S(a[4]))) return [];
+                var owned = await SubjectGrant(c, S(a[0]), S(a[1]), S(a[3]), S(a[4]), S(a[2]), false);
+                if (owned is null) return [];
                 return [CosmosRow.Map(("id", owned.Text("id")))];
             case "mcp-find":
                 var mcp = await c.Read("mcp", S(a[0])!, S(a[1])!, S(a[2])!);
@@ -185,25 +178,19 @@ internal static class CosmosCollaborationCommands
                 var expiry = Compare(S(a[7]), session.Text("expires_at")) < 0 ? S(a[7]) : session.Text("expires_at");
                 if (n == "grant-bound")
                 {
-                    foreach (var old in await c.List("grant"))
-                    {
-                        if (old.Text("external_issuer") != S(a[15]) || old.Text("external_subject_hash") != S(a[16])) continue;
-                        var oldSession = await c.Session(old.Text("session_id"));
-                        if (old.Text("revoked_at") is null && CosmosCommands.Active(old.Text("expires_at"), S(a[17])) && oldSession is not null &&
-                            oldSession.Text("user_id") == old.Text("actor_id") && oldSession.Text("revoked_at") is null &&
-                            CosmosCommands.Active(oldSession.Text("expires_at"), S(a[18]))) return [];
-                        old.Values["external_issuer"] = null; old.Values["external_subject_hash"] = null; old.Values["external_bound_at"] = null; c.Put(old);
-                    }
+                    if (await SubjectConflict(c, S(a[15]), S(a[16]), S(a[17]), S(a[18]), null)) return [];
                 }
                 c.New("grant", [S(a[0])!], CosmosRow.Map(("id", a[0]), ("actor_id", a[1]), ("trip_id", a[2]), ("session_id", a[3]),
                     ("token_hash", a[4]), ("scope", a[5]), ("created_at", a[6]), ("expires_at", expiry), ("revoked_at", null),
                     ("external_issuer", n == "grant-bound" ? a[13] : null), ("external_subject_hash", n == "grant-bound" ? a[14] : null),
                     ("external_bound_at", n == "grant-bound" ? a[6] : null)), S(a[2]));
                 c.New("grant-token", [tokenHash], CosmosRow.Map(("grant_id", a[0]), ("trip_id", a[2])), S(a[2]));
+                if (n == "grant-bound") await SetSubject(c, S(a[13]), S(a[14]), S(a[0]));
                 return [CosmosRow.Map(("id", a[0]), ("expires_at", expiry))];
             case "mcp-revoke":
                 var revoke = await c.Read("grant", S(a[1])!);
                 if (revoke is null || revoke.Text("actor_id") != S(a[2]) || revoke.Text("revoked_at") is not null) return [];
+                await ClearSubject(c, revoke);
                 revoke.Values["revoked_at"] = a[0];
                 revoke.Values["external_issuer"] = null; revoke.Values["external_subject_hash"] = null; revoke.Values["external_bound_at"] = null; c.Put(revoke);
                 if (revoke.Text("token_hash") is { } revokeHash && await c.Read("grant-token", revokeHash) is { } revokeIndex &&
@@ -221,19 +208,15 @@ internal static class CosmosCollaborationCommands
                     n == "mcp-bind" && await c.Member(binding.Text("trip_id"), bindingActor) is null) return [];
                 if (n == "mcp-bind")
                 {
-                    foreach (var old in await c.List("grant"))
-                    {
-                        if (old.Key == binding.Key || old.Text("external_issuer") != S(a[8]) || old.Text("external_subject_hash") != S(a[9])) continue;
-                        var oldSession = await c.Session(old.Text("session_id"));
-                        if (old.Text("revoked_at") is null && CosmosCommands.Active(old.Text("expires_at"), S(a[10])) && oldSession is not null &&
-                            oldSession.Text("user_id") == old.Text("actor_id") && oldSession.Text("revoked_at") is null &&
-                            CosmosCommands.Active(oldSession.Text("expires_at"), S(a[11]))) return [];
-                        old.Values["external_issuer"] = null; old.Values["external_subject_hash"] = null; old.Values["external_bound_at"] = null; c.Put(old);
-                    }
+                    if (await SubjectConflict(c, S(a[8]), S(a[9]), S(a[10]), S(a[11]), binding.Text("id"))) return [];
+                    if (binding.Text("external_issuer") != S(a[0]) || binding.Text("external_subject_hash") != S(a[1]))
+                        await ClearSubject(c, binding);
+                    await SetSubject(c, S(a[0]), S(a[1]), binding.Text("id"));
                     binding.Values["external_issuer"] = a[0]; binding.Values["external_subject_hash"] = a[1]; binding.Values["external_bound_at"] = a[2];
                 }
                 else
                 {
+                    await ClearSubject(c, binding);
                     binding.Values["external_issuer"] = null; binding.Values["external_subject_hash"] = null; binding.Values["external_bound_at"] = null;
                 }
                 c.Put(binding);
@@ -242,6 +225,87 @@ internal static class CosmosCollaborationCommands
                 return await Mcp(a, c);
             default: throw new DataUnavailableException();
         }
+    }
+
+    private static bool SubjectMatches(CosmosRow row, string? issuer, string? subject) =>
+        issuer is not null && subject is not null && row.Text("external_issuer") == issuer && row.Text("external_subject_hash") == subject;
+
+    private static async Task<CosmosRow?> SubjectGrant(CosmosContext c, string? issuer, string? subject, string? grantNow, string? sessionNow,
+        string? actor, bool membership)
+    {
+        if (issuer is null || subject is null) return null;
+        var index = await c.Read("grant-subject", issuer, subject);
+        if (index is not null)
+        {
+            var id = index.Text("grant_id");
+            var grant = id is null ? null : await c.Read("grant", id);
+            return grant is not null && await LiveSubject(c, grant, issuer, subject, grantNow, sessionNow, actor, membership) ? grant : null;
+        }
+        foreach (var candidate in await c.SubjectGrants())
+        {
+            if (!SubjectMatches(candidate, issuer, subject) || candidate.Text("id") is not { } id) continue;
+            var grant = await c.Fresh("grant", id);
+            if (grant is not null && await LiveSubject(c, grant, issuer, subject, grantNow, sessionNow, actor, membership)) return grant;
+        }
+        return null;
+    }
+
+    private static async Task<bool> LiveSubject(CosmosContext c, CosmosRow grant, string? issuer, string? subject, string? grantNow, string? sessionNow,
+        string? actor = null, bool membership = false)
+    {
+        if (!SubjectMatches(grant, issuer, subject) || actor is not null && grant.Text("actor_id") != actor ||
+            grant.Text("revoked_at") is not null || !CosmosCommands.Active(grant.Text("expires_at"), grantNow) ||
+            await c.Session(grant.Text("session_id")) is not { } session || session.Text("user_id") != grant.Text("actor_id") ||
+            session.Text("revoked_at") is not null || !CosmosCommands.Active(session.Text("expires_at"), sessionNow)) return false;
+        return !membership || await c.Member(grant.Text("trip_id"), grant.Text("actor_id")) is not null;
+    }
+
+    private static async Task<bool> SubjectConflict(CosmosContext c, string? issuer, string? subject, string? grantNow, string? sessionNow, string? target)
+    {
+        if (issuer is null || subject is null) return true;
+        var index = await c.Read("grant-subject", issuer, subject);
+        if (index is not null)
+        {
+            if (index.Text("grant_id") is not { } id) return false;
+            var old = await c.Read("grant", id);
+            if (old is null || !SubjectMatches(old, issuer, subject)) return false;
+            if (old.Text("id") == target) return false;
+            if (await LiveSubject(c, old, issuer, subject, grantNow, sessionNow)) return true;
+            ClearGrantSubject(c, old);
+            return false;
+        }
+        foreach (var candidate in await c.SubjectGrants())
+        {
+            if (!SubjectMatches(candidate, issuer, subject) || candidate.Text("id") is not { } id || id == target) continue;
+            var old = await c.Fresh("grant", id);
+            if (old is null || !SubjectMatches(old, issuer, subject)) continue;
+            if (await LiveSubject(c, old, issuer, subject, grantNow, sessionNow)) return true;
+            ClearGrantSubject(c, old);
+        }
+        return false;
+    }
+
+    private static void ClearGrantSubject(CosmosContext c, CosmosRow grant)
+    {
+        grant.Values["external_issuer"] = null; grant.Values["external_subject_hash"] = null; grant.Values["external_bound_at"] = null;
+        c.Put(grant);
+    }
+
+    private static async Task SetSubject(CosmosContext c, string? issuer, string? subject, string? grant)
+    {
+        if (issuer is null || subject is null) return;
+        var index = await c.Read("grant-subject", issuer, subject);
+        if (index is null) c.New("grant-subject", [issuer, subject], CosmosRow.Map(("grant_id", grant)));
+        else if (index.Text("grant_id") != grant) { index.Values["grant_id"] = grant; c.Put(index); }
+    }
+
+    private static async Task ClearSubject(CosmosContext c, CosmosRow grant)
+    {
+        var issuer = grant.Text("external_issuer"); var subject = grant.Text("external_subject_hash");
+        if (issuer is null || subject is null) return;
+        var index = await c.Read("grant-subject", issuer, subject);
+        // Keep a tombstone so a stale legacy grant list cannot resurrect an explicitly removed binding.
+        if (index is null || index.Text("grant_id") == grant.Text("id")) await SetSubject(c, issuer, subject, null);
     }
 
     private static async Task<IReadOnlyList<object?>> Collaboration(string n, object?[] a, CosmosContext c)

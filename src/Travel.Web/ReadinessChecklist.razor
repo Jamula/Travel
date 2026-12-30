@@ -24,9 +24,14 @@
                     @if (ReadinessEvidence.SafeSourceUrl(readiness.SourceUrl) is { } source)
                     {
                         <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(readiness.OfficialLink, source) ? "Official entry guidance" : "Entry guidance")</a></p>
+                        <p>@ReadinessEvidence.LinkLabel(readiness.OfficialLink)</p>
                         @if (!string.IsNullOrWhiteSpace(readiness.SourceReference)) { <p>Source: @readiness.SourceReference</p> }
                     }
                     else { <p>No source link has been recorded.</p> }
+                    @if (readiness.SourceId is not null && ReadinessEvidence.SafeSourceUrl(readiness.SourceUrl) is null)
+                    {
+                        <p>@ReadinessEvidence.LinkLabel(null)</p>
+                    }
                     @if (readiness.SourceId is not null)
                     {
                         <p>Source freshness: @ReadinessEvidence.Label(ReadinessEvidence.Freshness(readiness.SourceStatus, readiness.SourceExpiresAt)).</p>
@@ -71,6 +76,11 @@
                             @if (ReadinessEvidence.SafeSourceUrl(document.SourceUrl) is { } source)
                             {
                                 <p><a href="@source" target="_blank" rel="noopener noreferrer">@(ReadinessEvidence.Official(document.OfficialLink, source) ? "Official document source" : "Document source")</a></p>
+                                <p>@ReadinessEvidence.LinkLabel(document.OfficialLink)</p>
+                            }
+                            else if (document.SourceId is not null)
+                            {
+                                <p>@ReadinessEvidence.LinkLabel(null)</p>
                             }
                         </li>
                     }

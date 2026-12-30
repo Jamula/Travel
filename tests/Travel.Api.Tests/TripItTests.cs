@@ -487,6 +487,56 @@ public sealed class TripItTests
     }
 
     [TestMethod]
+    [DataRow(false, 1, "revoke")]
+    [DataRow(false, 2, "revoke")]
+    [DataRow(true, 1, "revoke")]
+    [DataRow(true, 2, "revoke")]
+    [DataRow(false, 1, "demote")]
+    [DataRow(false, 2, "demote")]
+    [DataRow(true, 1, "demote")]
+    [DataRow(true, 2, "demote")]
+    [DataRow(false, 1, "replace")]
+    [DataRow(false, 2, "replace")]
+    [DataRow(true, 1, "replace")]
+    [DataRow(true, 2, "replace")]
+    public async Task Draft_pagination_rechecks_owner_and_credential_before_more_calls_and_return(bool select, int page, string change)
+    {
+        var handler = new Handler { PauseObjectPage = page };
+        await using var factory = await Factory.Start(handler);
+        var owner = await factory.Bootstrap();
+        var next = change == "demote" ? await factory.Member(owner, "owner") : null;
+        var path = $"/api/v1/trips/{owner.Trip}/integrations/tripit";
+        var start = await Body(await factory.Send("POST", path + "/authorization", owner));
+        var callback = new Uri(Query(new Uri(start.Get("authorizationUrl")).Query, "oauth_callback"));
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", callback.PathAndQuery + "&oauth_token=request-token", origin: "")).StatusCode);
+        var pending = select ? factory.Send("POST", path + "/drafts", owner, new { providerTripId = "100" }) :
+            factory.Send("GET", path + "/trips/100", owner);
+        await handler.DraftStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (change == "revoke")
+            Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", path + "/authorization", owner)).StatusCode);
+        else if (change == "demote")
+        {
+            var member = (await Body(await factory.Send("GET", "/api/v1/auth/session", owner))).Get("userId");
+            var membership = $"/api/v1/trips/{owner.Trip}/members/{member}";
+            Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("PUT", membership, next, new { role = "viewer" })).StatusCode);
+        }
+        else
+        {
+            handler.AccessToken = "replacement-token";
+            handler.AccessSecret = "replacement-secret";
+            var replacement = await Body(await factory.Send("POST", path + "/authorization", owner));
+            var replacementCallback = new Uri(Query(new Uri(replacement.Get("authorizationUrl")).Query, "oauth_callback"));
+            Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", replacementCallback.PathAndQuery + "&oauth_token=request-token", origin: "")).StatusCode);
+        }
+        handler.DraftRelease.SetResult();
+        var response = await pending;
+        Assert.AreEqual(change == "demote" ? HttpStatusCode.Forbidden : HttpStatusCode.Conflict, response.StatusCode, await response.Content.ReadAsStringAsync());
+        Assert.IsFalse((await response.Content.ReadAsStringAsync()).Contains("Synthetic flight", StringComparison.Ordinal));
+        Assert.AreEqual(page, handler.Calls.Count(call => call.Path.StartsWith("/v1/list/object/", StringComparison.Ordinal)));
+        Assert.AreEqual(0, await factory.Count("tripit_drafts"));
+    }
+
+    [TestMethod]
     public async Task Targeted_invite_demotion_clears_remaining_private_state()
     {
         await using var factory = await Factory.Start(new Handler());
@@ -700,6 +750,9 @@ public sealed class TripItTests
         public bool Oversized { get; set; }
         public bool PauseAccess { get; set; }
         public bool PauseDraft { get; set; }
+        public int? PauseObjectPage { get; set; }
+        public string AccessToken { get; set; } = "access-token";
+        public string AccessSecret { get; set; } = "access-secret";
         public TaskCompletionSource AccessStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource AccessRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource DraftStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -721,7 +774,7 @@ public sealed class TripItTests
             if (path == "/oauth/access_token")
             {
                 if (PauseAccess) { AccessStarted.SetResult(); await AccessRelease.Task.WaitAsync(cancellationToken); }
-                return Text("oauth_token=access-token&oauth_token_secret=access-secret");
+                return Text("oauth_token=" + AccessToken + "&oauth_token_secret=" + AccessSecret);
             }
             if (path == "/oauth/revoke") return Text("");
             if (path.StartsWith("/v1/get/note/", StringComparison.Ordinal)) return Text("""{"NoteObject":{"id":"110","trip_id":"100","display_name":"Synthetic note"}}""");
@@ -736,9 +789,13 @@ public sealed class TripItTests
                     """);
             }
             if (path.StartsWith("/v1/list/object/", StringComparison.Ordinal))
-                return Text(path.Contains("/page_num/1/", StringComparison.Ordinal) ?
+            {
+                var page = path.Contains("/page_num/1/", StringComparison.Ordinal) ? 1 : 2;
+                if (PauseObjectPage == page) { DraftStarted.SetResult(); await DraftRelease.Task.WaitAsync(cancellationToken); }
+                return Text(page == 1 ?
                     """{"AirObject":{"id":"101","trip_id":"100","display_name":"Synthetic flight","Segment":{"id":"111","StartDateTime":{"date":"2027-04-02","time":"09:30:00","timezone":"Asia/Singapore","utc_offset":"+08:00"},"start_airport_code":"SFO","end_airport_code":"SIN"}},"CarObject":{"id":"103","trip_id":"100","display_name":"Synthetic car"},"ParkingObject":{"id":"104","display_name":"Synthetic parking"},"RailObject":{"id":"105","display_name":"Synthetic rail"},"TransportObject":{"id":"106","display_name":"Synthetic transfer"},"CruiseObject":{"id":"107","display_name":"Synthetic cruise"},"RestaurantObject":{"id":"108","display_name":"Synthetic restaurant"},"ActivityObject":{"id":"109","display_name":"Synthetic activity"},"NoteObject":{"id":"110","trip_id":"100","text":"private-provider-sentinel"},"max_page":2,"Warning":{"description":"private-provider-sentinel"}}""" :
                     """{"AirObject":{"id":"112","trip_id":"100","display_name":"Synthetic cancelled","is_cancelled":true},"max_page":2}""");
+            }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 

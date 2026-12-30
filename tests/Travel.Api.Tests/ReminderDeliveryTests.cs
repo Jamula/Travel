@@ -71,6 +71,57 @@ public sealed class ReminderDeliveryTests
     }
 
     [TestMethod]
+    [DataRow("sqlite", false)]
+    [DataRow("sqlite", true)]
+    [DataRow("cosmos", false)]
+    [DataRow("cosmos", true)]
+    public async Task Concurrent_owner_retries_of_a_failed_attempt_claim_only_once(string provider, bool explicitAttempt)
+    {
+        using var fixture = new Fixture(provider);
+        var contract = new Contract();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivery = new Delivery(contract) { Plan = _ => Task.FromResult(TravelNotificationStatus.Rejected) };
+        await using var host = await Host.Start(fixture.Gateway, fixture.Clock, delivery);
+        var owner = await host.Bootstrap();
+        var id = (await host.Schedule(owner)).Text("id");
+        var key = "travel-reminder:" + id;
+        Assert.AreEqual("rejected", (await host.Dispatch(owner)).Single().Text("failure"));
+        delivery.Plan = async _ =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return TravelNotificationStatus.Accepted;
+        };
+        var first = host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner, new { attempt = 1 });
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var duplicate = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner,
+                explicitAttempt ? new { attempt = 1 } : null);
+            Assert.AreEqual(HttpStatusCode.OK, duplicate.StatusCode);
+            var submitting = await host.Body(duplicate);
+            Assert.AreEqual("submitting", submitting.Text("state"));
+            Assert.AreEqual(2L, submitting.Number("attempts"));
+            Assert.IsFalse(submitting.GetProperty("retryable").GetBoolean());
+            Assert.HasCount(2, contract.Calls);
+            Assert.HasCount(0, contract.Effects);
+            await AssertAttempts(fixture, id, key, ("failed", "rejected"), ("submitting", null));
+
+            release.SetResult();
+            var response = await first.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            var accepted = await host.Body(response);
+            Assert.AreEqual("accepted", accepted.Text("state"));
+            Assert.AreEqual(2L, accepted.Number("attempts"));
+            Assert.IsTrue(contract.Calls.All(call => call.IdempotencyKey == key));
+            CollectionAssert.AreEqual(new[] { key }, contract.Effects);
+            await AssertAttempts(fixture, id, key, ("failed", "rejected"), ("accepted", null));
+        }
+        finally { release.TrySetResult(); await first; }
+    }
+
+    [TestMethod]
     [DataRow("sqlite")]
     [DataRow("cosmos")]
     public async Task Ambiguous_external_acceptance_is_replayed_once_after_a_restart(string provider)
@@ -354,6 +405,132 @@ public sealed class ReminderDeliveryTests
         Assert.AreEqual("accepted", repaired.Text("state"));
         Assert.AreEqual(3L, repaired.Number("attempts"));
         await AssertAttempts(fixture, id, key, ("failed", "rejected"), ("failed", "rejected"), ("accepted", null));
+    }
+
+    [TestMethod]
+    [DataRow("finish", false)]
+    [DataRow("finish", true)]
+    [DataRow("recover", false)]
+    [DataRow("recover", true)]
+    [DataRow("retry", false)]
+    [DataRow("retry", true)]
+    public async Task Cosmos_reconstructs_missing_current_attempt_history_with_the_stable_key(string operation, bool missingHistory)
+    {
+        using var fixture = new Fixture("cosmos");
+        var contract = new Contract();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivery = new Delivery(contract) { Plan = _ => Task.FromResult(TravelNotificationStatus.Rejected) };
+        await using var host = await Host.Start(fixture.Gateway, fixture.Clock, delivery);
+        var owner = await host.Bootstrap();
+        var id = (await host.Schedule(owner)).Text("id");
+        var key = "travel-reminder:" + id;
+        if (operation == "retry") Assert.AreEqual("rejected", (await host.Dispatch(owner)).Single().Text("failure"));
+        delivery.Plan = async _ =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return TravelNotificationStatus.Accepted;
+        };
+        Task<IReadOnlyList<JsonElement>>? dispatch = operation == "retry" ? null :
+            new ReliabilityService(fixture.Gateway, fixture.Clock, delivery).DispatchDueAsync(owner.Trip, 1, default);
+        try
+        {
+            if (dispatch is not null) await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var item = fixture.Cosmos!.Snapshot().Single(row => row.Type == "reminder" && row.Data.Text("id") == id);
+            var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
+            if (missingHistory) Assert.IsTrue(data.Remove("attempt_history"));
+            else Assert.IsTrue(data["attempt_history"]!.AsObject().Remove("1"));
+            Assert.IsTrue(await fixture.Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+
+            if (operation == "recover")
+            {
+                fixture.Clock.Advance(TimeSpan.FromMinutes(5));
+                Assert.HasCount(0, await host.Dispatch(owner));
+            }
+            if (operation == "retry")
+            {
+                var retry = host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner, new { attempt = 1 });
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                release.SetResult();
+                var response = await retry.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                Assert.AreEqual("accepted", (await host.Body(response)).Text("state"));
+                await AssertAttempts(fixture, id, key, ("failed", "rejected"), ("accepted", null));
+            }
+            else
+            {
+                release.SetResult();
+                var result = (await dispatch!.WaitAsync(TimeSpan.FromSeconds(10))).Single();
+                if (operation == "recover")
+                {
+                    Assert.AreEqual("failed", result.Text("state"));
+                    Assert.AreEqual("interrupted", result.Text("last_failure"));
+                    await AssertAttempts(fixture, id, key, ("failed", "interrupted"));
+                }
+                else
+                {
+                    Assert.AreEqual("accepted", result.Text("state"));
+                    await AssertAttempts(fixture, id, key, ("accepted", null));
+                }
+            }
+            var history = fixture.Cosmos.Snapshot().Single(row => row.Type == "reminder" && row.Data.Text("id") == id).Data
+                .GetProperty("attempt_history").GetProperty("1");
+            Assert.AreEqual(data["last_attempt_at"]!.GetValue<string>(), history.Text("started_at"));
+            if (operation == "retry") Assert.AreEqual(item.Data.Text("updated_at"), history.Text("finished_at"));
+            Assert.IsTrue(contract.Calls.All(call => call.IdempotencyKey == key));
+            CollectionAssert.AreEqual(new[] { key }, contract.Effects);
+        }
+        finally { release.TrySetResult(); if (dispatch is not null) await dispatch; }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Cosmos_reconstructs_a_missing_inflight_retry_without_copying_the_prior_failure(bool interrupted)
+    {
+        using var fixture = new Fixture("cosmos");
+        var contract = new Contract();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivery = new Delivery(contract) { Plan = _ => Task.FromResult(TravelNotificationStatus.Rejected) };
+        await using var host = await Host.Start(fixture.Gateway, fixture.Clock, delivery);
+        var owner = await host.Bootstrap();
+        var id = (await host.Schedule(owner)).Text("id");
+        var key = "travel-reminder:" + id;
+        Assert.AreEqual("rejected", (await host.Dispatch(owner)).Single().Text("failure"));
+        delivery.Plan = async _ =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return TravelNotificationStatus.Accepted;
+        };
+        var retry = host.Send("POST", $"/api/v1/trips/{owner.Trip}/reminders/{id}/retry", owner, new { attempt = 1 });
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var item = fixture.Cosmos!.Snapshot().Single(row => row.Type == "reminder" && row.Data.Text("id") == id);
+            Assert.AreEqual("rejected", item.Data.Text("last_failure"));
+            var data = JsonNode.Parse(item.Data.GetRawText())!.AsObject();
+            Assert.IsTrue(data["attempt_history"]!.AsObject().Remove("2"));
+            Assert.IsTrue(await fixture.Cosmos.Commit([new(item with { Data = JsonSerializer.SerializeToElement(data) })], default));
+            if (interrupted)
+            {
+                fixture.Clock.Advance(TimeSpan.FromMinutes(5));
+                Assert.HasCount(0, await host.Dispatch(owner));
+                await AssertAttempts(fixture, id, key, ("failed", "rejected"), ("failed", "interrupted"));
+            }
+            release.SetResult();
+            var response = await retry.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            var result = await host.Body(response);
+            Assert.AreEqual(interrupted ? "failed" : "accepted", result.Text("state"));
+            Assert.AreEqual(interrupted ? "interrupted" : null, result.OptionalText("failure"));
+            await AssertAttempts(fixture, id, key, ("failed", "rejected"), interrupted ? ("failed", "interrupted") : ("accepted", null));
+            Assert.IsTrue(contract.Calls.All(call => call.IdempotencyKey == key));
+            CollectionAssert.AreEqual(new[] { key }, contract.Effects);
+        }
+        finally { release.TrySetResult(); await retry; }
     }
 
     [TestMethod]

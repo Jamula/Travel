@@ -355,6 +355,10 @@ public sealed class TravelApiTests
         Assert.IsNull(ReadinessEvidence.SafeSourceUrl("javascript:alert(1)"));
         Assert.IsNull(ReadinessEvidence.SafeSourceUrl("http://www.ica.gov.sg/"));
         Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://user@www.ica.gov.sg/"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://www.ica.gov.sg/path?token=synthetic"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://www.ica.gov.sg/path#synthetic"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://www.ica.gov.sg:444/path"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl(" https://www.ica.gov.sg/path"));
         Assert.IsFalse(ReadinessEvidence.Official("synthetic-confirmation"));
         Assert.IsTrue(ReadinessEvidence.Official("synthetic-official-link"));
         Assert.AreEqual("confirmed", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "confirmed" }));
@@ -405,6 +409,69 @@ public sealed class TravelApiTests
         Assert.IsFalse(ReadinessEvidence.Official(official, "https://www.ica.gov.sg.example.test/path"));
         Assert.IsFalse(ReadinessEvidence.Official(new(url, "unverified", false, "unverified"), url));
         Assert.IsFalse(ReadinessEvidence.Official(null, url));
+        Assert.IsFalse(ReadinessEvidence.Official(new("https://www.ica.gov.sg/path?token=synthetic", "confirmed", true, "official-domain"), "https://www.ica.gov.sg/path?token=synthetic"));
+        Assert.AreEqual("Official link: Unverified (provenance: official domain).", ReadinessEvidence.LinkLabel(official));
+        Assert.AreEqual("Official link: Unverified (provenance: unverified).", ReadinessEvidence.LinkLabel(new(url, "confirmed", true, "unverified")));
+        Assert.AreEqual("Official link: Unverified (provenance: official domain).", ReadinessEvidence.LinkLabel(new(url, "confirmed", false, "official-domain")));
+        Assert.AreEqual("Official link: Unverified (provenance: unverified).", ReadinessEvidence.LinkLabel(null));
+    }
+
+    [TestMethod]
+    [DataRow("confirmed", "confirmed", true, "confirmed", true)]
+    [DataRow("confirmed", "confirmed", false, "unverified", false)]
+    [DataRow("confirmed", "stale", false, "stale", false)]
+    [DataRow("confirmed", "unverified", false, "unverified", false)]
+    [DataRow("stale", "confirmed", true, "stale", false)]
+    [DataRow("suggested", "confirmed", true, "unverified", false)]
+    [DataRow("conflicted", "confirmed", true, "unverified", false)]
+    [DataRow("unverified", "confirmed", true, "unverified", false)]
+    public void Official_link_status_uses_matching_provenance_and_current_source_for_readiness_and_documents(string source, string linkStatus, bool linkConfirmed, string expected, bool confirmed)
+    {
+        const string url = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        var link = new OfficialLink(url, linkStatus, linkConfirmed, "official-domain");
+        var readiness = new TripReadiness("trip", "synthetic", "confirmed", "confirmed", "source", "reference", url, source, null, OfficialLink: link);
+        var document = new TravelDocument("id", "key", "Synthetic", null, "confirmed", "source", "reference", source, url, OfficialLink: link);
+        var normalizedReadiness = ReadinessEvidence.Normalize(readiness);
+        var normalizedDocument = ReadinessEvidence.Normalize(document);
+        foreach (var normalized in new[] { normalizedReadiness.OfficialLink, normalizedDocument.OfficialLink })
+        {
+            Assert.IsNotNull(normalized);
+            Assert.AreEqual(expected, normalized.Status);
+            Assert.AreEqual(confirmed, normalized.Confirmed);
+            Assert.AreEqual("official-domain", normalized.Provenance);
+            Assert.AreEqual(url, normalized.Url);
+            Assert.IsTrue(ReadinessEvidence.Official(normalized, url));
+        }
+        Assert.AreEqual($"Official link: {ReadinessEvidence.Label(expected)} (provenance: official domain).", ReadinessEvidence.LinkLabel(normalizedReadiness.OfficialLink));
+        Assert.AreEqual("Official link: Unverified (provenance: unverified).", ReadinessEvidence.LinkLabel(ReadinessEvidence.Normalize(readiness with
+            { OfficialLink = new(url, "confirmed", true, "unverified") }).OfficialLink));
+        Assert.IsNull(ReadinessEvidence.Normalize(document with { OfficialLink = new("https://www.ica.gov.sg.example.test/path", "confirmed", true, "official-domain") }).OfficialLink);
+        Assert.IsNull(ReadinessEvidence.Normalize(readiness with { OfficialLink = null }).OfficialLink);
+    }
+
+    [TestMethod]
+    public void Expiry_downgrades_official_links_without_losing_recognized_provenance()
+    {
+        const string url = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        const string past = "2000-01-01T00:00:00Z";
+        var link = new OfficialLink(url, "confirmed", true, "official-domain");
+        var readiness = new TripReadiness("trip", "synthetic", "confirmed", "confirmed", "source", "reference", url, "confirmed", null, past, OfficialLink: link);
+        var document = new TravelDocument("id", "key", "Synthetic", null, "confirmed", "source", "reference", "confirmed", url, SourceExpiresAt: past, OfficialLink: link);
+        var normalizedReadiness = ReadinessEvidence.Normalize(readiness);
+        var normalizedDocument = ReadinessEvidence.Normalize(document);
+        foreach (var normalized in new[] { normalizedReadiness.OfficialLink, normalizedDocument.OfficialLink })
+        {
+            Assert.IsNotNull(normalized);
+            Assert.AreEqual("stale", normalized.Status);
+            Assert.IsFalse(normalized.Confirmed);
+            Assert.AreEqual("official-domain", normalized.Provenance);
+            Assert.AreEqual("Official link: Stale (provenance: official domain).", ReadinessEvidence.LinkLabel(normalized));
+        }
+        Assert.AreEqual("stale", normalizedReadiness.SourceStatus);
+        Assert.AreEqual("unverified", normalizedReadiness.EntryEligibility);
+        Assert.AreEqual("stale", normalizedDocument.SourceStatus);
+        Assert.AreEqual("stale", ReadinessEvidence.DocumentStatus(normalizedDocument));
+        Assert.AreEqual("Official link: Stale (provenance: official domain).", ReadinessEvidence.LinkLabel(ReadinessEvidence.Normalize(readiness with { OfficialLink = normalizedReadiness.OfficialLink }).OfficialLink));
     }
 
     [TestMethod]
@@ -676,6 +743,8 @@ public sealed class TravelApiTests
         Assert.AreEqual("missing-seat", preview.Value.Sources.Single().Unknowns!.Value[0].GetString());
         Assert.AreEqual("duplicate-key", preview.Value.Changes[0].DuplicateKeys.Single());
         Assert.AreEqual("first", preview.Value.Conflicts[0].Id);
+        Assert.IsTrue(preview.Value.Conflicts[0].CanKeepExisting);
+        Assert.IsFalse(preview.Value.Conflicts[0].CanAcceptImport);
         Assert.AreEqual(2, preview.Value.Counts.Conflicts);
         Assert.AreEqual("synthetic-calendar", preview.Value.Calendar!.Value.GetString());
         Assert.AreEqual("synthetic-source", preview.Value.Source!.Value.GetString());
@@ -827,6 +896,8 @@ public sealed class TravelApiTests
         Assert.Contains("cancelled", html);
         Assert.Contains("Confirmed reservation", html);
         Assert.Contains("Reservation suggestion", html);
+        Assert.Contains("Reservation suggestion — not confirmed (suggested)", WebUtility.HtmlDecode(html));
+        Assert.DoesNotContain("reservations · confirmed", html);
         Assert.Contains("duplicate-key", html);
         Assert.Contains("Resolve conflict 1", html);
         Assert.Contains("Resolve conflict 2", html);
@@ -873,6 +944,34 @@ public sealed class TravelApiTests
         Assert.DoesNotContain("Commit import", html);
         CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/imports/preview", "/api/v1/trips/trip/imports/draft/confirm", "/api/v1/trips/trip/imports/draft/commit" },
             requests.Where(path => path.EndsWith("/preview") || path.EndsWith("/confirm") || path.EndsWith("/commit")).ToArray());
+    }
+
+    [TestMethod]
+    public async Task Import_page_disables_unavailable_conflict_choices_without_auto_selecting()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests);
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        var conflicts = host.Field<ImportDraft>("importDraft").Conflicts;
+        conflicts[1] = conflicts[1] with { CanKeepExisting = false };
+        await host.InvokeAsync("StateHasChanged");
+        var html = await host.RenderAsync();
+        Assert.Contains("This conflict cannot accept an import; keep the existing record.", html);
+        Assert.Contains("There is no existing record to keep; choose an imported candidate.", html);
+        Assert.Contains("value=\"accept-import\" disabled", html);
+        Assert.Contains("value=\"keep-existing\" disabled", html);
+        await host.InvokeAsync("ChooseConflict", "first", "accept-import");
+        await host.InvokeAsync("ChooseConflict", "second", "keep-existing");
+        Assert.IsFalse(host.Property<bool>("AllImportConflictsResolved"));
+        await host.InvokeAsync("ConfirmImport");
+        Assert.IsFalse(requests.Any(path => path.EndsWith("/confirm")));
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        Assert.IsTrue(host.Property<bool>("AllImportConflictsResolved"));
+        await host.InvokeAsync("ConfirmImport");
+        Assert.AreEqual(1, requests.Count(path => path.EndsWith("/confirm")));
     }
 
     [TestMethod]
@@ -1633,15 +1732,15 @@ public sealed class TravelApiTests
         sources = new[] { new { id = "source", key = "source-key", reference = "source-reference", type = "fixture", status = "checked", checkedAt = "2026-12-01T12:00:00Z", confidence = 0.9, unknowns = new[] { "missing-seat" } } },
         changes = new[]
         {
-            new { kind = "reservation", key = "first", title = "Confirmed stay", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = new[] { "duplicate-key" }, unknowns = new[] { "change-unknown" },
+            new { kind = "reservations", key = "first", title = "Confirmed stay", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = new[] { "duplicate-key" }, unknowns = new[] { "change-unknown" },
                 localDate = (string?)"2026-12-01", startsAtUtc = (string?)"2026-12-02T02:00:00Z", endsAtUtc = (string?)"2026-12-02T04:00:00Z", timeZone = (string?)"Asia/Singapore", endLocalDate = (string?)"2026-12-02", recurrence = (string?)"daily", cancellation = (string?)"cancelled", proposed = (object?)null },
-            new { kind = "reservation", key = "second", title = "Suggested stay", status = "suggested", sourceId = "source", sourceReference = "source-reference", action = "review", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(),
+            new { kind = "reservations", key = "second", title = "Suggested stay", status = "suggested", sourceId = "source", sourceReference = "source-reference", action = "review", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(),
                 localDate = (string?)null, startsAtUtc = (string?)null, endsAtUtc = (string?)null, timeZone = (string?)null, endLocalDate = (string?)null, recurrence = (string?)null, cancellation = (string?)null, proposed = (object?)new { localDate = "2026-12-03", timeZone = "UTC" } }
         },
         conflicts = new[]
         {
-            new { id = "first", targetType = "reservation", targetId = "target-one", sourceId = "source", otherSourceId = "other", detail = "Different time", candidates = Array.Empty<object>() },
-            new { id = "second", targetType = "reservation", targetId = "target-two", sourceId = "source", otherSourceId = "other", detail = "Different place", candidates = candidates ? new object[] {
+            new { id = "first", targetType = "reservation", targetId = "target-one", sourceId = "source", otherSourceId = "other", detail = "Different time", canAcceptImport = false, candidates = Array.Empty<object>() },
+            new { id = "second", targetType = "reservation", targetId = "target-two", sourceId = "source", otherSourceId = "other", detail = "Different place", canAcceptImport = true, candidates = candidates ? new object[] {
                 new { id = "candidate-one", title = "First candidate", localDate = "2026-12-01", startsAtUtc = "2026-12-01T01:00:00Z", endsAtUtc = "2026-12-01T02:00:00Z", timeZone = "UTC" },
                 new { id = "candidate-two", title = "Second candidate", localDate = "2026-12-02", startsAtUtc = "2026-12-02T01:00:00Z", endsAtUtc = "2026-12-02T02:00:00Z", timeZone = "Asia/Singapore" } } : Array.Empty<object>() }
         },

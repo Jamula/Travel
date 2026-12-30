@@ -124,6 +124,75 @@ test("M08 is mapped by its native milestone, title or label and exposes only num
   assert.doesNotMatch(status, /Private PDF title|private preview title|Private iCalendar title|issues\/82/);
 });
 
+test("M08 milestone state controls closure without changing the M06 manual fallback", () => {
+  const issue = { number: 95, title: "M08: Include import milestone", state: "closed", closed_at: "2026-12-27T10:00:00Z" };
+  const milestone = { number: 8, title: "M08: Import existing trips", state: "open", closed_at: null };
+  const open = summarize({ ...fixture, milestones: [milestone], issues: [issue] });
+  assert.equal(open.rows[7].status, "All linked issues closed; milestone still open");
+  assert.equal(open.rows[7].tag, "active");
+  assert.equal(open.rows[7].lastClosure, "2026-12-27");
+  assert.equal(open.rows[5].status, "Manual-only; live provider access is separately out of scope");
+  assert.match(ganttBlock(open), /:active, m08/);
+
+  const closed = summarize({
+    ...fixture,
+    milestones: [{ ...milestone, state: "closed", closed_at: "2026-12-28T10:00:00Z" }],
+    issues: [{ ...issue, state: "open", closed_at: null }],
+  });
+  assert.equal(closed.rows[7].status, "Closed");
+  assert.equal(closed.rows[7].tag, "done");
+  assert.equal(closed.rows[7].lastClosure, "2026-12-28");
+  assert.deepEqual(closed.rows[7].open.map(item => item.number), [95]);
+  assert.match(statusBlock(closed), /\[#95\]\(https:\/\/github.com\/Jamula\/Travel\/issues\/95\)/);
+  assert.match(ganttBlock(closed), /:done, m08/);
+});
+
+test("M08 issue links are deduplicated and GitHub pull requests are excluded", () => {
+  const summary = summarize({
+    ...fixture,
+    milestones: [{ number: 8, title: "M08: Import existing trips", state: "open" }],
+    issues: [
+      { number: 95, title: "M08: Private roadmap title", state: "open", labels: ["M08"], milestone: { title: "M08: Import existing trips" } },
+      { number: 96, title: "Private pull request title", state: "open", labels: [{ name: "M08" }], pull_request: {} },
+    ],
+  });
+  assert.deepEqual(summary.rows[7].linkedIssues.map(issue => issue.number), [95]);
+  assert.equal(summary.unmapped, 0);
+  const status = statusBlock(summary);
+  assert.equal((status.match(/issues\/95/g) ?? []).length, 1);
+  assert.doesNotMatch(status, /issues\/96|Private roadmap title|Private pull request title/);
+});
+
+test("README and design generated blocks agree and replacement leaves surrounding content untouched", async () => {
+  const paths = ["../../README.md", "../../docs/design.md"].map(path => new URL(path, import.meta.url));
+  const documents = await Promise.all(paths.map(path => readFile(path, "utf8")));
+  const summary = summarize(fixture);
+  const extract = (document, marker) => {
+    const start = `<!-- roadmap:${marker}:start -->`;
+    const end = `<!-- roadmap:${marker}:end -->`;
+    const from = document.indexOf(start);
+    const to = document.indexOf(end);
+    assert.notEqual(from, -1);
+    assert.notEqual(to, -1);
+    assert.ok(to > from);
+    assert.equal(document.indexOf(start, from + start.length), -1);
+    assert.equal(document.indexOf(end, to + end.length), -1);
+    return document.slice(from + start.length, to);
+  };
+  for (const marker of ["status", "gantt"]) {
+    assert.equal(extract(documents[0], marker), extract(documents[1], marker));
+    assert.match(extract(documents[0], marker), marker === "status" ? /^\| M08 \|/m : /:(active|done), m08/);
+    const content = marker === "status" ? statusBlock(summary) : ganttBlock(summary);
+    for (const document of documents) {
+      const replaced = replaceBlock(document, marker, content);
+      const newline = document.includes("\r\n") ? "\r\n" : "\n";
+      assert.equal(extract(replaced, marker), newline + content.replace(/\r?\n/g, newline) + newline);
+      assert.equal(replaced.replace(extract(replaced, marker), extract(document, marker)), document);
+      assert.equal(replaceBlock(replaced, marker, content), replaced);
+    }
+  }
+});
+
 test("replacement is bounded and duplicate markers fail", () => {
   const document = "before\n<!-- roadmap:gantt:start -->\nold\n<!-- roadmap:gantt:end -->\nafter";
   assert.equal(replaceBlock(document, "gantt", "new"), "before\n<!-- roadmap:gantt:start -->\nnew\n<!-- roadmap:gantt:end -->\nafter");
