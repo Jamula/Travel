@@ -110,6 +110,10 @@ public sealed class TripImportTests
         Assert.AreEqual(2, reservations.GetProperty("reservations").GetArrayLength());
         Assert.AreEqual(7, sources.GetProperty("sources").GetArrayLength());
         Assert.AreEqual(1, docs.GetProperty("documents").GetArrayLength());
+        CollectionAssert.AreEqual(new[] { "dietary", "flight", "flight-conflict", "hotel", "official", "optional", "research" },
+            sources.GetProperty("sources").EnumerateArray().Select(row => row.Get("key")).ToArray());
+        Assert.AreEqual("suggested", sources.GetProperty("sources").EnumerateArray().Single(row => row.Get("key") == "dietary").Get("status"));
+        Assert.IsFalse(docs.GetProperty("documents")[0].GetProperty("contentAvailable").GetBoolean());
         var arrival = itinerary.GetProperty("itinerary")[0];
         var hotel = reservations.GetProperty("reservations")[1];
         Assert.AreEqual(hotel.Get("id"), arrival.Get("reservationId"));
