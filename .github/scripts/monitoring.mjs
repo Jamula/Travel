@@ -478,6 +478,11 @@ function safeText(value) {
   return typeof value === "string" && value.length <= 160 ? value.replace(/[`|<>\r\n]/g, "") : "unavailable";
 }
 
+function revisionLink(repository, value) {
+  const hash = revision(value);
+  return hash ? `[\`${hash}\`](https://github.com/${repository}/commit/${hash})` : "unavailable";
+}
+
 export function dashboard(evidence, { repository, baseline = null, lastSuccess = null, failures = [], alert = null, warnings = [] } = {}) {
   const known = evidence ?? { status: "failed", checks: {}, gates: {}, workflowRevision: null, staticBuild: null, apiBuild: null };
   const current = known.runId ? { id: known.runId, attempt: known.attempt, revision: known.workflowRevision, at: known.observedAt, conclusion: known.status === "passed" ? "checks-passed" : "failed" } : null;
@@ -490,12 +495,12 @@ export function dashboard(evidence, { repository, baseline = null, lastSuccess =
     "",
     "| Evidence | Value |",
     "| --- | --- |",
-    `| Workflow revision | ${known.workflowRevision ?? "unavailable"} |`,
+    `| Workflow revision | ${revisionLink(repository, known.workflowRevision)} |`,
     `| Public origin | ${known.origin ?? "unavailable"} |`,
-    `| Public static revision | ${known.staticBuild ?? "unavailable"} |`,
-    `| Public API revision | ${known.apiBuild ?? "unavailable"} |`,
-    `| Expected production revision | ${known.expectedRevision ?? baseline?.revision ?? "unverified; public revisions must still match"} |`,
-    `| Latest verified production baseline | ${baseline ? `[run ${baseline.id}](${actionUrl(repository, baseline.id, baseline.attempt)}) (${baseline.revision})` : "unverified; no saved baseline found"} |`,
+    `| Public static revision | ${revisionLink(repository, known.staticBuild)} |`,
+    `| Public API revision | ${revisionLink(repository, known.apiBuild)} |`,
+    `| Expected production revision | ${known.expectedRevision || baseline?.revision ? revisionLink(repository, known.expectedRevision ?? baseline?.revision) : "unverified; public revisions must still match"} |`,
+    `| Latest verified production baseline | ${baseline ? `[run ${baseline.id}](${actionUrl(repository, baseline.id, baseline.attempt)}) (${revisionLink(repository, baseline.revision)})` : "unverified; no saved baseline found"} |`,
     `| Production job completion | ${baseline?.completedAt ?? "unavailable"} |`,
     `| Last successful check | ${latestSuccess ? `[run ${latestSuccess.id}, attempt ${latestSuccess.attempt ?? 1}](${actionUrl(repository, latestSuccess.id, latestSuccess.attempt)}) (${latestSuccess.at ?? "unavailable"})` : "none observed in available GitHub history"} |`,
     `| Current workflow run | ${current ? `[run ${current.id}, attempt ${current.attempt}](${actionUrl(repository, current.id, current.attempt)})` : "unavailable"} |`,
