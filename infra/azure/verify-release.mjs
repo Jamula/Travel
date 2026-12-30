@@ -140,6 +140,32 @@ function verificationMode({ environment, requireApi, initialBootstrap, rollback,
   return "authenticated";
 }
 
+// Only fixed labels, the validated build ID and the attempt number are emitted; never add response or credential values.
+function evidence({ environment, preflight, rollback, mode, scopeVerified, buildId, attempt }) {
+  const authenticated = mode === "authenticated";
+  const bootstrap = mode === "bootstrap";
+  const publicOnlyPreflight = preflight && bootstrap;
+  const anonymous = publicOnlyPreflight || mode === "foundation" ? "not_run" : "401";
+  const values = {
+    environment: environment === "preview" || environment === "production" ? environment : "unspecified",
+    phase: preflight ? "preflight" : rollback ? "rollback" : "verification",
+    revision: buildId,
+    attempt,
+    public_build: preflight ? "not_checked" : "matched",
+    liveness: publicOnlyPreflight ? "not_run" : "ok",
+    anonymous_auth: anonymous,
+    anonymous_mcp: anonymous,
+    bootstrap: bootstrap && !preflight ? "anonymous_403" : "not_run",
+    session: authenticated ? "non_owner" : "not_run",
+    membership: authenticated ? scopeVerified ? "sole_viewer" : "legacy_404" : "not_run",
+    persistence: authenticated ? "ok" : "not_run",
+    mcp_binding: authenticated ? "ok" : "not_run",
+    mcp_bearer_tools: authenticated ? "ok" : "not_run",
+    mcp_trip_read: authenticated ? scopeVerified ? "ok" : "skipped_legacy_membership" : "not_run",
+  };
+  return `Azure release evidence: ${Object.entries(values).map(([key, value]) => `${key}=${value}`).join(" ")}`;
+}
+
 export async function verify({
   origin, previewOrigin, productionOrigin, session, csrf, tripId, mcpToken, buildId, environment, preflight = false,
   initialBootstrap = false, baselineAvailable = false, mintToken = false, rollback = false, tokenFile, requireApi = true, fetchImpl = fetch,
@@ -337,15 +363,16 @@ export async function verify({
     const tools = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token), body: JSON.stringify(mcp(3, "tools/list")) }), 3, "Authenticated MCP tools");
     expected(Array.isArray(tools.tools) && tools.tools.some(tool => tool.name === "travel.get_trip"), "Authenticated MCP tools: travel.get_trip missing");
     expected(tools.tools.some(tool => tool.name === "travel.send_feedback"), "Authenticated MCP tools: travel.send_feedback missing");
-    if (!scopeVerified) return;
+    if (!scopeVerified) return scopeVerified;
     const trip = rpc(await call("/api/mcp", { method: "POST", headers: bearer(token),
       body: JSON.stringify(mcp(4, "tools/call", { name: "travel.get_trip", arguments: { tripId } })) }), 4, "Authenticated MCP trip");
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");
+    return scopeVerified;
   };
   const once = async () => {
     if (preflight && mode === "bootstrap") {
       log.log("Azure initial owner-bootstrap preflight passed; release credentials are intentionally absent");
-      return;
+      return {};
     }
     if (!preflight) {
       status(await call("/"), 200, "PWA");
@@ -363,9 +390,9 @@ export async function verify({
         status(await call("/api/v1/auth/bootstrap", { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ displayName: "" }) }), 403, "Owner bootstrap");
       }
-      return;
+      return {};
     }
-    if (mode === "foundation") return;
+    if (mode === "foundation") return {};
     await anonymous();
     if (mintToken && preflight) {
       await releaseSession();
@@ -378,15 +405,15 @@ export async function verify({
       expected(token !== undefined && grant.body.tripId === tripId && grant.body.scope === "read",
         "Fresh release MCP token: expected a trip-scoped read token");
       await authenticated(token, scopeVerified);
-      return token;
+      return { token, scopeVerified };
     }
-    await authenticated(mcpToken);
+    return { scopeVerified: await authenticated(mcpToken) };
   };
 
   for (let attempt = 1; attempt <= 18; attempt++) {
-    let token;
+    let result;
     try {
-      token = await once();
+      result = await once();
     } catch (error) {
       log.error(`Azure verification attempt ${attempt}: ${error.message}`);
       if (attempt === 18) throw error;
@@ -395,8 +422,9 @@ export async function verify({
     }
     // The verified token is intentionally handed to later steps in the same runner job.
     // Never follow a symlink, open without no-follow support, or reuse an existing file's permissions.
-    if (token !== undefined) writePrivateToken(privateTokenPath, canonicalReleaseToken(token));
+    if (result.token !== undefined) writePrivateToken(privateTokenPath, canonicalReleaseToken(result.token));
     log.log(`Azure ${preflight ? "preflight" : "verification"} ${mode === "authenticated" ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
+    log.log(evidence({ environment, preflight, rollback, mode, scopeVerified: result.scopeVerified, buildId, attempt }));
     return;
   }
 }

@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Azure.Cosmos;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -29,6 +30,93 @@ public sealed class ObservabilityTests
     private const string Trace = "11111111111111111111111111111111";
     private const string Edge = "2222222222222222";
     private const string Private = "synthetic-private-sentinel";
+
+    [TestMethod]
+    public async Task Fixed_route_and_background_operations_survive_trace_and_log_sanitization()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only"
+        });
+        builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
+        builder.Services.AddMcp();
+        await using var app = builder.Build();
+        app.UseTravelApi();
+        app.MapMcp();
+        var routes = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+            .OfType<RouteEndpoint>().Select(endpoint => endpoint.Metadata.GetMetadata<OperationName>()?.Value)
+            .OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        string[] expected =
+        [
+            "auth.invite.cancel", "collaboration.purge", "trip.import.calendar.preview", "trip.import.commit", "trip.import.confirm",
+            "trip.import.draft", "trip.import.preview", "trip.import.rollback", "tripit.authorize", "tripit.callback", "tripit.draft.delete",
+            "tripit.draft.read", "tripit.draft.select", "tripit.object", "tripit.preview", "tripit.revoke", "tripit.status", "tripit.trips"
+        ];
+        foreach (var operation in expected) Assert.IsTrue(routes.Contains(operation), operation);
+
+        string[] fixedInternal = ["enrichment", "invite.cancel", "invite.redeem", "reservation", "tripit.cleanup", "tripit.oauth",
+            "tripit.read", "tripit.revocation.retry"];
+        var operations = routes.Concat(fixedInternal).Distinct(StringComparer.Ordinal).ToArray();
+        var logs = new ConcurrentQueue<string>();
+        var categories = new ConcurrentQueue<string>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == Observability.Source,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var factory = LoggerFactory.Create(logging => logging.AddOpenTelemetry(options =>
+        {
+            options.IncludeFormattedMessage = true;
+            options.AddProcessor(new SafeLogProcessor());
+            options.AddProcessor(new CaptureLogs(logs, categories));
+        }));
+        var logger = factory.CreateLogger("Travel.Api.TripItCleanupService");
+        var sanitizer = new SafeActivityProcessor();
+        foreach (var operation in operations)
+        {
+            using var activity = new Activity("http.request");
+            activity.SetTag("operation", operation);
+            activity.SetTag("outcome", "ok");
+            activity.SetTag("booking", Private);
+            sanitizer.OnEnd(activity);
+            Assert.AreEqual(operation, activity.GetTagItem("operation"), operation);
+            Assert.IsNull(activity.GetTagItem("booking"), operation);
+            logger.LogInformation("Raw {Operation} {Outcome} {Booking}", operation, "ok", Private);
+        }
+        logger.LogWarning("Raw {Operation} {Outcome} {Token}", "tripit.oauth", "throttled", Private);
+        logger.LogWarning("Raw {Operation} {Outcome} {Token}", "tripit.read", "denied", Private);
+        logger.LogInformation("Raw {Operation} {Outcome} {Token}", "tripit." + Private, Private, Private);
+        using var tripIt = Observability.Activities.StartActivity("tripit.request", ActivityKind.Internal,
+            new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded))!;
+        Assert.IsNotNull(tripIt);
+        tripIt.DisplayName = Private;
+        tripIt.SetTag("operation", "tripit.oauth");
+        tripIt.SetTag("outcome", "throttled");
+        sanitizer.OnEnd(tripIt);
+        Assert.AreEqual("tripit.request", tripIt.DisplayName);
+        Assert.AreEqual("tripit.oauth", tripIt.GetTagItem("operation"));
+        Assert.AreEqual("throttled", tripIt.GetTagItem("outcome"));
+        tripIt.SetTag("outcome", "denied");
+        sanitizer.OnEnd(tripIt);
+        Assert.AreEqual("denied", tripIt.GetTagItem("outcome"));
+        tripIt.SetTag("operation", "tripit." + Private);
+        tripIt.SetTag("outcome", Private);
+        sanitizer.OnEnd(tripIt);
+        Assert.IsNull(tripIt.GetTagItem("operation"));
+        Assert.IsNull(tripIt.GetTagItem("outcome"));
+        factory.Dispose();
+
+        foreach (var operation in operations)
+            Assert.IsTrue(logs.Any(log => log.Contains("Operation=" + operation + "|Outcome=ok", StringComparison.Ordinal)), operation);
+        Assert.IsTrue(logs.Contains("request|Operation=tripit.oauth|Outcome=throttled|formatted="));
+        Assert.IsTrue(logs.Contains("request|Operation=tripit.read|Outcome=denied|formatted="));
+        Assert.IsTrue(logs.Contains("request||formatted="));
+        Assert.IsTrue(categories.All(category => category == "Travel.Api.TripItCleanupService"));
+        Assert.IsFalse(logs.Any(log => log.Contains(Private, StringComparison.Ordinal)));
+    }
 
     [TestMethod]
     public async Task Runtime_measurements_are_aggregate_and_never_include_private_tags()

@@ -39,6 +39,83 @@ public sealed class ApiTests
     }
 
     [TestMethod]
+    public async Task Bootstrap_anonymous_and_invalid_probes_never_reveal_owner_state_or_mutate()
+    {
+        using var factory = new Factory();
+        var anonymous = await Send(factory, "GET", "/api/v1/auth/session");
+        var unsupported = await Send(factory, "GET", "/api/v1/auth/bootstrap");
+        var invalid = await Send(factory, "POST", "/api/v1/auth/bootstrap", body: new { displayName = "Synthetic owner" }, secret: "wrong");
+        var invalidName = await Send(factory, "POST", "/api/v1/auth/bootstrap", body: new { displayName = "" }, secret: Secret);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, unsupported.StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, invalid.StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, invalidName.StatusCode);
+        Assert.AreEqual("forbidden", (await Body(invalid)).GetProperty("error").Get("code"));
+        Assert.AreEqual(0, factory.Gateway.Statements.Count);
+        var owner = await Bootstrap(factory);
+        var session = Session(factory, owner);
+        var current = await Send(factory, "GET", "/api/v1/auth/session", session);
+        Assert.AreEqual(HttpStatusCode.OK, current.StatusCode);
+        Assert.IsTrue((await Body(current)).GetProperty("isOwner").GetBoolean());
+        var ownerCount = (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM users WHERE is_owner=1", [], default)).First!.Value.Number("count");
+        var statements = factory.Gateway.Statements.Count;
+        var anonymousAgain = await Send(factory, "GET", "/api/v1/auth/session");
+        var unsupportedAgain = await Send(factory, "GET", "/api/v1/auth/bootstrap");
+        var invalidAgain = await Send(factory, "POST", "/api/v1/auth/bootstrap", body: new { displayName = "Synthetic second" }, secret: "wrong");
+        var invalidNameAgain = await Send(factory, "POST", "/api/v1/auth/bootstrap", body: new { displayName = "" }, secret: Secret);
+        Assert.AreEqual(anonymous.StatusCode, anonymousAgain.StatusCode);
+        Assert.AreEqual(unsupported.StatusCode, unsupportedAgain.StatusCode);
+        Assert.AreEqual(invalid.StatusCode, invalidAgain.StatusCode);
+        Assert.AreEqual(invalidName.StatusCode, invalidNameAgain.StatusCode);
+        Assert.AreEqual(statements, factory.Gateway.Statements.Count);
+        Assert.AreEqual(1L, ownerCount);
+        Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM users WHERE is_owner=1", [], default)).First!.Value.Number("count"));
+    }
+
+    [TestMethod]
+    public async Task Bootstrap_duplicate_returns_conflict_without_replacing_the_owner_or_recovery()
+    {
+        using var factory = new Factory();
+        var owner = await Bootstrap(factory);
+        var session = Session(factory, owner);
+        var duplicate = await Send(factory, "POST", "/api/v1/auth/bootstrap",
+            body: new { displayName = "Synthetic second", tripTitle = "Synthetic second trip", tripSlug = "different-slug" }, secret: Secret);
+        Assert.AreEqual(HttpStatusCode.Conflict, duplicate.StatusCode);
+        Assert.AreEqual("conflict", (await Body(duplicate)).GetProperty("error").Get("code"));
+        Assert.IsFalse(duplicate.Headers.Contains("Set-Cookie"));
+        Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM users WHERE is_owner=1", [], default)).First!.Value.Number("count"));
+        Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM trips", [], default)).First!.Value.Number("count"));
+        Assert.AreEqual(1L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM recovery_tokens", [], default)).First!.Value.Number("count"));
+        var current = await Send(factory, "GET", "/api/v1/auth/session", session);
+        Assert.AreEqual(HttpStatusCode.OK, current.StatusCode);
+        Assert.AreEqual(owner.Get("userId"), (await Body(current)).Get("userId"));
+        var recovery = await Send(factory, "POST", "/api/v1/auth/recovery", body: new { token = owner.Get("recoveryToken") });
+        Assert.AreEqual(HttpStatusCode.OK, recovery.StatusCode);
+        Assert.AreEqual(owner.Get("userId"), (await Body(recovery)).Get("userId"));
+    }
+
+    [TestMethod]
+    public async Task Bootstrap_reserved_slug_returns_conflict_without_creating_an_owner_or_recovery()
+    {
+        using var factory = new Factory();
+        var trip = TokenService.NewId();
+        var now = Http.Stamp(factory.Clock.GetUtcNow());
+        await factory.Gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES (?,?,?,?,?)",
+            [trip, "reserved", "Synthetic reserved trip", now, now], default);
+        var conflict = await Send(factory, "POST", "/api/v1/auth/bootstrap",
+            body: new { displayName = "Synthetic owner", tripSlug = "reserved" }, secret: Secret);
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.AreEqual("conflict", (await Body(conflict)).GetProperty("error").Get("code"));
+        Assert.IsFalse(conflict.Headers.Contains("Set-Cookie"));
+        Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM users WHERE is_owner=1", [], default)).First!.Value.Number("count"));
+        Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM sessions", [], default)).First!.Value.Number("count"));
+        Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM recovery_tokens", [], default)).First!.Value.Number("count"));
+        Assert.AreEqual(0L, (await factory.Gateway.Query("SELECT COUNT(*) AS count FROM auth_commands", [], default)).First!.Value.Number("count"));
+        var owner = await Bootstrap(factory);
+        Assert.IsTrue((await Body(await Send(factory, "GET", "/api/v1/auth/session", Session(factory, owner)))).GetProperty("isOwner").GetBoolean());
+    }
+
+    [TestMethod]
     public async Task Bootstrap_invite_roles_session_reuse_and_revocation()
     {
         using var factory = new Factory();

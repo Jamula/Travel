@@ -486,6 +486,30 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
+    public async Task Bootstrap_reserved_slug_preserves_owner_absence_and_does_not_create_recovery()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        const string now = "2026-12-21T00:00:00Z";
+        const string expiry = "2027-01-01T00:00:00Z";
+        var marker = new CosmosItem(LegacyId("slug", "reserved"), "slug", null,
+            JsonSerializer.SerializeToElement(new { trip_id = TokenService.NewId() }));
+        Assert.IsTrue(await store.Commit([new(marker)], default));
+        var conflict = await Bootstrap(gateway, TokenService.NewId(), TokenService.NewId(), TokenService.NewId(),
+            TokenService.Hash("synthetic-recovery"), now, expiry, "reserved");
+        Assert.AreEqual(JsonValueKind.Undefined, conflict.ValueKind);
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type is "user" or "session" or "recovery" or "trip" or "command"));
+        Assert.IsTrue(store.Snapshot().Any(item => item.Id == marker.Id));
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var bootstrap = await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("synthetic-recovery"), now, expiry);
+        Assert.AreEqual(owner, bootstrap.Text("user_id"));
+        Assert.AreEqual(trip, bootstrap.Text("trip_id"));
+        Assert.AreEqual(1, store.Snapshot().Count(item => item.Type == "user" && item.Data.Boolean("is_owner")));
+        Assert.AreEqual(1, store.Snapshot().Count(item => item.Type == "recovery"));
+    }
+
+    [TestMethod]
     public async Task Legacy_invitation_cancellation_finds_an_active_token_beyond_one_hundred_unindexed_records()
     {
         var store = new FakeCosmosStore();
@@ -1323,10 +1347,10 @@ public sealed class CosmosGatewayTests
     private static string GrantIndexId(string hash) =>
         "grant-token-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hash))).ToLowerInvariant();
 
-    private static async Task<JsonElement> Bootstrap(CosmosGateway gateway, string owner, string trip, string session, string recovery, string now, string expiry)
+    private static async Task<JsonElement> Bootstrap(CosmosGateway gateway, string owner, string trip, string session, string recovery, string now, string expiry, string slug = "family")
     {
         var row = (await gateway.Query(Sql.Bootstrap, [TokenService.NewId(), owner, trip, recovery, TokenService.Hash("owner-session"), session, TokenService.Hash("owner-csrf"),
-            "Synthetic owner", expiry, expiry, "Synthetic trip", "family", recovery, now], default)).First;
+            "Synthetic owner", expiry, expiry, "Synthetic trip", slug, recovery, now], default)).First;
         return row ?? default;
     }
 

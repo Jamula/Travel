@@ -56,6 +56,7 @@ test("Azure packaging embeds the gated revision in both public packages and the 
   assert.match(publish, /\$commit -notmatch '\^\[0-9a-fA-F\]\{64\}\$'/);
   assert.equal([...publish.matchAll(/-p:InformationalVersion=1\.0\.0\+\$commit/g)].length, 2);
   assert.equal([...publish.matchAll(/-p:IncludeSourceRevisionInInformationalVersion=false/g)].length, 2);
+  assert.match(publish, /Copy-Item -LiteralPath \(Join-Path \$PSScriptRoot 'staticwebapp\.config\.json'\) -Destination \(Join-Path \$web 'wwwroot'\)/);
   assert.match(publish, /wwwroot\\build\.json/);
   assert.match(publish, /api 'build\.json'/);
 });
@@ -87,7 +88,7 @@ test("published Azure Functions routes cannot trigger Static Web Apps route-pref
   });
   const routes = {};
   const functions = [...source.matchAll(/var Function(\d+)RawBindings = new List<string>\(\);([\s\S]*?)var Function\1 = new DefaultFunctionMetadata\s*\{([\s\S]*?)\};/g)];
-  assert.ok(functions.length >= 4);
+  assert.ok(functions.length >= 5);
   for (const [, , rawBindings, metadata] of functions) {
     const name = metadata.match(/Name = "([^"]+)"/)[1];
     assert.match(metadata, /ScriptFile = "Travel\.Azure\.dll"/);
@@ -104,13 +105,15 @@ test("published Azure Functions routes cannot trigger Static Web Apps route-pref
     Api: { path: "/api/v1/{*path}", methods: undefined },
     Mcp: { path: "/api/mcp/{*path}", methods: undefined },
     Readiness: { path: "/api/healthz", methods: ["get"] },
-    Health: { path: "/api/live", methods: ["get"] }
+    Health: { path: "/api/live", methods: ["get"] },
+    McpDiscovery: { path: "/api/.well-known/oauth-protected-resource/{*path}", methods: ["get"] }
   })) assert.deepEqual(routes[name], route);
-  const discovery = Object.values(routes).find(route => route.path === "/api/.well-known/oauth-protected-resource/{*path}");
-  if (discovery) assert.deepEqual(discovery.methods, ["get"]);
   assert.equal(new Set(Object.values(routes).map(route => route.path)).size, Object.keys(routes).length);
   const staticConfig = JSON.parse(await readFile(new URL("../../azure/staticwebapp.config.json", import.meta.url), "utf8"));
+  assert.ok(staticConfig.navigationFallback.exclude.includes("/api"));
   assert.ok(staticConfig.navigationFallback.exclude.includes("/api/*"));
+  assert.ok(!staticConfig.navigationFallback.exclude.includes("/mcp"));
+  assert.ok(!staticConfig.navigationFallback.exclude.includes("/healthz"));
 });
 
 test("Azure SWA forwards root OAuth discovery without swallowing the PWA navigation fallback", async () => {
@@ -138,6 +141,7 @@ test("Azure releases pin the official deployment binary and never echo its token
   assert.match(deploy, /if \[\[ -z "\$\{DEPLOYMENT_TOKEN:-\}" \]\]; then/);
   assert.match(deploy, /38108a93c2f2386114379516cfd798a5498e7390a523e52e5affb566dfe16446/);
   assert.match(deploy, /sha256sum -c -/);
+  assert.match(deploy, /APP_LOCATION="\$root\/web\/wwwroot" API_LOCATION="\$root\/api" CONFIG_FILE_LOCATION="\$root\/web\/wwwroot"/);
   assert.match(deploy, /FUNCTION_LANGUAGE=dotnetisolated FUNCTION_LANGUAGE_VERSION=10\.0/);
   assert.match(deploy, /unset DEPLOYMENT_ENVIRONMENT/);
   assert.doesNotMatch(deploy, /print-token|echo "\$DEPLOYMENT_TOKEN"|printf .*DEPLOYMENT_TOKEN/);
@@ -198,17 +202,19 @@ test("Azure release account configuration is scoped to each protected GitHub env
   assert.doesNotMatch(production, /AZURE_STATIC_WEB_APPS_PREVIEW_API_TOKEN/);
 });
 
-test("Azure deployment exits before upload when either required package file is missing", async t => {
+test("Azure deployment exits before upload when a required package file is missing or empty", async t => {
   const dir = fixture(t);
   const deploy = await script();
   const mock = `curl() { echo reached-upload >&2; return 88; }\n${deploy}`;
   const packageRoot = join(dir, "package").replaceAll("\\", "/");
   const web = join(dir, "package", "web", "wwwroot");
   const api = join(dir, "package", "api");
+  const config = join(web, "staticwebapp.config.json");
   mkdirSync(web, { recursive: true });
   mkdirSync(api, { recursive: true });
   const run = () => bash(mock, { cwd: dir, env: { DEPLOYMENT_TOKEN: "synthetic", AZURE_PACKAGE_ROOT: packageRoot } });
   writeFileSync(join(api, "host.json"), "{}");
+  writeFileSync(config, "{}");
   let result = run();
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /Azure package is missing web\/wwwroot\/index\.html or api\/host\.json/);
@@ -225,6 +231,17 @@ test("Azure deployment exits before upload when either required package file is 
   assert.match(result.stderr, /Azure package is missing/);
   writeFileSync(join(web, "index.html"), "html");
   writeFileSync(join(api, "host.json"), "{}");
+  rmSync(config);
+  result = run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Azure package is missing web\/wwwroot\/staticwebapp\.config\.json/);
+  assert.doesNotMatch(result.stderr, /reached-upload/);
+  writeFileSync(config, "");
+  result = run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Azure package is missing web\/wwwroot\/staticwebapp\.config\.json/);
+  assert.doesNotMatch(result.stderr, /reached-upload/);
+  writeFileSync(config, "{}");
   result = run();
   assert.equal(result.status, 88, result.stderr);
   assert.match(result.stderr, /reached-upload/);
@@ -268,6 +285,10 @@ unzip() {
   if [[ "$kind" == "broken" ]]; then return 1; fi
   if [[ "$kind" != "no-index" ]]; then touch artifacts/rollback/web/wwwroot/index.html; fi
   if [[ "$kind" != "no-host" ]]; then touch artifacts/rollback/api/host.json; fi
+  if [[ "$kind" != "no-config" ]]; then
+    if [[ "$kind" == "empty-config" ]]; then touch artifacts/rollback/web/wwwroot/staticwebapp.config.json;
+    else printf '{}' > artifacts/rollback/web/wwwroot/staticwebapp.config.json; fi
+  fi
   if [[ "$kind" != "no-deploy" ]]; then touch artifacts/rollback/deploy.sh; fi
   if [[ "$kind" != "no-build" && "$kind" != "no-api-build" ]]; then printf '{"buildId":"%s"}' "$MOCK_BASELINE_SHA" > artifacts/rollback/api/build.json; fi
   if [[ "$kind" != "no-build" && "$kind" != "no-web-build" ]]; then
@@ -315,11 +336,13 @@ test("Azure recovery rejects unrelated, unverified and unapproved workflow runs"
 });
 
 test("Azure recovery skips incomplete artifacts and never requires an archived deploy script", async t => {
-  const artifacts = [artifact(400, 100), artifact(300, 99), artifact(200, 98), artifact(100, 97)];
-  const runs = [runInfo("100"), runInfo("99"), runInfo("98"), runInfo("97")];
-  const zips = ["400|no-index", "300|no-host", "200|broken", "100|no-deploy"];
+  const artifacts = [artifact(600, 102), artifact(500, 101), artifact(400, 100), artifact(300, 99), artifact(200, 98), artifact(100, 97)];
+  const runs = [runInfo("102"), runInfo("101"), runInfo("100"), runInfo("99"), runInfo("98"), runInfo("97")];
+  const zips = ["600|no-config", "500|empty-config", "400|no-index", "300|no-host", "200|broken", "100|no-deploy"];
   const result = await baseline(t, { artifacts, runs, zips });
   assert.equal(result.output, `available=true\nsha=${sha}\n`);
+  assert.match(result.stdout, /Ignoring incomplete Azure production artifact 600/);
+  assert.match(result.stdout, /Ignoring incomplete Azure production artifact 500/);
   assert.match(result.stdout, /Ignoring incomplete Azure production artifact 400/);
   assert.match(result.stdout, /Ignoring incomplete Azure production artifact 300/);
   assert.match(result.stdout, /Previous verified production artifact: 100/);
@@ -328,15 +351,18 @@ test("Azure recovery skips incomplete artifacts and never requires an archived d
   assert.doesNotMatch(result.calls, /\/actions\/artifacts\/(400|300|200|100)\/zip[\s\S]*\/actions\/runs\/999/);
   assert.equal(await readFile(join(result.dir, "artifacts", "rollback", "web", "wwwroot", "index.html"), "utf8"), "");
   assert.equal(await readFile(join(result.dir, "artifacts", "rollback", "api", "host.json"), "utf8"), "");
+  assert.equal(await readFile(join(result.dir, "artifacts", "rollback", "web", "wwwroot", "staticwebapp.config.json"), "utf8"), "{}");
   await assert.rejects(readFile(join(result.dir, "artifacts", "rollback", "deploy.sh")));
 });
 
 test("Azure recovery never reports a baseline when the only verified artifact is incomplete", async t => {
-  const result = await baseline(t, { artifacts: [artifact(200, 100)], runs: [runInfo("100")], zips: ["200|no-index"] });
-  assert.equal(result.output, "available=false\n");
-  assert.match(result.stdout, /Ignoring incomplete Azure production artifact 200/);
-  assert.match(result.stdout, /No previous verified production artifact/);
-  assert.doesNotMatch(result.stdout, /Previous verified production artifact:/);
+  for (const kind of ["no-index", "no-config", "empty-config"]) {
+    const result = await baseline(t, { artifacts: [artifact(200, 100)], runs: [runInfo("100")], zips: [`200|${kind}`] });
+    assert.equal(result.output, "available=false\n");
+    assert.match(result.stdout, /Ignoring incomplete Azure production artifact 200/);
+    assert.match(result.stdout, /No previous verified production artifact/);
+    assert.doesNotMatch(result.stdout, /Previous verified production artifact:/);
+  }
 });
 
 test("Azure recovery requires matching public and API identifiers in the archived artifact", async t => {

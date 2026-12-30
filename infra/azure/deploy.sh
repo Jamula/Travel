@@ -7,6 +7,10 @@ if [[ ! -f "$root/web/wwwroot/index.html" || ! -f "$root/api/host.json" ]]; then
   echo "Azure package is missing web/wwwroot/index.html or api/host.json" >&2
   exit 1
 fi
+if [[ ! -s "$root/web/wwwroot/staticwebapp.config.json" ]]; then
+  echo "Azure package is missing web/wwwroot/staticwebapp.config.json" >&2
+  exit 1
+fi
 client_url=https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/9c31012ec256eea5bd193b0ce58ab25c1d469209/linux/StaticSitesClient
 client_sha=38108a93c2f2386114379516cfd798a5498e7390a523e52e5affb566dfe16446
 client_dir=${RUNNER_TEMP:-$root}
