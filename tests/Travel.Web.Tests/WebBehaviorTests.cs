@@ -477,6 +477,323 @@ public sealed class WebBehaviorTests
         Assert.Contains("Booking: unverified", WebUtility.HtmlDecode(html));
     }
 
+    [TestMethod]
+    [DataRow(200, false)]
+    [DataRow(503, false)]
+    [DataRow(401, true)]
+    public async Task Trip_access_revalidation_401_cleans_only_a_confirmed_revocation(int session, bool clear)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.SessionStatus = session;
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var refresh = host.Field<Trip, int>("refreshVersion");
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 401, navigation, false, refresh, 0));
+        Assert.AreEqual(clear, host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual(clear ? null : "Synthetic trip", host.Field<Trip, TripSummary>("trip")?.Title);
+        if (clear) Assert.AreEqual(401, host.Field<Trip, int>("status"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    [DataRow(200, false)]
+    [DataRow(503, false)]
+    [DataRow(404, true)]
+    public async Task Trip_stale_404_refresh_probes_parent_without_clearing_on_unavailable(int parent, bool forget)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.ParentStatus = parent;
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 404, navigation, false, -1, 0));
+        Assert.AreEqual(forget, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual(2, host.Requests.Count(path => path == "/api/v1/trips/trip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_replays_conflicts_without_mutation_and_keeps_the_notice_after_reload()
+    {
+        await using var host = new Host();
+        host.Runtime.OfflineEnabled = true;
+        host.Runtime.Queue = [new("conflict", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), true)];
+        await host.Render<Trip>(("Id", "trip"));
+        await host.Invoke<Trip>("Reconnect");
+        Assert.AreEqual("A queued change conflicts; refresh and discard it before retrying.", host.Field<Trip, string>("notice"));
+        Assert.IsFalse(host.Field<Trip, bool>("readinessUnavailable"));
+        Assert.AreEqual(0, host.Mutations.Count);
+        Assert.AreEqual(3, host.Requests.Count(path => path == "/api/v1/auth/session"));
+        Assert.AreEqual(2, host.Runtime.Calls.Count(call => call.Identifier == "Travel.queue"));
+    }
+
+    [TestMethod]
+    public async Task Trip_replay_and_discard_remove_only_conflicting_queued_changes()
+    {
+        await using var host = new Host();
+        host.Runtime.Queue = [
+            new("conflict", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Conflicting" }), true),
+            new("valid", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic valid" }), false)];
+        host.Runtime.OfflineEnabled = true;
+        await host.Render<Trip>(("Id", "trip"));
+        await host.Invoke<Trip>("DiscardConflicts");
+        var discarded = host.Runtime.Calls.Single(call => call.Identifier == "Travel.dequeue");
+        Assert.AreEqual("conflict", discarded.Arguments[2]);
+        CollectionAssert.AreEqual(new[] { "valid" }, host.Runtime.Queue.Select(item => item.Key).ToArray());
+        await host.Invoke<Trip>("Replay");
+        Assert.AreEqual("Synthetic valid", host.Mutations.Single().Body.GetProperty("body").GetString());
+        Assert.AreEqual("valid", host.Mutations.Single().Body.GetProperty("idempotencyKey").GetString());
+        Assert.AreEqual(0, host.Runtime.Queue.Length);
+        Assert.AreEqual("Queued changes replayed.", host.Field<Trip, string>("notice"));
+    }
+
+    [TestMethod]
+    public async Task Trip_itinerary_refresh_failure_keeps_selection_and_success_resets_editor()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var entry = Entry() with { DateOnly = false, StartsAtUtc = "2027-04-02T09:30:00Z", TimeZone = "UTC" };
+        await host.Invoke<Trip>("SelectItinerary", entry);
+        Assert.AreEqual("Synthetic entry", host.Field<Trip, string>("itineraryTitle"));
+        Assert.AreEqual("UTC", host.Field<Trip, string>("itineraryZone"));
+        Assert.AreEqual(4, host.Field<Trip, ItineraryEntry>("selectedItinerary").Revision);
+        await host.Invoke<Trip>("SetItineraryTiming", new ChangeEventArgs { Value = "date" });
+        Assert.IsTrue(host.Field<Trip, bool>("itineraryDateOnly"));
+        host.Set<Trip>("busy", true);
+        await host.Invoke<Trip>("SetItineraryTiming", new ChangeEventArgs { Value = "timed" });
+        await host.Invoke<Trip>("CancelItinerary");
+        Assert.IsTrue(host.Field<Trip, bool>("itineraryDateOnly"));
+        Assert.AreSame(entry, host.Field<Trip, ItineraryEntry>("selectedItinerary"));
+        host.Set<Trip>("busy", false);
+        host.ItineraryStatus = 503;
+        await host.Invoke<Trip>("RefreshItinerary");
+        Assert.AreEqual("Itinerary could not be refreshed. Your draft was kept; reconnect and try again.", host.Field<Trip, string>("itineraryError"));
+        Assert.AreSame(entry, host.Field<Trip, ItineraryEntry>("selectedItinerary"));
+        host.ItineraryStatus = 200;
+        await host.Invoke<Trip>("RefreshItinerary");
+        Assert.IsNull(host.Field<Trip, ItineraryEntry>("selectedItinerary"));
+        Assert.IsNull(host.Field<Trip, string>("itineraryTitle"));
+        Assert.AreEqual("Itinerary refreshed. Select an entry to edit its latest revision.", host.Field<Trip, string>("notice"));
+    }
+
+    [TestMethod]
+    public async Task Trip_itinerary_viewer_and_blank_title_never_mutate()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer"));
+        host.Set<Trip>("itineraryTitle", "Synthetic draft");
+        await host.Invoke<Trip>("SaveItinerary");
+        Assert.AreEqual(0, host.Mutations.Count);
+        host.Set<Trip>("trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "editor"));
+        host.Set<Trip>("itineraryTitle", " ");
+        await host.Invoke<Trip>("SaveItinerary");
+        Assert.AreEqual(0, host.Mutations.Count);
+    }
+
+    [TestMethod]
+    [DataRow("linked", "External sign-in linked. Your trip access is unchanged.")]
+    [DataRow("signed-in", "External sign-in completed.")]
+    [DataRow("unlinked", "This external account is not linked to Travel. Use your invitation or sign in to link it.")]
+    [DataRow("conflict", "This external account is already linked to another Travel account, or this provider is already linked to a different external account.")]
+    [DataRow("unknown", "External sign-in could not be completed. Try again or use your invitation.")]
+    public async Task Login_oidc_outcomes_render_safe_guidance_and_preserve_invitation_fragment(string outcome, string expected)
+    {
+        await using var host = new Host();
+        host.Navigation.Go("https://travel.test/login?oidc=" + outcome + "#other=discard&token=synthetic+invite");
+        await host.Render<Login>();
+        Assert.AreEqual(expected, host.Field<Login, string>("message"));
+        Assert.AreEqual("synthetic invite", host.Field<Login, string>("token"));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.rememberInvitation" && Equals(call.Arguments[0], "synthetic invite")));
+        Assert.Contains(expected, WebUtility.HtmlDecode(await host.Html<Login>()));
+    }
+
+    [TestMethod]
+    [DataRow("linked", 200, "/login?oidc=linked")]
+    [DataRow("conflict", 409, "/login?oidc=conflict")]
+    [DataRow("failed", 503, "/login?oidc=failed")]
+    public async Task Login_oidc_continuation_routes_completion_outcome_without_echoing_flow(string outcome, int status, string expected)
+    {
+        await using var host = new Host();
+        host.OidcOutcome = outcome;
+        host.OidcCompletionStatus = status;
+        host.Navigation.Go("https://travel.test/login?oidc=continue&provider=google&flow=synthetic%20flow");
+        await host.Render<Login>();
+        Assert.AreEqual(expected, host.Navigation.Last);
+        var request = host.Mutations.Single(item => item.Path.EndsWith("/complete/google"));
+        Assert.AreEqual("synthetic flow", Uri.UnescapeDataString(host.RequestQueries.Single(query => query.Contains("flow=")).Split("flow=")[1].Replace("+", " ")));
+        Assert.IsNull(host.Field<Login, string>("message"));
+    }
+
+    [TestMethod]
+    public async Task Login_missing_oidc_flow_fails_without_sending_and_external_signin_remembers_invitation()
+    {
+        await using var host = new Host();
+        host.Navigation.Go("https://travel.test/login?oidc=continue&provider=google");
+        await host.Render<Login>();
+        Assert.AreEqual("/login?oidc=failed", host.Navigation.Last);
+        Assert.IsFalse(host.Mutations.Any(item => item.Path.Contains("/complete/")));
+        host.Set<Login>("token", "synthetic-invite");
+        await host.Invoke<Login>("ExternalSignInAsync", "google");
+        Assert.AreEqual("https://travel.test/api/v1/auth/oidc/signin/google", host.Navigation.Last);
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.rememberInvitation" && Equals(call.Arguments[0], "synthetic-invite")));
+    }
+
+    [TestMethod]
+    [DataRow(403, "Bootstrap was denied. Check the administrator-provided key and use the approved site address. If an owner is already configured, use recovery or an invitation.")]
+    [DataRow(409, "An owner is already configured. Use Recover owner access with the saved recovery token, or ask the owner for an invitation.")]
+    public async Task Login_bootstrap_denial_never_replaces_session_or_echoes_key_in_error(int status, string expected)
+    {
+        await using var host = new Host();
+        host.SessionStatus = 401;
+        await host.Render<Login>();
+        host.Set<Login>("bootstrapKey", "synthetic-key");
+        host.MutationStatus = status;
+        await host.Invoke<Login>("BootstrapAsync");
+        Assert.IsNull(host.Field<Login, SessionInfo>("session"));
+        Assert.AreEqual("synthetic-key", host.Field<Login, string>("bootstrapKey"));
+        Assert.AreEqual(expected, host.Field<Login, string>("message"));
+        Assert.DoesNotContain("synthetic-key", host.Field<Login, string>("message"));
+        Assert.IsNull(host.Navigation.Last);
+    }
+
+    [TestMethod]
+    [DataRow("RecoverAsync")]
+    [DataRow("InviteAsync")]
+    [DataRow("LinkOidcAsync")]
+    [DataRow("UnlinkOidcAsync")]
+    [DataRow("LogoutAsync")]
+    public async Task Login_failed_identity_mutations_preserve_session_and_show_safe_error(string operation)
+    {
+        await using var host = new Host();
+        await host.Render<Login>();
+        host.Set<Login>("recoveryToken", "synthetic-recovery");
+        host.MutationStatus = 503;
+        if (operation is "LinkOidcAsync" or "UnlinkOidcAsync") await host.Invoke<Login>(operation, "google");
+        else await host.Invoke<Login>(operation);
+        Assert.AreEqual("Synthetic mutation failure", host.Field<Login, string>("message"));
+        Assert.AreEqual("synthetic-user", host.Field<Login, SessionInfo>("session").UserId);
+        if (operation == "RecoverAsync") Assert.AreEqual("", host.Field<Login, string>("recoveryToken"));
+        Assert.DoesNotContain("synthetic-recovery", await host.Html<Login>());
+    }
+
+    [TestMethod]
+    public async Task Feedback_stale_open_and_closed_submit_discard_late_results()
+    {
+        await using var host = new Host();
+        await host.Render<FeedbackLink>();
+        var opening = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async operation =>
+        {
+            if (operation == "TravelFeedback.open") { started.TrySetResult(); await opening.Task; }
+        };
+        var pending = host.Invoke<FeedbackLink>("Open");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await host.Invoke<FeedbackLink>("Close");
+        opening.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(host.Field<FeedbackLink, bool>("available"));
+        Assert.IsFalse(host.Field<FeedbackLink, bool>("checking"));
+        host.Runtime.Pause = null;
+        host.Set<FeedbackLink>("title", "Synthetic title");
+        host.Set<FeedbackLink>("details", "Synthetic details");
+        host.Set<FeedbackLink>("approved", true);
+        await host.Invoke<FeedbackLink>("Open");
+        var submitting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async operation =>
+        {
+            if (operation == "TravelFeedback.submit") { started.TrySetResult(); await submitting.Task; }
+        };
+        pending = host.Invoke<FeedbackLink>("Send");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await host.Invoke<FeedbackLink>("Close");
+        submitting.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNull(host.Field<FeedbackLink, string>("issueUrl"));
+        Assert.IsFalse(host.Field<FeedbackLink, bool>("failed"));
+    }
+
+    [TestMethod]
+    public async Task Feedback_js_failures_keep_fallback_and_report_safe_submission_error()
+    {
+        await using var host = new Host();
+        await host.Render<FeedbackLink>();
+        host.Runtime.ThrowOpen = true;
+        await host.Invoke<FeedbackLink>("Open");
+        Assert.IsFalse(host.Field<FeedbackLink, bool>("available"));
+        Assert.Contains("In-app feedback is unavailable", await host.Html<FeedbackLink>());
+        host.Runtime.ThrowOpen = false;
+        host.Runtime.ThrowClose = true;
+        await host.Invoke<FeedbackLink>("Close");
+        await host.Invoke<FeedbackLink>("Open");
+        host.Set<FeedbackLink>("title", "Synthetic title");
+        host.Set<FeedbackLink>("details", "Synthetic details");
+        host.Set<FeedbackLink>("approved", true);
+        host.Runtime.SubmitError = "Synthetic feedback failure";
+        await host.Invoke<FeedbackLink>("Send");
+        Assert.AreEqual("Synthetic feedback failure", host.Field<FeedbackLink, string>("status"));
+        Assert.IsTrue(host.Field<FeedbackLink, bool>("failed"));
+        Assert.Contains("Use GitHub directly if submission keeps failing", await host.Html<FeedbackLink>());
+    }
+
+    [TestMethod]
+    public async Task Readiness_checklist_renders_protected_document_links_and_watches_earliest_expiry()
+    {
+        await using var host = new Host();
+        var expiry = DateTimeOffset.UtcNow.AddSeconds(20).ToString("O");
+        host.Readiness = new("trip", "Synthetic entry requirement", "optional", "unverified", "source", "entry-reference", "https://example.test/entry", "suggested", null,
+            SourceExpiresAt: expiry, OfficialLink: new("https://example.test/entry", "unverified", false, "official-domain"));
+        host.Documents = [
+            new("public", "protected", "Synthetic protected document", "application/pdf", "confirmed", "source", "document-reference", "confirmed", "https://example.test/document", SourceExpiresAt: expiry, ContentAvailable: true, OfficialLink: new("https://example.test/document", "unverified", false, "official-domain")),
+            new("metadata", "metadata", "Synthetic metadata", null, "optional", null, null, null, null, ContentAvailable: false)];
+        var trip = new TripSummary("trip", "trip", "Synthetic trip", 1, "editor");
+        await host.Render<ReadinessChecklist>(("Trip", trip));
+        host.Reference<ReadinessChecklist>("reference");
+        await host.Invoke<ReadinessChecklist>("Revalidate");
+        var html = await host.Html<ReadinessChecklist>();
+        Assert.Contains("Official entry guidance", html);
+        Assert.Contains("Official document source", html);
+        Assert.Contains("/api/v1/trips/trip/documents/protected", html);
+        Assert.DoesNotContain("/api/v1/trips/trip/documents/metadata", html);
+        Assert.Contains("Document content is unavailable; only metadata is recorded.", html);
+        var watch = host.Runtime.Calls.Last(call => call.Identifier == "Travel.watchReadiness");
+        var delay = (double)watch.Arguments[1]!;
+        Assert.IsTrue(delay > 0 && delay <= 20_000);
+    }
+
+    [TestMethod]
+    [DataRow(503)]
+    [DataRow(404)]
+    public async Task Readiness_checklist_read_failure_keeps_available_document_metadata(int status)
+    {
+        await using var host = new Host();
+        host.ReadinessStatus = status;
+        var trip = new TripSummary("trip", "trip", "Synthetic trip", 1, "editor");
+        await host.Render<ReadinessChecklist>(("Trip", trip));
+        var html = await host.Html<ReadinessChecklist>();
+        Assert.Contains("Synthetic document", html);
+        Assert.Contains(status == 503 ? "Synthetic mutation failure" : "Readiness and protected documents are unavailable for this trip.", html);
+        Assert.DoesNotContain("Synthetic entry requirement", html);
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_expiry_reloads_only_if_current_and_unavailable_retry_delegates()
+    {
+        await using var host = new Host();
+        var retries = 0;
+        await host.Render<DietaryTransferReadiness>(("TripId", "trip"), ("RetryTrip", (Func<Task>)(() => { retries++; return Task.CompletedTask; })));
+        var initial = host.Requests.Count(path => path.EndsWith("/readiness"));
+        await host.Invoke<DietaryTransferReadiness>("Expire", TimeSpan.Zero, new CancellationToken(true));
+        Assert.AreEqual(initial, host.Requests.Count(path => path.EndsWith("/readiness")));
+        await host.Invoke<DietaryTransferReadiness>("Expire", TimeSpan.Zero, CancellationToken.None);
+        Assert.AreEqual(initial + 1, host.Requests.Count(path => path.EndsWith("/readiness")));
+        await host.Render<DietaryTransferReadiness>(("TripId", "trip"), ("Unavailable", true), ("RetryTrip", (Func<Task>)(() => { retries++; return Task.CompletedTask; })));
+        await host.Invoke<DietaryTransferReadiness>("Retry");
+        Assert.AreEqual(1, retries);
+        Assert.Contains("Dietary and transfer options are unavailable offline", await host.Html<DietaryTransferReadiness>());
+    }
+
     private static ItineraryEntry Entry() => new("entry", "entry", "Synthetic entry", "activity", "unverified", null, null, null, null, true, "2027-04-02", "2027-04-02", null, null, null, 1, 4);
     private static ManualReservation Reservation() => new("reservation", "reservation", "Synthetic reservation", "hotel", "unverified", "source", "manual:reservation", "unverified", null, false, null, null, null, null, 3, false, false);
     private static TransferBuffer Transfer() => new("transfer", "transfer", "Synthetic transfer", "source", "source-reference", "https://example.test/transfer", null, "Origin", "Destination", null, null, "UTC", 20, 60, "insufficient", "unverified", "unverified", "unverified", false, null, false);
@@ -490,14 +807,21 @@ public sealed class WebBehaviorTests
         public Runtime Runtime { get; } = new();
         public Navigation Navigation { get; } = new();
         public List<string> Requests { get; } = [];
+        public List<string> RequestQueries { get; } = [];
         public List<(string Path, HttpMethod Method, JsonElement Body, string? Csrf)> Mutations { get; } = [];
         public int MutationStatus { get; set; } = 200;
         public int ParentStatus { get; set; } = 200;
         public int SessionStatus { get; set; } = 200;
         public int ReservationStatus { get; set; } = 200;
         public int DocumentsStatus { get; set; } = 200;
+        public int ItineraryStatus { get; set; } = 200;
+        public int ReadinessStatus { get; set; } = 200;
+        public int OidcCompletionStatus { get; set; } = 200;
+        public string OidcOutcome { get; set; } = "linked";
         public string? BootstrapKey { get; private set; }
         public string? DietaryStatus { get; set; } = "unverified";
+        public TripReadiness? Readiness { get; set; }
+        public TravelDocument[]? Documents { get; set; }
         public TransferBuffer? Transfer { get; set; }
         public ManualReservation Reservation { get; set; } = WebBehaviorTests.Reservation();
         public OidcProvider[]? ProviderList { get; set; } = [new("google", "Google")];
@@ -556,6 +880,7 @@ public sealed class WebBehaviorTests
         {
             var path = request.RequestUri!.AbsolutePath;
             Requests.Add(path);
+            RequestQueries.Add(request.RequestUri.Query);
             if (request.Headers.TryGetValues("X-Travel-Bootstrap-Key", out var secret)) BootstrapKey = secret.Single();
             var method = request.Method;
             var isMutation = method != HttpMethod.Get && path != "/api/v1/auth/session";
@@ -568,6 +893,9 @@ public sealed class WebBehaviorTests
                 path == "/api/v1/trips/trip" && isMutation == false && Requests.Count(item => item == path) > 1 ? ParentStatus :
                 path.EndsWith("/reservation-editor") ? ReservationStatus :
                 path.EndsWith("/documents") ? DocumentsStatus :
+                path.EndsWith("/itinerary") && method == HttpMethod.Get ? ItineraryStatus :
+                path.EndsWith("/readiness") ? ReadinessStatus :
+                path.Contains("/oidc/complete/") ? OidcCompletionStatus :
                 isMutation ? MutationStatus : 200;
             if (status == 0) throw new HttpRequestException("Synthetic offline");
             if (status != 200) return Json(status, """{"error":{"code":"synthetic","message":"Synthetic mutation failure"}}""");
@@ -587,13 +915,14 @@ public sealed class WebBehaviorTests
                 "/api/v1/trips/trip/lessons" => new { lessons = Array.Empty<object>() },
                 "/api/v1/trips/trip/reservation-editor" => new { reservations = new[] { Reservation }, conflicts = Array.Empty<object>() },
                 "/api/v1/trips/trip/reservations" or "/api/v1/trips/trip/reservations/reservation" => Reservation,
-                "/api/v1/trips/trip/readiness" => new { tripId = "trip", entryRequirement = "Synthetic entry requirement", entryStatus = "unverified", dietaryStatus = DietaryStatus, dietaryRequirement = "Synthetic dietary requirement", suitableOptions = new[] { "Synthetic dietary option" }, transferStatus = "unverified", transferBuffers = Transfer is null ? Array.Empty<TransferBuffer>() : new[] { Transfer } },
-                "/api/v1/trips/trip/documents" => new { documents = new[] { new { id = "document", key = "document", title = "Synthetic document", status = "unverified" } } },
+                "/api/v1/trips/trip/readiness" => (object?)Readiness ?? new { tripId = "trip", entryRequirement = "Synthetic entry requirement", entryStatus = "unverified", dietaryStatus = DietaryStatus, dietaryRequirement = "Synthetic dietary requirement", suitableOptions = new[] { "Synthetic dietary option" }, transferStatus = "unverified", transferBuffers = Transfer is null ? Array.Empty<TransferBuffer>() : new[] { Transfer } },
+                "/api/v1/trips/trip/documents" => new { documents = Documents ?? [new("document", "document", "Synthetic document", null, "unverified", null, null, null, null)] },
                 "/api/v1/auth/bootstrap" or "/api/v1/auth/recovery" => new { userId = "synthetic-user", sessionId = "synthetic-session", csrfToken = "synthetic-csrf", recoveryToken = "synthetic-recovery" },
                 "/api/v1/auth/invites" => new { token = "synthetic-invite", tripId = "trip", role = "editor" },
                 "/api/v1/auth/logout" => new { },
                 "/api/v1/auth/oidc" => new { enabled = true, provider = "google", providers = ProviderList },
                 "/api/v1/auth/oidc/link/google" => new { url = "https://external.test/link" },
+                "/api/v1/auth/oidc/complete/google" => new { outcome = OidcOutcome },
                 "/api/v1/auth/external-identities" => new { identities = new[] { new { id = "identity", provider = "google", linkedAt = "2026-12-01" } } },
                 "/api/v1/auth/external-identities/google" => new { id = "identity", userId = "synthetic-user", provider = "google", linked = false },
                 _ => new { }
@@ -627,14 +956,25 @@ public sealed class WebBehaviorTests
         public object Feedback { get; set; } = new { enabled = true };
         public string FeedbackUrl { get; set; } = "https://github.com/Jamula/Travel/issues/123";
         public bool OfflineEnabled { get; set; }
+        public bool ThrowOpen { get; set; }
+        public bool ThrowClose { get; set; }
+        public string? SubmitError { get; set; }
+        public Func<string, Task>? Pause { get; set; }
+        public QueuedMutation[] Queue { get; set; } = [];
         public ValueTask<T> InvokeAsync<T>(string identifier, object?[]? args) => InvokeAsync<T>(identifier, default, args);
-        public ValueTask<T> InvokeAsync<T>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        public async ValueTask<T> InvokeAsync<T>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
             Calls.Add((identifier, args ?? []));
-            if (identifier == "TravelFeedback.open") return ValueTask.FromResult(JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(Feedback), new JsonSerializerOptions(JsonSerializerDefaults.Web))!);
-            if (identifier == "TravelFeedback.submit") return ValueTask.FromResult((T)(object)FeedbackUrl);
-            if (identifier == "Travel.offlineState" && typeof(T) == typeof(OfflineState)) return ValueTask.FromResult((T)(object)new OfflineState(OfflineEnabled, 0, false));
-            return ValueTask.FromResult(default(T)!);
+            if (Pause is not null) await Pause(identifier);
+            if (identifier == "TravelFeedback.open" && ThrowOpen) throw new JSException("Synthetic open failure");
+            if (identifier == "TravelFeedback.close" && ThrowClose) throw new JSException("Synthetic close failure");
+            if (identifier == "TravelFeedback.submit" && SubmitError is not null) throw new JSException(SubmitError);
+            if (identifier == "TravelFeedback.open") return JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(Feedback), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            if (identifier == "TravelFeedback.submit") return (T)(object)FeedbackUrl;
+            if (identifier == "Travel.queue" && typeof(T) == typeof(QueuedMutation[])) return (T)(object)Queue;
+            if (identifier == "Travel.dequeue") Queue = Queue.Where(item => item.Key != (string)args![2]!).ToArray();
+            if (identifier == "Travel.offlineState" && typeof(T) == typeof(OfflineState)) return (T)(object)new OfflineState(OfflineEnabled, Queue.Length, Queue.Any(item => item.Conflict));
+            return default(T)!;
         }
     }
 
@@ -642,6 +982,7 @@ public sealed class WebBehaviorTests
     {
         public string? Last { get; private set; }
         public Navigation() { Initialize("https://travel.test/", "https://travel.test/login"); }
+        public void Go(string uri) => Uri = uri;
         protected override void NavigateToCore(string uri, bool forceLoad) { Last = uri; if (ToAbsoluteUri(uri).Host == new Uri(BaseUri).Host) Uri = ToAbsoluteUri(uri).AbsoluteUri; }
         protected override void NavigateToCore(string uri, NavigationOptions options) => NavigateToCore(uri, options.ForceLoad);
     }
