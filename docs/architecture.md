@@ -126,7 +126,7 @@ Azure persistence must preserve the existing authorization and atomicity guarant
 | M05 | Authenticated MCP is implemented locally; Azure-hosted compatibility and a real ChatGPT connection remain |
 | M06 | Closed/manual-only; live provider credentials and scopes remain separate owner decisions |
 | M07 | Reminder/archive foundations exist; Travel-owned delivery and live retry/idempotency remain |
-| M08 | Planned existing-trip import: fixture-test TripIt calendar/PDF paths, owner confirmation and rollback; live TripIt API qualification is a separate gate |
+| M08 | Import/preview/commit and PDF/calendar fixture foundations are merged; owner-provided real sources and live TripIt API qualification remain separate gates |
 
 M01-M08 are [GitHub milestones](https://github.com/Jamula/Travel/milestones); see the README for linked open issues. ASF onboarding is tracked separately with [Jamula/SoftwareFactory](https://github.com/Jamula/SoftwareFactory/issues/316); it does not transfer ownership of Travel data, access, notifications or Azure resources.
 

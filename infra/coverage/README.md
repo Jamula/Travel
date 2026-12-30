@@ -19,6 +19,10 @@ SHA-256 plus per-assembly branch counts; method line and branch entries are
 validated and reconciled with Cobertura and the receipt. Source documents,
 classes, methods, line hits and branch identities must agree; compiler-generated
 branches without source lines are checked separately.
+Coverlet 6.0.4 truncates a single `in` parameter signature in Cobertura but
+preserves it in JSON. The verifier matches that known `InAttribute` case only
+when the same document, class and method have one unambiguous raw signature;
+other mismatches still fail.
 Use synthetic data only; the command refuses to run when
 `TRAVEL_TEST_COSMOS` is configured.
 

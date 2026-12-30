@@ -365,6 +365,76 @@ public sealed class TripItCalendarParserTests
     }
 
     [TestMethod]
+    public void Recurrence_periods_require_explicit_types_and_preserve_source_values()
+    {
+        var draft = TripItCalendarParser.Parse(Calendar("""
+            BEGIN:VEVENT
+            UID:periods
+            DTSTART:20270401T090000Z
+            RDATE;VALUE=PERIOD;TZID=Asia/Singapore:20270405T090000/20270405T100000,20270406T090000/PT2H
+            RDATE;VALUE=PERIOD:20270407T090000Z/PT1H30M
+            RDATE;VALUE=DATE:20270408
+            RDATE:20270409T090000Z/20270409T100000Z
+            END:VEVENT
+            """), Checked);
+        var item = draft.Items[0];
+        CollectionAssert.AreEqual(new[] { "20270405T090000/20270405T100000", "20270406T090000/PT2H",
+            "20270407T090000Z/PT1H30M", "20270408", "20270409T090000Z/20270409T100000Z" }, item.RecurrenceDates!.ToArray());
+        Assert.AreEqual("Asia/Singapore", item.RecurrenceDateDetails![0].Parameters["TZID"]);
+        Assert.AreEqual("PERIOD", item.RecurrenceDateDetails![2].Parameters["VALUE"]);
+        Assert.AreEqual("DATE", item.RecurrenceDateDetails![3].Parameters["VALUE"]);
+        Assert.IsFalse(item.RecurrenceDateDetails![4].Parameters.ContainsKey("VALUE"));
+
+        foreach (var property in new[]
+        {
+            "RDATE;VALUE=DATE-TIME:20270405T090000Z/20270405T100000Z",
+            "RDATE;VALUE=PERIOD:20270405T090000Z",
+            "RDATE;VALUE=PERIOD:20270405T090000Z/20270405T080000Z",
+            "RDATE;VALUE=PERIOD:20270405T090000/20270405T080000",
+            "RDATE;VALUE=PERIOD:20270405T090000Z/-PT1H",
+            "RDATE;VALUE=PERIOD:20270405T090000Z/PT",
+            "RDATE;VALUE=TEXT:20270405T090000Z",
+            "RDATE:20270408",
+            "EXDATE;VALUE=PERIOD:20270405T090000Z/20270405T100000Z"
+        })
+        {
+            var content = "BEGIN:VEVENT\nUID:invalid\nDTSTART:20270401T090000Z\n" + property + "\nEND:VEVENT";
+            var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(Calendar(content), Checked), property);
+            Assert.AreEqual("invalid_recurrence_date", error.Code, property);
+        }
+    }
+
+    [TestMethod]
+    public void Unsupported_calendar_and_recurrence_fields_fail_without_echoing_content()
+    {
+        var invalid = new Dictionary<string, string>
+        {
+            ["VERSION:1.0"] = "unsupported_calendar_version",
+            ["BEGIN:VTODO\nEND:VEVENT"] = "malformed_calendar",
+            ["BEGIN:VEVENT\nUID:private-sentinel\nDTSTART:20270401T090000Z\nDTEND:20270401T100000Z\nDURATION:PT1H\nEND:VEVENT"] = "conflicting_event_end",
+            ["BEGIN:VEVENT\nUID:private-sentinel\nSTATUS:CANCELLED\nDTEND:20270401T100000Z\nEND:VEVENT"] = "missing_event_start",
+            ["BEGIN:VEVENT\nUID:private-sentinel\nDTSTART:20270401T090000Z\nSEQUENCE:-1\nEND:VEVENT"] = "invalid_event_sequence",
+            ["BEGIN:VEVENT\nUID:private-sentinel\nDTSTART:20270401T090000Z\nSUMMARY:A\nSUMMARY:B\nEND:VEVENT"] = "duplicate_event_property",
+            ["BEGIN:VEVENT\nUID:private-sentinel\nDTSTART:20270401T090000Z\nDURATION:PT\nEND:VEVENT"] = "invalid_event_duration",
+            ["BEGIN:VEVENT\nUID:private-sentinel\nDTSTART;TZID=Asia/Singapore:20270401T090000Z\nEND:VEVENT"] = "conflicting_event_timezone"
+        };
+        foreach (var (content, code) in invalid)
+        {
+            var calendar = code == "unsupported_calendar_version" ? "BEGIN:VCALENDAR\n" + content + "\nEND:VCALENDAR" : Calendar(content);
+            var error = Assert.ThrowsExactly<TripItCalendarParseException>(() => TripItCalendarParser.Parse(calendar, Checked), content);
+            Assert.AreEqual(code, error.Code, content);
+            Assert.IsFalse(error.Message.Contains("private-sentinel", StringComparison.Ordinal));
+        }
+        var duplicateZone = "BEGIN:VTIMEZONE\nTZID:Synthetic/Duplicate\nBEGIN:STANDARD\nDTSTART:20270101T000000\nTZOFFSETFROM:+0000\nTZOFFSETTO:+0000\nEND:STANDARD\nEND:VTIMEZONE";
+        var duplicate = Assert.ThrowsExactly<TripItCalendarParseException>(() =>
+            TripItCalendarParser.Parse(Calendar(duplicateZone + "\n" + duplicateZone), Checked));
+        Assert.AreEqual("malformed_calendar", duplicate.Code);
+        var unsupported = TripItCalendarParser.Parse(Calendar("BEGIN:VTODO\nEND:VTODO"), Checked);
+        CollectionAssert.Contains(unsupported.Warnings.ToArray(), "unsupported-component");
+        CollectionAssert.Contains(unsupported.Warnings.ToArray(), "no-events");
+    }
+
+    [TestMethod]
     public void Unsupported_classification_remains_unknown_and_empty_known_keys_are_checked()
     {
         var content = Calendar("""
