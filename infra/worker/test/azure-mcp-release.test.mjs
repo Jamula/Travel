@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -378,6 +378,64 @@ test("Azure verifier accepts only the two fixed handoff paths", async t => {
   for (const value of [join(tmpdir(), "nested", "azure-preview-mcp-token"), join(process.cwd(), "nested", "azure-production-mcp-token")])
     await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: value,
       fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /private preview or production handoff/);
+});
+
+test("Azure verifier retains the resolved token parent when runner temp is retargeted", async t => {
+  const first = mkdtempSync(join(tmpdir(), "travel-token-a-"));
+  const second = mkdtempSync(join(tmpdir(), "travel-token-b-"));
+  const link = join(tmpdir(), "travel-token-link-" + process.pid);
+  const kind = process.platform === "win32" ? "junction" : "dir";
+  const previous = process.env.RUNNER_TEMP;
+  t.after(() => {
+    if (previous === undefined) delete process.env.RUNNER_TEMP;
+    else process.env.RUNNER_TEMP = previous;
+    rmSync(link, { force: true });
+    rmSync(first, { recursive: true, force: true });
+    rmSync(second, { recursive: true, force: true });
+  });
+  try { symlinkSync(first, link, kind); }
+  catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES" || error.code === "ENOTSUP") return;
+    throw error;
+  }
+  process.env.RUNNER_TEMP = link;
+  let retargeted = false;
+  const fixture = mock();
+  const fetchImpl = async (url, options) => {
+    if (!retargeted) {
+      retargeted = true;
+      unlinkSync(link);
+      symlinkSync(second, link, kind);
+    }
+    return fixture.fetchImpl(url, options);
+  };
+  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(link, "azure-preview-mcp-token"),
+    fetchImpl, sleep: noDelay, log: quiet });
+  assert.equal(readFileSync(join(first, "azure-preview-mcp-token"), "utf8"), mcpToken);
+  assert.throws(() => readFileSync(join(second, "azure-preview-mcp-token")), { code: "ENOENT" });
+});
+
+test("Azure verifier CLI does not follow a symlinked token handoff", t => {
+  const root = mkdtempSync(join(tmpdir(), "travel-token-cli-"));
+  const outside = join(tmpdir(), "travel-token-outside-" + process.pid);
+  const handoff = join(root, "azure-preview-mcp-token");
+  writeFileSync(outside, "sentinel-token-value-not-for-logs");
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { force: true });
+  });
+  try { symlinkSync(outside, handoff, "file"); }
+  catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES" || error.code === "ENOTSUP") return;
+    throw error;
+  }
+  const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
+  const env = { ...process.env, RUNNER_TEMP: root, RELEASE_MCP_TOKEN_FILE: handoff, RELEASE_MODE: "verify",
+    PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_ENVIRONMENT: "preview" };
+  const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /must not be a symlink/);
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /sentinel-token-value/);
 });
 
 test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {
