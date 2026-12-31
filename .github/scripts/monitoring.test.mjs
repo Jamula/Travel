@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, publicGate, publicOrigin, releaseBaseline, releaseRollout, runnerPath } from "./monitoring.mjs";
+import { applyBaseline, collectEvidence, dashboard, GitHub, history, notify, notifyTrackingIssue, openAlert, publicGate, publicOrigin, releaseBaseline, releaseRollout, runnerPath } from "./monitoring.mjs";
 
 const repository = "Jamula/Travel";
 const origin = "https://travel.jamula.net";
@@ -994,6 +994,39 @@ test("stale alert lookup reuses the recorded issue and closes only trusted dupli
   assert.deepEqual(await notify(visible, { ...recovered, trackingDeliveredRuns: [recovered.runId] }, { owner: "cyrusjamula" }), { action: "closed", number: 219 });
   assert.equal(issues.filter(item => item.user === bot).every(item => item.state === "closed"), true);
   assert.equal(issues.find(item => item.number === 1).state, "open");
+});
+
+test("duplicate alerts keep every requirement and synthetic run on the retained incident", async () => {
+  const marker = "<!-- travel-monitoring-alert:v1 -->";
+  const issues = [
+    { number: 219, state: "open", title: "Travel operational monitoring alert", user: bot, body: `${marker}\n<!-- travel-monitoring-required:workflow -->` },
+    { number: 220, state: "open", title: "Travel operational monitoring alert", user: bot, body: `${marker}\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run:456 -->\n<!-- travel-monitoring-synthetic-run-id:456 -->\n<!-- travel-monitoring-required:authenticated -->\n<!-- travel-monitoring-tracking:456 -->` },
+  ];
+  const github = githubMock(async (path, init) => {
+    if (!init.method || init.method === "GET") return response(200, path.endsWith("/issues") ? issues : []);
+    const body = JSON.parse(init.body);
+    const match = path.match(/\/issues\/(\d+)$/);
+    if (match && init.method === "PATCH") {
+      Object.assign(issues.find(item => item.number === Number(match[1])), body);
+      return response(200, {});
+    }
+    if (path.endsWith("/comments")) return response(201, {});
+    throw new Error("Unexpected " + path);
+  });
+  const visible = await openAlert(github);
+  assert.match(visible.body, /authenticated/);
+  assert.match(visible.body, /travel-monitoring-tracking:456/);
+  const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
+  recovered.checks.workflow = { status: "passed", reason: "verified" };
+  recovered.checks.authenticated = { status: "skipped", reason: "not configured" };
+  const result = await notify(github, { ...recovered, trackingDeliveredRuns: [recovered.runId] }, { owner: "cyrusjamula" });
+  assert.equal(result.action, "pending");
+  assert.equal(result.number, 219);
+  assert.match(result.remaining.join(","), /authenticated/);
+  assert.match(issues.find(item => item.number === 219).body, /authenticated/);
+  assert.match(issues.find(item => item.number === 219).body, /456/);
+  assert.equal(issues.find(item => item.number === 219).state, "open");
+  assert.equal(issues.find(item => item.number === 220).state, "closed");
 });
 
 test("native alert ignores spoofed issue markers and never mutates an untrusted issue", async () => {

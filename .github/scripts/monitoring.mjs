@@ -455,9 +455,8 @@ async function trustedAlerts(github, knownNumber = null) {
 }
 
 async function findAlert(github, openOnly = false, knownNumber = null) {
-  const matching = await trustedAlerts(github, knownNumber);
-  const open = matching.filter(issue => issue.state === "open").sort((a, b) => a.number - b.number);
-  return open[0] ?? (openOnly ? null : matching.find(issue => issue.state === "closed") ?? null);
+  const { issue, open } = mergedIncident(await trustedAlerts(github, knownNumber));
+  return openOnly && !open.length ? null : issue;
 }
 
 export const openAlert = (github, knownNumber = null) => findAlert(github, true, knownNumber);
@@ -579,12 +578,30 @@ function setSyntheticRuns(body, runs) {
   return withList + runs.map(run => `\n<!-- ${trackingRequiredMarker}${run} -->`).join("");
 }
 
+function mergedIncident(alerts) {
+  const open = alerts.filter(issue => issue.state === "open").sort((a, b) => a.number - b.number);
+  const stored = open[0] ?? alerts.find(issue => issue.state === "closed") ?? null;
+  if (!stored || open.length < 2) return { issue: stored, open, stored };
+  const requirements = [...new Set(open.flatMap(previousRequirements))];
+  const tracking = [...new Set(open.flatMap(trackingRuns))];
+  const origins = [...new Set(open.flatMap(originRuns))];
+  let body = stored.body ?? "";
+  if (open.some(item => marked(item, syntheticMarker)) && !body.includes(syntheticMarker)) body += `\n\n${syntheticMarker}`;
+  for (const run of origins) {
+    if (!body.includes(`<!-- ${syntheticRunMarker}${run} -->`)) body += `\n<!-- ${syntheticRunMarker}${run} -->`;
+    if (!body.includes(`<!-- travel-monitoring-synthetic-run-id:${run} -->`)) body += `\n<!-- travel-monitoring-synthetic-run-id:${run} -->`;
+  }
+  if (requirements.length) body = setRequirements(body, requirements);
+  if (tracking.length || open.some(item => /travel-monitoring-synthetic-runs:/.test(item.body ?? ""))) body = setSyntheticRuns(body, tracking);
+  return { issue: { ...stored, body }, open, stored };
+}
+
 export async function notify(github, evidence, { owner = defaultOwner, knownNumber = null } = {}) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
-  const alerts = await trustedAlerts(github, knownNumber);
-  const open = alerts.filter(issue => issue.state === "open").sort((a, b) => a.number - b.number);
-  const issue = open[0] ?? alerts.find(item => item.state === "closed") ?? null;
+  const { issue, open, stored } = mergedIncident(await trustedAlerts(github, knownNumber));
+  if (stored && issue?.state === "open" && issue.body !== stored.body)
+    await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body: issue.body } });
   const finish = async result => {
     if (result?.number) await retireDuplicates(github, result.number, open.filter(item => item.number !== result.number), result.action === "closed");
     return result;
