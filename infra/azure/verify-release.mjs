@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -17,6 +18,21 @@ function releaseMode(value, tokenFile) {
     case "verify": return { preflight: false, mintToken: false, rollback: false };
     default: throw new Error("RELEASE_MODE must be verify, preflight or rollback");
   }
+}
+
+function containedTokenPath(value) {
+  if (typeof value !== "string" || value.trim() === "" || value.includes("\0"))
+    throw new Error("Preflight token acquisition requires a private token file");
+  const resolved = resolve(value);
+  const workspace = resolve(process.cwd()) + sep;
+  if (resolved.startsWith(workspace)) return resolved;
+  const temp = resolve(tmpdir()) + sep;
+  if (resolved.startsWith(temp)) return resolved;
+  if (typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.trim() !== "") {
+    const runner = resolve(process.env.RUNNER_TEMP) + sep;
+    if (resolved.startsWith(runner)) return resolved;
+  }
+  throw new Error("Release token file must stay inside the working directory or a private temp directory");
 }
 
 function verificationMode({ environment, requireApi, initialBootstrap, rollback, session, csrf, tripId, mcpToken }) {
@@ -88,8 +104,7 @@ export async function verify({
       throw new Error("RELEASE_TRIP_ID must be a UUID for the dedicated synthetic release trip");
     tripId = tripId.toLowerCase();
   }
-  if (preflight && mode === "authenticated" && mintToken && (typeof tokenFile !== "string" || tokenFile.trim() === ""))
-    throw new Error("Preflight token acquisition requires a private token file");
+  const privateTokenPath = preflight && mode === "authenticated" && mintToken ? containedTokenPath(tokenFile) : undefined;
 
   const root = publicUrl.origin;
   const cookie = `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`;
@@ -216,18 +231,21 @@ export async function verify({
     }
     // The verified token is intentionally handed to later steps in the same runner job.
     // Never follow a symlink or reuse an existing file's permissions.
-    if (token !== undefined) writeFileSync(tokenFile, token, { mode: 0o600, flag: "wx" });
+    if (token !== undefined) writeFileSync(privateTokenPath, token, { mode: 0o600, flag: "wx" });
     log.log(`Azure ${preflight ? "preflight" : "verification"} ${mode === "authenticated" ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
     return;
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+async function runReleaseCli() {
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || import.meta.url !== pathToFileURL(resolve(entry)).href) return;
   try {
     const mode = releaseMode(process.env.RELEASE_MODE, process.env.RELEASE_MCP_TOKEN_FILE);
     let mcpToken = process.env.RELEASE_MCP_TOKEN;
     if (process.env.RELEASE_MCP_TOKEN_FILE && !mode.preflight) {
-      try { mcpToken = readFileSync(process.env.RELEASE_MCP_TOKEN_FILE, "utf8").trim(); }
+      const tokenPath = containedTokenPath(process.env.RELEASE_MCP_TOKEN_FILE);
+      try { mcpToken = readFileSync(tokenPath, "utf8").trim(); }
       catch (error) { if (error.code !== "ENOENT") throw error; }
     }
     await verify({
@@ -253,3 +271,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.exitCode = 1;
   }
 }
+
+await runReleaseCli();

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { verify } from "../../azure/verify-release.mjs";
@@ -299,6 +300,9 @@ test("Azure verifier rejects rollback and production exceptions that skip authen
       /Initial owner bootstrap requires RELEASE_ENVIRONMENT|RELEASE_ENVIRONMENT must be preview or production/);
     assert.deepEqual(bootstrap.requests, []);
   }
+  const escaped = resolve(tmpdir(), "..", "travel-release-token-escape");
+  await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: escaped,
+    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
   const supplied = mock();
   await verify({ ...credentials, ...production, rollback: true, initialBootstrap: true, fetchImpl: supplied.fetchImpl, sleep: noDelay, log: quiet });
   assert.ok(supplied.requests.some(({ path }) => path === "/api/v1/health"));
