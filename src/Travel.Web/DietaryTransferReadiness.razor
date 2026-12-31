@@ -10,11 +10,11 @@
         <p role="status">Dietary and transfer options are unavailable offline. Reconnect to check their evidence.</p>
         <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
     }
-    else if (loading)
+    else if (loading && readiness is null)
     {
         <p role="status">Loading dietary and transfer options…</p>
     }
-    else if (status == 0)
+    else if (status == 0 && readiness is null)
     {
         <p role="status">Dietary and transfer options are unavailable offline. Reconnect to check their evidence.</p>
         <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
@@ -27,19 +27,24 @@
     {
         <p role="alert">Dietary and transfer options are unavailable for this session. Check your trip access and sign in again if needed.</p>
     }
-    else if (status == 404)
+    else if (status == 404 && readiness is null)
     {
         @if (accessVerified) { <p role="alert">Dietary and transfer options are unavailable for this session. Your trip access is unchanged; try again.</p> }
         else { <p role="alert">Dietary and transfer options are unavailable, and trip access could not be verified. Try again.</p> }
         <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
     }
-    else if (error is not null)
+    else if (error is not null && readiness is null)
     {
         <p role="alert">Dietary and transfer options could not be loaded. Try again.</p>
         <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
     }
     else if (readiness is not null)
     {
+        @if (error is not null)
+        {
+            <p role="alert">@RefreshError</p>
+            <button type="button" @onclick="Retry" disabled="@retrying">Retry dietary and transfer options</button>
+        }
         <h3>Dietary options</h3>
         @if (readiness.DietaryRequirement is { Length: > 0 } requirement) { <p>Dietary requirement: @requirement</p> }
         <p><strong>@Label(DietaryStatus)</strong> — dietary eligibility: unverified.</p>
@@ -93,7 +98,8 @@
     private string? requested;
     private int generation;
     private int request;
-    private CancellationTokenSource? expiry;
+    private CancellationTokenSource? deadline;
+    private CancellationTokenSource? poll;
     private bool unavailable;
     private bool retrying;
     private bool accessVerified;
@@ -118,27 +124,44 @@
         await Load();
     }
 
-    private async Task Load()
+    private async Task Load(bool background = false)
     {
         var trip = TripId;
-        Invalidate();
+        if (background) Cancel(ref poll);
+        else Invalidate();
         var current = ++request;
-        loading = true;
-        error = null;
-        readiness = null;
+        var retain = background && readiness is not null;
+        loading = !retain;
+        if (!retain) { error = null; readiness = null; }
         var result = await Api.ReadinessAsync(trip);
         if (trip != TripId || current != request || Unavailable) return;
         status = result.Status;
         accessStatus = result.AccessStatus;
         accessVerified = result.AccessVerified;
-        readiness = result.Value;
-        error = result.Error;
-        received = Stopwatch.GetTimestamp();
-        serverAtReceipt = Deadline(readiness?.ServerTime) ?? DateTimeOffset.UtcNow;
-        if (result.IsSuccess && readiness is null) error = "The service returned an unreadable response.";
+        var unreadable = result.IsSuccess && result.Value is null;
+        var denied = result.AccessStatus is not null || status is 401 or 403 || status == 404;
+        if (unreadable || denied || !retain && result.Value is null)
+        {
+            readiness = null;
+            error = unreadable ? result.Error ?? "The service returned an unreadable response." : result.Error;
+        }
+        else if (result.Value is not null)
+        {
+            readiness = result.Value;
+            error = null;
+            received = Stopwatch.GetTimestamp();
+            serverAtReceipt = Deadline(readiness.ServerTime) ?? DateTimeOffset.UtcNow;
+        }
+        else error = result.Error ?? "Dietary and transfer options could not be loaded. Try again.";
         loading = false;
         if (result.AccessStatus is { } access && AccessDenied is not null) await AccessDenied(trip, access);
-        ScheduleExpiry();
+        Schedule();
+    }
+
+    private async Task Refresh()
+    {
+        if (Unavailable || readiness is null) return;
+        await Load(background: true);
     }
 
     private async Task Retry()
@@ -148,7 +171,7 @@
         try
         {
             if (RetryTrip is not null && (Unavailable || status == 0)) await RetryTrip();
-            else await Load();
+            else await Load(readiness is not null);
         }
         finally { retrying = false; }
     }
@@ -156,43 +179,104 @@
     private void Invalidate()
     {
         request++;
-        expiry?.Cancel();
-        expiry?.Dispose();
-        expiry = null;
+        AbandonDeadline();
+        Cancel(ref poll);
         readiness = null;
         error = null;
     }
 
-    private void ScheduleExpiry()
+    private void AbandonDeadline()
+    {
+        deadline?.Cancel();
+        deadline?.Dispose();
+        deadline = null;
+    }
+
+    private void Schedule()
+    {
+        Cancel(ref poll);
+        if (readiness is null || Unavailable)
+        {
+            AbandonDeadline();
+            return;
+        }
+        if (DeadlinesDue())
+        {
+            var hadTimer = deadline is not null;
+            AbandonDeadline();
+            ClearDueEvidence();
+            if (hadTimer)
+            {
+                loading = true;
+                _ = ReloadDue();
+            }
+            else
+            {
+                loading = false;
+                poll = new CancellationTokenSource();
+                _ = Poll(TimeSpan.FromMinutes(1), poll.Token);
+            }
+            return;
+        }
+        AbandonDeadline();
+        var remaining = PositiveRemaining();
+        if (remaining.Count > 0)
+        {
+            deadline = new CancellationTokenSource();
+            _ = Expire(remaining.Min(), deadline.Token);
+        }
+        poll = new CancellationTokenSource();
+        _ = Poll(TimeSpan.FromMinutes(1), poll.Token);
+    }
+
+    private async Task ReloadDue()
+    {
+        StateHasChanged();
+        await Load();
+        StateHasChanged();
+    }
+
+    private void ClearDueEvidence()
     {
         if (readiness is null) return;
-        var deadlines = new List<TimeSpan>();
-        if (Remaining(readiness.DietaryExpiresAt) is { } dietary) deadlines.Add(dietary);
-        if (readiness.TransferBuffers is { } transfers)
+        var dietaryDue = Remaining(readiness.DietaryExpiresAt) is { } dietary && dietary <= TimeSpan.Zero;
+        var transferDue = readiness.TransferBuffers?.Any(transfer => Remaining(transfer.ExpiresAt) is { } buffer && buffer <= TimeSpan.Zero) == true;
+        var transfers = readiness.TransferBuffers?.Select(transfer => Remaining(transfer.ExpiresAt) is { } buffer && buffer <= TimeSpan.Zero
+            ? transfer with { BookingConfirmed = false, VerificationStatus = "unverified", BufferStatus = "unverified", EvidenceStatus = transfer.EvidenceStatus is "confirmed" or "suggested" or "unverified" ? "stale" : transfer.EvidenceStatus, Stale = true }
+            : transfer).ToArray();
+        if (!dietaryDue && !transferDue) return;
+        readiness = readiness with
+        {
+            SuitableOptions = dietaryDue ? [] : readiness.SuitableOptions,
+            DietaryStatus = dietaryDue ? "unverified" : readiness.DietaryStatus,
+            DietaryEvidenceStatus = dietaryDue ? "stale" : readiness.DietaryEvidenceStatus,
+            DietaryStale = dietaryDue || readiness.DietaryStale,
+            TransferBuffers = transfers ?? readiness.TransferBuffers,
+            TransferStatus = transferDue ? "unverified" : readiness.TransferStatus
+        };
+    }
+
+    private bool DeadlinesDue()
+    {
+        var due = false;
+        if (Remaining(readiness?.DietaryExpiresAt) is { } dietary && dietary <= TimeSpan.Zero) due = true;
+        if (readiness?.TransferBuffers is { } transfers)
             foreach (var transfer in transfers)
-                if (Remaining(transfer.ExpiresAt) is { } deadline) deadlines.Add(deadline);
-        var next = deadlines.Where(deadline => deadline > TimeSpan.Zero).DefaultIfEmpty(TimeSpan.FromMinutes(1)).Min();
-        var cancellation = new CancellationTokenSource();
-        expiry = cancellation;
-        _ = Expire(next, cancellation.Token);
+                if (Remaining(transfer.ExpiresAt) is { } buffer && buffer <= TimeSpan.Zero) due = true;
+        return due;
     }
 
     private async Task Expire(TimeSpan delay, CancellationToken token)
     {
         try
         {
-            var started = Stopwatch.GetTimestamp();
-            var remaining = delay - Stopwatch.GetElapsedTime(started);
-            while (remaining > TimeSpan.Zero)
-            {
-                await Task.Delay(remaining > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : remaining, token);
-                remaining = delay - Stopwatch.GetElapsedTime(started);
-            }
+            await Delay(delay, token);
             await InvokeAsync(async () =>
             {
                 if (token.IsCancellationRequested || Unavailable) return;
                 loading = true;
                 readiness = null;
+                error = null;
                 StateHasChanged();
                 await Load();
                 StateHasChanged();
@@ -201,9 +285,55 @@
         catch (TaskCanceledException) when (token.IsCancellationRequested) { }
     }
 
+    private async Task Poll(TimeSpan delay, CancellationToken token)
+    {
+        try
+        {
+            await Delay(delay, token);
+            await InvokeAsync(async () =>
+            {
+                if (token.IsCancellationRequested || Unavailable) return;
+                await Refresh();
+                StateHasChanged();
+            });
+        }
+        catch (TaskCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private static async Task Delay(TimeSpan delay, CancellationToken token)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var remaining = delay - Stopwatch.GetElapsedTime(started);
+        while (remaining > TimeSpan.Zero)
+        {
+            await Task.Delay(remaining > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : remaining, token);
+            remaining = delay - Stopwatch.GetElapsedTime(started);
+        }
+    }
+
+    private static void Cancel(ref CancellationTokenSource? source)
+    {
+        source?.Cancel();
+        source?.Dispose();
+        source = null;
+    }
+
+    private List<TimeSpan> PositiveRemaining()
+    {
+        var remaining = new List<TimeSpan>();
+        if (Remaining(readiness?.DietaryExpiresAt) is { } dietary && dietary > TimeSpan.Zero) remaining.Add(dietary);
+        if (readiness?.TransferBuffers is { } transfers)
+            foreach (var transfer in transfers)
+                if (Remaining(transfer.ExpiresAt) is { } buffer && buffer > TimeSpan.Zero) remaining.Add(buffer);
+        return remaining;
+    }
+
     private static DateTimeOffset? Deadline(string? value) => DateTimeOffset.TryParse(value, out var result) ? result : null;
     private TimeSpan? Remaining(string? value) => Deadline(value) is { } deadline ? deadline - (serverAtReceipt + Stopwatch.GetElapsedTime(received)) : null;
     private bool Expired(string? value) => Remaining(value) is { } remaining && remaining <= TimeSpan.Zero;
+    private string RefreshError => status == 0
+        ? "Dietary and transfer options could not be refreshed offline. Previously shown evidence has not expired."
+        : "Dietary and transfer options could not be refreshed. Previously shown evidence has not expired; try again.";
     private string? DietaryStatus => Expired(readiness?.DietaryExpiresAt) ? "unverified" : readiness?.DietaryStatus;
     private string? TransferStatus => readiness?.TransferBuffers is { } transfers && transfers.Any(transfer => Expired(transfer.ExpiresAt)) ? "unverified" : readiness?.TransferStatus;
     private string? Verification(TransferBuffer transfer) => Expired(transfer.ExpiresAt) ? "unverified" : transfer.VerificationStatus;
