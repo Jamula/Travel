@@ -110,12 +110,16 @@ export function checkEvidence(value, expectedCommit) {
       evidence(coverage.negativeEvidence.evidence, "coverage.negativeEvidence.evidence");
     }
   }
-  if (fields(value.review, ["headOid", "independent", "protectedMerge", "mergeMethod", "threadsResolved", "evidence"], "review")) {
+  if (fields(value.review, ["headOid", "independent", "protectedMerge", "mergeMethod", "mergeCommitOid", "threadsResolved", "evidence"], "review")) {
     const review = value.review;
     head(review.headOid, "review.headOid");
     equals(review.independent, true, "review.independent");
     equals(review.protectedMerge, true, "review.protectedMerge");
     equals(review.mergeMethod, "squash", "review.mergeMethod");
+    if (typeof review.mergeCommitOid !== "string" || !travelCommit.test(review.mergeCommitOid))
+      add("review.mergeCommitOid must be a 64-character Travel commit");
+    else if (typeof review.headOid === "string" && review.mergeCommitOid.toLowerCase() === review.headOid.toLowerCase())
+      add("review.mergeCommitOid must differ from the reviewed head");
     equals(review.threadsResolved, true, "review.threadsResolved");
     evidence(review.evidence, "review.evidence");
   }
