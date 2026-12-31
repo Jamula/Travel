@@ -39,6 +39,8 @@ public sealed class M08EvidenceGateTests
         foreach (var issue in new[] { 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 95, 99, 111, 197 })
             StringAssert.Contains(catalog, "issues/" + issue + ")", issue.ToString());
         StringAssert.Contains(catalog, "m08-evidence-gates.md");
+        StringAssert.Contains(catalog, "M08-P01 remains incomplete");
+        Assert.IsFalse(catalog.Contains("M08 P00 local cases pass", StringComparison.Ordinal));
         StringAssert.Contains(gates, "does not prove live provider access");
         StringAssert.Contains(gates, "does not duplicate");
 
