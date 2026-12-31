@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 const buildPattern = /^[0-9a-f]{64}$/i;
@@ -60,32 +60,30 @@ function canonicalReleaseToken(value) {
   return token;
 }
 
-function realDirectory(value) {
-  try { return realpathSync(value); }
-  catch { return undefined; }
-}
-
-function insideRealRoot(parent, root) {
-  const realRoot = realDirectory(root);
-  if (!realRoot) return false;
-  const rel = relative(realRoot, parent);
-  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
-}
-
 function containedTokenPath(value) {
   if (typeof value !== "string" || value.trim() === "" || value.includes("\0"))
     throw new Error("Preflight token acquisition requires a private token file");
   const resolved = resolve(value);
-  const roots = [process.cwd(), tmpdir()];
-  if (typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.trim() !== "") roots.push(process.env.RUNNER_TEMP);
-  const parent = realDirectory(dirname(resolved));
-  const root = parent && roots.find(candidate => insideRealRoot(parent, candidate));
-  if (!root) throw new Error("Release token file must stay inside the working directory or a private temp directory");
-  const name = basename(resolved);
-  switch (name) {
-    case "azure-preview-mcp-token": return join(parent, "azure-preview-mcp-token");
-    case "azure-production-mcp-token": return join(parent, "azure-production-mcp-token");
-    default: throw new Error("Release token file must use the private preview or production handoff name");
+  const candidates = [
+    ["workspace-preview", join(process.cwd(), "azure-preview-mcp-token")],
+    ["workspace-production", join(process.cwd(), "azure-production-mcp-token")],
+    ["temp-preview", join(tmpdir(), "azure-preview-mcp-token")],
+    ["temp-production", join(tmpdir(), "azure-production-mcp-token")],
+  ];
+  if (typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.trim() !== "") {
+    candidates.push(["runner-preview", join(process.env.RUNNER_TEMP, "azure-preview-mcp-token")]);
+    candidates.push(["runner-production", join(process.env.RUNNER_TEMP, "azure-production-mcp-token")]);
+  }
+  const selected = candidates.find(([, candidate]) => resolve(candidate) === resolved);
+  if (!selected) throw new Error("Release token file must use a private preview or production handoff inside the working directory, system temp, or runner temp");
+  switch (selected[0]) {
+    case "workspace-preview": return join(process.cwd(), "azure-preview-mcp-token");
+    case "workspace-production": return join(process.cwd(), "azure-production-mcp-token");
+    case "temp-preview": return join(tmpdir(), "azure-preview-mcp-token");
+    case "temp-production": return join(tmpdir(), "azure-production-mcp-token");
+    case "runner-preview": return join(process.env.RUNNER_TEMP, "azure-preview-mcp-token");
+    case "runner-production": return join(process.env.RUNNER_TEMP, "azure-production-mcp-token");
+    default: throw new Error("Release token file must use a private preview or production handoff inside the working directory, system temp, or runner temp");
   }
 }
 

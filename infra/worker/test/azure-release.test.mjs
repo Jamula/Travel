@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -445,8 +446,15 @@ test("Azure verification allows explicit foundation preview but blocks missing A
 });
 
 test("Azure preflight reports only missing mandatory inputs and treats the MCP token as optional when minting", async t => {
-  const tokenFile = join(process.cwd(), "azure-preview-mcp-token");
-  t.after(() => rmSync(tokenFile, { force: true }));
+  const previousRunner = process.env.RUNNER_TEMP;
+  const runner = mkdtempSync(join(tmpdir(), "travel-release-token-"));
+  process.env.RUNNER_TEMP = runner;
+  t.after(() => {
+    if (previousRunner === undefined) delete process.env.RUNNER_TEMP;
+    else process.env.RUNNER_TEMP = previousRunner;
+    rmSync(runner, { recursive: true, force: true });
+  });
+  const tokenFile = join(runner, "azure-preview-mcp-token");
   const mintedToken = "a".repeat(43);
   const { requests, fetchImpl } = mock("", mintedToken);
   const options = { ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
