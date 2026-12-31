@@ -599,6 +599,41 @@ public sealed class PdfImportTests
         Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
         Assert.AreEqual(0, host.Store.Count);
         Assert.IsFalse((await denied.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+        Assert.IsTrue(handler.Calls > 0);
+    }
+
+    [TestMethod]
+    public async Task Owner_loss_before_azure_does_not_send_the_document()
+    {
+        var handler = new FakeHandler();
+        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } });
+        var provider = new AzurePdfLayoutProvider(new HttpClient(handler), options, new FakeCredential());
+        var local = new RevokingLocal();
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: provider, local: local);
+        local.Gateway = host.Gateway;
+        var owner = await host.Bootstrap();
+        var denied = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+        Assert.AreEqual(0, host.Store.Count);
+    }
+
+    [TestMethod]
+    public async Task Azure_cell_spanning_pages_is_rejected()
+    {
+        var handler = new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Origin"}]},{"pageNumber":2,"lines":[{"content":"SIN"}]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1},{"pageNumber":2}]},
+                    {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]}
+                  ]}]}}
+                """
+        };
+        var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(handler));
+        Assert.AreEqual("pdf_provider_unavailable", failure.Code);
     }
 
     [TestMethod]
@@ -777,7 +812,7 @@ public sealed class PdfImportTests
         public TestClock Clock { get; } = clock;
         public PdfDraftStore Store => app.Services.GetRequiredService<PdfDraftStore>();
 
-        public static async Task<Host> Start(bool azure = false, bool real = false, bool retention = false, AzurePdfLayoutProvider? provider = null, List<string>? logs = null, ILoggerProvider? logger = null)
+        public static async Task<Host> Start(bool azure = false, bool real = false, bool retention = false, AzurePdfLayoutProvider? provider = null, List<string>? logs = null, ILoggerProvider? logger = null, LocalPdfLayoutProvider? local = null)
         {
             var gateway = new TestGateway();
             var clock = new TestClock();
@@ -798,6 +833,7 @@ public sealed class PdfImportTests
             });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             if (provider is not null) { builder.Services.RemoveAll<AzurePdfLayoutProvider>(); builder.Services.AddSingleton(provider); }
+            if (local is not null) { builder.Services.RemoveAll<LocalPdfLayoutProvider>(); builder.Services.AddSingleton(local); }
             builder.Services.RemoveAll<IWorkerGateway>();
             builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>();
@@ -1020,6 +1056,16 @@ file sealed class CaptureLoggerProvider : ILoggerProvider
             if (exception is not null) message += " " + exception.Message;
             lock (messages) messages.Add(message);
         }
+    }
+}
+
+file sealed class RevokingLocal : LocalPdfLayoutProvider
+{
+    public TestGateway? Gateway { get; set; }
+    public override async Task<PdfPage[]> Read(byte[] bytes, CancellationToken token)
+    {
+        await Gateway!.Query("UPDATE trip_members SET role='viewer' WHERE role='owner'", [], token);
+        return [new(1, ["Category: flight", "Origin: SIN"])];
     }
 }
 
