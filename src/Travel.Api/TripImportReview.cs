@@ -244,6 +244,8 @@ public static class TripImportReview
         var latest = (await data.Query(ImportSql.Draft, [tripId, draftId], token)).First;
         if (latest is { } current && current.Text("state") == state && current.Number("revision") == revision + 1)
             return await replay(current);
+        if (latest is { } advanced && state == "committed" && advanced.Text("state") == "rolled_back" && advanced.Number("revision") > revision)
+            return await Read(tripId, draftId, context, data, token);
         return Http.Error(stale);
     }
 
