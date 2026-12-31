@@ -200,9 +200,10 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
-    [DataRow(200, false)]
-    [DataRow(404, true)]
-    public async Task Trip_refresh_itinerary_404_clears_only_when_parent_access_is_denied(int parent, bool clear)
+    [DataRow(200, 200, false)]
+    [DataRow(404, 404, true)]
+    [DataRow(403, 403, true)]
+    public async Task Trip_refresh_itinerary_404_clears_only_when_parent_access_is_denied(int parent, int expectedStatus, bool clear)
     {
         await using var host = new Host();
         await host.Render<Trip>(("Id", "trip"));
@@ -210,7 +211,7 @@ public sealed class WebBehaviorTests
         host.ParentStatus = parent;
         await host.Invoke<Trip>("Refresh");
         Assert.AreEqual(clear, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
-        Assert.AreEqual(clear ? 404 : 200, host.Field<Trip, int>("status"));
+        Assert.AreEqual(expectedStatus, host.Field<Trip, int>("status"));
         if (!clear) Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
     }
 

@@ -614,6 +614,11 @@ else if (trip is not null)
         {
             var parent = await Api.TripAsync(tripId, false);
             if (parent.Status is 401 or 404 && await AccessDenied(tripId, parent.Status, navigation, false, version, authorization)) return itineraryResult;
+            if (parent.Status == 403 && CurrentRequest(tripId, navigation, version, authorization))
+            {
+                await ReadinessAccessDenied(tripId, 403);
+                return itineraryResult;
+            }
             if (!CurrentRequest(tripId, navigation, version, authorization) || !parent.IsSuccess) return itineraryResult;
         }
         else if (itineraryResult.Status == 401 && await AccessDenied(tripId, itineraryResult.Status, navigation, false, version, authorization)) return itineraryResult;
