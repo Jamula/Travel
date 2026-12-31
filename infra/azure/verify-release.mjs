@@ -74,9 +74,26 @@ export async function verify({
   const call = async (path, options = {}) => {
     const response = await fetchImpl(`${root}${path}`, { ...options, redirect: "manual", signal: AbortSignal.timeout(10000) });
     const text = await response.text();
+    const empty = text.trim() === "";
     let body;
-    try { body = JSON.parse(text); } catch { /* HTML is valid for the PWA root, not for API checks. */ }
-    return { status: response.status, body };
+    let parsed = empty;
+    if (!empty) {
+      try { body = JSON.parse(text); parsed = true; }
+      catch { /* HTML is valid for the PWA root, not for API checks. */ }
+    }
+    return { status: response.status, body, text, parsed };
+  };
+  const missingRoute = response => {
+    if (!response.parsed) return false;
+    if (response.text.trim() === "") return true;
+    const body = response.body;
+    if (body === null || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).length !== 1 || !Object.hasOwn(body, "error")) return false;
+    const error = body.error;
+    if (error === null || typeof error !== "object" || Array.isArray(error) || error.code !== "not_found") return false;
+    const keys = Object.keys(error);
+    return keys.every(key => key === "code" || key === "message") &&
+      (!Object.hasOwn(error, "message") || typeof error.message === "string");
   };
   const expected = (condition, message) => { if (!condition) throw new Error(message); };
   const status = (response, code, label) => expected(response.status === code, `${label}: expected HTTP ${code}, got ${response.status}`);
@@ -103,6 +120,7 @@ export async function verify({
   const releaseTrips = async () => {
     const memberships = await call("/api/v1/auth/session/trips", { headers: auth });
     if (memberships.status === 404 && (preflight || rollback)) {
+      expected(missingRoute(memberships), "Release account trips: expected only a missing-route 404");
       log.log("Azure legacy release API lacks minimal memberships; preflight or rollback skips trip-data reads without dashboard fallback; normal post-deployment verification enforces it");
       return false;
     }
