@@ -9,6 +9,7 @@ const algorithms = new Set(["RS256", "ES256", "PS256"]);
 const grants = new Map([["read", "read"], ["write", "write"], ["travel:read", "read"], ["travel:write", "write"]]);
 const scopeToken = value => typeof value === "string" && value.length <= 256 && /^[\x21\x23-\x5b\x5d-\x7e]+$/.test(value);
 const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const buildPattern = /^[0-9a-f]{64}$/i;
 const maxDocument = 262144;
 const maxDepth = 16;
 
@@ -186,7 +187,8 @@ function jsonProperties(text, kind, invalidKeys, label) {
       const root = stack.length === 0;
       const keys = token === "[" && frame?.kind === "root" && frame.property === "keys" && kind === "jwks";
       const key = token === "{" && frame?.kind === "keys";
-      stack.push({ token, kind: root && token === "{" ? "root" : keys ? "keys" : key ? "key" : "",
+      const error = token === "{" && frame?.kind === "root" && frame.property === "error" && kind === "rpc";
+      stack.push({ token, kind: root && token === "{" ? "root" : keys ? "keys" : key ? "key" : error ? "error" : "",
         property: undefined, expectKey: token === "{", index: 0, names: new Set(), keyIndex: key ? frame.index : undefined });
       if (stack.length > maxDepth) throw new Error(`${label}: expected JSON (maximum depth ${maxDepth}).`);
     } else if (token === "}" || token === "]") {
@@ -198,9 +200,9 @@ function jsonProperties(text, kind, invalidKeys, label) {
       const name = JSON.parse(token);
       frame.expectKey = false;
       frame.property = name;
-      if ((frame.kind === "root" && ["discovery", "jwks"].includes(kind)) || frame.kind === "key") {
+      if ((frame.kind === "root" && ["discovery", "jwks", "rpc", "liveness"].includes(kind)) || ["key", "error"].includes(frame.kind)) {
         if (frame.names.has(name)) {
-          if (frame.kind === "root") throw new Error(`${label}: expected JSON without duplicate property names.`);
+          if (frame.kind === "root" || frame.kind === "error") throw new Error(`${label}: expected JSON without duplicate property names.`);
           invalidKeys.add(frame.keyIndex);
         }
         frame.names.add(name);
@@ -229,12 +231,12 @@ async function json(response, label, kind, invalidKeys = new Set()) {
   }
 }
 
-async function discovery(fetchImpl, config) {
+async function discovery(fetchImpl, config, call = request) {
   const paths = config.discoveryUrl ? [config.discoveryUrl] : [...new Set(discoveryPaths(config.issuer))];
   let lastError;
   for (const path of paths) {
     try {
-      const response = await request(fetchImpl, path, "Issuer discovery", { headers: { Accept: "application/json" } });
+      const response = await call(fetchImpl, path, "Issuer discovery", { headers: { Accept: "application/json" } });
       if (response.status === 404) continue;
       if (response.status !== 200) throw new Error(`Issuer discovery: expected HTTP 200, got ${response.status}.`);
       const document = await json(response, "Issuer discovery", "discovery");
@@ -257,35 +259,14 @@ async function discovery(fetchImpl, config) {
   throw new Error("Issuer discovery: no configured or standard endpoint returned 200.");
 }
 
-export async function verifyMcpOAuth(configuration, { fetchImpl = fetch } = {}) {
-  const config = validateMcpOAuthConfiguration(configuration);
-  const paths = resourcePaths(config.audience);
-  const root = config.publicOrigin;
-  const endpoint = await request(fetchImpl, `${root}${paths.endpoint}`, "Anonymous MCP", {
-    method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-  });
-  if (endpoint.status !== 401) throw new Error(`Anonymous MCP: expected HTTP 401, got ${endpoint.status}.`);
-  const challenge = endpoint.headers.get("www-authenticate");
-  const advertised = typeof challenge === "string" &&
-    challenge.match(/^Bearer(?:\s|$)/i)?.[0] && challenge.match(/(?:^|[\s,])resource_metadata="([^"]+)"/i)?.[1];
-  if (!advertised) throw new Error("Anonymous MCP: bearer challenge must advertise resource_metadata.");
-  same(advertised, `${root}${paths.advertised}`, "Anonymous MCP: resource_metadata");
-  const resource = await request(fetchImpl, advertised, "Advertised resource metadata", { headers: { Accept: "application/json" } });
-  if (resource.status !== 200) throw new Error(`Advertised resource metadata: expected HTTP 200, got ${resource.status}.`);
-  metadata(await json(resource, "Advertised resource metadata"), config, "Advertised resource metadata");
-  const canonical = await request(fetchImpl, `${root}${paths.canonical}`, "Canonical resource metadata", { headers: { Accept: "application/json" } });
-  if (canonical.status === 200) metadata(await json(canonical, "Canonical resource metadata"), config, "Canonical resource metadata");
-  else if (paths.managed && canonical.status === 302) {
-    const location = canonical.headers.get("location");
-    if (!location || ![paths.managed, `${root}${paths.managed}`].includes(location))
-      throw new Error("Canonical resource metadata: redirect must target the managed Functions route.");
-    const managed = await request(fetchImpl, `${root}${paths.managed}`, "Managed resource metadata", { headers: { Accept: "application/json" } });
-    if (managed.status !== 200) throw new Error(`Managed resource metadata: expected HTTP 200, got ${managed.status}.`);
-    metadata(await json(managed, "Managed resource metadata"), config, "Managed resource metadata");
-  } else throw new Error(`Canonical resource metadata: expected HTTP 200${paths.managed ? " or managed 302" : ""}, got ${canonical.status}.`);
-  const jwks = await discovery(fetchImpl, config);
-  const keysResponse = await request(fetchImpl, jwks, "Issuer JWKS", { headers: { Accept: "application/json" } });
+async function issuerKeys(config, fetchImpl, { forbidOrigin } = {}) {
+  const call = async (caller, target, label, options = {}) => {
+    if (forbidOrigin && safeUrl(target)?.origin === forbidOrigin)
+      throw new Error(`${label}: issuer-only verification must not request the Travel origin.`);
+    return request(caller, target, label, options);
+  };
+  const jwks = await discovery(fetchImpl, config, call);
+  const keysResponse = await call(fetchImpl, jwks, "Issuer JWKS", { headers: { Accept: "application/json" } });
   if (keysResponse.status !== 200) throw new Error(`Issuer JWKS: expected HTTP 200, got ${keysResponse.status}.`);
   const invalidKeys = new Set();
   const document = await json(keysResponse, "Issuer JWKS", "jwks", invalidKeys);
@@ -305,28 +286,98 @@ export async function verifyMcpOAuth(configuration, { fetchImpl = fetch } = {}) 
   if (![...matching.values()].some(group => group.count === 1 && importSigningKey(group.key, group.algorithm)))
     throw new Error("Issuer JWKS: expected at least one usable approved signing key with a unique key ID and algorithm pair." +
       (invalidKeys.size ? " Duplicate signing-key property names are not usable." : ""));
+  return jwks;
+}
+
+function result(config, jwks) {
   return { resource: config.audience, issuer: config.issuer, jwksUri: jwks, tokenAudience: config.tokenAudience ?? null };
+}
+
+export async function verifyMcpOAuthIssuer(configuration, { fetchImpl = fetch } = {}) {
+  const config = validateMcpOAuthConfiguration(configuration);
+  return result(config, await issuerKeys(config, fetchImpl, { forbidOrigin: config.publicOrigin }));
+}
+
+export async function verifyMcpOAuth(configuration, { fetchImpl = fetch, buildId } = {}) {
+  const config = validateMcpOAuthConfiguration(configuration);
+  if (buildId !== undefined && (typeof buildId !== "string" || !buildPattern.test(buildId)))
+    throw new Error("buildId must be a full 64-character hexadecimal release revision.");
+  const paths = resourcePaths(config.audience);
+  const root = config.publicOrigin;
+  if (buildId !== undefined) {
+    const live = await request(fetchImpl, `${root}/api/live`, "Public liveness", { headers: { Accept: "application/json" } });
+    if (live.status !== 200) throw new Error(`Public liveness: expected HTTP 200, got ${live.status}.`);
+    const body = await json(live, "Public liveness", "liveness");
+    if (body?.status !== "alive") throw new Error("Public liveness: status must be alive.");
+    if (typeof body.buildId !== "string" || !buildPattern.test(body.buildId) || body.buildId.toLowerCase() !== buildId.toLowerCase())
+      throw new Error("Public liveness: buildId does not match the expected release revision.");
+  }
+  const endpoint = await request(fetchImpl, `${root}${paths.endpoint}`, "Anonymous MCP", {
+    method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25",
+      capabilities: {}, clientInfo: { name: "travel-mcp-verifier", version: "1.0.0" } } }),
+  });
+  if (endpoint.status !== 401) throw new Error(`Anonymous MCP: expected HTTP 401, got ${endpoint.status}.`);
+  const challenge = endpoint.headers.get("www-authenticate");
+  const advertised = typeof challenge === "string" &&
+    challenge.match(/^Bearer(?:\s|$)/i)?.[0] && challenge.match(/(?:^|[\s,])resource_metadata="([^"]+)"/i)?.[1];
+  if (!advertised) {
+    if (challenge === null) throw new Error("Anonymous MCP: WWW-Authenticate header is missing; bearer challenge must advertise resource_metadata.");
+    if (/^Bearer\s*$/i.test(challenge)) throw new Error("Anonymous MCP: bearer challenge must advertise resource_metadata (observed bare Bearer).");
+    throw new Error("Anonymous MCP: bearer challenge must advertise resource_metadata.");
+  }
+  same(advertised, `${root}${paths.advertised}`, "Anonymous MCP: resource_metadata");
+  const failure = await json(endpoint, "Anonymous MCP", "rpc");
+  if (failure?.jsonrpc !== "2.0" || failure.id !== 1 || failure.error?.code !== -32001 ||
+    typeof failure.error.message !== "string" || failure.error.message.length === 0 || Object.hasOwn(failure, "result"))
+    throw new Error("Anonymous MCP: expected JSON-RPC 2.0 error -32001 for request ID 1.");
+  const resource = await request(fetchImpl, advertised, "Advertised resource metadata", { headers: { Accept: "application/json" } });
+  if (resource.status !== 200) throw new Error(`Advertised resource metadata: expected HTTP 200, got ${resource.status}.`);
+  metadata(await json(resource, "Advertised resource metadata"), config, "Advertised resource metadata");
+  const canonical = await request(fetchImpl, `${root}${paths.canonical}`, "Canonical resource metadata", { headers: { Accept: "application/json" } });
+  if (canonical.status === 200) metadata(await json(canonical, "Canonical resource metadata"), config, "Canonical resource metadata");
+  else if (paths.managed && canonical.status === 302) {
+    const location = canonical.headers.get("location");
+    if (!location || ![paths.managed, `${root}${paths.managed}`].includes(location))
+      throw new Error("Canonical resource metadata: redirect must target the managed Functions route.");
+    const managed = await request(fetchImpl, `${root}${paths.managed}`, "Managed resource metadata", { headers: { Accept: "application/json" } });
+    if (managed.status !== 200) throw new Error(`Managed resource metadata: expected HTTP 200, got ${managed.status}.`);
+    metadata(await json(managed, "Managed resource metadata"), config, "Managed resource metadata");
+  } else throw new Error(`Canonical resource metadata: expected HTTP 200${paths.managed ? " or managed 302" : ""}, got ${canonical.status}.`);
+  return { ...result(config, await issuerKeys(config, fetchImpl)),
+    ...(buildId !== undefined ? { livenessBuildId: buildId.toLowerCase() } : {}) };
 }
 
 export async function runMcpOAuthCli(args, { fetchImpl = fetch, read = readFile, log = console.log } = {}) {
   if (args.includes("--help")) {
-    log("node infra/azure/verify-mcp-oauth.mjs [configuration.json] [--origin <HTTPS origin>] [--audience <canonical resource>] [--discovery-url <approved HTTPS URL>]");
+    log("node infra/azure/verify-mcp-oauth.mjs [configuration.json] [--origin <HTTPS origin>] [--audience <canonical resource>] [--discovery-url <approved HTTPS URL>] [--issuer-only] [--build-id <64 hexadecimal release revision>]");
   } else {
     let file = fileURLToPath(defaults);
+    let fileArgument = false;
+    let issuerOnly = false;
+    let buildId;
     const overrides = {};
     for (let index = 0; index < args.length; index++) {
       const arg = args[index];
-      if (["--origin", "--audience", "--discovery-url"].includes(arg)) {
+      if (arg === "--issuer-only") {
+        if (issuerOnly) throw new Error("Duplicate --issuer-only; use it only once.");
+        issuerOnly = true;
+      } else if (arg === "--build-id") {
+        if (!args[index + 1] || args[index + 1].startsWith("--")) throw new Error(`${arg} requires a value.`);
+        if (buildId !== undefined) throw new Error("--build-id can only be supplied once.");
+        buildId = args[++index];
+      } else if (["--origin", "--audience", "--discovery-url"].includes(arg)) {
         if (!args[index + 1] || args[index + 1].startsWith("--")) throw new Error(`${arg} requires a value.`);
         overrides[{ "--origin": "publicOrigin", "--audience": "audience", "--discovery-url": "discoveryUrl" }[arg]] = args[++index];
-      } else if (index === 0 && !arg.startsWith("--")) file = resolve(arg);
+      } else if (!fileArgument && !arg.startsWith("--")) { file = resolve(arg); fileArgument = true; }
       else throw new Error("Unknown argument; use --help.");
     }
     const text = await read(file, "utf8");
     let config;
     try { config = JSON.parse(text); } catch { throw new Error("OAuth configuration file must contain valid JSON."); }
-    const result = await verifyMcpOAuth({ ...config, ...overrides }, { fetchImpl });
-    log(JSON.stringify({ ...result, tokenClaimVerified: false, chatgptConnectionVerified: false }));
+    if (issuerOnly && buildId !== undefined) throw new Error("--build-id requires public MCP verification; do not combine it with --issuer-only.");
+    const result = await (issuerOnly ? verifyMcpOAuthIssuer : verifyMcpOAuth)({ ...config, ...overrides }, { fetchImpl, buildId });
+    log(JSON.stringify({ ...result, resourceMetadataVerified: !issuerOnly, tokenClaimVerified: false, chatgptConnectionVerified: false }));
   }
 }
 

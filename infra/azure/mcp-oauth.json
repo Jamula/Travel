@@ -3,6 +3,7 @@
   "audience": "https://travel.jamula.net/api/mcp",
   "issuer": "https://06b3fa70-2f4e-4e65-87fe-bad522ac2705.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/v2.0",
   "jwksUri": "https://traveljamula.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/discovery/v2.0/keys",
+  "discoveryUrl": "https://traveljamula.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/v2.0/.well-known/openid-configuration",
   "tokenAudience": "49b3e142-2061-4918-8928-4ca4d638957e",
   "algorithms": ["RS256"],
   "scopes": [
