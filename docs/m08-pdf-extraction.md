@@ -89,15 +89,20 @@ The provider can retain submitted data, and this adapter does not delete
 provider-side data. Set the flag only after separate owner approval of that
 retention exception; it is not a substitute for owner approval of the transfer.
 If the owner role is lost while the local extractor is reading, Azure is not
-called. If it is lost during the provider call, the draft is not stored
-and any draft for that trip is purged. A cell whose regions span more than
-one page is rejected rather than attributed to the first page. Cleanup failures are logged with fixed
-operation and outcome fields only, then retried without reviving expired drafts.
-Structured table cells keep
-their row, column, and page. Headers carry to later pages of the same table,
-and each value's evidence stays on the page where that cell was read. A row
-of alternating labels and values is data, not a header. Placement and overlap
-use cell spans or regions, not page-wide text matching. An absent `spans`
+called. If it is lost during the provider call, including a provider failure,
+timeout, or cancellation, the original error is preserved and any draft for
+that trip is purged. A cell whose regions span more than one page is rejected
+rather than attributed to the first page. The Functions host starts and stops
+the draft sweeper. Cleanup failures are logged with fixed operation and
+outcome fields only, then retried without reviving expired drafts.
+Structured table cells keep their row, column, and page. Headers, including a
+column the field allowlist does not recognize, carry to later pages and apply
+before the pair heuristic. A category cell with `rowSpan` stays with each row
+it covers. A row of alternating labels and values is data, not a header, and
+an unsupported category value still ends the active booking. A recognized
+label is not consumed as another field's value. Placement is parsed once per
+line and uses cell spans or regions, not page-wide text matching. A row with
+only a page number is not reconstructed over existing lines. An absent `spans`
 property remains optional; a present span that is not an array or is invalid
 is rejected even when the cell has no usable page and is otherwise skipped. Repeated bookings
 stay separate and an unrelated line is not dropped or reused. Azure processing is **not guaranteed $0**: see
