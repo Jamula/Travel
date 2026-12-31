@@ -450,7 +450,8 @@ test("issuer-only verification checks the exact discovery and keys without depen
   ]) {
     const failed = fixture(overrides);
     await assert.rejects(verifyMcpOAuthIssuer(configuration, { fetchImpl: failed.fetchImpl }), error);
-    assert.equal(failed.requests.some(([url]) => url.startsWith(origin)), false);
+    assert.equal(failed.requests.some(([url]) => new URL(url).origin === origin), false);
+    assert.notEqual(new URL(`${origin}.evil/api`).origin, origin);
   }
   const invalid = fixture();
   await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, issuer: "http://issuer.test" }, { fetchImpl: invalid.fetchImpl }), /issuer must/);
