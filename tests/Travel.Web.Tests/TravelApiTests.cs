@@ -826,7 +826,13 @@ public sealed class TravelApiTests
         Assert.Contains("daily", html);
         Assert.Contains("cancelled", html);
         Assert.Contains("Confirmed reservation", html);
-        Assert.Contains("Reservation suggestion", html);
+        Assert.Contains("Reservation suggestion — not confirmed (suggested)", WebUtility.HtmlDecode(html));
+        Assert.DoesNotContain("reservations · confirmed", html);
+        Assert.Contains("Proposed reference: synthetic-reference", html);
+        Assert.Contains("itinerary · confirmed — not a confirmed reservation", WebUtility.HtmlDecode(html));
+        Assert.Contains("Conflict source: source-reference: checked 2026-12-01T12:00:00Z", html);
+        Assert.Contains("This conflict cannot accept an import; keep the existing record.", html);
+        Assert.Contains("value=\"accept-import\" disabled", html);
         Assert.Contains("duplicate-key", html);
         Assert.Contains("Resolve conflict 1", html);
         Assert.Contains("Resolve conflict 2", html);
@@ -873,6 +879,96 @@ public sealed class TravelApiTests
         Assert.DoesNotContain("Commit import", html);
         CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/imports/preview", "/api/v1/trips/trip/imports/draft/confirm", "/api/v1/trips/trip/imports/draft/commit" },
             requests.Where(path => path.EndsWith("/preview") || path.EndsWith("/confirm") || path.EndsWith("/commit")).ToArray());
+    }
+
+    [TestMethod]
+    public async Task Import_page_recovers_when_a_commit_race_returns_rolled_back()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests) { CommitState = "rolled_back" };
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        await host.InvokeAsync("ConfirmImport");
+        var beforeRefresh = requests.Count;
+        await host.InvokeAsync("CommitImport");
+        var html = await host.RenderAsync();
+        Assert.Contains("This import was rolled back. No imported changes remain from this draft.", html);
+        Assert.Contains("Import rolled back. Start a new preview to review another import.", html);
+        Assert.Contains("Start a new preview", html);
+        Assert.DoesNotContain(">Commit import<", html);
+        Assert.DoesNotContain(">Confirm import<", html);
+        Assert.IsTrue(requests.Skip(beforeRefresh).Any(path => path.EndsWith("/itinerary")));
+        Assert.IsTrue(requests.Skip(beforeRefresh).Any(path => path.EndsWith("/history")));
+
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        await host.InvokeAsync("ConfirmImport");
+        host.ItineraryStatus = 500;
+        await host.InvokeAsync("CommitImport");
+        html = await host.RenderAsync();
+        Assert.Contains("The import was rolled back. The itinerary or history refresh failed. Reload the page to see the latest trip data.", html);
+        Assert.DoesNotContain("Import rolled back. Start a new preview to review another import.", html);
+
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        await host.InvokeAsync("ConfirmImport");
+        host.ItineraryStatus = 200;
+        host.CommitState = "archived";
+        await host.InvokeAsync("CommitImport");
+        html = await host.RenderAsync();
+        Assert.Contains("State: archived", html);
+        Assert.DoesNotContain("Import rolled back. Start a new preview to review another import.", html);
+        Assert.DoesNotContain("Import commit completed.", html);
+        Assert.DoesNotContain("Preview ready for owner review.", html);
+    }
+
+    [TestMethod]
+    public async Task Import_page_labels_unconfirmed_changes_and_rejects_unavailable_conflict_choices()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests);
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        var draft = host.Field<ImportDraft>("importDraft");
+        host.SetField("importDraft", draft with
+        {
+            Changes =
+            [
+                ..draft.Changes,
+                new ImportChange("reservation", "unlabeled", "Unlabeled suggestion", null, "source", null, "review"),
+                new ImportChange(null, "empty", "Unlabeled proposal", null, "source", null, "review"),
+                new ImportChange(" ", "blank", "Blank proposal", " ", "source", null, "review")
+            ],
+            Conflicts =
+            [
+                ..draft.Conflicts,
+                new ImportConflict("unkeepable", "itinerary", "manual-target", null, null, "No existing calendar record")
+                {
+                    CanKeepExisting = false,
+                    CanAcceptImport = true,
+                    Candidates = [new("only", "Only candidate")]
+                }
+            ]
+        });
+        var html = WebUtility.HtmlDecode(await host.RenderAsync());
+        Assert.Contains("Reservation suggestion — not confirmed", html);
+        Assert.DoesNotContain("Reservation suggestion — not confirmed ()", html);
+        Assert.Contains("Proposed change — not a confirmed reservation", html);
+        Assert.Contains("There is no existing record to keep; choose an imported candidate.", html);
+        await host.InvokeAsync("ChooseConflict", "unkeepable", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "first", "accept-import");
+        await host.InvokeAsync("ChooseConflict", "missing", "keep-existing");
+        var selections = host.Field<Dictionary<string, string>>("importSelections");
+        Assert.IsFalse(selections.ContainsKey("unkeepable"));
+        Assert.IsFalse(selections.ContainsKey("first"));
+        Assert.IsFalse(selections.ContainsKey("missing"));
     }
 
     [TestMethod]
@@ -1633,15 +1729,17 @@ public sealed class TravelApiTests
         sources = new[] { new { id = "source", key = "source-key", reference = "source-reference", type = "fixture", status = "checked", checkedAt = "2026-12-01T12:00:00Z", confidence = 0.9, unknowns = new[] { "missing-seat" } } },
         changes = new[]
         {
-            new { kind = "reservation", key = "first", title = "Confirmed stay", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = new[] { "duplicate-key" }, unknowns = new[] { "change-unknown" },
+            new { kind = "reservations", key = "first", title = "Confirmed stay", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = new[] { "duplicate-key" }, unknowns = new[] { "change-unknown" }, reference = (string?)"synthetic-reference",
                 localDate = (string?)"2026-12-01", startsAtUtc = (string?)"2026-12-02T02:00:00Z", endsAtUtc = (string?)"2026-12-02T04:00:00Z", timeZone = (string?)"Asia/Singapore", endLocalDate = (string?)"2026-12-02", recurrence = (string?)"daily", cancellation = (string?)"cancelled", proposed = (object?)null },
-            new { kind = "reservation", key = "second", title = "Suggested stay", status = "suggested", sourceId = "source", sourceReference = "source-reference", action = "review", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(),
-                localDate = (string?)null, startsAtUtc = (string?)null, endsAtUtc = (string?)null, timeZone = (string?)null, endLocalDate = (string?)null, recurrence = (string?)null, cancellation = (string?)null, proposed = (object?)new { localDate = "2026-12-03", timeZone = "UTC" } }
+            new { kind = "reservations", key = "second", title = "Suggested stay", status = "suggested", sourceId = "source", sourceReference = "source-reference", action = "review", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(), reference = (string?)null,
+                localDate = (string?)null, startsAtUtc = (string?)null, endsAtUtc = (string?)null, timeZone = (string?)null, endLocalDate = (string?)null, recurrence = (string?)null, cancellation = (string?)null, proposed = (object?)new { localDate = "2026-12-03", timeZone = "UTC" } },
+            new { kind = "itinerary", key = "arrival", title = "Synthetic arrival", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(), reference = (string?)null,
+                localDate = (string?)null, startsAtUtc = (string?)null, endsAtUtc = (string?)null, timeZone = (string?)null, endLocalDate = (string?)null, recurrence = (string?)null, cancellation = (string?)null, proposed = (object?)null }
         },
         conflicts = new[]
         {
-            new { id = "first", targetType = "reservation", targetId = "target-one", sourceId = "source", otherSourceId = "other", detail = "Different time", candidates = Array.Empty<object>() },
-            new { id = "second", targetType = "reservation", targetId = "target-two", sourceId = "source", otherSourceId = "other", detail = "Different place", candidates = candidates ? new object[] {
+            new { id = "first", targetType = "reservation", targetId = "target-one", sourceId = "source", otherSourceId = "other", detail = "Different time", canAcceptImport = false, candidates = Array.Empty<object>() },
+            new { id = "second", targetType = "reservation", targetId = "target-two", sourceId = "source", otherSourceId = "other", detail = "Different place", canAcceptImport = true, candidates = candidates ? new object[] {
                 new { id = "candidate-one", title = "First candidate", localDate = "2026-12-01", startsAtUtc = "2026-12-01T01:00:00Z", endsAtUtc = "2026-12-01T02:00:00Z", timeZone = "UTC" },
                 new { id = "candidate-two", title = "Second candidate", localDate = "2026-12-02", startsAtUtc = "2026-12-02T01:00:00Z", endsAtUtc = "2026-12-02T02:00:00Z", timeZone = "Asia/Singapore" } } : Array.Empty<object>() }
         },
@@ -1666,6 +1764,7 @@ public sealed class TravelApiTests
         public bool IncludePreviewSource { get; set; } = true;
         public int ConfirmationStatus { get; set; }
         public int CommitStatus { get; set; } = 200;
+        public string CommitState { get; set; } = "committed";
         public int SessionStatus { get; set; } = 200;
         public int TripStatus { get; set; } = 200;
         public int CapabilityStatus { get; set; } = 200;
@@ -1706,7 +1805,9 @@ public sealed class TravelApiTests
                     path.EndsWith("/reservation-editor") ? """{"reservations":[],"conflicts":[]}""" :
                     path.EndsWith("/preview") ? ImportDraftResponse("draft", PreviewRevision, candidates: candidates, tripId: tripId,
                         draftId: PreviewDraftId, includeCalendar: IncludePreviewCalendar, includeSource: IncludePreviewSource) :
-                    path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2, candidates: candidates, tripId: tripId) : ImportDraftResponse("committed", 2, imported, candidates, tripId);
+                    path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2, candidates: candidates, tripId: tripId) :
+                    path.EndsWith("/commit") ? ImportDraftResponse(CommitState, CommitState == "rolled_back" ? 4 : 2, imported, candidates, tripId) :
+                    ImportDraftResponse("committed", 2, imported, candidates, tripId);
                 return JsonResponse(response, (HttpStatusCode)responseStatus);
             });
             var collection = new ServiceCollection();
@@ -1738,6 +1839,12 @@ public sealed class TravelApiTests
         public T Property<T>(string name) => (T)typeof(Trip).GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(activator.Instance)!;
 
         public T Field<T>(string name) => (T)typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(activator.Instance)!;
+
+        public void SetField(string name, object? value) => renderer.Dispatcher.InvokeAsync(() =>
+        {
+            typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(activator.Instance, value);
+            typeof(Trip).GetMethod("StateHasChanged", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instance, null);
+        }).GetAwaiter().GetResult();
 
         public Task NavigateAsync(string trip) => renderer.Dispatcher.InvokeAsync(async () =>
         {
