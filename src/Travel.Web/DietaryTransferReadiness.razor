@@ -236,20 +236,12 @@
 
     private bool DeadlinesDue()
     {
-        var any = false;
-        if (Remaining(readiness?.DietaryExpiresAt) is { } dietary)
-        {
-            any = true;
-            if (dietary > TimeSpan.Zero) return false;
-        }
+        var due = false;
+        if (Remaining(readiness?.DietaryExpiresAt) is { } dietary && dietary <= TimeSpan.Zero) due = true;
         if (readiness?.TransferBuffers is { } transfers)
             foreach (var transfer in transfers)
-                if (Remaining(transfer.ExpiresAt) is { } buffer)
-                {
-                    any = true;
-                    if (buffer > TimeSpan.Zero) return false;
-                }
-        return any;
+                if (Remaining(transfer.ExpiresAt) is { } buffer && buffer <= TimeSpan.Zero) due = true;
+        return due;
     }
 
     private async Task Expire(TimeSpan delay, CancellationToken token)
