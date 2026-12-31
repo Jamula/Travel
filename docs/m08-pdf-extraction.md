@@ -100,10 +100,11 @@ later check would succeed. It is not added to the upload counter. Draft creation
 observed before that check, so a concurrent purge cannot be followed by a new
 draft from the earlier check. That generation is released once the trip has
 no drafts and no in-flight admission. A failed ownership check before the
-provider call also purges and is counted. A data-store failure is recorded as
+provider call also purges and is counted. A data-store failure, including the initial ownership query, is recorded as
 `unavailable`, not `invalid`. A cell
-whose regions span more than one page is rejected rather than attributed to
-the first page. The Functions host starts and stops the draft sweeper. Cleanup
+whose regions span more than one page, or name a page above 25, is rejected
+rather than attributed to the first page. Cells from every table share the
+400-cell page budget. The Functions host starts and stops the draft sweeper. Cleanup
 failures are logged as `pdf_import.sweep` with a fixed outcome, and that
 operation remains after log redaction. They are retried without reviving
 expired drafts.
@@ -115,12 +116,15 @@ the pair heuristic. A category cell with `rowSpan` opens one later row on its
 original page. A span that would open more than one later row before those
 values appear is rejected by comparing existing rows, not by walking every
 integer in the span. A supported category value under a category column
-confirms a header. Provider `columnHeader` and `stubHead` cells are
+confirms a header, including a replacement header, before an active-column
+shortcut can reject it. A form row is not confirmed by a later form label such
+as `Flight` or `Hotel`. Provider `columnHeader` and `stubHead` cells are
 headers. Header lines are matched by span or region first; text is used only
 when that line is unique and the cell has no placement. An unsupported cell is
-removed from the raw stream even when the row has no supported value. An
-unplaced unsupported value is removed only when that text occurs once. A
-single-word property remains a value, not a new header. A row of
+removed from the raw stream even when the row has no supported value. Every
+unplaced copy of an unsupported value is removed, including a repeated name
+and the value of a multiword pair label. A single-word property remains a
+value, not a new header, unless a later non-pair row places data under it. A row of
 alternating labels and values keeps pair order. An unsupported category value
 still ends the active booking. A recognized label, including `Hotel`, is not
 consumed as another field's value. Placement is parsed once per line. Only a
