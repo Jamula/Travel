@@ -12,8 +12,38 @@ function releaseMode(value, tokenFile) {
     case "preflight": return typeof tokenFile === "string" ? { preflight: true, mintToken: true, rollback: false } :
       { preflight: true, mintToken: false, rollback: false };
     case "rollback": return { preflight: false, mintToken: false, rollback: true };
-    default: return { preflight: false, mintToken: false, rollback: false };
+    case undefined:
+    case "":
+    case "verify": return { preflight: false, mintToken: false, rollback: false };
+    default: throw new Error("RELEASE_MODE must be verify, preflight or rollback");
   }
+}
+
+function verificationMode({ environment, requireApi, initialBootstrap, rollback, session, csrf, tripId, mcpToken }) {
+  const absent = value => typeof value !== "string" || value.trim() === "";
+  const credentials = [session, csrf, tripId];
+  const empty = credentials.every(value => !value) && !mcpToken;
+  if (environment !== undefined && environment !== "" && environment !== "preview" && environment !== "production")
+    throw new Error("RELEASE_ENVIRONMENT must be preview or production");
+  const foundation = requireApi === false || requireApi === "false";
+  if (rollback && (foundation || (initialBootstrap && empty)))
+    throw new Error("Production rollback requires authenticated Azure verification");
+  if (foundation && environment === "production")
+    throw new Error("Authenticated Azure verification is required for production and rollback");
+  if (initialBootstrap) {
+    if (!empty && credentials.some(absent))
+      throw new Error("Initial owner bootstrap requires either no release credentials or all of RELEASE_SESSION, RELEASE_CSRF and RELEASE_TRIP_ID");
+    if (!empty) return "authenticated";
+    if (environment !== "preview" && environment !== "production")
+      throw new Error("Initial owner bootstrap requires RELEASE_ENVIRONMENT to be preview or production");
+    return "bootstrap";
+  }
+  if (foundation) {
+    if (environment !== "preview")
+      throw new Error("Foundation-only Azure verification requires RELEASE_ENVIRONMENT=preview");
+    return "foundation";
+  }
+  return "authenticated";
 }
 
 export async function verify({
@@ -21,7 +51,6 @@ export async function verify({
   initialBootstrap = false, baselineAvailable = false, mintToken = false, rollback = false, tokenFile, requireApi = true, fetchImpl = fetch,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console,
 }) {
-  requireApi = requireApi !== false && requireApi !== "false";
   preflight = preflight === true || preflight === "true";
   rollback = rollback === true || rollback === "true";
   initialBootstrap = initialBootstrap === true || initialBootstrap === "true";
@@ -47,13 +76,9 @@ export async function verify({
   buildId = buildId.toLowerCase();
   if (initialBootstrap && baselineAvailable)
     throw new Error("Initial owner bootstrap is only available when no verified production baseline exists");
-  const credentials = [session, csrf, tripId];
+  const mode = verificationMode({ environment, requireApi, initialBootstrap, rollback, session, csrf, tripId, mcpToken });
   const absent = value => typeof value !== "string" || value.trim() === "";
-  const emptyBootstrap = initialBootstrap && credentials.every(value => !value) && !mcpToken;
-  if (initialBootstrap && !emptyBootstrap && credentials.some(absent))
-    throw new Error("Initial owner bootstrap requires either no release credentials or all of RELEASE_SESSION, RELEASE_CSRF and RELEASE_TRIP_ID");
-  if (emptyBootstrap) requireApi = false;
-  if (requireApi) {
+  if (mode === "authenticated") {
     const missing = [
       ["RELEASE_SESSION", session], ["RELEASE_CSRF", csrf], ["RELEASE_TRIP_ID", tripId],
       ...(!preflight || !mintToken ? [["RELEASE_MCP_TOKEN", mcpToken]] : []),
@@ -63,7 +88,7 @@ export async function verify({
       throw new Error("RELEASE_TRIP_ID must be a UUID for the dedicated synthetic release trip");
     tripId = tripId.toLowerCase();
   }
-  if (preflight && requireApi && mintToken && !tokenFile)
+  if (preflight && mode === "authenticated" && mintToken && (typeof tokenFile !== "string" || tokenFile.trim() === ""))
     throw new Error("Preflight token acquisition requires a private token file");
 
   const root = publicUrl.origin;
@@ -139,7 +164,7 @@ export async function verify({
     expected(trip.isError === false && trip.structuredContent?.tripId === tripId, "Authenticated MCP trip: expected the configured synthetic trip");
   };
   const once = async () => {
-    if (preflight && emptyBootstrap) {
+    if (preflight && mode === "bootstrap") {
       log.log("Azure initial owner-bootstrap preflight passed; release credentials are intentionally absent");
       return;
     }
@@ -153,7 +178,7 @@ export async function verify({
     status(live, 200, "Azure liveness");
     expected(live.body?.status === "alive", "Azure liveness: expected status alive");
     if (!preflight) build(live, "Azure API build identifier");
-    if (initialBootstrap && !requireApi) {
+    if (mode === "bootstrap") {
       if (!preflight) {
         await anonymous();
         status(await call("/api/v1/auth/bootstrap", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -161,7 +186,7 @@ export async function verify({
       }
       return;
     }
-    if (!requireApi) return;
+    if (mode === "foundation") return;
     await anonymous();
     if (mintToken && preflight) {
       await releaseSession();
@@ -192,34 +217,39 @@ export async function verify({
     // The verified token is intentionally handed to later steps in the same runner job.
     // Never follow a symlink or reuse an existing file's permissions.
     if (token !== undefined) writeFileSync(tokenFile, token, { mode: 0o600, flag: "wx" });
-    log.log(`Azure ${preflight ? "preflight" : "verification"} ${requireApi ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
+    log.log(`Azure ${preflight ? "preflight" : "verification"} ${mode === "authenticated" ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
     return;
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const mode = releaseMode(process.env.RELEASE_MODE, process.env.RELEASE_MCP_TOKEN_FILE);
-  let mcpToken = process.env.RELEASE_MCP_TOKEN;
-  if (process.env.RELEASE_MCP_TOKEN_FILE && !mode.preflight) {
-    try { mcpToken = readFileSync(process.env.RELEASE_MCP_TOKEN_FILE, "utf8").trim(); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
+  try {
+    const mode = releaseMode(process.env.RELEASE_MODE, process.env.RELEASE_MCP_TOKEN_FILE);
+    let mcpToken = process.env.RELEASE_MCP_TOKEN;
+    if (process.env.RELEASE_MCP_TOKEN_FILE && !mode.preflight) {
+      try { mcpToken = readFileSync(process.env.RELEASE_MCP_TOKEN_FILE, "utf8").trim(); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+    await verify({
+      origin: process.env.PUBLIC_ORIGIN,
+      previewOrigin: process.env.RELEASE_ENVIRONMENT === "production" ? process.env.PREVIEW_ORIGIN : undefined,
+      productionOrigin: process.env.RELEASE_ENVIRONMENT === "preview" ? process.env.PRODUCTION_ORIGIN : undefined,
+      session: process.env.RELEASE_SESSION,
+      csrf: process.env.RELEASE_CSRF,
+      tripId: process.env.RELEASE_TRIP_ID,
+      mcpToken,
+      buildId: process.env.EXPECTED_BUILD_ID,
+      environment: process.env.RELEASE_ENVIRONMENT,
+      preflight: mode.preflight,
+      initialBootstrap: process.env.INITIAL_BOOTSTRAP,
+      baselineAvailable: process.env.BASELINE_AVAILABLE,
+      mintToken: mode.mintToken,
+      rollback: mode.rollback,
+      tokenFile: process.env.RELEASE_MCP_TOKEN_FILE,
+      requireApi: process.env.REQUIRE_TRAVEL_API,
+    });
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
   }
-  await verify({
-    origin: process.env.PUBLIC_ORIGIN,
-    previewOrigin: process.env.RELEASE_ENVIRONMENT === "production" ? process.env.PREVIEW_ORIGIN : undefined,
-    productionOrigin: process.env.RELEASE_ENVIRONMENT === "preview" ? process.env.PRODUCTION_ORIGIN : undefined,
-    session: process.env.RELEASE_SESSION,
-    csrf: process.env.RELEASE_CSRF,
-    tripId: process.env.RELEASE_TRIP_ID,
-    mcpToken,
-    buildId: process.env.EXPECTED_BUILD_ID,
-    environment: process.env.RELEASE_ENVIRONMENT,
-    preflight: mode.preflight,
-    initialBootstrap: process.env.INITIAL_BOOTSTRAP,
-    baselineAvailable: process.env.BASELINE_AVAILABLE,
-    mintToken: mode.mintToken,
-    rollback: mode.rollback,
-    tokenFile: process.env.RELEASE_MCP_TOKEN_FILE,
-    requireApi: process.env.REQUIRE_TRAVEL_API,
-  }).catch(error => { console.error(error.message); process.exitCode = 1; });
 }

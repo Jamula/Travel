@@ -430,7 +430,7 @@ const mock = (failure = "", mintedToken) => {
 
 test("Azure verification allows explicit foundation preview but blocks missing API for promotion", async () => {
   const { requests, fetchImpl } = mock("anonymous-auth");
-  await verify({ origin, buildId: sha, requireApi: false, fetchImpl, sleep: noDelay, log: quiet });
+  await verify({ origin, buildId: sha, environment: "preview", requireApi: false, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/", "/build.json", "/api/live"]);
   for (const failure of ["anonymous-auth", "anonymous-mcp", "readiness", "missing-handler", "missing-tool", "missing-feedback-tool", "rpc-error", "wrong-rpc-id", "trip"]) {
     const failed = mock(failure);

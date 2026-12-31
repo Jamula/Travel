@@ -98,7 +98,7 @@ test("Azure full verification defaults on and only exact false allows a foundati
   }
   for (const value of [false, "false"]) {
     const { requests, fetchImpl } = mock();
-    await verify({ origin, buildId: sha, requireApi: value, fetchImpl, sleep: noDelay, log: quiet });
+    await verify({ origin, buildId: sha, environment: "preview", requireApi: value, fetchImpl, sleep: noDelay, log: quiet });
     assert.deepEqual(requests.map(item => item.path), ["/", "/build.json", "/api/live"]);
   }
   const { requests, fetchImpl } = mock();
@@ -263,7 +263,7 @@ test("Azure preflight does not overwrite an existing token file or retry a local
 
 test("Azure explicit initial owner bootstrap never creates credentials and verifies the public bootstrap surface", async () => {
   const { requests, fetchImpl } = mock();
-  const options = { origin, buildId: sha, initialBootstrap: true, fetchImpl, sleep: noDelay, log: quiet };
+  const options = { origin, buildId: sha, environment: "preview", initialBootstrap: true, fetchImpl, sleep: noDelay, log: quiet };
   await verify({ ...options, preflight: true, mintToken: true });
   assert.deepEqual(requests, []);
   await verify(options);
@@ -276,16 +276,66 @@ test("Azure explicit initial owner bootstrap never creates credentials and verif
   await assert.rejects(verify({ origin, buildId: sha, preflight: true, fetchImpl, sleep: noDelay, log: quiet }), /RELEASE_SESSION/);
 });
 
+test("Azure verifier rejects rollback and production exceptions that skip authenticated checks", async () => {
+  const production = { origin, buildId: sha, environment: "production", previewOrigin: "https://preview.test" };
+  for (const [options, message] of [
+    [{ ...production, rollback: true, initialBootstrap: true }, /Production rollback requires authenticated Azure verification/],
+    [{ ...production, rollback: true, requireApi: false }, /Production rollback requires authenticated Azure verification/],
+    [{ ...production, rollback: true, requireApi: "false", initialBootstrap: "true" }, /Production rollback requires authenticated Azure verification/],
+    [{ ...production, requireApi: false }, /Authenticated Azure verification is required for production and rollback/],
+    [{ ...production, requireApi: "false" }, /Authenticated Azure verification is required for production and rollback/],
+  ]) {
+    const { requests, fetchImpl } = mock();
+    await assert.rejects(verify({ ...options, fetchImpl, sleep: noDelay, log: quiet }), message);
+    assert.deepEqual(requests, []);
+  }
+  for (const environment of [undefined, "", "typo"]) {
+    const foundation = mock();
+    await assert.rejects(verify({ origin, buildId: sha, environment, requireApi: false, fetchImpl: foundation.fetchImpl, sleep: noDelay, log: quiet }),
+      /Foundation-only.*RELEASE_ENVIRONMENT=preview|RELEASE_ENVIRONMENT must be preview or production/);
+    assert.deepEqual(foundation.requests, []);
+    const bootstrap = mock();
+    await assert.rejects(verify({ origin, buildId: sha, environment, initialBootstrap: true, fetchImpl: bootstrap.fetchImpl, sleep: noDelay, log: quiet }),
+      /Initial owner bootstrap requires RELEASE_ENVIRONMENT|RELEASE_ENVIRONMENT must be preview or production/);
+    assert.deepEqual(bootstrap.requests, []);
+  }
+  const supplied = mock();
+  await verify({ ...credentials, ...production, rollback: true, initialBootstrap: true, fetchImpl: supplied.fetchImpl, sleep: noDelay, log: quiet });
+  assert.ok(supplied.requests.some(({ path }) => path === "/api/v1/health"));
+  assert.ok(supplied.requests.some(({ body }) => body?.method === "tools/call"));
+  const legacy = mock("membership-endpoint-missing");
+  await verify({ ...credentials, ...production, rollback: true, initialBootstrap: true, fetchImpl: legacy.fetchImpl, sleep: noDelay, log: quiet });
+  assert.equal(legacy.requests.some(({ path }) => path === "/api/v1/health"), true);
+  assert.equal(legacy.requests.some(({ body }) => body?.method === "tools/call"), false);
+});
+
 test("Azure verifier CLI defaults unset and misspelled flags to the full gate", () => {
   const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
   for (const value of [undefined, "typo"]) {
-    const env = { ...process.env, PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "" };
+    const env = { ...process.env, PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_ENVIRONMENT: "preview",
+      RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "" };
+    delete env.RELEASE_MODE;
+    delete env.INITIAL_BOOTSTRAP;
+    delete env.BASELINE_AVAILABLE;
     if (value === undefined) delete env.REQUIRE_TRAVEL_API;
     else env.REQUIRE_TRAVEL_API = value;
     const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /RELEASE_SESSION.*RELEASE_CSRF.*RELEASE_TRIP_ID.*RELEASE_MCP_TOKEN/);
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, /passed/);
   }
+  const invalid = { ...process.env, PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_ENVIRONMENT: "production",
+    PREVIEW_ORIGIN: "https://preview.test", RELEASE_MODE: "typo", INITIAL_BOOTSTRAP: "true", REQUIRE_TRAVEL_API: "false",
+    RELEASE_SESSION: "", RELEASE_CSRF: "", RELEASE_TRIP_ID: "", RELEASE_MCP_TOKEN: "" };
+  delete invalid.BASELINE_AVAILABLE;
+  const rejectedMode = spawnSync(process.execPath, [script], { env: invalid, encoding: "utf8" });
+  assert.equal(rejectedMode.status, 1);
+  assert.equal(rejectedMode.stderr.trim(), "RELEASE_MODE must be verify, preflight or rollback");
+  const rollback = { ...invalid, RELEASE_MODE: "rollback", INITIAL_BOOTSTRAP: "true", REQUIRE_TRAVEL_API: "true" };
+  const rejectedRollback = spawnSync(process.execPath, [script], { env: rollback, encoding: "utf8" });
+  assert.equal(rejectedRollback.status, 1);
+  assert.match(rejectedRollback.stderr, /Production rollback requires authenticated Azure verification/);
+  assert.doesNotMatch(`${rejectedRollback.stdout}${rejectedRollback.stderr}`, /passed/);
 });
 
 test("Azure SWA forwards the managed API without a navigation fallback", async () => {
