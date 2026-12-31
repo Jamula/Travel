@@ -182,15 +182,19 @@ public sealed class CosmosGatewayTests
     public void Membership_index_encodes_and_backfills_only_user_ids()
     {
         var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
-        var queryMethod = typeof(CosmosStore).GetMethod("MembershipQuery", flags)!;
+        var queryMethod = typeof(CosmosStore).GetMethod("MembershipSnapshotQuery", flags)!;
         var backfill = typeof(CosmosStore).GetMethod("BackfillMembershipIndex", flags)!;
         var query = (QueryDefinition)queryMethod.Invoke(null, ["synthetic-user"])!;
-        StringAssert.Contains(query.QueryText, "c.type = @type AND c.memberUserId = @user");
-        CollectionAssert.AreEqual(new[] { ("@type", (object)"member"), ("@user", (object)"synthetic-user") }, query.GetQueryParameters().ToArray());
-        var legacyQuery = (QueryDefinition)typeof(CosmosStore).GetMethod("LegacyMembershipQuery", flags)!.Invoke(null, [101])!;
-        StringAssert.Contains(legacyQuery.QueryText, "TOP @limit");
-        StringAssert.Contains(legacyQuery.QueryText, "NOT IS_DEFINED(c.memberUserId)");
-        CollectionAssert.AreEqual(new[] { ("@limit", (object)101), ("@type", (object)"member") }, legacyQuery.GetQueryParameters().ToArray());
+        StringAssert.Contains(query.QueryText, "c.memberUserId = @user OR NOT IS_DEFINED(c.memberUserId)");
+        StringAssert.Contains(query.QueryText, "STRINGTOOBJECT(c.data).user_id = @user) ? c.data : @blank");
+        StringAssert.Contains(query.QueryText, "IS_STRING(STRINGTOOBJECT(c.data).user_id)");
+        Assert.IsFalse(query.QueryText.Contains("SELECT *", StringComparison.Ordinal));
+        Assert.AreEqual("member", query.GetQueryParameters().Single(item => item.Name == "@type").Value);
+        Assert.AreEqual("synthetic-user", query.GetQueryParameters().Single(item => item.Name == "@user").Value);
+        var readOptions = CosmosStore.MembershipReadOptions();
+        Assert.AreEqual(ConsistencyLevel.Strong, readOptions.ConsistencyLevel);
+        Assert.AreEqual(new PartitionKey(CosmosStore.Partition), readOptions.PartitionKey);
+        Assert.AreEqual(CosmosStore.MembershipSnapshotPageSize, readOptions.MaxItemCount);
         var options = (CosmosClientOptions)typeof(CosmosRegistration).GetMethod("CreateClientOptions", flags)!.Invoke(null, null)!;
         Assert.AreEqual(ConsistencyLevel.Session, options.ConsistencyLevel);
         var encode = typeof(CosmosStore).GetMethod("Encode", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
@@ -202,8 +206,141 @@ public sealed class CosmosGatewayTests
         Assert.IsTrue((bool)backfill.Invoke(null, [legacy])!);
         Assert.IsFalse((bool)backfill.Invoke(null, [legacy])!);
         Assert.AreEqual("synthetic-user", legacy["memberUserId"]);
+        CosmosStore.RequireMembershipIndex(encoded);
+        encoded.Remove("memberUserId");
+        Assert.ThrowsExactly<DataUnavailableException>(() => CosmosStore.RequireMembershipIndex(encoded));
         legacy["data"] = "{}";
         Assert.ThrowsExactly<DataUnavailableException>(() => { try { backfill.Invoke(null, [legacy]); } catch (System.Reflection.TargetInvocationException error) when (error.InnerException is DataUnavailableException) { throw error.InnerException; } });
+    }
+
+    [TestMethod]
+    public async Task Another_reader_sees_a_completed_membership_write_or_fails_closed_without_strong()
+    {
+        var account = new DeterministicMembershipAccount();
+        var writer = new CosmosStore(account.Read);
+        var reader = new CosmosStore(account.Read);
+        var otherGateway = new CosmosGateway(new SnapshotAccountStore(account, reader));
+        Assert.AreNotSame(writer, reader);
+        var user = TokenService.NewId();
+        var other = TokenService.NewId();
+        Assert.IsEmpty(await reader.Memberships(user, CancellationToken.None));
+
+        account.Complete(MemberItem("dedicated", user));
+        Assert.AreEqual("dedicated", (await writer.Memberships(user, CancellationToken.None)).Single().TripId);
+        var visible = await otherGateway.Query(Sql.Memberships, [user], CancellationToken.None);
+        Assert.AreEqual("dedicated", visible.Rows.Single().Text("id"));
+        Assert.AreEqual("viewer", visible.Rows.Single().Text("role"));
+
+        account.Complete(MemberItem("extra", user));
+        account.StripIndex("member-dedicated");
+        account.CompleteLegacy(MemberItem("hidden", other, "synthetic-private"));
+        var scope = await reader.Memberships(user, CancellationToken.None);
+        CollectionAssert.AreEquivalent(new[] { "dedicated", "extra" }, scope.Select(item => item.TripId).ToArray());
+        Assert.AreEqual(1, account.Queries - account.QueriesBeforeLast);
+        var serialized = JsonSerializer.Serialize(scope);
+        Assert.IsFalse(serialized.Contains("synthetic-private", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains(other, StringComparison.Ordinal));
+        var gatewayScope = await otherGateway.Query(Sql.Memberships, [user], CancellationToken.None);
+        CollectionAssert.AreEquivalent(new[] { "dedicated", "extra" }, gatewayScope.Rows.Select(row => row.Text("id")).ToArray());
+
+        account.StrongAvailable = false;
+        var queries = account.Queries;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => reader.Memberships(user, CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => otherGateway.Query(Sql.Memberships, [user], CancellationToken.None));
+        Assert.IsTrue(account.Queries > queries);
+        Assert.IsFalse(account.ReturnedRowsAfterReject);
+    }
+
+    private static CosmosItem MemberItem(string trip, string user, string? sentinel = null) =>
+        new("member-" + trip, "member", trip, JsonSerializer.SerializeToElement(new { trip_id = trip, user_id = user, role = "viewer", sentinel }));
+
+    private sealed class DeterministicMembershipAccount
+    {
+        private readonly ConcurrentDictionary<string, Dictionary<string, string>> documents = new();
+        public bool StrongAvailable { get; set; } = true;
+        public int Queries { get; private set; }
+        public int QueriesBeforeLast { get; private set; }
+        public bool ReturnedRowsAfterReject { get; private set; }
+
+        public void Complete(CosmosItem item)
+        {
+            var encoded = CosmosStore.EncodeDocument(item);
+            encoded["_etag"] = "committed";
+            documents[encoded["id"]] = encoded;
+        }
+
+        public void CompleteLegacy(CosmosItem item)
+        {
+            Complete(item);
+            StripIndex("member-" + item.TripId);
+        }
+
+        public void StripIndex(string id)
+        {
+            var current = new Dictionary<string, string>(documents[id]);
+            current.Remove("memberUserId");
+            documents[id] = current;
+        }
+
+        public Task<CosmosStore.MembershipPage> Read(QueryDefinition query, QueryRequestOptions options, CancellationToken token)
+        {
+            QueriesBeforeLast = Queries;
+            Queries++;
+            Assert.AreEqual(CancellationToken.None, token);
+            if (options.ConsistencyLevel != ConsistencyLevel.Strong || !StrongAvailable)
+            {
+                ReturnedRowsAfterReject = false;
+                throw new ArgumentException("Consistency level is not supported.");
+            }
+            var expected = CosmosStore.MembershipSnapshotQuery("synthetic-user").QueryText;
+            if (query.QueryText != expected) throw new InvalidOperationException("The production membership query changed.");
+            var parameters = query.GetQueryParameters().ToDictionary(item => item.Name, item => item.Value);
+            var user = (string)parameters["@user"];
+            var rows = new List<Dictionary<string, string>>();
+            foreach (var document in documents.Values)
+            {
+                if (document.GetValueOrDefault("type") != (string)parameters["@type"]) continue;
+                var indexed = document.ContainsKey("memberUserId");
+                if (indexed && document["memberUserId"] != user) continue;
+                string? payloadUser = null;
+                var payloadValid = false;
+                using (var data = JsonDocument.Parse(document["data"]))
+                {
+                    if (data.RootElement.TryGetProperty("user_id", out var id) && id.ValueKind == JsonValueKind.String)
+                    {
+                        payloadUser = id.GetString();
+                        payloadValid = !string.IsNullOrWhiteSpace(payloadUser);
+                    }
+                }
+                var own = indexed || payloadUser == user;
+                var blank = (string)parameters["@blank"];
+                rows.Add(new Dictionary<string, string>
+                {
+                    ["id"] = own ? document["id"] : blank,
+                    ["tripId"] = own ? document.GetValueOrDefault("tripId") ?? blank : blank,
+                    ["data"] = own ? document["data"] : blank,
+                    ["_etag"] = own ? document.GetValueOrDefault("_etag") ?? blank : blank,
+                    ["source"] = indexed ? (string)parameters["@indexed"] : (string)parameters["@legacy"],
+                    ["validUser"] = indexed || payloadValid ? (string)parameters["@valid"] : (string)parameters["@invalid"]
+                });
+            }
+            var limit = options.MaxItemCount ?? rows.Count;
+            return Task.FromResult(new CosmosStore.MembershipPage(rows.Take(limit).ToArray(), rows.Count > limit));
+        }
+    }
+
+    private sealed class SnapshotAccountStore(DeterministicMembershipAccount account, CosmosStore reader) : ICosmosStore
+    {
+        public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
+        public Task<CosmosItem?> Get(string id, CancellationToken token) => throw new NotSupportedException();
+        public Task<bool> Exists(string id, CancellationToken token) => throw new NotSupportedException();
+        public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) => throw new NotSupportedException();
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) => reader.Memberships(user, token);
+        public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token)
+        {
+            foreach (var write in writes) account.Complete(write.Item);
+            return Task.FromResult(true);
+        }
     }
 
     [TestMethod]
@@ -224,24 +361,24 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
-    public void Legacy_memberships_remain_visible_after_the_first_read_and_excess_fails_closed()
+    public void Legacy_memberships_remain_visible_in_one_snapshot_and_excess_fails_closed()
     {
-        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
-        var merge = typeof(CosmosStore).GetMethod("MergeMemberships", flags)!;
-        CosmosItem Member(string id, string user) => new(id, "member", id,
-            JsonSerializer.SerializeToElement(new { trip_id = id, user_id = user, role = "viewer" }));
-        IReadOnlyList<CosmosItem> Call(IReadOnlyList<CosmosItem> indexed, IReadOnlyList<CosmosItem> legacy, int limit = 100)
+        Dictionary<string, string> Row(string id, string user, string source, bool valid = true, bool blank = false) => new()
         {
-            try { return (IReadOnlyList<CosmosItem>)merge.Invoke(null, ["synthetic", indexed, legacy, limit])!; }
-            catch (System.Reflection.TargetInvocationException error) when (error.InnerException is DataUnavailableException) { throw error.InnerException; }
-        }
-        var first = Member("one", "synthetic");
-        CollectionAssert.AreEqual(new[] { "one" }, Call([first], []).Select(item => item.Id).ToArray());
-        var later = Member("two", "synthetic");
-        var unrelated = Member("three", "other");
-        CollectionAssert.AreEquivalent(new[] { "one", "two" }, Call([first], [later, unrelated]).Select(item => item.Id).ToArray());
-        CollectionAssert.AreEqual(new[] { "one" }, Call([first], [first]).Select(item => item.Id).ToArray());
-        Assert.ThrowsExactly<DataUnavailableException>(() => Call([first], [later, unrelated], 1));
+            ["id"] = blank ? "" : id, ["tripId"] = blank ? "" : id, ["source"] = source, ["validUser"] = valid ? "true" : "false",
+            ["data"] = blank ? "" : JsonSerializer.Serialize(new { trip_id = id, user_id = user, role = "viewer" }), ["_etag"] = blank ? "" : "etag"
+        };
+        var indexed = Row("one", "synthetic", "indexed");
+        var stripped = Row("one", "synthetic", "legacy");
+        var later = Row("two", "synthetic", "legacy");
+        var unrelated = Row("three", "other", "legacy", blank: true);
+        CollectionAssert.AreEqual(new[] { "one" }, CosmosStore.ParseMembershipSnapshot("synthetic", [indexed], 100).Select(item => item.Id).ToArray());
+        CollectionAssert.AreEquivalent(new[] { "one", "two" }, CosmosStore.ParseMembershipSnapshot("synthetic", [stripped, later, unrelated], 100).Select(item => item.Id).ToArray());
+        Assert.IsFalse(JsonSerializer.Serialize(CosmosStore.ParseMembershipSnapshot("synthetic", [unrelated, later], 100)).Contains("other", StringComparison.Ordinal));
+        Assert.ThrowsExactly<DataUnavailableException>(() => CosmosStore.ParseMembershipSnapshot("synthetic", [indexed, indexed], 100));
+        Assert.ThrowsExactly<DataUnavailableException>(() => CosmosStore.ParseMembershipSnapshot("synthetic", [later, unrelated], 1));
+        Assert.ThrowsExactly<DataUnavailableException>(() => CosmosStore.ParseMembershipSnapshot("synthetic", [Row("bad", "synthetic", "legacy", valid: false)], 100));
+        Assert.ThrowsExactly<DataUnavailableException>(() => CosmosStore.ParseMembershipSnapshot("synthetic", [Row("bad", "other", "indexed")], 100));
     }
 
     [TestMethod]
