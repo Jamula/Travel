@@ -37,7 +37,7 @@ public static class PdfImportPolicy
     public static bool CanRead(string? role) => role == "owner";
     public static bool CanDelete(string? role) => role == "owner";
 
-    public static MemoryStream CreateUploadBuffer(out byte[] storage)
+    internal static MemoryStream CreateUploadBuffer(out byte[] storage)
     {
         storage = new byte[MaxBytes];
         ObserveAllocated?.Invoke(storage);

@@ -105,20 +105,22 @@ provider payloads for diagnostics. No raw content in Git, chat, CI artifacts
 or issue comments; sanitized operational evidence is sufficient.
 
 `PdfImportPrivacyTests` covers public policy constants, media type and header
-rejection, mode allowlist, Azure owner/approval gating, owner-only
-read/delete decisions, and the fixed-capacity upload buffer. `PdfImportTests` adds synthetic HTTP owner/editor/viewer
+rejection, the mode allowlist, Azure owner and approval gating, owner-only
+read and delete decisions, and the fixed-capacity upload buffer.
+
 `Import_privacy_denies_non_owners_and_drops_private_text` checks owner-only
-uploads, drafts, absent generated documents, and deletion receipts, including
+uploads, drafts, absent generated documents, and deletion receipts. It includes
 editor, viewer, and cross-trip denial. It also checks that uploaded bytes are
-not stored, extracted private text is removed on deletion and expiry, and
-booking references, passenger sentinels, and provider tokens stay out of
+not stored, that extracted private text is removed on deletion and expiry, and
+that booking references, passenger sentinels, and provider tokens stay out of
 responses, SQL, logs, and telemetry. It does not verify live Azure processing
-or retention settings. `PdfImportTests` adds synthetic HTTP owner/editor/viewer
-and cross-trip denial, explicit deletion, fixed-clock expiry, raw storage
-non-persistence, handler-owned buffer clearing, a two-upload admission slot,
-redacted failures, a fake Azure provider and allowlisted OTel
-metrics. Local results do not establish live provider deletion/retention or
-owner-approved Azure configuration evidence; those gates remain open.
+or retention settings.
+
+`PdfImportTests` covers explicit deletion, fixed-clock expiry, raw storage
+non-persistence, handler-owned buffer clearing, the two-upload admission slot,
+redacted failures, a fake Azure provider, and allowlisted OpenTelemetry metrics.
+Local results do not establish live provider deletion, retention, or
+owner-approved Azure configuration evidence. Those gates remain open.
 
 The implemented routes are `POST /api/v1/trips/{tripId}/imports/pdf`,
 `GET /api/v1/trips/{tripId}/imports/pdf/{draftId}` and
