@@ -132,10 +132,8 @@ test("Azure rejects a global owner or a release account with access outside its 
 });
 
 test("Azure legacy preflight and production rollback tolerate only missing minimal memberships without a dashboard fallback", async t => {
-  const dir = join(process.cwd(), ".azure-legacy-membership-" + process.pid);
-  mkdirSync(dir);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const tokenFile = join(dir, "token");
+  const tokenFile = join(process.cwd(), "azure-preview-mcp-token");
+  t.after(() => rmSync(tokenFile, { force: true }));
   const legacy = mock("membership-endpoint-missing");
   const logs = [];
   await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
@@ -195,10 +193,8 @@ test("Azure standalone verification rejects another session's bearer token but r
 });
 
 test("Azure preflight acquires and probes a fresh private MCP token before upload", async t => {
-  const dir = join(process.cwd(), ".azure-token-test-" + process.pid);
-  mkdirSync(dir);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const tokenFile = join(dir, "token");
+  const tokenFile = join(process.cwd(), "azure-preview-mcp-token");
+  t.after(() => rmSync(tokenFile, { force: true }));
   const { requests, fetchImpl } = mock();
   await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
     preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet });
@@ -219,7 +215,7 @@ test("Azure preflight acquires and probes a fresh private MCP token before uploa
 test("Azure preflight validates release-account scope before minting and reports only missing credentials", async () => {
   for (const failure of ["global-owner", "extra-trip"]) {
     const { requests, fetchImpl } = mock(failure);
-    await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "unused",
+    await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(process.cwd(), "azure-preview-mcp-token"),
       fetchImpl, sleep: noDelay, log: quiet }), /(?:release account|Release account)/);
     assert.equal(requests.some(({ path }) => path === "/api/v1/mcp/authorizations"), false);
   }
@@ -236,11 +232,9 @@ test("Azure preflight validates release-account scope before minting and reports
 });
 
 test("Azure preflight rejects a global owner or cross-trip account before minting a token", async t => {
-  const dir = join(process.cwd(), ".azure-release-account-test-" + process.pid);
-  mkdirSync(dir);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(process.cwd(), "azure-preview-mcp-token");
+  t.after(() => rmSync(tokenFile, { force: true }));
   for (const [failure, message] of [["global-owner", /global-owner privilege/], ["multiple-trips", /access only/]]) {
-    const tokenFile = join(dir, failure);
     const { requests, fetchImpl } = mock(failure);
     await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
       fetchImpl, sleep: noDelay, log: quiet }), message);
@@ -250,10 +244,8 @@ test("Azure preflight rejects a global owner or cross-trip account before mintin
 });
 
 test("Azure preflight does not overwrite an existing token file or retry a local write failure", async t => {
-  const dir = join(process.cwd(), ".azure-token-conflict-" + process.pid);
-  mkdirSync(dir);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const tokenFile = join(dir, "token");
+  const tokenFile = join(process.cwd(), "azure-preview-mcp-token");
+  t.after(() => rmSync(tokenFile, { force: true }));
   writeFileSync(tokenFile, "existing");
   const { requests, fetchImpl } = mock();
   const options = { ...credentials, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
@@ -308,11 +300,11 @@ test("Azure verifier rejects rollback and production exceptions that skip authen
   await assert.rejects(verify({ ...credentials, environment: "typo", fetchImpl: typoAuthenticated.fetchImpl, sleep: noDelay, log: quiet }),
     /RELEASE_ENVIRONMENT must be preview or production/);
   assert.deepEqual(typoAuthenticated.requests, []);
-  const escaped = resolve(tmpdir(), "..", "travel-release-token-escape");
+  const escaped = join(resolve(process.cwd(), "..", ".."), "azure-preview-mcp-token");
   await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: escaped,
     fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
   await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true,
-    tokenFile: join(process.cwd(), ".azure-missing-token-parent-" + process.pid, "token"),
+    tokenFile: join(process.cwd(), ".azure-missing-token-parent-" + process.pid, "azure-preview-mcp-token"),
     fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
   for (const requireApi of [false, "false"]) {
     const credentialed = mock();
@@ -371,7 +363,7 @@ test("Azure verifier CLI defaults unset and misspelled flags to the full gate", 
 });
 
 test("Azure verifier rejects a token parent that resolves outside the allowed roots", async t => {
-  const outside = resolve(tmpdir(), "..", "travel-token-outside-" + process.pid);
+  const outside = join(resolve(process.cwd(), "..", ".."), "travel-token-outside-" + process.pid);
   const linkParent = join(process.cwd(), ".azure-token-link-" + process.pid);
   mkdirSync(outside);
   t.after(() => {
@@ -383,9 +375,9 @@ test("Azure verifier rejects a token parent that resolves outside the allowed ro
     if (error.code === "EPERM" || error.code === "ENOTSUP" || error.code === "EACCES") return;
     throw error;
   }
-  await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: join(linkParent, "token"),
+  await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: join(linkParent, "azure-preview-mcp-token"),
     fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
-  assert.throws(() => readFileSync(join(outside, "token")), { code: "ENOENT" });
+  assert.throws(() => readFileSync(join(outside, "azure-preview-mcp-token")), { code: "ENOENT" });
   const inside = join(process.cwd(), ".azure-token-inside-" + process.pid);
   const insideLink = join(process.cwd(), ".azure-token-inside-link-" + process.pid);
   mkdirSync(inside);
@@ -394,9 +386,10 @@ test("Azure verifier rejects a token parent that resolves outside the allowed ro
     rmSync(inside, { recursive: true, force: true });
   });
   symlinkSync(inside, insideLink, process.platform === "win32" ? "junction" : "dir");
-  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(insideLink, "token"),
+  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "azure-preview-mcp-token",
     fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet });
-  assert.equal(readFileSync(join(inside, "token"), "utf8"), mcpToken);
+  assert.equal(readFileSync(join(process.cwd(), "azure-preview-mcp-token"), "utf8"), mcpToken);
+  rmSync(join(process.cwd(), "azure-preview-mcp-token"), { force: true });
 });
 
 test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {
@@ -418,17 +411,18 @@ test("Azure verifier requests only approved origins and writes a reconstructed p
     await verify({ origin: value, buildId: sha, environment: "preview", preflight: true, requireApi: false, fetchImpl, sleep: noDelay, log: quiet });
     assert.deepEqual(calls, [`${value}/api/live`]);
   }
-  const dir = join(process.cwd(), ".azure-token-alphabet-" + process.pid);
-  mkdirSync(dir);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(process.cwd(), "azure-preview-mcp-token");
+  const rejected = join(process.cwd(), "azure-production-mcp-token");
+  t.after(() => {
+    rmSync(tokenFile, { force: true });
+    rmSync(rejected, { force: true });
+  });
   const minted = "Az9_-".repeat(8) + "Az9";
-  const tokenFile = join(dir, "token");
   const granted = mock(undefined, minted);
   await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
     fetchImpl: granted.fetchImpl, sleep: noDelay, log: quiet });
   assert.equal(readFileSync(tokenFile, "utf8"), minted);
   assert.equal(minted.length, 43);
-  const rejected = join(dir, "rejected");
   await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: rejected,
     fetchImpl: mock("malformed-grant-token", minted).fetchImpl, sleep: noDelay, log: quiet }), /Fresh release MCP token/);
   assert.throws(() => readFileSync(rejected), { code: "ENOENT" });
