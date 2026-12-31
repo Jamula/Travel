@@ -8,7 +8,7 @@ An AI-first, cloud-native travel management platform for planning, organizing, a
 
 ## Current status and remaining work
 
-Use [GitHub milestones](https://github.com/Jamula/Travel/milestones) for the roadmap and [open GitHub issues](https://github.com/Jamula/Travel/issues?q=is%3Aissue+is%3Aopen) for actionable work. The generated [GitHub status table](#project-gantt-and-github-status) links each milestone and its open issues and refreshes on GitHub events. The manual snapshot below was updated **2026-12-26**. Public Azure liveness was rechecked **2026-12-31** and is recorded in the Azure production row; that recheck is not authenticated readiness. No secrets, real bookings or private trip data belong in this README or GitHub.
+Use [GitHub milestones](https://github.com/Jamula/Travel/milestones) for the roadmap and [open GitHub issues](https://github.com/Jamula/Travel/issues?q=is%3Aissue+is%3Aopen) for actionable work. The generated [GitHub status table](#project-gantt-and-github-status) links each milestone and its open issues and refreshes on GitHub events. The manual roadmap snapshot in the table below was last broadly updated **2026-12-26**. The Azure production row in that same snapshot was rechecked **2026-12-31** and records public liveness only; it is not authenticated readiness. No secrets, real bookings or private trip data belong in this README or GitHub.
 
 | Gate | Current evidence | Tracking |
 | --- | --- | --- |
