@@ -66,6 +66,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 try { if (CurrentSession(sequence)) sessionDenied = true; }
                 finally { authorizationGate.Release(); }
             }
+            if (!CurrentSession(sequence)) return new(401, null, result.Error, Code: "stale");
         }
         return result;
     }
@@ -395,6 +396,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             var authorization = AuthorizationGeneration;
             if (current?.Invoke() == false) return ReplayResult(0, start);
             if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
+            if (current?.Invoke() == false) return ReplayResult(0, start);
             if (mutation.Conflict) return ReplayResult(409, start);
             var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
             if (operation is null) { if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue")) return ReplayResult(401, start); continue; }
