@@ -16,6 +16,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Api;
 using Travel.Api.Data;
+using UglyToad.PdfPig.Tokens;
 
 namespace Travel.Api.Tests;
 
@@ -669,6 +670,154 @@ public sealed class PdfImportTests
         finally { await sweeper.StopAsync(CancellationToken.None); }
     }
 
+    [TestMethod]
+    public async Task Visible_rejections_cover_unsafe_provider_and_capacity_paths()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        var classified = await host.Send("POST", path + "?ownerApproved=true", owner, PdfFixtures.Document([["Category: flight"]]));
+        Assert.AreEqual(HttpStatusCode.BadRequest, classified.StatusCode);
+        StringAssert.Contains(await classified.Content.ReadAsStringAsync(), "invalid_pdf_mode");
+        var header = await host.Send("POST", path, owner, Encoding.ASCII.GetBytes("not-a-pdf"));
+        Assert.AreEqual(HttpStatusCode.BadRequest, header.StatusCode);
+        StringAssert.Contains(await header.Content.ReadAsStringAsync(), "invalid_pdf");
+        var encrypted = await host.Send("POST", path, owner, PdfFixtures.Document([["Category: flight"]], encrypted: true));
+        Assert.AreEqual(HttpStatusCode.BadRequest, encrypted.StatusCode);
+        StringAssert.Contains(await encrypted.Content.ReadAsStringAsync(), "pdf_encrypted");
+        for (var index = 0; index < PdfDraftStore.Capacity; index++) Assert.IsNotNull(host.Store.Create(owner.Trip, [], [], host.Clock.GetUtcNow()));
+        var full = await host.Send("POST", path, owner, PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, full.StatusCode);
+        StringAssert.Contains(await full.Content.ReadAsStringAsync(), "pdf_capacity");
+        Assert.IsFalse((await full.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Azure_provider_failures_are_visible_and_do_not_leak_document_text()
+    {
+        var disabled = new AzurePdfLayoutProvider(new HttpClient(new FakeHandler()), Options.Create(new TravelOptions
+        {
+            PdfImport = new() { AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
+        }), new FakeCredential());
+        var unavailable = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await disabled.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default));
+        Assert.AreEqual("pdf_provider_disabled", unavailable.Code);
+        foreach (var failure in new[] { "missing-operation", "duplicate-operation", "unbounded", "missing-analysis", "unknown-status", "canceled" })
+        {
+            var handler = new FakeHandler { Failure = failure };
+            var provider = ApprovedProvider(handler);
+            var rejected = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await provider.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default));
+            Assert.AreEqual(503, rejected.Status, failure);
+            Assert.IsFalse(rejected.Message.Contains("PRIVATE-SENTINEL", StringComparison.Ordinal));
+        }
+        var running = new AzurePdfLayoutProvider(new HttpClient(new FakeHandler { Failure = "running" }), Options.Create(new TravelOptions
+        {
+            PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
+        }), new FakeCredential(), TimeSpan.FromMilliseconds(300));
+        var timedOut = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await running.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default));
+        Assert.AreEqual("pdf_provider_unavailable", timedOut.Code);
+        StringAssert.Contains(timedOut.Message, "timed out");
+        foreach (var layout in new[]
+        {
+            """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1},{"pageNumber":1,"lines":[]}]}}""",
+            """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":{"content":"Origin"}}]}}""",
+            """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":""}]}]}}""",
+            """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":0,"lines":[{"content":"Origin"}]}]}}"""
+        })
+        {
+            var handler = new FakeHandler { Layout = layout };
+            var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ApprovedProvider(handler).Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default));
+            Assert.AreEqual("pdf_provider_unavailable", failure.Code);
+        }
+        var transport = new FakeHandler { Failure = "transport" };
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: ApprovedProvider(transport));
+        var owner = await host.Bootstrap();
+        var transported = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, transported.StatusCode);
+        StringAssert.Contains(await transported.Content.ReadAsStringAsync(), "pdf_provider_unavailable");
+        Assert.IsFalse((await transported.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Ownership_loss_purges_an_existing_draft_before_and_after_azure()
+    {
+        var handler = new FakeHandler();
+        var local = new RevokingLocal();
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: ApprovedProvider(handler), local: local);
+        local.Gateway = host.Gateway;
+        var owner = await host.Bootstrap();
+        Assert.IsNotNull(host.Store.Create(owner.Trip, [], [], host.Clock.GetUtcNow()));
+        var denied = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight"]]));
+        Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+        Assert.AreEqual(0, host.Store.Count);
+        await host.Gateway.Query("UPDATE trip_members SET role='owner'", [], default);
+        handler.OnResponse = async () => await host.Gateway.Query("DELETE FROM trip_members", [], default);
+        var missing = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.IsFalse((await missing.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Provider_json_failure_and_local_complexity_are_rejected_safely()
+    {
+        var local = new ThrowingLocal();
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: ApprovedProvider(new FakeHandler()), local: local);
+        var owner = await host.Bootstrap();
+        var failed = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight"]]));
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+        StringAssert.Contains(await failed.Content.ReadAsStringAsync(), "pdf_provider_unavailable");
+        var dense = string.Join(' ', Enumerable.Repeat("A", 10_001));
+        var complex = await Assert.ThrowsExactlyAsync<PdfImportException>(async () =>
+            await new LocalPdfLayoutProvider().Read(PdfFixtures.Document([[dense]]), default));
+        Assert.AreEqual("pdf_too_complex", complex.Code);
+    }
+
+    [TestMethod]
+    public void Local_filters_reject_unsupported_compression_and_accept_flate()
+    {
+        var filters = new BoundedPdfFilters();
+        Assert.AreEqual(0, filters.GetFilters(new DictionaryToken(new Dictionary<NameToken, IToken>())).Count);
+        var flate = filters.GetFilters(new DictionaryToken(new Dictionary<NameToken, IToken> { [NameToken.Filter] = NameToken.Create("FlateDecode") }));
+        Assert.IsTrue(flate[0].IsSupported);
+        var alias = filters.GetFilters(new DictionaryToken(new Dictionary<NameToken, IToken> { [NameToken.Filter] = new ArrayToken([NameToken.Create("Fl")]) }));
+        Assert.AreEqual(1, alias.Count);
+        Assert.ThrowsExactly<PdfImportException>(() => filters.GetFilters(new DictionaryToken(new Dictionary<NameToken, IToken> { [NameToken.Filter] = BooleanToken.True })));
+        Assert.ThrowsExactly<PdfImportException>(() => filters.GetNamedFilters([NameToken.Create("ASCII85Decode")]));
+        Assert.IsTrue(filters.GetAllFilters()[0].IsSupported);
+    }
+
+    [TestMethod]
+    public async Task Table_edges_and_arrival_labels_do_not_invent_fields()
+    {
+        var pages = await ReadLayout(new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Notes","spans":[{"offset":0,"length":5}]}]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":40,"length":8}]},
+                    {"rowIndex":0,"columnIndex":1,"content":"lodging","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":49,"length":7}]},
+                    {"rowIndex":1,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":8}]},
+                    {"rowIndex":1,"columnIndex":1,"content":"Hotel","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":29,"length":5}]}
+                  ]}]}}
+                """
+        });
+        Assert.IsTrue(pages[0].Lines.Contains("Notes"));
+        var lodging = PdfCandidates.Extract(pages).Single();
+        Assert.AreEqual("lodging", lodging.Type);
+        Assert.AreEqual("Hotel", lodging.Fields.Single(field => field.Name == "property").Value);
+        var arrival = PdfCandidates.Extract([new(1, ["Category: flight", "Arrival: 2027-04-02T11:00Z", "Origin: SIN"])]);
+        Assert.AreEqual("2027-04-02T11:00:00Z", arrival[0].Fields.Single(field => field.Name == "endsAtUtc").Value);
+    }
+
+    private static AzurePdfLayoutProvider ApprovedProvider(FakeHandler handler) => new(new HttpClient(handler), Options.Create(new TravelOptions
+    {
+        PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
+    }), new FakeCredential());
+
     private static async Task<PdfPage[]> ReadLayout(FakeHandler handler)
     {
         var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } });
@@ -1009,12 +1158,25 @@ public sealed class PdfImportTests
             {
                 Request = request.RequestUri;
                 if (Failure == "rejected") return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                if (Failure == "transport") throw new HttpRequestException("synthetic transport");
                 if (Failure == "redirect") return new HttpResponseMessage(HttpStatusCode.TemporaryRedirect) { Headers = { Location = new("https://external.test") } };
+                if (Failure == "missing-operation") return new HttpResponseMessage(HttpStatusCode.Accepted);
                 var response = new HttpResponseMessage(HttpStatusCode.Accepted);
                 response.Headers.Add("Operation-Location", Unsafe ? "https://external.test/result" : Failure == "malformed" ? "not a uri" : "https://pdf.test/result");
+                if (Failure == "duplicate-operation") response.Headers.Add("Operation-Location", "https://pdf.test/other");
                 return response;
             }
             if (Failure == "timeout") return await Task.Delay(Timeout.Infinite, cancellationToken).ContinueWith(_ => new HttpResponseMessage(HttpStatusCode.OK), cancellationToken);
+            if (Failure == "running") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"running"}""") };
+            if (Failure == "canceled") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"canceled"}""") };
+            if (Failure == "unknown-status") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"paused"}""") };
+            if (Failure == "missing-analysis") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"succeeded"}""") };
+            if (Failure == "unbounded")
+            {
+                var content = new ByteArrayContent(new byte[2_097_153]);
+                content.Headers.ContentLength = null;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }
             if (Failure == "oversized") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(new string('x', 2_097_153)) };
             if (Failure == "status") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":42}""") };
             if (Failure == "failed") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"failed"}""") };
@@ -1059,13 +1221,19 @@ file sealed class CaptureLoggerProvider : ILoggerProvider
     }
 }
 
+file sealed class ThrowingLocal : LocalPdfLayoutProvider
+{
+    public override Task<PdfPage[]> Read(byte[] bytes, CancellationToken token) => throw new JsonException("PRIVATE-SENTINEL");
+}
+
 file sealed class RevokingLocal : LocalPdfLayoutProvider
 {
     public TestGateway? Gateway { get; set; }
+    public int Calls { get; private set; }
     public override async Task<PdfPage[]> Read(byte[] bytes, CancellationToken token)
     {
-        await Gateway!.Query("UPDATE trip_members SET role='viewer' WHERE role='owner'", [], token);
-        return [new(1, ["Category: flight", "Origin: SIN"])];
+        if (++Calls == 1) await Gateway!.Query("UPDATE trip_members SET role='viewer' WHERE role='owner'", [], token);
+        return await base.Read(bytes, token);
     }
 }
 
