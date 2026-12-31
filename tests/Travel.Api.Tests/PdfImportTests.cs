@@ -540,6 +540,9 @@ public sealed class PdfImportTests
         };
         var pages = await ReadLayout(handler);
         Assert.IsFalse(PdfCandidates.Extract(pages).Single().Fields.Any(field => field.Name == "origin"));
+        handler.Layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight"}]}],"tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","spans":"bad"},{"rowIndex":0,"columnIndex":1,"content":"SIN"}]}]}}""";
+        var skipped = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(handler));
+        Assert.AreEqual("pdf_provider_unavailable", skipped.Code);
         foreach (var spans in new[] { "\"bad\"", """[{"offset":-1,"length":3}]""", """[{"offset":0}]""" })
         {
             handler.Layout = "{\"status\":\"succeeded\",\"analyzeResult\":{\"pages\":[{\"pageNumber\":1,\"lines\":[{\"content\":\"Origin\",\"spans\":[{\"offset\":0,\"length\":6}]}]}],\"tables\":[{\"cells\":[{\"rowIndex\":0,\"columnIndex\":0,\"content\":\"Origin\",\"boundingRegions\":[{\"pageNumber\":1}],\"spans\":" + spans + "},{\"rowIndex\":0,\"columnIndex\":1,\"content\":\"SIN\",\"boundingRegions\":[{\"pageNumber\":1}]}]}]}}";
