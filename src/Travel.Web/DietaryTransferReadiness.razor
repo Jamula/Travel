@@ -204,16 +204,18 @@
         {
             var hadTimer = deadline is not null;
             AbandonDeadline();
-            if (!hadTimer)
+            ClearDueEvidence();
+            if (hadTimer)
             {
+                loading = true;
+                _ = ReloadDue();
+            }
+            else
+            {
+                loading = false;
                 poll = new CancellationTokenSource();
                 _ = Poll(TimeSpan.FromMinutes(1), poll.Token);
-                return;
             }
-            readiness = null;
-            error = null;
-            loading = true;
-            _ = ReloadDue();
             return;
         }
         AbandonDeadline();
@@ -232,6 +234,27 @@
         StateHasChanged();
         await Load();
         StateHasChanged();
+    }
+
+    private void ClearDueEvidence()
+    {
+        if (readiness is null) return;
+        var dietaryDue = Remaining(readiness.DietaryExpiresAt) is { } dietary && dietary <= TimeSpan.Zero;
+        var transfers = readiness.TransferBuffers?.Select(transfer => Remaining(transfer.ExpiresAt) is { } buffer && buffer <= TimeSpan.Zero
+            ? transfer with { BookingConfirmed = false, VerificationStatus = "unverified", BufferStatus = "unverified", EvidenceStatus = transfer.EvidenceStatus is "confirmed" or "suggested" ? "stale" : transfer.EvidenceStatus, Stale = true }
+            : transfer).ToArray();
+        var transferDue = transfers is not null && readiness.TransferBuffers is { } current &&
+            !transfers.Select(transfer => transfer.BookingConfirmed).SequenceEqual(current.Select(transfer => transfer.BookingConfirmed));
+        if (!dietaryDue && !transferDue) return;
+        readiness = readiness with
+        {
+            SuitableOptions = dietaryDue ? [] : readiness.SuitableOptions,
+            DietaryStatus = dietaryDue ? "unverified" : readiness.DietaryStatus,
+            DietaryEvidenceStatus = dietaryDue ? "stale" : readiness.DietaryEvidenceStatus,
+            DietaryStale = dietaryDue || readiness.DietaryStale,
+            TransferBuffers = transfers ?? readiness.TransferBuffers,
+            TransferStatus = transferDue ? "unverified" : readiness.TransferStatus
+        };
     }
 
     private bool DeadlinesDue()

@@ -547,6 +547,39 @@ public sealed class TravelApiTests
         Assert.IsTrue(replaced);
     }
 
+    [TestMethod]
+    public async Task Dietary_transfer_initial_expired_response_hides_options_without_an_immediate_reload()
+    {
+        var requests = 0;
+        var expired = """
+            {"tripId":"trip","dietaryStatus":"confirmed","dietaryExpiresAt":"2000-01-01T00:00:00Z","suitableOptions":["Expired option"],"transferStatus":"confirmed","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"confirmed","evidenceStatus":"confirmed","verificationStatus":"confirmed","bufferStatus":"sufficient","bookingConfirmed":true,"expiresAt":"2000-01-01T00:00:00Z"}]}
+            """;
+        var handler = new StubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            return JsonResponse(expired);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await Task.Delay(100);
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.AreEqual(1, Volatile.Read(ref requests));
+            Assert.IsFalse(renderer.HasText(page, "Expired option"));
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsTrue(renderer.HasText(page, "No suitable dietary options are verified for this trip."));
+            Assert.IsTrue(renderer.HasText(page, "Transfer source evidence is stale"));
+            Assert.IsFalse(renderer.HasText(page, "Loading dietary and transfer options…"));
+        });
+    }
+
     private static string ConfirmedReadiness() => """
         {"tripId":"trip","dietaryStatus":"confirmed","dietaryEvidenceStatus":"confirmed","suitableOptions":["Synthetic option"],"transferStatus":"confirmed","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"confirmed","evidenceStatus":"confirmed","verificationStatus":"confirmed","bufferStatus":"sufficient","bookingConfirmed":true,"expiresAt":"2099-01-01T00:00:00Z"}]}
         """;
