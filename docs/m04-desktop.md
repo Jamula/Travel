@@ -74,9 +74,9 @@ The default config starts ports 5180-5182; coordinate with other worktrees befor
 running browser tests. The `playwright.m04.config.js` config uses ports 5280-5282
 instead; pass `--config playwright.m04.config.js` after `test:e2e --` for an
 isolated run. The spec owns its synthetic API fixture, including the reservation
-editor, archive memories and lessons, readiness and documents, and does not change
-shared test config, API/backend, or existing tests. An accessible synthetic trip
-returns those collections; 401 and 404 still deny the trip. It covers desktop
+editor, archive memories and lessons, readiness and documents. That fixture is
+isolated from the shared browser config and API/backend. An accessible synthetic
+trip returns those collections; 401, 403, and 404 still deny the trip. It covers desktop
 keyboard focus and landmarks, including reservation controls, message/suggestion
 submission, trip and message revision conflicts, reconnect idempotency, and
 401/403/404 queue denial. It does not provide physical screen-reader evidence or
