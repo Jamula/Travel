@@ -88,8 +88,10 @@ requires `Travel:PdfImport:AzureRetentionApproved=true`, disabled by default.
 The provider can retain submitted data, and this adapter does not delete
 provider-side data. Set the flag only after separate owner approval of that
 retention exception; it is not a substitute for owner approval of the transfer.
-If the owner role is lost while a file is being read, the draft is not stored
-and any draft for that trip is purged. Cleanup failures are logged with fixed
+If the owner role is lost while the local extractor is reading, Azure is not
+called. If it is lost during the provider call, the draft is not stored
+and any draft for that trip is purged. A cell whose regions span more than
+one page is rejected rather than attributed to the first page. Cleanup failures are logged with fixed
 operation and outcome fields only, then retried without reviving expired drafts.
 Structured table cells keep
 their row, column, and page. Headers carry to later pages of the same table,
