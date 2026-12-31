@@ -439,11 +439,14 @@ public sealed class TravelHttpTests
         }
         Assert.IsTrue(rejected);
         Assert.IsTrue(gateway.HealthChecks is > 0 and < 64);
+        var checksBeforeLogin = gateway.HealthChecks;
 
-        var session = Request("GET", "/api/v1/auth/session");
-        await functions.Api(session.Request);
-        Assert.AreEqual(401, session.Response.StatusCode);
-        Assert.AreEqual(0, gateway.Queries);
+        var bootstrap = Request("POST", "/api/v1/auth/bootstrap", """{"displayName":"Azure owner"}""");
+        bootstrap.Request.Headers[Travel.Api.Http.BootstrapHeader] = Secret;
+        await functions.Api(bootstrap.Request);
+        Assert.AreEqual(201, bootstrap.Response.StatusCode);
+        Assert.AreEqual(checksBeforeLogin, gateway.HealthChecks);
+        Assert.AreEqual(1, gateway.Queries);
     }
 
     [TestMethod]
