@@ -458,6 +458,16 @@ test("issuer-only verification checks the exact discovery and keys without depen
   assert.deepEqual(invalid.requests, []);
   const unconfigured = fixture();
   assert.equal((await verifyMcpOAuthIssuer({ ...configuration, tokenAudience: undefined }, { fetchImpl: unconfigured.fetchImpl })).tokenAudience, null);
+  const cohostedIssuer = `${origin}/issuer`;
+  const cohostedDiscovery = `${origin}/.well-known/openid-configuration`;
+  const cohosted = fixture({ [cohostedDiscovery]: { body: { issuer: cohostedIssuer, jwks_uri: `${origin}/keys` } } });
+  await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, issuer: cohostedIssuer }, { fetchImpl: cohosted.fetchImpl }),
+    /Issuer discovery: issuer-only verification must not request the Travel origin/);
+  assert.deepEqual(cohosted.requests, []);
+  const cohostedJwks = fixture({ [`${origin}/keys`]: { body: { keys: [publicKey] } } });
+  await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, jwksUri: `${origin}/keys`, discoveryUrl: `${origin}/discovery` },
+    { fetchImpl: cohostedJwks.fetchImpl }), /Issuer discovery: issuer-only verification must not request the Travel origin/);
+  assert.deepEqual(cohostedJwks.requests, []);
 });
 
 test("anonymous MCP must return the exact JSON-RPC denial without leaking malformed content", async () => {
@@ -494,13 +504,13 @@ test("optional release revision verifies public liveness before MCP and never im
   const live = `${origin}/api/live`;
   const matching = fixture({ [live]: { body: { status: "alive", buildId: revision.toUpperCase() } } });
   assert.deepEqual(await verifyMcpOAuth(configuration, { fetchImpl: matching.fetchImpl, buildId: revision }),
-    { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience, buildId: revision });
+    { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience, livenessBuildId: revision });
   assert.equal(matching.requests[0][0], live);
   assert.equal(matching.requests[0][1].method, undefined);
   assert.equal(matching.requests[0][1].headers.Authorization, undefined);
   assert.equal(matching.requests[1][0], audience);
   const without = fixture();
-  assert.equal(Object.hasOwn(await verifyMcpOAuth(configuration, { fetchImpl: without.fetchImpl }), "buildId"), false);
+  assert.equal(Object.hasOwn(await verifyMcpOAuth(configuration, { fetchImpl: without.fetchImpl }), "livenessBuildId"), false);
   assert.equal(without.requests.some(([url]) => url === live), false);
   for (const bad of ["a".repeat(40), "g".repeat(64), "a".repeat(65), "", null, 42]) {
     const mock = fixture();
@@ -744,7 +754,7 @@ test("CLI handles help, overrides, success output and failures without exposing 
   const revised = fixture();
   await runMcpOAuthCli(["--build-id", revision.toUpperCase()], { fetchImpl: revised.fetchImpl, read, log });
   assert.deepEqual(JSON.parse(output[3]), { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience,
-    buildId: revision, resourceMetadataVerified: true, tokenClaimVerified: false, chatgptConnectionVerified: false });
+    livenessBuildId: revision, resourceMetadataVerified: true, tokenClaimVerified: false, chatgptConnectionVerified: false });
   assert.equal(revised.requests[0][0], `${origin}/api/live`);
   await assert.rejects(runMcpOAuthCli(["--build-id", revision, "--build-id", revision], { read, log }), /only be supplied once/);
   await assert.rejects(runMcpOAuthCli(["--issuer-only", "--build-id", revision], { read, log }), /do not combine/);

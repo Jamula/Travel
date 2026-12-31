@@ -231,12 +231,12 @@ async function json(response, label, kind, invalidKeys = new Set()) {
   }
 }
 
-async function discovery(fetchImpl, config) {
+async function discovery(fetchImpl, config, call = request) {
   const paths = config.discoveryUrl ? [config.discoveryUrl] : [...new Set(discoveryPaths(config.issuer))];
   let lastError;
   for (const path of paths) {
     try {
-      const response = await request(fetchImpl, path, "Issuer discovery", { headers: { Accept: "application/json" } });
+      const response = await call(fetchImpl, path, "Issuer discovery", { headers: { Accept: "application/json" } });
       if (response.status === 404) continue;
       if (response.status !== 200) throw new Error(`Issuer discovery: expected HTTP 200, got ${response.status}.`);
       const document = await json(response, "Issuer discovery", "discovery");
@@ -259,9 +259,14 @@ async function discovery(fetchImpl, config) {
   throw new Error("Issuer discovery: no configured or standard endpoint returned 200.");
 }
 
-async function issuerKeys(config, fetchImpl) {
-  const jwks = await discovery(fetchImpl, config);
-  const keysResponse = await request(fetchImpl, jwks, "Issuer JWKS", { headers: { Accept: "application/json" } });
+async function issuerKeys(config, fetchImpl, { forbidOrigin } = {}) {
+  const call = async (caller, target, label, options = {}) => {
+    if (forbidOrigin && safeUrl(target)?.origin === forbidOrigin)
+      throw new Error(`${label}: issuer-only verification must not request the Travel origin.`);
+    return request(caller, target, label, options);
+  };
+  const jwks = await discovery(fetchImpl, config, call);
+  const keysResponse = await call(fetchImpl, jwks, "Issuer JWKS", { headers: { Accept: "application/json" } });
   if (keysResponse.status !== 200) throw new Error(`Issuer JWKS: expected HTTP 200, got ${keysResponse.status}.`);
   const invalidKeys = new Set();
   const document = await json(keysResponse, "Issuer JWKS", "jwks", invalidKeys);
@@ -290,7 +295,7 @@ function result(config, jwks) {
 
 export async function verifyMcpOAuthIssuer(configuration, { fetchImpl = fetch } = {}) {
   const config = validateMcpOAuthConfiguration(configuration);
-  return result(config, await issuerKeys(config, fetchImpl));
+  return result(config, await issuerKeys(config, fetchImpl, { forbidOrigin: config.publicOrigin }));
 }
 
 export async function verifyMcpOAuth(configuration, { fetchImpl = fetch, buildId } = {}) {
@@ -339,7 +344,8 @@ export async function verifyMcpOAuth(configuration, { fetchImpl = fetch, buildId
     if (managed.status !== 200) throw new Error(`Managed resource metadata: expected HTTP 200, got ${managed.status}.`);
     metadata(await json(managed, "Managed resource metadata"), config, "Managed resource metadata");
   } else throw new Error(`Canonical resource metadata: expected HTTP 200${paths.managed ? " or managed 302" : ""}, got ${canonical.status}.`);
-  return { ...result(config, await issuerKeys(config, fetchImpl)), ...(buildId !== undefined ? { buildId: buildId.toLowerCase() } : {}) };
+  return { ...result(config, await issuerKeys(config, fetchImpl)),
+    ...(buildId !== undefined ? { livenessBuildId: buildId.toLowerCase() } : {}) };
 }
 
 export async function runMcpOAuthCli(args, { fetchImpl = fetch, read = readFile, log = console.log } = {}) {
