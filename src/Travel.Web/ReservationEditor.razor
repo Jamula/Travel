@@ -101,10 +101,15 @@
         var authorization = Api.AuthorizationGeneration;
         loading = true; error = null; notice = null;
         var result = await Api.ReservationsAsync(trip, false);
-        if (trip != Trip || state != stateGeneration || request != refreshGeneration) return false;
+        if (trip != Trip || state != stateGeneration || request != refreshGeneration || authorization != Api.AuthorizationGeneration)
+        {
+            if (result.AccessStatus == 401 && trip == Trip && state == stateGeneration && !disposed && AccessDenied is not null)
+                await AccessDenied(trip, 401);
+            return false;
+        }
         if (authorization != Api.AuthorizationGeneration) { data = null; Clear(); loading = false; return false; }
         loading = false;
-        if (await Denied(trip, result.Status)) return false;
+        if (result.AccessStatus is int access && await Denied(trip, access)) return false;
         data = result.Value; error = result.Error ?? (result.IsSuccess && data is not null ? null : "Reservations could not be loaded. Refresh to retry.");
         if (result.IsSuccess && result.Error is null && data is not null && selected is not null) Clear();
         return true;

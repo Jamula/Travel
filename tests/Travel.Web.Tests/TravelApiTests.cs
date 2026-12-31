@@ -325,6 +325,296 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Dietary_transfer_refresh_keeps_deadline_and_clears_confirmation_while_pending()
+    {
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncStubHandler((_, _) =>
+        {
+            if (Interlocked.Increment(ref requests) == 1) return Task.FromResult(JsonResponse(ConfirmedReadiness()));
+            return release.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        var deadline = renderer.Deadline(page);
+        Assert.IsFalse(deadline.IsCancellationRequested);
+        var refreshing = renderer.Invoke(page, "Refresh");
+        Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref requests) >= 2, TimeSpan.FromSeconds(5)));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            StringAssert.Contains(renderer.Text(page), "Booking: confirmed.");
+            Assert.IsFalse(deadline.IsCancellationRequested);
+        });
+        var expiring = renderer.Invoke(page, "Expire", TimeSpan.Zero, deadline.Token);
+        var cleared = false;
+        for (var attempt = 0; attempt < 50 && !cleared; attempt++)
+        {
+            await Task.Delay(20);
+            cleared = await renderer.Dispatcher.InvokeAsync(() => !renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+        }
+        Assert.IsTrue(cleared);
+        await renderer.Dispatcher.InvokeAsync(() => Assert.IsTrue(renderer.HasText(page, "Loading dietary and transfer options…")));
+        release.SetResult(JsonResponse("""{"tripId":"trip","suitableOptions":[],"dietaryStatus":"unverified","transferBuffers":[]}"""));
+        await refreshing;
+        await expiring;
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsTrue(renderer.HasText(page, "No transfer buffer evidence is available."));
+        });
+    }
+
+    [TestMethod]
+    [DataRow(204, "")]
+    [DataRow(200, "null")]
+    [DataRow(200, "{")]
+    public async Task Dietary_transfer_unreadable_refresh_clears_retained_confirmation(int status, string body)
+    {
+        var requests = 0;
+        var handler = new StubHandler((_, _) => Interlocked.Increment(ref requests) == 1
+            ? JsonResponse(ConfirmedReadiness())
+            : new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(body, Encoding.UTF8, "application/json") });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await renderer.Invoke(page, "Refresh");
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsTrue(renderer.HasText(page, "Dietary and transfer options could not be loaded. Try again."));
+            Assert.IsTrue(renderer.HasText(page, "Retry dietary and transfer options"));
+        });
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_failed_refresh_keeps_unexpired_confirmation_and_offers_retry()
+    {
+        var requests = 0;
+        var handler = new StubHandler((_, _) => Interlocked.Increment(ref requests) == 1
+            ? JsonResponse(ConfirmedReadiness())
+            : JsonResponse("""{"error":{"message":"Synthetic refresh failure"}}""", HttpStatusCode.ServiceUnavailable));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await renderer.Invoke(page, "Refresh");
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            StringAssert.Contains(renderer.Text(page), "Booking: confirmed.");
+            Assert.IsTrue(renderer.HasText(page, "Dietary and transfer options could not be refreshed. Previously shown evidence has not expired; try again."));
+            Assert.IsTrue(renderer.HasText(page, "Retry dietary and transfer options"));
+            Assert.IsFalse(renderer.HasText(page, "Synthetic refresh failure"));
+        });
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_retry_keeps_retained_confirmation_until_the_response_arrives()
+    {
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncStubHandler((_, _) =>
+        {
+            var count = Interlocked.Increment(ref requests);
+            if (count == 1) return Task.FromResult(JsonResponse(ConfirmedReadiness()));
+            if (count == 2) return Task.FromResult(JsonResponse("""{"error":{"message":"Synthetic refresh failure"}}""", HttpStatusCode.ServiceUnavailable));
+            return release.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await renderer.Invoke(page, "Refresh");
+        var deadline = renderer.Deadline(page);
+        var retrying = renderer.Dispatcher.InvokeAsync(() => renderer.Retry(page));
+        Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref requests) >= 3, TimeSpan.FromSeconds(5)));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            StringAssert.Contains(renderer.Text(page), "Booking: confirmed.");
+            Assert.IsFalse(deadline.IsCancellationRequested);
+        });
+        release.SetResult(JsonResponse("""{"tripId":"trip","suitableOptions":[],"dietaryStatus":"unverified","transferBuffers":[]}"""));
+        await retrying;
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsTrue(renderer.HasText(page, "No transfer buffer evidence is available."));
+        });
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_refresh_after_a_fired_deadline_clears_retained_confirmation()
+    {
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncStubHandler((_, _) =>
+        {
+            var count = Interlocked.Increment(ref requests);
+            if (count == 1) return Task.FromResult(JsonResponse(ConfirmedReadiness()));
+            if (count == 2) return Task.FromResult(JsonResponse(ConfirmedReadiness().Replace("2099-01-01T00:00:00Z", "2000-01-01T00:00:00Z", StringComparison.Ordinal)));
+            return release.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        Assert.IsNotNull(renderer.Deadline(page));
+        await renderer.Invoke(page, "Refresh");
+        Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref requests) >= 3, TimeSpan.FromSeconds(5)));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsTrue(renderer.HasText(page, "Loading dietary and transfer options…"));
+        });
+        release.SetResult(JsonResponse("""{"tripId":"trip","suitableOptions":[],"dietaryStatus":"unverified","transferBuffers":[]}"""));
+        var replaced = false;
+        for (var attempt = 0; attempt < 50 && !replaced; attempt++)
+        {
+            await Task.Delay(20);
+            replaced = await renderer.Dispatcher.InvokeAsync(() => renderer.HasText(page, "No transfer buffer evidence is available."));
+        }
+        Assert.IsTrue(replaced);
+        await renderer.Dispatcher.InvokeAsync(() => Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_one_elapsed_deadline_clears_retained_confirmation()
+    {
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var mixed = """
+            {"tripId":"trip","dietaryStatus":"confirmed","dietaryExpiresAt":"2000-01-01T00:00:00Z","suitableOptions":["Expired option"],"transferStatus":"confirmed","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"confirmed","evidenceStatus":"confirmed","verificationStatus":"confirmed","bufferStatus":"sufficient","bookingConfirmed":true,"expiresAt":"2099-01-01T00:00:00Z"}]}
+            """;
+        var handler = new AsyncStubHandler((_, _) =>
+        {
+            var count = Interlocked.Increment(ref requests);
+            if (count == 1) return Task.FromResult(JsonResponse(ConfirmedReadiness()));
+            if (count == 2) return Task.FromResult(JsonResponse(mixed));
+            return release.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        Assert.IsNotNull(renderer.Deadline(page));
+        await renderer.Invoke(page, "Refresh");
+        Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref requests) >= 3, TimeSpan.FromSeconds(5)));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsFalse(renderer.HasText(page, "Expired option"));
+            Assert.IsTrue(renderer.HasText(page, "Loading dietary and transfer options…"));
+        });
+        release.SetResult(JsonResponse("""{"tripId":"trip","suitableOptions":[],"dietaryStatus":"unverified","transferBuffers":[]}"""));
+        var replaced = false;
+        for (var attempt = 0; attempt < 50 && !replaced; attempt++)
+        {
+            await Task.Delay(20);
+            replaced = await renderer.Dispatcher.InvokeAsync(() => renderer.HasText(page, "No transfer buffer evidence is available."));
+        }
+        Assert.IsTrue(replaced);
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_initial_expired_response_hides_options_without_an_immediate_reload()
+    {
+        var requests = 0;
+        var expired = """
+            {"tripId":"trip","dietaryStatus":"confirmed","dietaryExpiresAt":"2000-01-01T00:00:00Z","suitableOptions":["Expired option"],"transferStatus":"confirmed","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"confirmed","evidenceStatus":"confirmed","verificationStatus":"confirmed","bufferStatus":"sufficient","bookingConfirmed":true,"expiresAt":"2000-01-01T00:00:00Z"}]}
+            """;
+        var handler = new StubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            return JsonResponse(expired);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await Task.Delay(100);
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.AreEqual(1, Volatile.Read(ref requests));
+            Assert.IsFalse(renderer.HasText(page, "Expired option"));
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsTrue(renderer.HasText(page, "No suitable dietary options are verified for this trip."));
+            Assert.IsTrue(renderer.HasText(page, "Transfer source evidence is stale"));
+            Assert.IsFalse(renderer.HasText(page, "Loading dietary and transfer options…"));
+        });
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_initial_unconfirmed_expiry_is_marked_stale_without_reloading()
+    {
+        var requests = 0;
+        var expired = """
+            {"tripId":"trip","dietaryStatus":"unverified","suitableOptions":[],"transferStatus":"unverified","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"unverified","evidenceStatus":"unverified","verificationStatus":"unverified","bufferStatus":"unverified","bookingConfirmed":false,"expiresAt":"2000-01-01T00:00:00Z"}]}
+            """;
+        var handler = new StubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            return JsonResponse(expired);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await Task.Delay(100);
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.AreEqual(1, Volatile.Read(ref requests));
+            Assert.IsTrue(renderer.HasText(page, "Transfer source evidence is stale"));
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+        });
+    }
+
+    private static string ConfirmedReadiness() => """
+        {"tripId":"trip","dietaryStatus":"confirmed","dietaryEvidenceStatus":"confirmed","suitableOptions":["Synthetic option"],"transferStatus":"confirmed","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"confirmed","evidenceStatus":"confirmed","verificationStatus":"confirmed","bufferStatus":"sufficient","bookingConfirmed":true,"expiresAt":"2099-01-01T00:00:00Z"}]}
+        """;
+
+    [TestMethod]
     public async Task Readiness_and_document_contracts_preserve_evidence_and_encode_protected_links()
     {
         var requests = new List<string>();
@@ -405,6 +695,170 @@ public sealed class TravelApiTests
         Assert.IsFalse(ReadinessEvidence.Official(official, "https://www.ica.gov.sg.example.test/path"));
         Assert.IsFalse(ReadinessEvidence.Official(new(url, "unverified", false, "unverified"), url));
         Assert.IsFalse(ReadinessEvidence.Official(null, url));
+    }
+
+    [TestMethod]
+    public async Task Documents_failure_does_not_recheck_trip_access()
+    {
+        var paths = new List<string>();
+        var handler = new StubHandler((request, _) =>
+        {
+            paths.Add(request.RequestUri!.AbsolutePath);
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(503, result.Status);
+        Assert.IsNull(result.Value);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(result.AccessVerified);
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/documents" }, paths);
+    }
+
+    [TestMethod]
+    public async Task Documents_endpoint_404_does_not_verify_failed_trip_access()
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) => new HttpResponseMessage(
+            request.RequestUri!.AbsolutePath.EndsWith("/documents", StringComparison.Ordinal) ? HttpStatusCode.NotFound : HttpStatusCode.ServiceUnavailable));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(404, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(result.AccessVerified);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Documents_response_after_account_switch_does_not_clear_the_new_session()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var documents = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var js = new PrivateRuntime();
+        var handler = new AsyncStubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session")
+            {
+                var user = Interlocked.Increment(ref sessions) == 1 ? "first-user" : "second-user";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"userId":"{{user}}","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            if (path.EndsWith("/documents", StringComparison.Ordinal))
+            {
+                started.TrySetResult();
+                return documents.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual("first-user", (await api.SessionAsync()).Value!.UserId);
+        var pending = api.DocumentsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("second-user", (await api.SessionAsync()).Value!.UserId);
+        var calls = js.Calls.Count;
+        documents.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(js.Calls.Skip(calls).Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Documents_endpoint_404_preserves_verified_trip_access()
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var status = path.EndsWith("/documents", StringComparison.Ordinal) ? HttpStatusCode.NotFound : HttpStatusCode.OK;
+            var body = path.EndsWith("/trips/trip", StringComparison.Ordinal) ? """{"id":"trip","title":"Synthetic trip","revision":1,"role":"viewer"}""" : "{}";
+            return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(404, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsTrue(result.AccessVerified);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    [DataRow(403, false)]
+    [DataRow(404, true)]
+    public async Task Documents_denial_forgets_the_trip_without_clearing_the_session(int documentsStatus, bool recheckForbidden)
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var status = path.EndsWith("/documents", StringComparison.Ordinal) ? (HttpStatusCode)documentsStatus :
+                recheckForbidden ? HttpStatusCode.Forbidden : HttpStatusCode.OK;
+            return new HttpResponseMessage(status);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(documentsStatus, result.Status);
+        Assert.AreEqual(403, result.AccessStatus);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        CollectionAssert.AreEqual(new[] { "trip" }, js.Calls.Where(call => call.Identifier == "Travel.forgetTrip")
+            .Select(call => (string)call.Arguments[0]!).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(401)]
+    [DataRow(403)]
+    [DataRow(404)]
+    public async Task Documents_delayed_parent_denial_after_account_switch_does_not_clear_the_new_session(int parentStatus)
+    {
+        var parentStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parent = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var js = new PrivateRuntime
+        {
+            CachedItinerary = new("trip", [new("Synthetic entry", "activity", "unverified", "2027-04-02", 1)])
+        };
+        var handler = new AsyncStubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session")
+            {
+                var user = Interlocked.Increment(ref sessions) == 1 ? "first-user" : "second-user";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"userId":"{{user}}","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            if (path.EndsWith("/documents", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (path == "/api/v1/trips/trip")
+            {
+                parentStarted.TrySetResult();
+                return parent.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual("first-user", (await api.SessionAsync()).Value!.UserId);
+        var pending = api.DocumentsAsync("trip");
+        await parentStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("second-user", (await api.SessionAsync()).Value!.UserId);
+        var callsBeforeDenial = js.Calls.Count;
+        parent.SetResult(new HttpResponseMessage((HttpStatusCode)parentStatus));
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(js.Calls.Skip(callsBeforeDenial).Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+        Assert.IsNotNull(js.CachedItinerary);
     }
 
     [TestMethod]
@@ -583,6 +1037,150 @@ public sealed class TravelApiTests
             if (status is 503 or 0) Assert.AreEqual(0, cleanup.Length);
             Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
         }
+    }
+
+    [TestMethod]
+    public async Task Superseded_session_401_is_stale_and_does_not_clear_private_state()
+    {
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath != "/api/v1/auth/session")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            if (Interlocked.Increment(ref sessions) == 1)
+            {
+                started.TrySetResult();
+                return release.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"userId":"user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json")
+            });
+        });
+        var js = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var older = api.SessionAsync(false);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(200, (await api.SessionAsync(false)).Status);
+        release.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("""{"error":{"code":"unauthorized","message":"A valid session is required."}}""", Encoding.UTF8, "application/json")
+        });
+        var stale = await older.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, stale.Status);
+        Assert.AreEqual("stale", stale.Code);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Offline_replay_stops_before_a_mutation_when_the_reconnect_is_no_longer_current()
+    {
+        var js = new PrivateRuntime();
+        js.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false)];
+        var mutations = 0;
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            mutations++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var current = true;
+        Assert.AreEqual(0, await api.ReplayAsync("user", "trip", current: () =>
+        {
+            if (js.Calls.Any(call => call.Identifier == "Travel.queue")) current = false;
+            return current;
+        }));
+        Assert.AreEqual(0, mutations);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.dequeue" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Session_401_waiting_on_authorization_is_stale_after_a_newer_probe()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var js = new PrivateRuntime
+        {
+            Pause = identifier =>
+            {
+                if (identifier != "Travel.forgetTrip") return Task.CompletedTask;
+                held.TrySetResult();
+                return release.Task;
+            }
+        };
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath != "/api/v1/auth/session")
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+            var first = Interlocked.Increment(ref sessions) == 1;
+            return new HttpResponseMessage(first ? HttpStatusCode.Unauthorized : HttpStatusCode.OK)
+            {
+                Content = new StringContent(first
+                    ? """{"error":{"code":"unauthorized","message":"A valid session is required."}}"""
+                    : """{"userId":"user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json")
+            };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var forget = api.ForgetTripAsync("trip");
+        await held.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var older = api.SessionAsync(false);
+        var until = DateTime.UtcNow.AddSeconds(5);
+        while (Volatile.Read(ref sessions) < 1 && DateTime.UtcNow < until) await Task.Yield();
+        for (var i = 0; i < 30 && !older.IsCompleted; i++) await Task.Yield();
+        Assert.IsFalse(older.IsCompleted);
+        var newer = api.SessionAsync(false);
+        release.SetResult();
+        var stale = await older.WaitAsync(TimeSpan.FromSeconds(5));
+        await forget.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(200, (await newer.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.AreEqual(401, stale.Status);
+        Assert.AreEqual("stale", stale.Code);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Offline_replay_rechecks_current_after_authorization_before_dispatch()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new PrivateRuntime
+        {
+            Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false)],
+            Pause = identifier =>
+            {
+                if (identifier != "Travel.forgetTrip") return Task.CompletedTask;
+                held.TrySetResult();
+                return release.Task;
+            }
+        };
+        var mutations = 0;
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            mutations++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        await api.SessionAsync(false);
+        var forget = api.ForgetTripAsync("trip");
+        await held.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var calls = 0;
+        var replay = api.ReplayAsync("user", "trip", current: () => Interlocked.Increment(ref calls) < 4);
+        var until = DateTime.UtcNow.AddSeconds(5);
+        while (Volatile.Read(ref calls) < 3 && DateTime.UtcNow < until) await Task.Yield();
+        Assert.IsTrue(calls >= 3);
+        Assert.IsFalse(replay.IsCompleted);
+        release.SetResult();
+        Assert.AreEqual(0, await replay.WaitAsync(TimeSpan.FromSeconds(5)));
+        await forget.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, mutations);
+        Assert.IsTrue(calls >= 4);
     }
 
     [TestMethod]
@@ -1875,28 +2473,49 @@ public sealed class TravelApiTests
         public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
         public QueuedMutation[] Queue { get; set; } = [];
         public OfflineItinerary? CachedItinerary { get; set; }
+        public Func<string, Task>? Pause { get; set; }
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
-        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
             Calls.Add((identifier, args ?? []));
-            if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return ValueTask.FromResult((TValue)(object)Queue);
-            if (identifier == "Travel.itinerary" && CachedItinerary is not null && typeof(TValue) == typeof(OfflineItinerary)) return ValueTask.FromResult((TValue)(object)CachedItinerary);
-            return ValueTask.FromResult(default(TValue)!);
+            if (Pause is not null) await Pause(identifier);
+            if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return (TValue)(object)Queue;
+            if (identifier == "Travel.itinerary" && CachedItinerary is not null && typeof(TValue) == typeof(OfflineItinerary)) return (TValue)(object)CachedItinerary;
+            return default!;
         }
     }
 
 #pragma warning disable BL0006
     private sealed class ReadinessRenderer(IServiceProvider services) : Renderer(services, NullLoggerFactory.Instance)
     {
+        private readonly Dictionary<int, DietaryTransferReadiness> components = [];
         public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
         protected override void HandleException(Exception exception) => throw exception;
         protected override Task UpdateDisplayAsync(in RenderBatch renderBatch) => Task.CompletedTask;
-        public int Mount() => AssignRootComponentId(InstantiateComponent(typeof(DietaryTransferReadiness)));
+        public int Mount()
+        {
+            var component = (DietaryTransferReadiness)InstantiateComponent(typeof(DietaryTransferReadiness));
+            var id = AssignRootComponentId(component);
+            components[id] = component;
+            return id;
+        }
         public Task Render(int id, Func<string, int, Task> accessDenied) => RenderRootComponentAsync(id,
             ParameterView.FromDictionary(new Dictionary<string, object?> { ["TripId"] = "trip", ["AccessDenied"] = accessDenied }));
         public bool HasText(int id, string text) => Frames(id).Any(frame =>
             frame.FrameType == RenderTreeFrameType.Text && frame.TextContent == text ||
             frame.FrameType == RenderTreeFrameType.Markup && frame.MarkupContent.Contains(text, StringComparison.Ordinal));
+        public string Text(int id) => string.Concat(Frames(id).Where(frame => frame.FrameType is RenderTreeFrameType.Text or RenderTreeFrameType.Markup)
+            .Select(frame => frame.FrameType == RenderTreeFrameType.Text ? frame.TextContent : frame.MarkupContent));
+        public CancellationTokenSource Deadline(int id) => (CancellationTokenSource)typeof(DietaryTransferReadiness)
+            .GetField("deadline", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(components[id])!;
+        public Task Invoke(int id, string name, params object?[] args) => Dispatcher.InvokeAsync(async () =>
+        {
+            var method = typeof(DietaryTransferReadiness).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
+                .Single(item => item.Name == name && item.GetParameters().Length == args.Length);
+            var result = method.Invoke(components[id], args);
+            if (result is Task task) await task;
+            typeof(ComponentBase).GetMethod("StateHasChanged", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(components[id], null);
+        });
         public Task Retry(int id)
         {
             var frames = Frames(id);

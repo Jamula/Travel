@@ -9,14 +9,25 @@ public sealed partial class TravelApi
     {
         var authorization = AuthorizationGeneration;
         var result = await GetAsync<ManualReservationList>($"api/v1/trips/{Uri.EscapeDataString(trip)}/reservation-editor");
-        if (clearDenied)
-        {
-            if (result.Status == 401) await ClearPrivateAsync(authorization);
-            else if (result.Status == 404) await ForgetTripAsync(trip, authorization);
-        }
         if (result.IsSuccess && (result.Value?.Reservations is null || result.Value.Conflicts is null))
             return new(result.Status, null, "The service returned an unreadable response.");
-        return result;
+        if (authorization != AuthorizationGeneration) return result;
+        if (result.Status == 401)
+        {
+            if (clearDenied) await ClearPrivateAsync(authorization);
+            return result with { AccessStatus = 401 };
+        }
+        if (result.Status == 403) return result with { AccessStatus = 403 };
+        if (result.Status != 404) return result;
+        var access = await TripAsync(trip, false);
+        if (authorization != AuthorizationGeneration) return result;
+        if (access.Status is not (401 or 403 or 404)) return result with { AccessVerified = access.IsSuccess };
+        if (clearDenied)
+        {
+            if (access.Status == 401) await ClearPrivateAsync(authorization);
+            else if (access.Status is 403 or 404) await ForgetTripAsync(trip, authorization);
+        }
+        return result with { AccessStatus = access.Status };
     }
     public async Task<ApiResult<ManualReservation>> AddReservationAsync(string trip, ManualReservationEdit value) =>
         Readable(await SendAsync<ManualReservation>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/reservations", value));

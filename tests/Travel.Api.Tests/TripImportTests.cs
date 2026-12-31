@@ -638,6 +638,10 @@ public sealed class TripImportTests
         Assert.AreEqual("synthetic document", await download.Content.ReadAsStringAsync());
         Assert.AreEqual("no-store", download.Headers.CacheControl!.ToString());
         Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PUT", $"/api/v1/trips/{trip}/documents/sg-test-itinerary", viewer, new { })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", documentsPath, owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("PUT", documentsPath + "/editor-note", editor, new { synthetic = true })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("GET", documentsPath + "/editor-note", owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await factory.Send("PUT", documentsPath + "/viewer-note", viewer, new { synthetic = true })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await factory.Send("DELETE", $"/api/v1/trips/{trip}/members/{viewer.UserId}", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", readinessPath, viewer)).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await factory.Send("GET", documentsPath, viewer)).StatusCode);
