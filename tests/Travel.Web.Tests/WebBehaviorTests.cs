@@ -773,8 +773,114 @@ public sealed class WebBehaviorTests
         await host.Render<ReadinessChecklist>(("Trip", trip));
         var html = await host.Html<ReadinessChecklist>();
         Assert.Contains("Synthetic document", html);
-        Assert.Contains(status == 503 ? "Synthetic mutation failure" : "Readiness and protected documents are unavailable for this trip.", html);
+        Assert.Contains(status == 503 ? "Synthetic mutation failure" : "Readiness and protected documents are unavailable. Retry to check again.", html);
+        Assert.DoesNotContain("Readiness and protected documents are unavailable for this trip.", html);
+        Assert.Contains("Retry travel readiness", html);
         Assert.DoesNotContain("Synthetic entry requirement", html);
+        if (status == 404)
+        {
+            host.ReadinessStatus = 200;
+            await host.Invoke<ReadinessChecklist>("RetryReadiness");
+            html = await host.Html<ReadinessChecklist>();
+            Assert.Contains("Synthetic entry requirement", html);
+            Assert.DoesNotContain("Retry travel readiness", html);
+        }
+    }
+
+    [TestMethod]
+    public async Task Document_retry_reloads_documents_without_repeating_a_denied_or_loading_retry()
+    {
+        await using var host = new Host();
+        host.DocumentsStatus = 503;
+        host.ReadinessStatus = 404;
+        var trip = new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer");
+        await host.Render<ReadinessChecklist>(("Trip", trip));
+        var html = await host.Html<ReadinessChecklist>();
+        Assert.Contains("Synthetic mutation failure", html);
+        Assert.Contains("Readiness and protected documents are unavailable. Retry to check again.", html);
+        var documentRequests = host.Requests.Count(path => path.EndsWith("/documents", StringComparison.Ordinal));
+        host.Set<ReadinessChecklist>("documentsLoading", true);
+        await host.Invoke<ReadinessChecklist>("RetryDocuments");
+        host.Set<ReadinessChecklist>("documentsLoading", false);
+        host.Set<ReadinessChecklist>("accessDenied", true);
+        await host.Invoke<ReadinessChecklist>("RetryDocuments");
+        host.Set<ReadinessChecklist>("accessDenied", false);
+        Assert.AreEqual(documentRequests, host.Requests.Count(path => path.EndsWith("/documents", StringComparison.Ordinal)));
+        host.DocumentsStatus = 200;
+        await host.Invoke<ReadinessChecklist>("RetryDocuments");
+        html = await host.Html<ReadinessChecklist>();
+        Assert.Contains("Synthetic document", html);
+        Assert.DoesNotContain("Retry travel documents", html);
+        Assert.IsGreaterThan(documentRequests, host.Requests.Count(path => path.EndsWith("/documents", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Readiness_retry_ignores_a_loading_or_denied_checklist()
+    {
+        await using var host = new Host();
+        host.ReadinessStatus = 503;
+        await host.Render<ReadinessChecklist>(("Trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer")));
+        var readinessRequests = host.Requests.Count(path => path.EndsWith("/readiness", StringComparison.Ordinal));
+        host.Set<ReadinessChecklist>("readinessLoading", true);
+        await host.Invoke<ReadinessChecklist>("RetryReadiness");
+        host.Set<ReadinessChecklist>("readinessLoading", false);
+        host.Set<ReadinessChecklist>("accessDenied", true);
+        await host.Invoke<ReadinessChecklist>("RetryReadiness");
+        Assert.AreEqual(readinessRequests, host.Requests.Count(path => path.EndsWith("/readiness", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Unreadable_readiness_success_offers_retry_without_confirming_entry()
+    {
+        await using var host = new Host();
+        host.UnreadableReadiness = true;
+        await host.Render<ReadinessChecklist>(("Trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer")));
+        var html = await host.Html<ReadinessChecklist>();
+        Assert.Contains("Readiness and protected documents could not be loaded. Refresh to retry.", html);
+        Assert.Contains("Retry travel readiness", html);
+        Assert.DoesNotContain("Confirmed", html);
+    }
+
+    [TestMethod]
+    public async Task Readiness_revalidation_waits_for_the_current_refresh()
+    {
+        await using var host = new Host();
+        await host.Render<ReadinessChecklist>(("Trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer")));
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+        host.Set<ReadinessChecklist>("refreshTrip", "trip");
+        host.Set<ReadinessChecklist>("refreshTask", pending);
+        await host.Invoke<ReadinessChecklist>("Refresh", false);
+        host.Set<ReadinessChecklist>("refreshTask", pending);
+        Assert.AreSame(pending, await host.Begin<ReadinessChecklist>("Refresh", true));
+    }
+
+    [TestMethod]
+    public async Task Repeated_readiness_denial_does_not_notify_the_parent_again()
+    {
+        await using var host = new Host();
+        host.ReadinessStatus = 401;
+        var denied = new List<int>();
+        await host.Render<ReadinessChecklist>(("Trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer")),
+            ("AccessDenied", EventCallback.Factory.Create<int>(host, status => { denied.Add(status); return Task.CompletedTask; })));
+        await host.Invoke<ReadinessChecklist>("DenyAccess", 403);
+        CollectionAssert.AreEqual(new[] { 401 }, denied);
+    }
+
+    [TestMethod]
+    public async Task Documents_endpoint_404_keeps_readiness_and_does_not_deny_trip_access()
+    {
+        await using var host = new Host();
+        host.DocumentsStatus = 404;
+        host.Readiness = new("trip", "Synthetic entry requirement", "unverified", "unverified", null, null, null, "unverified", null);
+        var denied = 0;
+        var trip = new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer");
+        await host.Render<ReadinessChecklist>(("Trip", trip), ("AccessDenied", EventCallback.Factory.Create<int>(host, status => { denied = status; return Task.CompletedTask; })));
+        var html = await host.Html<ReadinessChecklist>();
+        Assert.Contains("Synthetic entry requirement", html);
+        Assert.Contains("Readiness and protected documents are unavailable. Retry to check again.", html);
+        Assert.Contains("Retry travel documents", html);
+        Assert.DoesNotContain("Readiness and protected documents are unavailable for this trip.", html);
+        Assert.AreEqual(0, denied);
     }
 
     [TestMethod]
@@ -1354,6 +1460,7 @@ public sealed class WebBehaviorTests
         public int DocumentsStatus { get; set; } = 200;
         public int ItineraryStatus { get; set; } = 200;
         public int ReadinessStatus { get; set; } = 200;
+        public bool UnreadableReadiness { get; set; }
         public int OidcCompletionStatus { get; set; } = 200;
         public string OidcOutcome { get; set; } = "linked";
         public string SessionUser { get; set; } = "synthetic-user";
@@ -1399,6 +1506,13 @@ public sealed class WebBehaviorTests
         }
 
         public Task<string> Html<T>() where T : IComponent => renderer.Dispatcher.InvokeAsync(() => roots[typeof(T)].ToHtmlString());
+
+        public Task<Task> Begin<T>(string name, params object?[] args) where T : IComponent => renderer.Dispatcher.InvokeAsync<Task>(() =>
+        {
+            var component = activator.Instances[typeof(T)];
+            var method = typeof(T).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).Single(item => item.Name == name && item.GetParameters().Length == args.Length);
+            return (Task)method.Invoke(component, args)!;
+        });
 
         public Task Invoke<T>(string name, params object?[] args) where T : IComponent => renderer.Dispatcher.InvokeAsync(async () =>
         {
@@ -1446,6 +1560,8 @@ public sealed class WebBehaviorTests
                 isMutation ? MutationStatus : 200);
             if (status == 0) throw new HttpRequestException("Synthetic offline");
             if (status == 204) return Json(status, "");
+            if (UnreadableReadiness && path.EndsWith("/readiness", StringComparison.Ordinal))
+                return Json(200, "null");
             if (status != 200) return Json(status, """{"error":{"code":"synthetic","message":"Synthetic mutation failure"}}""");
             object? value = path switch
             {

@@ -698,6 +698,170 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Documents_failure_does_not_recheck_trip_access()
+    {
+        var paths = new List<string>();
+        var handler = new StubHandler((request, _) =>
+        {
+            paths.Add(request.RequestUri!.AbsolutePath);
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(503, result.Status);
+        Assert.IsNull(result.Value);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(result.AccessVerified);
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/documents" }, paths);
+    }
+
+    [TestMethod]
+    public async Task Documents_endpoint_404_does_not_verify_failed_trip_access()
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) => new HttpResponseMessage(
+            request.RequestUri!.AbsolutePath.EndsWith("/documents", StringComparison.Ordinal) ? HttpStatusCode.NotFound : HttpStatusCode.ServiceUnavailable));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(404, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(result.AccessVerified);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Documents_response_after_account_switch_does_not_clear_the_new_session()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var documents = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var js = new PrivateRuntime();
+        var handler = new AsyncStubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session")
+            {
+                var user = Interlocked.Increment(ref sessions) == 1 ? "first-user" : "second-user";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"userId":"{{user}}","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            if (path.EndsWith("/documents", StringComparison.Ordinal))
+            {
+                started.TrySetResult();
+                return documents.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual("first-user", (await api.SessionAsync()).Value!.UserId);
+        var pending = api.DocumentsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("second-user", (await api.SessionAsync()).Value!.UserId);
+        var calls = js.Calls.Count;
+        documents.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(js.Calls.Skip(calls).Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Documents_endpoint_404_preserves_verified_trip_access()
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var status = path.EndsWith("/documents", StringComparison.Ordinal) ? HttpStatusCode.NotFound : HttpStatusCode.OK;
+            var body = path.EndsWith("/trips/trip", StringComparison.Ordinal) ? """{"id":"trip","title":"Synthetic trip","revision":1,"role":"viewer"}""" : "{}";
+            return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(404, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsTrue(result.AccessVerified);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    [DataRow(403, false)]
+    [DataRow(404, true)]
+    public async Task Documents_denial_forgets_the_trip_without_clearing_the_session(int documentsStatus, bool recheckForbidden)
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var status = path.EndsWith("/documents", StringComparison.Ordinal) ? (HttpStatusCode)documentsStatus :
+                recheckForbidden ? HttpStatusCode.Forbidden : HttpStatusCode.OK;
+            return new HttpResponseMessage(status);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(documentsStatus, result.Status);
+        Assert.AreEqual(403, result.AccessStatus);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        CollectionAssert.AreEqual(new[] { "trip" }, js.Calls.Where(call => call.Identifier == "Travel.forgetTrip")
+            .Select(call => (string)call.Arguments[0]!).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(401)]
+    [DataRow(403)]
+    [DataRow(404)]
+    public async Task Documents_delayed_parent_denial_after_account_switch_does_not_clear_the_new_session(int parentStatus)
+    {
+        var parentStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parent = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var js = new PrivateRuntime
+        {
+            CachedItinerary = new("trip", [new("Synthetic entry", "activity", "unverified", "2027-04-02", 1)])
+        };
+        var handler = new AsyncStubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session")
+            {
+                var user = Interlocked.Increment(ref sessions) == 1 ? "first-user" : "second-user";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"userId":"{{user}}","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            if (path.EndsWith("/documents", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (path == "/api/v1/trips/trip")
+            {
+                parentStarted.TrySetResult();
+                return parent.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual("first-user", (await api.SessionAsync()).Value!.UserId);
+        var pending = api.DocumentsAsync("trip");
+        await parentStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("second-user", (await api.SessionAsync()).Value!.UserId);
+        var callsBeforeDenial = js.Calls.Count;
+        parent.SetResult(new HttpResponseMessage((HttpStatusCode)parentStatus));
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(js.Calls.Skip(callsBeforeDenial).Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+        Assert.IsNotNull(js.CachedItinerary);
+    }
+
+    [TestMethod]
     public async Task Readiness_and_documents_clear_only_revoked_or_inaccessible_trip_data()
     {
         var status = HttpStatusCode.Unauthorized;
