@@ -595,6 +595,131 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_stale_reconnect_401_revalidates_the_current_session_without_clearing()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var denyHeld = false;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/auth/session" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+                denyHeld = true;
+            }
+        };
+        host.StatusFor = (path, method) =>
+        {
+            if (path != "/api/v1/auth/session" || !denyHeld) return null;
+            denyHeld = false;
+            return 401;
+        };
+        var older = host.Invoke<Trip>("Reconnect");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        var sessions = host.Requests.Count(path => path == "/api/v1/auth/session");
+        release.SetResult();
+        await older.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Requests.Count(path => path == "/api/v1/auth/session") > sessions);
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+        Assert.AreEqual("synthetic-user", host.Field<Trip, string>("user"));
+    }
+
+    [TestMethod]
+    public async Task Trip_superseded_reconnect_401_revalidates_without_clearing_a_confirmed_session()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var denyHeld = false;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/auth/session" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+                denyHeld = true;
+            }
+        };
+        host.StatusFor = (path, method) =>
+        {
+            if (path != "/api/v1/auth/session" || !denyHeld) return null;
+            denyHeld = false;
+            return 401;
+        };
+        var older = host.Invoke<Trip>("Reconnect");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(200, (await host.Api.SessionAsync(false)).Status);
+        var sessions = host.Requests.Count(path => path == "/api/v1/auth/session");
+        release.SetResult();
+        await older.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Requests.Count(path => path == "/api/v1/auth/session") > sessions);
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual(200, host.Field<Trip, int>("status"));
+        Assert.AreEqual("synthetic-user", host.Field<Trip, string>("user"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_does_not_replay_after_a_newer_refresh()
+    {
+        await using var host = new Host();
+        host.Runtime.OfflineEnabled = true;
+        host.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.queue" && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var older = host.Invoke<Trip>("Reconnect");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        var mutations = host.Mutations.Count;
+        release.SetResult();
+        await older.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(mutations, host.Mutations.Count);
+        Assert.AreNotEqual("Queued changes replayed.", host.Field<Trip, string>("notice"));
+    }
+
+    [TestMethod]
+    public async Task Trip_stale_offline_itinerary_fallback_401_revalidates_without_clearing()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/itinerary", StringComparison.Ordinal) && method == HttpMethod.Get && ++reads == 2)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.StatusFor = (path, method) => path.EndsWith("/itinerary", StringComparison.Ordinal) && method == HttpMethod.Get ? reads == 1 ? 0 : 401 : null;
+        var refresh = host.Invoke<Trip>("Refresh");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        var sessions = host.Requests.Count(path => path == "/api/v1/auth/session");
+        release.SetResult();
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Requests.Count(path => path == "/api/v1/auth/session") > sessions);
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
     public async Task Trip_older_reconnect_does_not_restore_user_after_a_newer_reconnect()
     {
         await using var host = new Host();
@@ -1592,6 +1717,7 @@ public sealed class WebBehaviorTests
         public OidcProvider[]? ProviderList { get; set; } = [new("google", "Google")];
         public Func<string, HttpMethod, int?>? StatusFor { get; set; }
         public Func<string, HttpMethod, Task>? PauseRequest { get; set; }
+        public TravelApi Api => services.GetRequiredService<TravelApi>();
 
         public Host()
         {

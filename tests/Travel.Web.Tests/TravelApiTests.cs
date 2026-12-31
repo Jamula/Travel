@@ -1040,6 +1040,65 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Superseded_session_401_is_stale_and_does_not_clear_private_state()
+    {
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath != "/api/v1/auth/session")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            if (Interlocked.Increment(ref sessions) == 1)
+            {
+                started.TrySetResult();
+                return release.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"userId":"user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json")
+            });
+        });
+        var js = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var older = api.SessionAsync(false);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(200, (await api.SessionAsync(false)).Status);
+        release.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("""{"error":{"code":"unauthorized","message":"A valid session is required."}}""", Encoding.UTF8, "application/json")
+        });
+        var stale = await older.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, stale.Status);
+        Assert.AreEqual("stale", stale.Code);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Offline_replay_stops_before_a_mutation_when_the_reconnect_is_no_longer_current()
+    {
+        var js = new PrivateRuntime();
+        js.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false)];
+        var mutations = 0;
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            mutations++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var current = true;
+        Assert.AreEqual(0, await api.ReplayAsync("user", "trip", current: () =>
+        {
+            if (js.Calls.Any(call => call.Identifier == "Travel.queue")) current = false;
+            return current;
+        }));
+        Assert.AreEqual(0, mutations);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.dequeue" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Successful_offline_replay_dequeues_each_key_once_and_stops_on_recorded_conflict()
     {
         var js = new PrivateRuntime();

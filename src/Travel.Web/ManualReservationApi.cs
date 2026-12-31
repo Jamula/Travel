@@ -25,7 +25,7 @@ public sealed partial class TravelApi
         if (clearDenied)
         {
             if (access.Status == 401) await ClearPrivateAsync(authorization);
-            else if (access.Status == 404) await ForgetTripAsync(trip, authorization);
+            else if (access.Status is 403 or 404) await ForgetTripAsync(trip, authorization);
         }
         return result with { AccessStatus = access.Status };
     }

@@ -161,6 +161,30 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    [DataRow(401, "Travel.clearPrivate", 401)]
+    [DataRow(403, "Travel.forgetTrip", 403)]
+    public async Task Reservation_list_404_cleans_denied_parent_access(int parent, string cleanup, int access)
+    {
+        var runtime = new Runtime();
+        var handler = new Handler((request, _) =>
+        {
+            var missingEditor = request.RequestUri!.AbsolutePath.EndsWith("/reservation-editor", StringComparison.Ordinal);
+            return Task.FromResult(new HttpResponseMessage(missingEditor ? HttpStatusCode.NotFound : (HttpStatusCode)parent)
+            {
+                Content = new StringContent("""{"error":{"code":"denied","message":"Denied."}}""", Encoding.UTF8, "application/json")
+            });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var result = await api.ReservationsAsync("trip");
+        Assert.AreEqual(404, result.Status);
+        Assert.AreEqual(access, result.AccessStatus);
+        Assert.IsFalse(result.AccessVerified);
+        var call = runtime.Calls.Single(item => item.Identifier == cleanup);
+        if (cleanup == "Travel.forgetTrip") Assert.AreEqual("trip", call.Arguments[0]);
+        Assert.IsFalse(runtime.Calls.Any(item => item.Identifier == (cleanup == "Travel.clearPrivate" ? "Travel.forgetTrip" : "Travel.clearPrivate")));
+    }
+
+    [TestMethod]
     public async Task Reservation_list_404_preserves_trip_when_parent_access_remains()
     {
         var runtime = new Runtime();
