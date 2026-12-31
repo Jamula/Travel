@@ -65,7 +65,7 @@ The MIME declaration and header checks do not authorize outbound access.
 
 | Data | Retention and deletion boundary |
 | --- | --- |
-| Uploaded file bytes | No durable storage by default. Keep only in bounded memory for an active request; discard at completion, failure, cancellation, rejection or explicit deletion. Do not write raw bytes to a disk temp file, database, logs, cache, or an external service in local mode. |
+| Uploaded file bytes | No durable storage by default. After access and size checks, keep the upload in one fixed-capacity memory buffer that does not grow. At most two uploads hold that buffer at once; further uploads wait and do not allocate until a slot is free. Clear that buffer, the read chunk, and the parse copy before releasing the slot, including on completion, failure, cancellation, rejection or explicit deletion. Do not write raw bytes to a disk temp file, database, logs, cache, or an external service in local mode. |
 | Extracted text and page evidence | Treat as private draft data, not a durable source. Retain at most 15 minutes from draft creation for owner-only review, if retained at all; never beyond its draft. Delete on explicit draft deletion, expiry, commit or discard. Do not send to Azure unless separately approved. |
 | Draft and candidates | Ephemeral, trip-scoped and owner-only; expire 15 minutes after creation, not 15 minutes after each read. Explicit deletion removes the draft and its candidates, upload, extracted text and associated receipt. Expiry must make them unreadable and purge their data; a failed cleanup must surface safely and retry without reviving content. |
 | Import receipt | Owner-only metadata for that import, with at most the same 15-minute lifetime as its draft; no PDF bytes, extracted text, candidate text, booking reference, filename or token. A receipt is not an independent durable archive. Explicit deletion and expiry remove it with the draft; do not leave a content-bearing copy after purge. |
@@ -105,12 +105,22 @@ provider payloads for diagnostics. No raw content in Git, chat, CI artifacts
 or issue comments; sanitized operational evidence is sufficient.
 
 `PdfImportPrivacyTests` covers public policy constants, media type and header
-rejection, mode allowlist, Azure owner/approval gating, and owner-only
-read/delete decisions. `PdfImportTests` adds synthetic HTTP owner/editor/viewer
-and cross-trip denial, explicit deletion, fixed-clock expiry, raw storage
-non-persistence, redacted failures, a fake Azure provider and allowlisted OTel
-metrics. Local results do not establish live provider deletion/retention or
-owner-approved Azure configuration evidence; those gates remain open.
+rejection, the mode allowlist, Azure owner and approval gating, owner-only
+read and delete decisions, and the fixed-capacity upload buffer.
+
+`Import_privacy_denies_non_owners_and_drops_private_text` checks owner-only
+uploads, drafts, absent generated documents, and deletion receipts. It includes
+editor, viewer, and cross-trip denial. It also checks that uploaded bytes are
+not stored, that extracted private text is removed on deletion and expiry, and
+that booking references, passenger sentinels, and provider tokens stay out of
+responses, SQL, structured log state, exception text, and telemetry. It does not verify live Azure processing
+or retention settings.
+
+`PdfImportTests` covers explicit deletion, fixed-clock expiry, raw storage
+non-persistence, handler-owned buffer clearing, the two-upload admission slot,
+redacted failures, a fake Azure provider, and allowlisted OpenTelemetry metrics.
+Local results do not establish live provider deletion, retention, or
+owner-approved Azure configuration evidence. Those gates remain open.
 
 The implemented routes are `POST /api/v1/trips/{tripId}/imports/pdf`,
 `GET /api/v1/trips/{tripId}/imports/pdf/{draftId}` and

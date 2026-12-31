@@ -106,7 +106,10 @@ public static class TripImportReview
         if (access != "owner") return Denied("import");
         if (!Guid.TryParseExact(draftId, "D", out _)) return Http.Error(Http.NotFound);
         var row = (await data.Query(ImportSql.Draft, [tripId, draftId], token)).First;
-        return row is null ? Http.Error(Http.NotFound) : Http.Json(await View(row.Value, data, token), status);
+        if (row is null) return Http.Error(Http.NotFound);
+        var view = await View(row.Value, data, token);
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        return Http.Json(view, status);
     }
 
     private static async Task<IResult> Confirm(string tripId, string draftId, ImportConfirmRequest body, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token)
@@ -165,12 +168,7 @@ public static class TripImportReview
         if (row is null) return Http.Error(Http.NotFound);
         var state = row.Value.Text("state");
         if (state == "committed" && (body.Revision == row.Value.Number("revision") || body.Revision == row.Value.Number("revision") - 1))
-        {
-            var replay = await View(row.Value, data, token);
-            Operations.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
-            Duplicates.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
-            return Http.Json(replay with { Imported = false, Duplicates = Math.Max(1, replay.Duplicates) });
-        }
+            return await CommittedReplay(tripId, row.Value, context, data, token);
         if (state != "confirmed" || row.Value.Number("revision") != body.Revision)
             return Http.Error(new ApiError(409, "import_not_confirmed", "The owner must confirm this exact draft revision before commit."));
         if (row.Value.Text("source") == "synthetic" && (await data.Query(ImportSql.Existing, [tripId], token)).First is null)
@@ -197,7 +195,10 @@ public static class TripImportReview
         if (body.Scenario is not null) return Invalid("invalid_scenario", "The synthetic scenario is not supported.");
         var command = await data.Query(ImportSql.Command, [TokenService.NewId(), tripId, draftId, Http.Principal(context).UserId, body.Revision, "commit",
             Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "confirmed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId, tripId, draftId, tripId, draftId], token);
-        if (command.First is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before committing it."));
+        if (command.First is null)
+            return await CompletedReplay(tripId, draftId, body.Revision, "committed", context, data, token,
+                current => CommittedReplay(tripId, current, context, data, token),
+                new ApiError(409, "import_revision", "Refresh this draft before committing it."));
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "committed"));
         return await Read(tripId, draftId, context, data, token);
     }
@@ -211,14 +212,54 @@ public static class TripImportReview
         if (row is null) return Http.Error(Http.NotFound);
         var state = row.Value.Text("state");
         if (state == "rolled_back" && (body.Revision == row.Value.Number("revision") || body.Revision == row.Value.Number("revision") - 1))
-            return Http.Json(await View(row.Value, data, token));
+            return await RolledBackReplay(tripId, row.Value, context, data, token);
         if (state != "committed" || row.Value.Number("revision") != body.Revision || row.Value.Number("created_import") != 1)
             return Http.Error(new ApiError(409, "import_rollback", "Only an import created by this draft can be rolled back."));
         var command = await data.Query(ImportSql.Command, [TokenService.NewId(), tripId, draftId, Http.Principal(context).UserId, body.Revision, "rollback",
             Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "committed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId, tripId, draftId, tripId, draftId], token);
-        if (command.First is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before rolling it back."));
+        if (command.First is null)
+            return await CompletedReplay(tripId, draftId, body.Revision, "rolled_back", context, data, token,
+                current => RolledBackReplay(tripId, current, context, data, token),
+                new ApiError(409, "import_revision", "Refresh this draft before rolling it back."));
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "rollback"));
         return await Read(tripId, draftId, context, data, token);
+    }
+
+    private static async Task<IResult> CommittedReplay(string tripId, JsonElement row, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        var replay = await View(row, data, token);
+        if (await Owner(tripId, context, data, token) is { } lost) return lost;
+        Operations.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
+        Duplicates.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
+        return Http.Json(replay with { Imported = false, Duplicates = Math.Max(1, replay.Duplicates) });
+    }
+
+    private static async Task<IResult> RolledBackReplay(string tripId, JsonElement row, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        var replay = await View(row, data, token);
+        if (await Owner(tripId, context, data, token) is { } lost) return lost;
+        return Http.Json(replay);
+    }
+
+    private static async Task<IResult> CompletedReplay(string tripId, string draftId, long revision, string state, HttpContext context, IWorkerGateway data,
+        CancellationToken token, Func<JsonElement, Task<IResult>> replay, ApiError stale)
+    {
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        var latest = (await data.Query(ImportSql.Draft, [tripId, draftId], token)).First;
+        if (await Owner(tripId, context, data, token) is { } lost) return lost;
+        if (latest is { } current && current.Text("state") == state && current.Number("revision") == revision + 1)
+            return await replay(current);
+        if (latest is { } advanced && state == "committed" && advanced.Text("state") == "rolled_back" && advanced.Number("revision") > revision)
+            return await Read(tripId, draftId, context, data, token);
+        return Http.Error(stale);
+    }
+
+    private static async Task<IResult?> Owner(string tripId, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Access(tripId, context, data, token) is not { } access) return Http.Error(Http.NotFound);
+        return access == "owner" ? null : Denied("import");
     }
 
     private static async Task<ReviewView> View(JsonElement row, IWorkerGateway data, CancellationToken token)
@@ -247,8 +288,8 @@ public static class TripImportReview
         }
         var known = owners.Keys.ToHashSet(StringComparer.Ordinal);
         var sources = root.GetProperty("sources").EnumerateArray().Select(item => new ReviewSource(item.Get("id"), item.Get("key"), item.Get("reference"), item.Get("type"),
-            item.Get("status"), item.Optional("checkedAt"), item.Optional("confidence") ?? (item.Get("status") == "confirmed" ? "confirmed" : "unverified"),
-            item.TryGetProperty("unknowns", out var unknowns) ? unknowns.EnumerateArray().Select(value => value.GetString()!).ToArray() : [])).ToArray();
+            item.Get("status"), item.Optional("checkedAt"), Confidence(item) ?? (item.Get("status") == "confirmed" ? "confirmed" : "unverified"),
+            Unknowns(item))).ToArray();
         var changes = new List<ReviewChange>();
         foreach (var section in new[] { "reservations", "itinerary", "documents", "transportation" })
             foreach (var item in root.GetProperty(section).EnumerateArray())
@@ -282,6 +323,17 @@ public static class TripImportReview
                     conflicts[index] = conflict with { Candidates = candidates.Where(candidate => candidate.Key == key).ToArray() };
                 }
             }
+        for (var index = 0; index < conflicts.Count; index++)
+        {
+            var conflict = conflicts[index];
+            if (source == "synthetic") conflicts[index] = conflict with { CanAcceptImport = false };
+            else if (source == "icalendar" && conflict.Id.StartsWith("duplicate:", StringComparison.Ordinal))
+            {
+                var key = conflict.Id["duplicate:".Length..];
+                var owner = owners.GetValueOrDefault(key);
+                conflicts[index] = conflict with { ExistingDraftId = owner, CanKeepExisting = owner is not null, CanAcceptImport = owner != "manual" };
+            }
+        }
         var duplicates = changes.SelectMany(change => change.DuplicateKeys).Distinct(StringComparer.Ordinal).ToArray();
         if (root.TryGetProperty("duplicates", out var inFile))
             duplicates = duplicates.Concat(inFile.EnumerateArray().Select(item => item.GetString()!)).Distinct(StringComparer.Ordinal).ToArray();
@@ -389,7 +441,6 @@ public static class TripImportReview
     private static ReviewChange Change(string section, JsonElement item, bool duplicate, JsonElement normalized)
     {
         var key = item.Get("key");
-        var isCandidate = item.TryGetProperty("candidateId", out _);
         return new(section, key, item.Get("title"), item.Get("status"), item.Get("sourceId"), item.Get("sourceReference"), duplicate ? "duplicate" : "create",
             duplicate ? [key] : [], item.TryGetProperty("unknowns", out var unknown) ? unknown.EnumerateArray().Select(value => value.GetString()!).ToArray() : [],
             item.Optional("id"), item.Optional("kind"), item.Optional("reservationId"), item.Optional("localDate"), item.Optional("startsAtUtc"), item.Optional("endsAtUtc"),
@@ -464,7 +515,22 @@ public static class TripImportReview
         bool AllDay = false, bool Floating = false, bool Cancelled = false, string? SourceTimeZone = null, string? RecurrenceRule = null, string[]? RecurrenceDates = null,
         string[]? ExcludedDates = null, string? Location = null, string? Description = null, string? Reference = null, IReadOnlyDictionary<string,string[]>? UnknownValues = null,
         bool ReviewOnly = false, string[]? ReviewReasons = null);
-    public sealed record ReviewConflict(string Id, string TargetType, string TargetId, string SourceId, string OtherSourceId, string Detail, ReviewChange[] Candidates, string? ExistingDraftId = null);
+    public sealed record ReviewConflict(string Id, string TargetType, string TargetId, string SourceId, string OtherSourceId, string Detail, ReviewChange[] Candidates,
+        string? ExistingDraftId = null, bool CanKeepExisting = true, bool CanAcceptImport = true);
+
+    private static string? Confidence(JsonElement item)
+    {
+        if (!item.TryGetProperty("confidence", out var value)) return null;
+        if (value.ValueKind == JsonValueKind.String) return value.GetString();
+        if (value.ValueKind == JsonValueKind.Number) return value.GetRawText();
+        return null;
+    }
+
+    private static string[] Unknowns(JsonElement item)
+    {
+        if (!item.TryGetProperty("unknowns", out var unknowns) || unknowns.ValueKind != JsonValueKind.Array) return [];
+        return unknowns.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String).Select(value => value.GetString()!).ToArray();
+    }
     public sealed record ReviewCounts(int Sources, int Reservations, int Itinerary, int Documents, int Conflicts, int Duplicates);
 }
 
