@@ -5,7 +5,6 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 const buildPattern = /^[0-9a-f]{64}$/i;
-const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const tripPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function releaseMode(value, tokenFile) {
@@ -18,6 +17,47 @@ function releaseMode(value, tokenFile) {
     case "verify": return { preflight: false, mintToken: false, rollback: false };
     default: throw new Error("RELEASE_MODE must be verify, preflight or rollback");
   }
+}
+
+function approvedOrigin(value) {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash || url.port)
+    throw new Error("The Azure public origin must be HTTPS without a path, query or fragment");
+  switch (url.hostname) {
+    case "travel.jamula.net": return "https://travel.jamula.net";
+    case "blue-flower-061bd8910.5.azurestaticapps.net": return "https://blue-flower-061bd8910.5.azurestaticapps.net";
+    case "lively-beach-0225d8e10.6.azurestaticapps.net": return "https://lively-beach-0225d8e10.6.azurestaticapps.net";
+    case "azure.test": return "https://azure.test";
+    case "preview.test": return "https://preview.test";
+    default: throw new Error("The Azure public origin must be an approved Travel production, preview or synthetic fixture host");
+  }
+}
+
+function canonicalReleaseToken(value) {
+  if (typeof value !== "string" || value.length !== 43) return undefined;
+  let token = "";
+  for (const character of value) {
+    switch (character) {
+      case "A": token += "A"; break; case "B": token += "B"; break; case "C": token += "C"; break; case "D": token += "D"; break;
+      case "E": token += "E"; break; case "F": token += "F"; break; case "G": token += "G"; break; case "H": token += "H"; break;
+      case "I": token += "I"; break; case "J": token += "J"; break; case "K": token += "K"; break; case "L": token += "L"; break;
+      case "M": token += "M"; break; case "N": token += "N"; break; case "O": token += "O"; break; case "P": token += "P"; break;
+      case "Q": token += "Q"; break; case "R": token += "R"; break; case "S": token += "S"; break; case "T": token += "T"; break;
+      case "U": token += "U"; break; case "V": token += "V"; break; case "W": token += "W"; break; case "X": token += "X"; break;
+      case "Y": token += "Y"; break; case "Z": token += "Z"; break; case "a": token += "a"; break; case "b": token += "b"; break;
+      case "c": token += "c"; break; case "d": token += "d"; break; case "e": token += "e"; break; case "f": token += "f"; break;
+      case "g": token += "g"; break; case "h": token += "h"; break; case "i": token += "i"; break; case "j": token += "j"; break;
+      case "k": token += "k"; break; case "l": token += "l"; break; case "m": token += "m"; break; case "n": token += "n"; break;
+      case "o": token += "o"; break; case "p": token += "p"; break; case "q": token += "q"; break; case "r": token += "r"; break;
+      case "s": token += "s"; break; case "t": token += "t"; break; case "u": token += "u"; break; case "v": token += "v"; break;
+      case "w": token += "w"; break; case "x": token += "x"; break; case "y": token += "y"; break; case "z": token += "z"; break;
+      case "0": token += "0"; break; case "1": token += "1"; break; case "2": token += "2"; break; case "3": token += "3"; break;
+      case "4": token += "4"; break; case "5": token += "5"; break; case "6": token += "6"; break; case "7": token += "7"; break;
+      case "8": token += "8"; break; case "9": token += "9"; break; case "_": token += "_"; break; case "-": token += "-"; break;
+      default: return undefined;
+    }
+  }
+  return token;
 }
 
 function containedTokenPath(value) {
@@ -75,15 +115,16 @@ export async function verify({
   if (rollback && (preflight || environment !== "production"))
     throw new Error("Legacy Azure membership compatibility is only available for production rollback");
   if (typeof origin !== "string" || !origin) throw new Error("The Azure public origin is required");
-  const parseOrigin = value => {
-    const url = new URL(value);
-    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
-      throw new Error("The Azure public origin must be HTTPS without a path, query or fragment");
-    return url;
-  };
-  const publicUrl = parseOrigin(origin);
-  if (previewOrigin && parseOrigin(previewOrigin).origin === publicUrl.origin ||
-    productionOrigin && parseOrigin(productionOrigin).origin === publicUrl.origin)
+  let root;
+  switch (approvedOrigin(origin)) {
+    case "https://travel.jamula.net": root = "https://travel.jamula.net"; break;
+    case "https://blue-flower-061bd8910.5.azurestaticapps.net": root = "https://blue-flower-061bd8910.5.azurestaticapps.net"; break;
+    case "https://lively-beach-0225d8e10.6.azurestaticapps.net": root = "https://lively-beach-0225d8e10.6.azurestaticapps.net"; break;
+    case "https://azure.test": root = "https://azure.test"; break;
+    case "https://preview.test": root = "https://preview.test"; break;
+    default: throw new Error("The Azure public origin must be an approved Travel production, preview or synthetic fixture host");
+  }
+  if (previewOrigin && approvedOrigin(previewOrigin) === root || productionOrigin && approvedOrigin(productionOrigin) === root)
     throw new Error("Production and preview must have distinct Azure public origins");
   if (environment === "production" && !previewOrigin)
     throw new Error("Production preflight requires the distinct preview public origin");
@@ -106,7 +147,6 @@ export async function verify({
   }
   const privateTokenPath = preflight && mode === "authenticated" && mintToken ? containedTokenPath(tokenFile) : undefined;
 
-  const root = publicUrl.origin;
   const cookie = `__Host-travel_session=${session}; __Host-travel_csrf=${csrf}`;
   const auth = { Cookie: cookie };
   const mcpHeaders = { "Content-Type": "application/json", Accept: "application/json" };
@@ -210,9 +250,9 @@ export async function verify({
         headers: { ...auth, "Content-Type": "application/json", Origin: root, "X-Travel-CSRF": csrf },
         body: JSON.stringify({ tripId, scope: "read" }) });
       status(grant, 201, "Fresh release MCP token");
-      const token = grant.body?.token;
-      expected(typeof token === "string" && token.length === 43 && tokenPattern.test(token) &&
-        grant.body.tripId === tripId && grant.body.scope === "read", "Fresh release MCP token: expected a trip-scoped read token");
+      const token = canonicalReleaseToken(grant.body?.token);
+      expected(token !== undefined && grant.body.tripId === tripId && grant.body.scope === "read",
+        "Fresh release MCP token: expected a trip-scoped read token");
       await authenticated(token, scopeVerified);
       return token;
     }
@@ -231,7 +271,7 @@ export async function verify({
     }
     // The verified token is intentionally handed to later steps in the same runner job.
     // Never follow a symlink or reuse an existing file's permissions.
-    if (token !== undefined) writeFileSync(privateTokenPath, token, { mode: 0o600, flag: "wx" });
+    if (token !== undefined) writeFileSync(privateTokenPath, canonicalReleaseToken(token), { mode: 0o600, flag: "wx" });
     log.log(`Azure ${preflight ? "preflight" : "verification"} ${mode === "authenticated" ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
     return;
   }

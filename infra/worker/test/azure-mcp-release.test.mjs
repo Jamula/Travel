@@ -18,7 +18,7 @@ const noDelay = () => Promise.resolve();
 const response = (status, body) => new Response(body === undefined ? "html" : JSON.stringify(body), { status });
 const rpc = (id, result) => ({ jsonrpc: "2.0", id, result });
 
-function mock(failure) {
+function mock(failure, token = mcpToken) {
   const requests = [];
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname;
@@ -54,7 +54,7 @@ function mock(failure) {
       assert.equal(options.headers["X-Travel-CSRF"], "csrf-secret");
       assert.deepEqual(body, { tripId, scope: "read" });
       if (failure === "grant") return response(403);
-      return response(201, { token: failure === "malformed-grant-token" ? `${mcpToken}\n` : mcpToken,
+      return response(201, { token: failure === "malformed-grant-token" ? `${token}\n` : token,
         tripId: failure === "wrong-grant-trip" ? "wrong-trip" : tripId, scope: failure === "wrong-grant-scope" ? "write" : "read" });
     }
     if (path === "/api/v1/health") return response(200, { status: "ok" });
@@ -73,7 +73,7 @@ function mock(failure) {
         assert.equal(options.headers["X-Travel-CSRF"], undefined);
       }
       if (!options.headers.Authorization) return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
-      if (bearerOnly && failure === "wrong-token" || options.headers.Authorization !== `Bearer ${mcpToken}`)
+      if (bearerOnly && failure === "wrong-token" || options.headers.Authorization !== `Bearer ${token}`)
         return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
       if (bearerOnly && failure === "missing-handler") return response(404);
       if (bearerOnly && failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32003 } });
@@ -365,6 +365,41 @@ test("Azure verifier CLI defaults unset and misspelled flags to the full gate", 
   assert.equal(rejectedRollback.status, 1);
   assert.match(rejectedRollback.stderr, /Production rollback requires authenticated Azure verification/);
   assert.doesNotMatch(`${rejectedRollback.stdout}${rejectedRollback.stderr}`, /passed/);
+});
+
+test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {
+  const calls = [];
+  const fetchImpl = async url => {
+    calls.push(String(url));
+    return response(200, { status: "alive", buildId: sha });
+  };
+  for (const value of ["https://evil.example", "https://azure.test.evil.example", "https://attacker.azurestaticapps.net",
+    "https://user:secret@azure.test", "https://azure.test/path", "https://azure.test?x=1", "https://azure.test:444"]) {
+    calls.length = 0;
+    await assert.rejects(verify({ origin: value, buildId: sha, environment: "preview", preflight: true, requireApi: false, fetchImpl, sleep: noDelay, log: quiet }),
+      /approved Travel production, preview or synthetic fixture host|without a path/);
+    assert.deepEqual(calls, []);
+  }
+  for (const value of ["https://travel.jamula.net", "https://blue-flower-061bd8910.5.azurestaticapps.net",
+    "https://lively-beach-0225d8e10.6.azurestaticapps.net", "https://azure.test", "https://preview.test"]) {
+    calls.length = 0;
+    await verify({ origin: value, buildId: sha, environment: "preview", preflight: true, requireApi: false, fetchImpl, sleep: noDelay, log: quiet });
+    assert.deepEqual(calls, [`${value}/api/live`]);
+  }
+  const dir = join(process.cwd(), ".azure-token-alphabet-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const minted = "Az9_-".repeat(8) + "Az9";
+  const tokenFile = join(dir, "token");
+  const granted = mock(undefined, minted);
+  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
+    fetchImpl: granted.fetchImpl, sleep: noDelay, log: quiet });
+  assert.equal(readFileSync(tokenFile, "utf8"), minted);
+  assert.equal(minted.length, 43);
+  const rejected = join(dir, "rejected");
+  await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: rejected,
+    fetchImpl: mock("malformed-grant-token", minted).fetchImpl, sleep: noDelay, log: quiet }), /Fresh release MCP token/);
+  assert.throws(() => readFileSync(rejected), { code: "ENOENT" });
 });
 
 test("Azure SWA forwards the managed API without a navigation fallback", async () => {
