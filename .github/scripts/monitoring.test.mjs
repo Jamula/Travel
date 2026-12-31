@@ -943,6 +943,59 @@ test("native owner alert is created, retained for repeated failures and closed o
   assert.match(mutations.filter(item => item.path.endsWith("/comments")).at(-1).body.body, /@cyrusjamula/);
 });
 
+test("stale alert lookup reuses the recorded issue and closes only trusted duplicates", async () => {
+  const marker = "<!-- travel-monitoring-alert:v1 -->";
+  const issues = [
+    { number: 1, title: "Travel operational monitoring alert", state: "open", body: marker, user: untrusted },
+    { number: 220, title: "Travel operational monitoring alert", state: "open", body: marker, user: bot },
+    { number: 219, title: "Travel operational monitoring alert", state: "open", body: marker, user: bot },
+  ];
+  const mutations = [];
+  const github = githubMock(async (path, init) => {
+    if (!init.method || init.method === "GET") {
+      if (path.endsWith("/issues/219")) return response(200, issues.find(item => item.number === 219));
+      return response(200, path.endsWith("/issues") ? [] : []);
+    }
+    const body = JSON.parse(init.body);
+    mutations.push({ path, method: init.method, body });
+    const match = path.match(/\/issues\/(\d+)$/);
+    if (match && init.method === "PATCH") {
+      const issue = issues.find(item => item.number === Number(match[1]));
+      if (!issue) throw new Error("Unexpected issue " + match[1]);
+      Object.assign(issue, body);
+      return response(200, issue);
+    }
+    if (path.endsWith("/comments") && init.method === "POST") return response(201, {});
+    if (path.endsWith("/issues") && init.method === "POST") throw new Error("Duplicate alert created");
+    throw new Error("Unexpected " + init.method + " " + path);
+  });
+  const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  assert.deepEqual(await notify(github, evidence, { owner: "cyrusjamula", knownNumber: 219 }), { action: "updated", number: 219 });
+  assert.equal(issues.find(item => item.number === 1).state, "open");
+  assert.equal(mutations.some(item => item.path.endsWith("/issues/1")), false);
+
+  const visible = githubMock(async (path, init) => {
+    if (!init.method || init.method === "GET") return response(200, path.endsWith("/issues") ? issues : []);
+    const body = JSON.parse(init.body);
+    const match = path.match(/\/issues\/(\d+)$/);
+    if (match && init.method === "PATCH") {
+      Object.assign(issues.find(item => item.number === Number(match[1])), body);
+      return response(200, {});
+    }
+    if (path.endsWith("/comments")) return response(201, {});
+    throw new Error("Unexpected " + path);
+  });
+  assert.deepEqual(await notify(visible, evidence, { owner: "cyrusjamula" }), { action: "updated", number: 219 });
+  assert.equal(issues.find(item => item.number === 220).state, "closed");
+  assert.equal(issues.find(item => item.number === 220).state_reason, "completed");
+  assert.equal(issues.find(item => item.number === 1).state, "open");
+  const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
+  issues.push({ number: 221, title: "Travel operational monitoring alert", state: "open", body: marker, user: bot });
+  assert.deepEqual(await notify(visible, { ...recovered, trackingDeliveredRuns: [recovered.runId] }, { owner: "cyrusjamula" }), { action: "closed", number: 219 });
+  assert.equal(issues.filter(item => item.user === bot).every(item => item.state === "closed"), true);
+  assert.equal(issues.find(item => item.number === 1).state, "open");
+});
+
 test("native alert ignores spoofed issue markers and never mutates an untrusted issue", async () => {
   const mutations = [];
   const github = githubMock(async (path, init) => {
@@ -1002,4 +1055,48 @@ test("workflow keeps native Actions, evidence and alerts scoped to main live run
   assert.match(workflow, /github-actions\[bot\]/);
   assert.match(workflow, /@%s: Monitoring checkout failed/);
   assert.doesNotMatch(workflow, /azure\/login|OTEL_EXPORTER|monitoring\.azure|application-insights/);
+});
+
+test("repeated notify reuses the recorded alert when the issue list is stale", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-cli-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const evidencePath = join(directory, "monitoring-evidence.json");
+  const reportPath = join(directory, "monitoring-report.json");
+  const statePath = join(directory, "github-state.json");
+  const preload = `
+    import { readFileSync, writeFileSync } from "node:fs";
+    globalThis.fetch = async (url, options = {}) => {
+      const path = new URL(url).pathname, method = options.method ?? "GET";
+      const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+      const save = () => writeFileSync(process.env.MOCK_STATE, JSON.stringify(state));
+      const respond = value => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (path.endsWith("/issues/333") && method === "GET") return respond(state.issue);
+      if (path.endsWith("/issues") && method === "GET") return respond([]);
+      if (path.endsWith("/comments") && method === "GET") return respond([]);
+      if (path.endsWith("/issues") && method === "POST") {
+        state.created += 1;
+        state.issue = { ...JSON.parse(options.body), number: 333, state: "open", user: { login: "github-actions[bot]", type: "Bot" } };
+        save();
+        return respond(state.issue);
+      }
+      if (method === "PATCH" || method === "POST") { save(); return respond({}); }
+      throw new Error("Unexpected " + method + " " + path);
+    };
+  `;
+  const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
+  const evidence = { ...await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
+  await writeFile(evidencePath, JSON.stringify(evidence));
+  await writeFile(reportPath, "{}\n");
+  await writeFile(statePath, JSON.stringify({ issue: null, created: 0 }));
+  const cli = () => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "notify"], {
+    env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidencePath, REPORT_JSON: reportPath,
+      MOCK_STATE: statePath }, encoding: "utf8",
+  });
+  const first = cli();
+  assert.equal(first.status, 0, first.stderr);
+  const second = cli();
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
+  assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
 });
