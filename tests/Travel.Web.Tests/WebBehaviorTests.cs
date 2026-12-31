@@ -2619,6 +2619,109 @@ public sealed class WebBehaviorTests
         Assert.AreEqual("Synthetic mutation failure", ReadinessError(503, "Synthetic mutation failure"));
     }
 
+    [TestMethod]
+    public async Task Reservation_save_covers_success_edit_denial_and_stale_trip()
+    {
+        await using var viewer = new Host();
+        await viewer.Render<ReservationEditor>(("Trip", "trip"), ("Role", "viewer"));
+        viewer.Set<ReservationEditor>("title", "Synthetic reservation");
+        viewer.Set<ReservationEditor>("category", "hotel");
+        var before = viewer.Mutations.Count;
+        await viewer.Invoke<ReservationEditor>("Save");
+        Assert.AreEqual(before, viewer.Mutations.Count);
+
+        await using var blank = new Host();
+        await blank.Render<ReservationEditor>(("Trip", "trip"), ("Role", "owner"));
+        blank.Set<ReservationEditor>("title", "Synthetic reservation");
+        blank.Set<ReservationEditor>("category", " ");
+        before = blank.Mutations.Count;
+        await blank.Invoke<ReservationEditor>("Save");
+        Assert.AreEqual(before, blank.Mutations.Count);
+
+        await using var saved = new Host();
+        await saved.Render<ReservationEditor>(("Trip", "trip"), ("Role", "owner"));
+        saved.Set<ReservationEditor>("title", "Synthetic reservation");
+        saved.Set<ReservationEditor>("category", "hotel");
+        await saved.Invoke<ReservationEditor>("Save");
+        Assert.Contains("Reservation metadata added", saved.Field<ReservationEditor, string>("notice"));
+
+        saved.Set<ReservationEditor>("selected", Reservation() with { EditableStatus = false });
+        saved.Set<ReservationEditor>("title", "Synthetic reservation");
+        saved.Set<ReservationEditor>("category", "hotel");
+        saved.Set<ReservationEditor>("status", "confirmed");
+        await saved.Invoke<ReservationEditor>("Save");
+        Assert.Contains("Reservation metadata saved", saved.Field<ReservationEditor, string>("notice"));
+        Assert.IsTrue(!saved.Mutations[^1].Body.TryGetProperty("status", out var omitted) || omitted.ValueKind == JsonValueKind.Null);
+
+        saved.Set<ReservationEditor>("selected", Reservation() with { EditableStatus = true });
+        saved.Set<ReservationEditor>("title", "Synthetic reservation");
+        saved.Set<ReservationEditor>("category", "hotel");
+        saved.Set<ReservationEditor>("status", "confirmed");
+        await saved.Invoke<ReservationEditor>("Save");
+        Assert.AreEqual("confirmed", saved.Mutations[^1].Body.GetProperty("status").GetString());
+
+        saved.MutationStatus = 500;
+        saved.Set<ReservationEditor>("selected", null);
+        saved.Set<ReservationEditor>("title", "Synthetic reservation");
+        saved.Set<ReservationEditor>("category", "hotel");
+        await saved.Invoke<ReservationEditor>("Save");
+        Assert.Contains("Synthetic mutation failure", saved.Field<ReservationEditor, string>("notice"));
+
+        await using var stale = new Host();
+        await stale.Render<ReservationEditor>(("Trip", "trip"), ("Role", "editor"));
+        stale.Set<ReservationEditor>("title", "Synthetic reservation");
+        stale.Set<ReservationEditor>("category", "hotel");
+        stale.BeforeRespond = (request, _) =>
+        {
+            if (request.Method == HttpMethod.Post) stale.Parameter<ReservationEditor>("Trip", "other-trip");
+            return Task.CompletedTask;
+        };
+        await stale.Invoke<ReservationEditor>("Save");
+        Assert.IsTrue(stale.Field<ReservationEditor, bool>("busy"));
+        Assert.IsNull(stale.Field<ReservationEditor, string?>("notice"));
+    }
+
+    [TestMethod]
+    public async Task Readiness_loaders_cover_mismatch_denial_and_empty_success()
+    {
+        await using var host = new Host();
+        var trip = new TripSummary("trip", "trip", "Synthetic trip", 1, "editor");
+        await host.Render<ReadinessChecklist>(("Trip", trip));
+        var generation = host.Field<ReadinessChecklist, int>("generation");
+        var readiness = new TripReadiness("trip", null, "optional", "confirmed", null, null, null, "suggested", null);
+        var document = new TravelDocument("document", "document", "Synthetic document", null, "confirmed", null, null, "suggested", null);
+
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(200, readiness, null)), "other", generation);
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(200, readiness, null)), "trip", generation + 1);
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(200, readiness, null, AccessStatus: 403)), "trip", generation);
+        Assert.IsTrue(host.Field<ReadinessChecklist, bool>("accessDenied"));
+        host.Set<ReadinessChecklist>("accessDenied", false);
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(401, null, "Synthetic denial")), "trip", generation);
+        host.Set<ReadinessChecklist>("accessDenied", true);
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(500, null, "Synthetic failure")), "trip", generation);
+        host.Set<ReadinessChecklist>("accessDenied", false);
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(200, null, null)), "trip", generation);
+        Assert.IsNull(host.Field<ReadinessChecklist, TripReadiness>("readiness"));
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(403, null, "Synthetic denial")), "trip", generation);
+        host.Set<ReadinessChecklist>("accessDenied", false);
+        await host.Invoke<ReadinessChecklist>("LoadReadiness", Task.FromResult(new ApiResult<TripReadiness>(200, readiness, null)), "trip", generation);
+        Assert.IsNotNull(host.Field<ReadinessChecklist, TripReadiness>("readiness"));
+
+        host.Set<ReadinessChecklist>("accessDenied", false);
+        await host.Invoke<ReadinessChecklist>("LoadDocuments", Task.FromResult(new ApiResult<TravelDocument[]>(200, [document], null)), "other", generation);
+        await host.Invoke<ReadinessChecklist>("LoadDocuments", Task.FromResult(new ApiResult<TravelDocument[]>(200, [document], null)), "trip", generation + 1);
+        await host.Invoke<ReadinessChecklist>("LoadDocuments", Task.FromResult(new ApiResult<TravelDocument[]>(200, [document], null, AccessStatus: 404)), "trip", generation);
+        host.Set<ReadinessChecklist>("accessDenied", false);
+        await host.Invoke<ReadinessChecklist>("LoadDocuments", Task.FromResult(new ApiResult<TravelDocument[]>(403, null, "Synthetic denial")), "trip", generation);
+        host.Set<ReadinessChecklist>("accessDenied", true);
+        await host.Invoke<ReadinessChecklist>("LoadDocuments", Task.FromResult(new ApiResult<TravelDocument[]>(500, null, "Synthetic failure")), "trip", generation);
+        host.Set<ReadinessChecklist>("accessDenied", false);
+        await host.Invoke<ReadinessChecklist>("LoadDocuments", Task.FromResult(new ApiResult<TravelDocument[]>(200, null, null)), "trip", generation);
+        Assert.IsNull(host.Field<ReadinessChecklist, TravelDocument[]>("documents"));
+        await host.Invoke<ReadinessChecklist>("LoadDocuments", Task.FromResult(new ApiResult<TravelDocument[]>(200, [document], null)), "trip", generation);
+        Assert.IsNotNull(host.Field<ReadinessChecklist, TravelDocument[]>("documents"));
+    }
+
     private static JsonElement Element(string json) => JsonDocument.Parse(json).RootElement.Clone();
     private static string? ObjectLabel(string json) => (string?)typeof(Trip).GetMethod("ImportObjectLabel", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [Element(json)]);
     private static string ImportValue(JsonElement? value, string fallback) => (string)typeof(Trip).GetMethod("ImportValue", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [value, fallback])!;
