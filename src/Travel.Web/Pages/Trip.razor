@@ -520,8 +520,8 @@ else if (trip is not null)
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;
         var session = await Api.SessionAsync(false);
-        if (!Current(tripId, navigation)) return;
-        if (session.Status == 401 && authorization == Api.AuthorizationGeneration && await Api.ClearPrivateAsync(authorization))
+        if (!CurrentRequest(tripId, navigation, version, authorization)) return;
+        if (session.Status == 401 && await Api.ClearPrivateAsync(authorization))
         {
             await AccessDenied(tripId, 401, navigation, true, version, authorization + 1);
             if (Current(tripId, navigation)) StateHasChanged();

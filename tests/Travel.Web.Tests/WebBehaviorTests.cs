@@ -595,6 +595,35 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_older_reconnect_does_not_restore_user_after_a_newer_reconnect()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/auth/session" && method == HttpMethod.Get && ++sessions == 1)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var older = host.Invoke<Trip>("Reconnect");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.SessionStatus = 401;
+        await host.Invoke<Trip>("Reconnect");
+        var queueBeforeRelease = host.Runtime.Calls.Count(call => call.Identifier == "Travel.queue");
+        host.SessionStatus = 200;
+        release.SetResult();
+        await older.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(401, host.Field<Trip, int>("status"));
+        Assert.AreEqual(queueBeforeRelease, host.Runtime.Calls.Count(call => call.Identifier == "Travel.queue"));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Trip_reconnect_replays_conflicts_without_mutation_and_keeps_the_notice_after_reload()
     {
         await using var host = new Host();
@@ -1476,12 +1505,14 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
-    [DataRow(401, false)]
-    [DataRow(404, true)]
-    public async Task Trip_refresh_revalidates_denied_cached_fallback_without_repeating_a_confirmed_session(int denied, bool forget)
+    [DataRow(401, 200, false)]
+    [DataRow(404, 200, false)]
+    [DataRow(404, 404, true)]
+    public async Task Trip_refresh_revalidates_denied_cached_fallback_without_repeating_a_confirmed_session(int denied, int parent, bool forget)
     {
         await using var host = new Host();
         await host.Render<Trip>(("Id", "trip"));
+        host.ParentStatus = parent;
         var itinerary = 0;
         host.StatusFor = (path, method) => path.EndsWith("/itinerary") && method == HttpMethod.Get ? ++itinerary == 1 ? 0 : denied : null;
         var result = await host.Result<Trip, ApiResult<ItineraryResult>>("Refresh");
