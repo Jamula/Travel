@@ -176,7 +176,8 @@ public static class PdfImport
                 try { currentAccess = await Access(tripId, context, data, token); }
                 catch
                 {
-                    await PurgeIfRevoked(tripId, context, data, drafts, token);
+                    drafts.DeleteTrip(tripId);
+                    AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
                     throw;
                 }
                 if (currentAccess is null || !PdfImportPolicy.CanRead(currentAccess))
@@ -576,7 +577,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         {
             var cells = rows[rowIndex];
             if (cells.Select(cell => cell.Column).Distinct().Count() != cells.Length) throw InvalidTable();
-            var visible = carried.Values.Where(cell => cell.Row <= cells[0].Row && cells[0].Row < cell.Row + cell.RowSpan)
+            var visible = carried.Values.Where(cell => CoversRow(cell, cells[0].Row))
                 .Concat(cells).GroupBy(cell => cell.Column).Select(column => column.Last()).OrderBy(cell => cell.Column).ToArray();
             if (IsHeader(cells, rows, rowIndex + 1, headerActive, headers))
             {
@@ -625,25 +626,25 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             line.Text.Trim().Equals(spaced, StringComparison.OrdinalIgnoreCase));
     }
 
+    private static bool CoversRow(AzureCell cell, int row) =>
+        row >= cell.Row && (long)row - cell.Row < cell.RowSpan;
+
     private static void RejectUnrepresentableSpans(AzureTable table)
     {
+        var byRow = new Dictionary<int, AzureCell[]>();
+        foreach (var group in table.Cells.GroupBy(cell => cell.Row)) byRow[group.Key] = group.ToArray();
         foreach (var cell in table.Cells)
         {
             if (cell.RowSpan <= 1) continue;
             var later = 0;
-            for (var row = cell.Row + 1; row < cell.Row + cell.RowSpan; row++)
+            foreach (var row in byRow.Keys)
             {
-                var covered = false;
+                if (!CoversRow(cell, row) || row == cell.Row) continue;
                 var samePage = false;
-                foreach (var item in table.Cells)
-                {
-                    if (item.Row != row) continue;
-                    covered = true;
+                foreach (var item in byRow[row])
                     if (item.Page == cell.Page) samePage = true;
-                }
-                if (covered && !samePage) later++;
+                if (!samePage && ++later > 1) throw InvalidTable();
             }
-            if (later > 1) throw InvalidTable();
         }
     }
 
@@ -744,8 +745,17 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         foreach (var cell in cells)
         {
             if (cell.Page != pageNumber || headers.TryGetValue(cell.Column, out var source) && PdfCandidates.TableLabel(source).Length != 0) continue;
-            for (var index = 0; index < layout.Length; index++)
-                if (Overlaps(cell, layout[index])) suppressed[index] = true;
+            var overlapped = false;
+            if (cell.Spans.Length != 0 || cell.Box is not null)
+            {
+                for (var index = 0; index < layout.Length; index++)
+                    if (Overlaps(cell, layout[index]))
+                    {
+                        suppressed[index] = true;
+                        overlapped = true;
+                    }
+            }
+            if (!overlapped) SuppressUniqueText(cell.Text, layout, suppressed);
         }
     }
 
@@ -765,15 +775,20 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                     }
             }
             if (overlapped) continue;
-            var match = -1;
-            for (var index = 0; index < layout.Length; index++)
-            {
-                if (!layout[index].Text.Trim().Equals(cell.Text.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
-                if (match >= 0) { match = -1; break; }
-                match = index;
-            }
-            if (match >= 0) suppressed[match] = true;
+            SuppressUniqueText(cell.Text, layout, suppressed);
         }
+    }
+
+    private static void SuppressUniqueText(string text, PlacedLine[] layout, bool[] suppressed)
+    {
+        var match = -1;
+        for (var index = 0; index < layout.Length; index++)
+        {
+            if (!layout[index].Text.Trim().Equals(text.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+            if (match >= 0) return;
+            match = index;
+        }
+        if (match >= 0) suppressed[match] = true;
     }
 
     private static int AnchorOf(AzureCell cell, PlacedLine[] layout, int pageNumber)
@@ -832,13 +847,18 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         if (headerActive && cells.All(cell => headers.ContainsKey(cell.Column)) && !IsRepeatedHeader(cells, headers)) return false;
         if (cells.Length < 2 || !cells.All(cell => IsColumnTitle(cell.Text)) || cells.All(cell => PdfCandidates.TableLabel(cell.Text).Length == 0))
             return false;
-        for (var index = next; index < rows.Length; index++)
+        var end = Math.Min(rows.Length, next + 8);
+        for (var index = next; index < end; index++)
         {
+            if (HasCategoryValue(cells, rows[index])) return true;
             if (IsFormRow(rows[index])) continue;
             if (rows[index].Any(cell => !IsColumnTitle(cell.Text) && cells.Any(header => header.Column == cell.Column))) return true;
         }
         return false;
     }
+
+    private static bool HasCategoryValue(AzureCell[] headers, AzureCell[] row) =>
+        row.Any(cell => headers.Any(header => header.Column == cell.Column && PdfCandidates.TableLabel(header.Text) == "category" && IsCategoryValue(cell.Text)));
 
     private static bool IsFormRow(AzureCell[] cells)
     {

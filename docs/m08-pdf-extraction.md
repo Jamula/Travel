@@ -94,9 +94,9 @@ If the owner role is lost while the local extractor is reading, Azure is not
 called. If it is lost during the provider call, including a provider failure,
 timeout, or cancellation, the original error is preserved and any draft for
 that trip is purged. If that ownership check times out or throws, including
-after a successful provider response, the drafts are still purged and the
-failed check is counted on the access counter as `pdf_import.access` /
-`failed`, not on the upload counter. Draft creation uses the generation
+after a successful provider response, that failure purges the drafts and is
+counted on the access counter as `pdf_import.access` / `failed` even if a
+later check would succeed. It is not added to the upload counter. Draft creation uses the generation
 observed before that check, so a concurrent purge cannot be followed by a new
 draft from the earlier check. A cell
 whose regions span more than one page is rejected rather than attributed to
@@ -110,10 +110,13 @@ provider header metadata, the active columns, and a following data row. They
 carry to later pages, are removed from the raw line stream, and apply before
 the pair heuristic. A category cell with `rowSpan` opens one later row on its
 original page. A span that would open more than one later row before those
-values appear is rejected. Provider `columnHeader` and `stubHead` cells are
+values appear is rejected by comparing existing rows, not by walking every
+integer in the span. A supported category value under a category column
+confirms a header. Provider `columnHeader` and `stubHead` cells are
 headers. Header lines are matched by span or region first; text is used only
 when that line is unique and the cell has no placement. An unsupported cell is
-removed from the raw stream even when the row has no supported value. A
+removed from the raw stream even when the row has no supported value. An
+unplaced unsupported value is removed only when that text occurs once. A
 single-word property remains a value, not a new header. A row of
 alternating labels and values keeps pair order. An unsupported category value
 still ends the active booking. A recognized label, including `Hotel`, is not

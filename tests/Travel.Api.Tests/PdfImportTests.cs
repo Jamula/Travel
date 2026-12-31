@@ -1207,6 +1207,93 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Transient_post_success_access_failure_still_purges_and_is_counted()
+    {
+        var seen = new ConcurrentBag<string>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, observer) =>
+        {
+            if (instrument.Meter == Observability.Meter && instrument.Name == "travel.pdf_import.access.count")
+                observer.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            string? operation = null, outcome = null;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "operation") operation = tag.Value as string;
+                if (tag.Key == "outcome") outcome = tag.Value as string;
+            }
+            if (operation is not null) seen.Add(operation + ":" + outcome);
+        });
+        listener.Start();
+        var handler = new FakeHandler();
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: ApprovedProvider(handler));
+        var owner = await host.Bootstrap();
+        Assert.IsNotNull(host.Store.Create(owner.Trip, [], [], host.Clock.GetUtcNow()));
+        handler.OnResponse = () => { host.Gateway.FailNextQueries = 1; return Task.CompletedTask; };
+        var failed = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+        Assert.IsFalse((await failed.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+        Assert.AreEqual(0, host.Store.Count);
+        Assert.IsTrue(seen.Contains("pdf_import.access:failed"));
+    }
+
+    [TestMethod]
+    [Timeout(5000)]
+    public async Task Huge_row_span_is_rejected_from_existing_rows_only()
+    {
+        var rejected = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]},{"pageNumber":2,"lines":[]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":0,"content":"flight","rowSpan":2147483647,"boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":2,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":2}]},
+                    {"rowIndex":3,"columnIndex":1,"content":"NRT","boundingRegions":[{"pageNumber":2}]}
+                  ]}]}}
+                """
+        }));
+        Assert.AreEqual("pdf_provider_unavailable", rejected.Code);
+    }
+
+    [TestMethod]
+    public async Task Unplaced_passenger_and_category_value_keep_the_booking_boundary()
+    {
+        var isolated = await ReadLayout(new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                    {"content":"Category: lodging"},{"content":"Hotel:"},{"content":"Alice Smith"}]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":0,"columnIndex":1,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]}
+                  ]}]}}
+                """
+        });
+        Assert.IsFalse(JsonSerializer.Serialize(isolated).Contains("Alice Smith", StringComparison.Ordinal));
+        var named = await ReadLayout(new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":0,"columnIndex":1,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":0,"content":"hotel","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":1,"content":"Hilton","boundingRegions":[{"pageNumber":1}]}
+                  ]}]}}
+                """
+        });
+        var stay = PdfCandidates.Extract(named).Single();
+        Assert.AreEqual("lodging", stay.Type);
+        Assert.AreEqual("Hilton", stay.Fields.Single(field => field.Name == "property").Value);
+    }
+
+    [TestMethod]
     public async Task Concurrent_purge_cannot_repopulate_a_draft_after_an_earlier_access_check()
     {
         await using var host = await Host.Start();
