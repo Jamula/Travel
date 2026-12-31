@@ -153,6 +153,15 @@ public static class PdfImport
             try
             {
                 var localPages = await local.Read(content, token);
+                if (mode == "azure")
+                {
+                    var beforeProvider = await Access(tripId, context, data, token);
+                    if (beforeProvider is null || !PdfImportPolicy.CanRead(beforeProvider))
+                    {
+                        drafts.DeleteTrip(tripId);
+                        return beforeProvider is null ? NotFound() : Denied();
+                    }
+                }
                 var pages = mode == "azure" ? await azure.Read(content, token) : localPages;
                 var currentAccess = await Access(tripId, context, data, token);
                 if (currentAccess is null || !PdfImportPolicy.CanRead(currentAccess))
@@ -250,10 +259,10 @@ public sealed class PdfImportException(string code, string message, int status =
     public int Status { get; } = status;
 }
 
-public sealed class LocalPdfLayoutProvider : IPdfLayoutProvider
+public class LocalPdfLayoutProvider : IPdfLayoutProvider
 {
     private static readonly SemaphoreSlim Parsing = new(2, 2);
-    public async Task<PdfPage[]> Read(byte[] bytes, CancellationToken token)
+    public virtual async Task<PdfPage[]> Read(byte[] bytes, CancellationToken token)
     {
         await Parsing.WaitAsync(token);
         try { return await ReadBounded(bytes, token); }
@@ -504,6 +513,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                     !cell.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String ||
                     content.GetString() is not { } text || text.Length > 512) throw InvalidTable();
                 var cellPages = Regions(cell);
+                if (cellPages.Length > 1) throw InvalidTable();
                 var pages = cellPages.Length == 0 ? tablePages.Length == 1 ? tablePages : [] : cellPages;
                 if (pages.Length == 0) continue;
                 parsed.Cells.Add(new(pages[0], rowIndex, columnIndex, text.Trim(), ReadSpans(cell), ReadBox(cell, pages[0])));
