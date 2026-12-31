@@ -842,6 +842,31 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Readiness_revalidation_waits_for_the_current_refresh()
+    {
+        await using var host = new Host();
+        await host.Render<ReadinessChecklist>(("Trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer")));
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+        host.Set<ReadinessChecklist>("refreshTrip", "trip");
+        host.Set<ReadinessChecklist>("refreshTask", pending);
+        await host.Invoke<ReadinessChecklist>("Refresh", false);
+        host.Set<ReadinessChecklist>("refreshTask", pending);
+        Assert.AreSame(pending, await host.Begin<ReadinessChecklist>("Refresh", true));
+    }
+
+    [TestMethod]
+    public async Task Repeated_readiness_denial_does_not_notify_the_parent_again()
+    {
+        await using var host = new Host();
+        host.ReadinessStatus = 401;
+        var denied = new List<int>();
+        await host.Render<ReadinessChecklist>(("Trip", new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer")),
+            ("AccessDenied", EventCallback.Factory.Create<int>(host, status => { denied.Add(status); return Task.CompletedTask; })));
+        await host.Invoke<ReadinessChecklist>("DenyAccess", 403);
+        CollectionAssert.AreEqual(new[] { 401 }, denied);
+    }
+
+    [TestMethod]
     public async Task Documents_endpoint_404_keeps_readiness_and_does_not_deny_trip_access()
     {
         await using var host = new Host();
@@ -1481,6 +1506,13 @@ public sealed class WebBehaviorTests
         }
 
         public Task<string> Html<T>() where T : IComponent => renderer.Dispatcher.InvokeAsync(() => roots[typeof(T)].ToHtmlString());
+
+        public Task<Task> Begin<T>(string name, params object?[] args) where T : IComponent => renderer.Dispatcher.InvokeAsync<Task>(() =>
+        {
+            var component = activator.Instances[typeof(T)];
+            var method = typeof(T).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).Single(item => item.Name == name && item.GetParameters().Length == args.Length);
+            return (Task)method.Invoke(component, args)!;
+        });
 
         public Task Invoke<T>(string name, params object?[] args) where T : IComponent => renderer.Dispatcher.InvokeAsync(async () =>
         {
