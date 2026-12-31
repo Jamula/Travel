@@ -861,8 +861,10 @@ test("an older parent probe 404 cannot clear a newer same-route refresh", async 
   await sendMessage(page, "Synthetic older parent probe");
   await expect.poll(() => state.readStarted).toBe(true);
   state.archiveAccess = 200;
+  const sessionsBeforeRefresh = state.sessionRequests;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(page.getByText(memory.body, { exact: true })).toBeVisible();
+  await expect.poll(() => state.sessionRequests).toBeGreaterThan(sessionsBeforeRefresh);
   state.releaseRead();
   await expect.poll(() => state.readReleased).toBe(true);
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });

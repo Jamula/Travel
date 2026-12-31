@@ -187,6 +187,19 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_offline_itinerary_fallback_404_rechecks_parent_before_clearing()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.FirstItineraryStatus = 0;
+        host.ItineraryStatus = 404;
+        host.ParentStatus = 200;
+        await host.Invoke<Trip>("Refresh");
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
     [DataRow(200, false)]
     [DataRow(404, true)]
     public async Task Trip_refresh_itinerary_404_clears_only_when_parent_access_is_denied(int parent, bool clear)
@@ -553,6 +566,31 @@ public sealed class WebBehaviorTests
         Assert.AreEqual(forget, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
         Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
         Assert.AreEqual(2, host.Requests.Count(path => path == "/api/v1/trips/trip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_clears_confirmed_revocation_without_another_probe()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.SessionStatus = 401;
+        await host.Invoke<Trip>("Reconnect");
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual(401, host.Field<Trip, int>("status"));
+        Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_keeps_the_user_when_session_preflight_is_unavailable()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("user", "synthetic-user");
+        host.SessionStatus = 503;
+        await host.Invoke<Trip>("Reconnect");
+        Assert.AreEqual("synthetic-user", host.Field<Trip, string>("user"));
+        Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
     }
 
     [TestMethod]
@@ -1503,6 +1541,8 @@ public sealed class WebBehaviorTests
         public int ReservationStatus { get; set; } = 200;
         public int DocumentsStatus { get; set; } = 200;
         public int ItineraryStatus { get; set; } = 200;
+        public int? FirstItineraryStatus { get; set; }
+        private int itineraryReads;
         public int ReadinessStatus { get; set; } = 200;
         public bool UnreadableReadiness { get; set; }
         public int OidcCompletionStatus { get; set; } = 200;
@@ -1598,7 +1638,7 @@ public sealed class WebBehaviorTests
                 path == "/api/v1/trips/trip" && isMutation == false && Requests.Count(item => item == path) > 1 ? ParentStatus :
                 path.EndsWith("/reservation-editor") ? ReservationStatus :
                 path.EndsWith("/documents") ? DocumentsStatus :
-                path.EndsWith("/itinerary") && method == HttpMethod.Get ? ItineraryStatus :
+                path.EndsWith("/itinerary") && method == HttpMethod.Get ? NextItineraryStatus() :
                 path.EndsWith("/readiness") ? ReadinessStatus :
                 path.Contains("/oidc/complete/") ? OidcCompletionStatus :
                 isMutation ? MutationStatus : 200);
@@ -1651,6 +1691,12 @@ public sealed class WebBehaviorTests
             return Json(status, JsonSerializer.Serialize(value, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         }
 
+        private int NextItineraryStatus()
+        {
+            var status = FirstItineraryStatus is int first && itineraryReads == 0 ? first : ItineraryStatus;
+            itineraryReads++;
+            return status;
+        }
         public static HttpResponseMessage Json(int status, string content) => new((HttpStatusCode)status) { Content = new StringContent(content, Encoding.UTF8, "application/json") };
         public async ValueTask DisposeAsync() { await renderer.DisposeAsync(); await services.DisposeAsync(); }
     }

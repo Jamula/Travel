@@ -514,19 +514,31 @@ else if (trip is not null)
         if (Id.Length == 0 || disposed) return;
         readinessUnavailable = false;
         readinessGeneration++;
+        refreshVersion++;
         var tripId = Id;
         var navigation = navigationVersion;
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;
         var session = await Api.SessionAsync(false);
-        if (await AccessDenied(tripId, session.Status, navigation, false, version, authorization))
+        if (!Current(tripId, navigation)) return;
+        if (session.Status == 401 && authorization == Api.AuthorizationGeneration && await Api.ClearPrivateAsync(authorization))
+        {
+            await AccessDenied(tripId, 401, navigation, true, version, authorization + 1);
+            if (Current(tripId, navigation)) StateHasChanged();
+            return;
+        }
+        if (session.Status == 401)
+        {
+            await AccessDenied(tripId, 401, navigation, false, version, authorization);
+            if (Current(tripId, navigation)) StateHasChanged();
+            return;
+        }
+        if (session.IsSuccess) user = session.Value?.UserId;
+        if (!session.IsSuccess || user is null)
         {
             if (Current(tripId, navigation)) StateHasChanged();
             return;
         }
-        if (!Current(tripId, navigation)) return;
-        user = session.Value?.UserId;
-        if (user is null) return;
         await Replay();
         if (!Current(tripId, navigation)) return;
         var outcome = notice;
@@ -592,10 +604,11 @@ else if (trip is not null)
         if (itineraryResult.Status == 0)
         {
             var cached = await Api.ItineraryAsync(tripId, false);
-            if (cached.Status is 401 or 404 && await AccessDenied(tripId, cached.Status, navigation, false, version, authorization)) return new(cached.Status, null, cached.Error);
             if (!CurrentRequest(tripId, navigation, version, authorization)) return itineraryResult;
-            if (cached.Status is 401 or 404) itineraryResult = new(cached.Status, null, cached.Error);
-            else if (itineraryDetails is null) itinerary = cached.Value;
+            if (cached.Status == 401 && await AccessDenied(tripId, cached.Status, navigation, false, version, authorization)) return new(cached.Status, null, cached.Error);
+            if (!CurrentRequest(tripId, navigation, version, authorization)) return itineraryResult;
+            if (cached.Status == 404) itineraryResult = new(cached.Status, null, cached.Error);
+            else if (cached.Status != 401 && itineraryDetails is null) itinerary = cached.Value;
         }
         if (itineraryResult.Status == 404)
         {
