@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -430,7 +431,7 @@ const mock = (failure = "", mintedToken) => {
 
 test("Azure verification allows explicit foundation preview but blocks missing API for promotion", async () => {
   const { requests, fetchImpl } = mock("anonymous-auth");
-  await verify({ origin, buildId: sha, requireApi: false, fetchImpl, sleep: noDelay, log: quiet });
+  await verify({ origin, buildId: sha, environment: "preview", requireApi: false, fetchImpl, sleep: noDelay, log: quiet });
   assert.deepEqual(requests.map(item => item.path), ["/", "/build.json", "/api/live"]);
   for (const failure of ["anonymous-auth", "anonymous-mcp", "readiness", "missing-handler", "missing-tool", "missing-feedback-tool", "rpc-error", "wrong-rpc-id", "trip"]) {
     const failed = mock(failure);
@@ -445,7 +446,15 @@ test("Azure verification allows explicit foundation preview but blocks missing A
 });
 
 test("Azure preflight reports only missing mandatory inputs and treats the MCP token as optional when minting", async t => {
-  const tokenFile = join(fixture(t), "token");
+  const previousRunner = process.env.RUNNER_TEMP;
+  const runner = mkdtempSync(join(tmpdir(), "travel-release-token-"));
+  process.env.RUNNER_TEMP = runner;
+  t.after(() => {
+    if (previousRunner === undefined) delete process.env.RUNNER_TEMP;
+    else process.env.RUNNER_TEMP = previousRunner;
+    rmSync(runner, { recursive: true, force: true });
+  });
+  const tokenFile = join(runner, "azure-preview-mcp-token");
   const mintedToken = "a".repeat(43);
   const { requests, fetchImpl } = mock("", mintedToken);
   const options = { ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
@@ -461,8 +470,13 @@ test("Azure preflight reports only missing mandatory inputs and treats the MCP t
     });
   }
   assert.deepEqual(requests, []);
-  await verify(options);
-  assert.equal(await readFile(tokenFile, "utf8"), mintedToken);
+  if (typeof constants.O_NOFOLLOW === "number" && constants.O_NOFOLLOW > 0) {
+    await verify(options);
+    assert.equal(await readFile(tokenFile, "utf8"), mintedToken);
+  } else {
+    await assert.rejects(verify(options), /cannot be opened without no-follow support/);
+    await assert.rejects(readFile(tokenFile, "utf8"), { code: "ENOENT" });
+  }
   const grant = requests.find(item => item.path === "/api/v1/mcp/authorizations");
   assert.equal(grant.options.headers["X-Travel-CSRF"], credentials.csrf);
   assert.equal(grant.options.headers.Origin, origin);
