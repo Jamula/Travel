@@ -445,7 +445,8 @@ test("Azure verification allows explicit foundation preview but blocks missing A
 });
 
 test("Azure preflight reports only missing mandatory inputs and treats the MCP token as optional when minting", async t => {
-  const tokenFile = join(fixture(t), "token");
+  const tokenFile = join(process.cwd(), "azure-preview-mcp-token");
+  t.after(() => rmSync(tokenFile, { force: true }));
   const mintedToken = "a".repeat(43);
   const { requests, fetchImpl } = mock("", mintedToken);
   const options = { ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
