@@ -1239,6 +1239,8 @@ public sealed class CoverageGapCosmosStoreTests
                     string.CompareOrdinal(item.GetValueOrDefault("tripitGeneration"), Text(parameters, "@generation")) < 0), parameters, text);
             if (text.Contains("NOT IS_DEFINED(c.tripitOwnerId)", StringComparison.Ordinal))
                 return Finish(WithExtra(OfType(parameters).Where(item => item.GetValueOrDefault("tripId") == Text(parameters, "@trip") && !item.ContainsKey("tripitOwnerId")), ExtraLegacyTripIt), parameters, text);
+            if (text.Contains("AS validUser", StringComparison.Ordinal))
+                return MembershipSnapshot(parameters);
             if (text.Contains("c.memberUserId = @user", StringComparison.Ordinal))
                 return Finish(OfType(parameters, "member").Where(item => item.GetValueOrDefault("memberUserId") == Text(parameters, "@user")), parameters, text);
             if (text.Contains("NOT IS_DEFINED(c.memberUserId)", StringComparison.Ordinal))
@@ -1318,6 +1320,54 @@ public sealed class CoverageGapCosmosStoreTests
             foreach (var id in extra)
                 if (seen.Add(id) && items.TryGetValue(id, out var item)) list.Add(item);
             return list;
+        }
+
+        private List<Dictionary<string, string>> MembershipSnapshot(IReadOnlyDictionary<string, object?> parameters)
+        {
+            var user = Text(parameters, "@user") ?? "";
+            var rows = new List<Dictionary<string, string>>();
+            foreach (var item in items.Values.Where(item => item.GetValueOrDefault("type") == "member"))
+            {
+                var indexed = item.ContainsKey("memberUserId");
+                if (indexed && item.GetValueOrDefault("memberUserId") != user) continue;
+                rows.Add(ProjectMembership(item, user, indexed));
+            }
+            foreach (var id in ExtraLegacyMembers)
+            {
+                if (!rows.Any(row => row.GetValueOrDefault("id") == id))
+                    rows.Add(new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["id"] = id, ["source"] = "missing", ["validUser"] = "false", ["data"] = ""
+                    });
+            }
+            return rows;
+        }
+
+        private static Dictionary<string, string> ProjectMembership(Dictionary<string, string> item, string user, bool indexed)
+        {
+            var data = item.GetValueOrDefault("data") ?? "";
+            var userId = MemberUser(data);
+            var selected = indexed || userId == user;
+            var valid = indexed || !string.IsNullOrWhiteSpace(userId);
+            return new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["id"] = selected ? item.GetValueOrDefault("id") ?? "" : "",
+                ["tripId"] = selected ? item.GetValueOrDefault("tripId") ?? "" : "",
+                ["data"] = selected ? data : "",
+                ["_etag"] = selected ? item.GetValueOrDefault("_etag") ?? "" : "",
+                ["source"] = indexed ? "indexed" : "legacy",
+                ["validUser"] = valid ? "true" : "false"
+            };
+        }
+
+        private static string? MemberUser(string data)
+        {
+            try
+            {
+                using var json = JsonDocument.Parse(string.IsNullOrWhiteSpace(data) ? "{}" : data);
+                return json.RootElement.TryGetProperty("user_id", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+            }
+            catch (JsonException) { return null; }
         }
 
         private static List<Dictionary<string, string>> Finish(IEnumerable<Dictionary<string, string>> rows, IReadOnlyDictionary<string, object?> parameters, string text)

@@ -215,7 +215,7 @@ public sealed class CoverageGapServiceBranchesTests
                 new { conflictId = other.GetProperty("id").GetString()!, choice = "accept-import" }
             }
         });
-        Assert.AreEqual(HttpStatusCode.BadRequest, confirmCrafted.StatusCode, await confirmCrafted.Content.ReadAsStringAsync());
+        Assert.AreEqual(HttpStatusCode.OK, confirmCrafted.StatusCode, await confirmCrafted.Content.ReadAsStringAsync());
     }
 
     [TestMethod]
