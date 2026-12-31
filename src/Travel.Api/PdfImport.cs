@@ -929,13 +929,13 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     {
         if (polygon.ValueKind != JsonValueKind.Array || polygon.GetArrayLength() < 8 || polygon.GetArrayLength() % 2 != 0) return null;
         double left = double.MaxValue, bottom = double.MaxValue, right = double.MinValue, top = double.MinValue;
-        var index = 0;
-        foreach (var point in polygon.EnumerateArray())
+        var count = polygon.GetArrayLength();
+        for (var index = 0; index < count; index++)
         {
-            if (!point.TryGetDouble(out var value)) return null;
+            var point = polygon[index];
+            if (point.ValueKind != JsonValueKind.Number || !point.TryGetDouble(out var value)) return null;
             if (index % 2 == 0) { left = Math.Min(left, value); right = Math.Max(right, value); }
             else { bottom = Math.Min(bottom, value); top = Math.Max(top, value); }
-            index++;
         }
         return right <= left || top <= bottom ? null : (left, bottom, right, top);
     }
@@ -975,7 +975,6 @@ public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
 
     private PdfDraft? Insert(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now, int generation)
     {
-        if (generations.GetOrAdd(tripId, 0) != generation) return null;
         Sweep();
         if (entries.Count >= Capacity) return null;
         var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();

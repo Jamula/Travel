@@ -677,6 +677,49 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Sweep_cancellation_is_not_logged_as_a_cleanup_failure()
+    {
+        var cancelling = new CancellingSweep();
+        var logs = new CaptureLoggerProvider();
+        var sweeper = new PdfDraftSweeper(cancelling, logs.CreateLogger<PdfDraftSweeper>());
+        await sweeper.StartAsync(CancellationToken.None);
+        Assert.IsTrue(await cancelling.Entered.Task.WaitAsync(TimeSpan.FromSeconds(4)));
+        await sweeper.StopAsync(CancellationToken.None);
+        Assert.IsFalse(logs.Messages.Any(message => message.Contains("pdf_import.sweep", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Local_page_with_too_many_rows_is_rejected()
+    {
+        var lines = Enumerable.Range(0, 401).Select(index => $"R{index}").ToArray();
+        var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(async () =>
+            await new LocalPdfLayoutProvider().Read(PdfFixtures.Document([lines], leading: 4, pageHeight: 2000), default));
+        Assert.AreEqual("pdf_too_complex", failure.Code);
+    }
+
+    [TestMethod]
+    public async Task Table_regions_ignore_a_degenerate_box_and_ambiguous_header_text()
+    {
+        var pages = await ReadLayout(new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                    {"content":"Category","polygon":[1,1,20,1,20,8,1,8]},
+                    {"content":"Category"},
+                    {"content":"Notes","polygon":[1,1,2,true,3,3,4,4]},
+                    {"content":"lodging","polygon":[0,0,0,0,0,0,0,0]}]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1,"polygon":[1,1,20,1,20,8,1,8]}]},
+                    {"rowIndex":1,"columnIndex":0,"content":"lodging","boundingRegions":[{"pageNumber":1,"polygon":[1,10,20,10,20,18,1,18]}]}
+                  ]}]}}
+                """
+        });
+        Assert.IsTrue(pages[0].Lines.Contains("Category"));
+        Assert.IsTrue(pages[0].Lines.Contains("Notes"));
+        Assert.IsTrue(pages[0].Lines.Contains("lodging"));
+    }
+
+    [TestMethod]
     public async Task Visible_rejections_cover_unsafe_provider_and_capacity_paths()
     {
         await using var host = await Host.Start();
@@ -1754,6 +1797,18 @@ file sealed class RevokingLocal : LocalPdfLayoutProvider
     }
 }
 
+file sealed class CancellingSweep : IPdfDraftSweep
+{
+    public TaskCompletionSource<bool> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public int Sweep()
+    {
+        Entered.TrySetResult(true);
+        Thread.Sleep(300);
+        throw new OperationCanceledException();
+    }
+}
+
 file sealed class FailingThenRealSweep(PdfDraftStore store) : IPdfDraftSweep
 {
     private int calls;
@@ -1769,7 +1824,7 @@ file sealed class FailingThenRealSweep(PdfDraftStore store) : IPdfDraftSweep
 
 public static class PdfFixtures
 {
-    public static byte[] Document(string[][] pages, bool encrypted = false, bool table = false, bool compressed = false)
+    public static byte[] Document(string[][] pages, bool encrypted = false, bool table = false, bool compressed = false, int leading = 18, int pageHeight = 792)
     {
         var objects = new List<string> { "", "<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>" };
         var pageIds = new List<int>();
@@ -1778,14 +1833,14 @@ public static class PdfFixtures
             var page = objects.Count;
             var content = page + 1;
             pageIds.Add(page);
-            var commands = new StringBuilder("BT /F1 12 Tf 40 740 Td\n");
+            var commands = new StringBuilder($"BT /F1 12 Tf 40 {pageHeight - 52} Td\n");
             for (var index = 0; index < lines.Length; index++)
             {
                 var line = lines[index];
                 if (table && index % 2 == 1)
                     commands.Append("100 0 Td\n");
                 commands.Append('(').Append(line.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)")).Append(") Tj\n");
-                commands.Append(table && index % 2 == 0 ? "\n" : table ? " -100 -18 Td\n" : " 0 -18 Td\n");
+                commands.Append(table && index % 2 == 0 ? "\n" : table ? $" -100 -{leading} Td\n" : $" 0 -{leading} Td\n");
             }
             commands.Append("ET");
             var stream = commands.ToString();
@@ -1796,7 +1851,7 @@ public static class PdfFixtures
                 using (var zlib = new ZLibStream(target, CompressionLevel.SmallestSize, leaveOpen: true)) zlib.Write(streamBytes);
                 streamBytes = target.ToArray();
             }
-            objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content} 0 R >>");
+            objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 {pageHeight}] /Resources << /Font << /F1 3 0 R >> >> /Contents {content} 0 R >>");
             objects.Add($"<< /Length {streamBytes.Length}{(compressed ? " /Filter /FlateDecode" : "")} >>\nstream\n{Encoding.Latin1.GetString(streamBytes)}\nendstream");
         }
         objects[2] = $"<< /Type /Pages /Kids [{string.Join(" ", pageIds.Select(id => $"{id} 0 R"))}] /Count {pages.Length} >>";
