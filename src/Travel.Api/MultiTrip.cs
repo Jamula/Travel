@@ -204,7 +204,10 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
             Actor(context), tripId, userId, role, Now, tripId, Actor(context), userId, operation, tripId, userId, operation, tripId, userId,
             operation, role, tripId, userId, tripId], token);
         if (result.First is not null && operation != "add" && role != "owner")
+        {
+            context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
             await TripItService.CleanupOwnership(data, tripId, userId!, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+        }
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role, removed = false });
     }
 
