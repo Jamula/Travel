@@ -1820,6 +1820,112 @@ public sealed class WebBehaviorTests
     private static ManualReservation Reservation() => new("reservation", "reservation", "Synthetic reservation", "hotel", "unverified", "source", "manual:reservation", "unverified", null, false, null, null, null, null, 3, false, false);
     private static TransferBuffer Transfer() => new("transfer", "transfer", "Synthetic transfer", "source", "source-reference", "https://example.test/transfer", null, "Origin", "Destination", null, null, "UTC", 20, 60, "insufficient", "unverified", "unverified", "unverified", false, null, false);
 
+    [TestMethod]
+    public async Task Pages_render_signed_in_empty_and_failure_states()
+    {
+        await using var host = new Host();
+        await host.Render<Help>();
+        Assert.Contains("Create MCP token", await host.Html<Help>());
+        await host.Invoke<Help>("Grant");
+        Assert.Contains("synthetic-mcp-token", await host.Html<Help>());
+        await host.Invoke<Help>("Revoke");
+        Assert.Contains("MCP token revoked.", await host.Html<Help>());
+
+        await using var signedOut = new Host { SessionStatus = 401 };
+        await signedOut.Render<Help>();
+        Assert.Contains("Sign in with an invitation", await signedOut.Html<Help>());
+
+        await host.Render<Templates>();
+        Assert.Contains("Synthetic template", await host.Html<Templates>());
+        host.Set<Templates>("name", "Synthetic template");
+        host.Set<Templates>("entry", "Synthetic day");
+        await host.Invoke<Templates>("Create");
+        host.Set<Templates>("selected", new TemplateDetail("template", "Synthetic template", null, null, [new("entry", "Synthetic day", 1, 0)]));
+        host.Set<Templates>("title", "Synthetic trip");
+        host.Set<Templates>("slug", "synthetic-trip");
+        host.Set<Templates>("rename", "Renamed template");
+        await host.Invoke<Templates>("Select", "template");
+        await host.Invoke<Templates>("Rename");
+        await host.Invoke<Templates>("Clone");
+        await host.Invoke<Templates>("Delete", "template");
+        Assert.IsNotNull(await host.Html<Templates>());
+
+        await host.Render<Trips>();
+        Assert.Contains("Synthetic trip", await host.Html<Trips>());
+        await host.Invoke<Trips>("Select", "trip");
+        host.Set<Trips>("title", "Synthetic trip");
+        host.Set<Trips>("slug", "synthetic-trip");
+        await host.Invoke<Trips>("Create");
+        host.Set<Trips>("templateName", "Synthetic template");
+        await host.Invoke<Trips>("Snapshot");
+        host.Set<Trips>("memberId", "33333333-3333-4333-8333-333333333333");
+        await host.Invoke<Trips>("Add");
+        var member = new ManagedMember("33333333-3333-4333-8333-333333333333", "Synthetic traveler", "viewer");
+        await host.Invoke<Trips>("Change", member, "editor");
+        await host.Invoke<Trips>("Remove", member);
+        await host.Invoke<Trips>("ToggleArchive");
+        Assert.IsNotNull(await host.Html<Trips>());
+    }
+
+    [TestMethod]
+    public async Task Trip_renders_import_review_and_access_states()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("status", 401);
+        host.Set<Trip>("loading", false);
+        await host.Rerender<Trip>();
+        Assert.Contains("sign in", await host.Html<Trip>());
+        host.Set<Trip>("status", 404);
+        await host.Rerender<Trip>();
+        Assert.Contains("unavailable", await host.Html<Trip>());
+        host.Set<Trip>("status", 403);
+        await host.Rerender<Trip>();
+        Assert.Contains("permission", await host.Html<Trip>());
+        host.Set<Trip>("status", 0);
+        host.Set<Trip>("offline", new OfflineState(true, 1, false));
+        await host.Rerender<Trip>();
+        Assert.Contains("offline", await host.Html<Trip>());
+        host.Set<Trip>("offline", null);
+        host.Set<Trip>("message", "Synthetic trip message");
+        await host.Rerender<Trip>();
+        Assert.Contains("Synthetic trip message", await host.Html<Trip>());
+
+        var conflict = new ImportConflict("conflict", "reservation", "target", "source", "other", "Synthetic conflict")
+        {
+            Candidates = [new("candidate-a", "Synthetic candidate"), new("candidate-b", "Other candidate", CandidateId: "candidate-b")]
+        };
+        var draft = new ImportDraft("draft", "trip", 2, "draft", Duplicates: 1)
+        {
+            Sources = [new("source", "key", "synthetic-ref", "calendar", "suggested", "2027-04-02T00:00:00Z", JsonSerializer.SerializeToElement("high"), JsonSerializer.SerializeToElement(new[] { "gate" }))],
+            Changes = [new("flight", "key", "Synthetic flight", "suggested", "source", "synthetic-ref", "add") { DuplicateKeys = ["key"], Unknowns = JsonSerializer.SerializeToElement(new[] { "gate" }), LocalDate = "2027-04-02" }],
+            Conflicts = [conflict],
+            Counts = new(1, 1, 1, 0, 1, 1),
+            DuplicateKeys = ["key"],
+            Warnings = JsonSerializer.SerializeToElement(new[] { "synthetic-warning" }),
+            Candidates = [new("candidate", "calendar", "Synthetic flight", "suggested", "source", "synthetic-ref", "add") { CandidateId = "candidate", Location = null }]
+        };
+        host.Set<Trip>("status", 200);
+        host.Set<Trip>("message", null);
+        host.Set<Trip>("trip", new TripSummary("trip", "synthetic-trip", "Synthetic trip", 1, "owner"));
+        host.Set<Trip>("importCapability", true);
+        host.Set<Trip>("importDraft", draft);
+        host.Set<Trip>("importCalendar", "Synthetic calendar");
+        host.Set<Trip>("importSource", "TripIt calendar");
+        host.Set<Trip>("importError", "Synthetic import error");
+        host.Set<Trip>("importNotice", "Synthetic import notice");
+        host.Set<Trip>("importInputSource", "icalendar");
+        await host.Rerender<Trip>();
+        var html = await host.Html<Trip>();
+        Assert.Contains("Import trip data", html);
+        Assert.Contains("Synthetic conflict", html);
+        await host.Invoke<Trip>("ChooseConflict", "conflict", "accept-import");
+        await host.Invoke<Trip>("ChooseCandidate", "conflict", "candidate-b");
+        await host.Invoke<Trip>("ChooseConflict", "conflict", "keep-existing");
+        await host.Invoke<Trip>("ChooseConflict", "conflict", "skip");
+        Assert.Contains("Import trip data", await host.Html<Trip>());
+    }
+
     private sealed class Host : IAsyncDisposable
     {
         private readonly ServiceProvider services;
@@ -1895,6 +2001,11 @@ public sealed class WebBehaviorTests
             return (Task)method.Invoke(component, args)!;
         });
 
+        public Task Rerender<T>() where T : IComponent => renderer.Dispatcher.InvokeAsync(() =>
+        {
+            typeof(ComponentBase).GetMethod("StateHasChanged", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instances[typeof(T)], null);
+        });
+
         public Task Invoke<T>(string name, params object?[] args) where T : IComponent => renderer.Dispatcher.InvokeAsync(async () =>
         {
             var component = activator.Instances[typeof(T)];
@@ -1960,8 +2071,9 @@ public sealed class WebBehaviorTests
                 "/api/v1/trips" when method != HttpMethod.Get => ManagedTrip,
                 "/api/v1/trips" => new { trips = new[] { new { id = "trip", title = "Synthetic trip", role = "owner" } } },
                 "/api/v1/trips/old" => Managed() with { Id = "old", Role = "viewer" },
+                "/api/v1/mcp/authorizations" or "/api/v1/mcp/authorizations/grant" => new { id = "grant", token = "synthetic-mcp-token", tripId = "trip", scope = "read", expiresAt = "2027-04-02T00:00:00Z", revoked = true },
                 "/api/v1/trips/trip" when method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" && ManagedSelection => ManagedTrip,
-                "/api/v1/trips/trip" => new { id = "trip", title = "Synthetic trip", role = "editor", revision = 1 },
+                "/api/v1/trips/trip" => new { id = "trip", slug = "synthetic-trip", title = "Synthetic trip", role = "editor", revision = 1, state = "active" },
                 "/api/v1/trips/trip/collaboration" => new { id = "trip", title = "Synthetic title", role = "editor", revision = 9 },
                 "/api/v1/trips/trip/itinerary" when method == HttpMethod.Get => new { itinerary = new[] { Entry() } },
                 "/api/v1/trips/trip/itinerary" or "/api/v1/trips/trip/itinerary/entry" or "/api/v1/trips/trip/itinerary/new" or "/api/v1/trips/trip/itinerary/not-displayed" => ItineraryMutation,
