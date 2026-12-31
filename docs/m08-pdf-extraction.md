@@ -45,9 +45,11 @@ expire 15 minutes after creation, not after each read. The process-local
 cache is not durable or shared between instances. The source reference is an
 opaque draft ID, not a filename or a booking reference. No raw PDF or raw
 text is persisted, and no trip record is changed. The upload buffer is a
-fixed 1 MiB array allocated after the access and size checks, so growth
-cannot leave an uncleared copy. That buffer, the read chunk, and the parsed
-copy are cleared on rejection, failure, and cancellation as well as success.
+fixed 1 MiB array allocated after the access and size checks and only after
+one of two upload slots is free, so growth and concurrent small uploads
+cannot leave an uncleared copy or reserve a buffer while waiting. That
+buffer, the read chunk, and the parsed copy are cleared on rejection,
+failure, and cancellation as well as success.
 
 Types are `flight`, `lodging` and `ground`. `category`, `origin`,
 `destination`, `flightNumber`, `startsAtUtc`, `endsAtUtc`, `timeZone`,
@@ -91,18 +93,23 @@ retention exception; it is not a substitute for owner approval of the transfer.
 If the owner role is lost while the local extractor is reading, Azure is not
 called. If it is lost during the provider call, including a provider failure,
 timeout, or cancellation, the original error is preserved and any draft for
-that trip is purged. A cell whose regions span more than one page is rejected
+that trip is purged. If that ownership check times out or throws, the drafts
+are still purged and the failed check is counted with fixed operation and
+outcome fields only. A cell whose regions span more than one page is rejected
 rather than attributed to the first page. The Functions host starts and stops
 the draft sweeper. Cleanup failures are logged with fixed operation and
 outcome fields only, then retried without reviving expired drafts.
 Structured table cells keep their row, column, and page. Headers, including a
-column the field allowlist does not recognize, carry to later pages and apply
-before the pair heuristic. A category cell with `rowSpan` stays with each row
-it covers. A row of alternating labels and values is data, not a header, and
-an unsupported category value still ends the active booking. A recognized
-label is not consumed as another field's value. Placement is parsed once per
-line and uses cell spans or regions, not page-wide text matching. A row with
-only a page number is not reconstructed over existing lines. An absent `spans`
+column the field allowlist does not recognize, are distinguished from data by
+provider header metadata, the active columns, and a following data row. They
+carry to later pages, are removed from the raw line stream, and apply before
+the pair heuristic. A category cell with `rowSpan` opens each covered row on
+its original page and is not emitted again on a later page. A row of
+alternating labels and values keeps pair order. An unsupported category value
+still ends the active booking. A recognized label, including `Hotel`, is not
+consumed as another field's value. Placement is parsed once per line. Only a
+cell on the current page can anchor a reconstructed line. A row with only a
+page number is not reconstructed over existing lines. An absent `spans`
 property remains optional; a present span that is not an array or is invalid
 is rejected even when the cell has no usable page and is otherwise skipped. Repeated bookings
 stay separate and an unrelated line is not dropped or reused. Azure processing is **not guaranteed $0**: see
