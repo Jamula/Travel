@@ -248,6 +248,7 @@ public static class TripImportReview
     {
         if (await Owner(tripId, context, data, token) is { } denied) return denied;
         var latest = (await data.Query(ImportSql.Draft, [tripId, draftId], token)).First;
+        if (await Owner(tripId, context, data, token) is { } lost) return lost;
         if (latest is { } current && current.Text("state") == state && current.Number("revision") == revision + 1)
             return await replay(current);
         if (latest is { } advanced && state == "committed" && advanced.Text("state") == "rolled_back" && advanced.Number("revision") > revision)

@@ -327,6 +327,10 @@ public sealed class TripImportReviewTests
         await host.Query("UPDATE m08_import_drafts SET state='confirmed', revision=2 WHERE id=?", [committedId]);
         gate.Mode = "commit-then-rollback-demote-during-view";
         await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 2 });
+        await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
+        await host.Query("UPDATE m08_import_drafts SET state='confirmed', revision=2 WHERE id=?", [committedId]);
+        gate.Mode = "stale-demote-during-draft";
+        await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 2 });
     }
 
     private static async Task AssertDenied(Host host, string method, string path, Session session, object body)
@@ -401,6 +405,16 @@ public sealed class TripImportReviewTests
                 var result = await inner.Query(sql, parameters, cancellationToken);
                 await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND user_id=?", [parameters[0], parameters[1]], cancellationToken);
                 return result;
+            }
+            if (Mode == "stale-demote-during-draft" && sql.Contains("INSERT INTO m08_import_commands", StringComparison.Ordinal))
+            {
+                Mode = "demote-on-draft";
+                await inner.Query("UPDATE m08_import_drafts SET revision=revision+5 WHERE trip_id=? AND id=?", [parameters[1], parameters[2]], cancellationToken);
+            }
+            if (Mode == "demote-on-draft" && sql.Contains("selections,import_id,created_import FROM m08_import_drafts", StringComparison.Ordinal))
+            {
+                Mode = null;
+                await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND role='owner'", [parameters[0]], cancellationToken);
             }
             if (Mode is "demote-during-view" or "remove-during-view" && sql.Contains("FROM trip_imports WHERE trip_id", StringComparison.Ordinal))
             {
