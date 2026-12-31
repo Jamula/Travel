@@ -44,7 +44,10 @@ owner-only; delete returns a receipt (`id`, `draftId`, `state: deleted`,
 expire 15 minutes after creation, not after each read. The process-local
 cache is not durable or shared between instances. The source reference is an
 opaque draft ID, not a filename or a booking reference. No raw PDF or raw
-text is persisted, and no trip record is changed.
+text is persisted, and no trip record is changed. The upload buffer is a
+fixed 1 MiB array allocated after the access and size checks, so growth
+cannot leave an uncleared copy. That buffer, the read chunk, and the parsed
+copy are cleared on rejection, failure, and cancellation as well as success.
 
 Types are `flight`, `lodging` and `ground`. `category`, `origin`,
 `destination`, `flightNumber`, `startsAtUtc`, `endsAtUtc`, `timeZone`,
@@ -77,7 +80,12 @@ Azure is optional and disabled by default. The adapter calls the
 owner must explicitly request Azure mode and approve the specific transfer;
 synthetic data is the only enabled classification by default. Arbitrary uploads
 require the explicit runtime real-document gate even when labeled synthetic;
-client classification alone is not trusted. Azure processing is **not guaranteed $0**: see
+client classification alone is not trusted. Structured table cells keep
+their row, column, and page. Headers carry to later pages of the same table,
+and each value's evidence stays on the page where that cell was read. A row
+of alternating labels and values is data, not a header. Placement and overlap
+use cell spans or regions, not page-wide text matching, so repeated bookings
+stay separate and an unrelated line is not dropped or reused. Azure processing is **not guaranteed $0**: see
 [current Azure pricing](https://azure.microsoft.com/en-us/pricing/details/document-intelligence/).
 No Azure resource is provisioned by this work, no paid usage is authorized,
 and no live service call or real document processing is claimed. The adapter
