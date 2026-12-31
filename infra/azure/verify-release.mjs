@@ -84,7 +84,9 @@ function containedTokenPath(value) {
 }
 
 function openPrivateToken(path, flags) {
-  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  const noFollow = constants.O_NOFOLLOW;
+  if (typeof noFollow !== "number" || !(noFollow > 0))
+    throw new Error("Release token file cannot be opened without no-follow support");
   try { return openSync(path, flags | noFollow, 0o600); }
   catch (error) {
     if (error.code !== "ELOOP" && error.code !== "EPERM") throw error;
@@ -306,7 +308,7 @@ export async function verify({
       continue;
     }
     // The verified token is intentionally handed to later steps in the same runner job.
-    // Never follow a symlink or reuse an existing file's permissions.
+    // Never follow a symlink, open without no-follow support, or reuse an existing file's permissions.
     if (token !== undefined) writePrivateToken(privateTokenPath, canonicalReleaseToken(token));
     log.log(`Azure ${preflight ? "preflight" : "verification"} ${mode === "authenticated" ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
     return;

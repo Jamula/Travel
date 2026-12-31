@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +24,18 @@ function isolatedToken(t, name = "azure-preview-mcp-token") {
     rmSync(root, { recursive: true, force: true });
   });
   return join(root, name);
+}
+const noFollowSupported = typeof constants.O_NOFOLLOW === "number" && constants.O_NOFOLLOW > 0;
+const missingNoFollow = /cannot be opened without no-follow support/;
+async function settleMint(promise, tokenFile, expected) {
+  if (noFollowSupported) {
+    await promise;
+    assert.equal(readFileSync(tokenFile, "utf8"), expected);
+    return true;
+  }
+  await assert.rejects(promise, missingNoFollow);
+  assert.throws(() => readFileSync(tokenFile), { code: "ENOENT" });
+  return false;
 }
 const noDelay = () => Promise.resolve();
 const response = (status, body) => new Response(body === undefined ? "html" : JSON.stringify(body), { status });
@@ -146,10 +158,9 @@ test("Azure legacy preflight and production rollback tolerate only missing minim
   const tokenFile = isolatedToken(t);
   const legacy = mock("membership-endpoint-missing");
   const logs = [];
-  await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
+  await settleMint(verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
     preflight: true, mintToken: true, tokenFile, fetchImpl: legacy.fetchImpl, sleep: noDelay,
-    log: { log: message => logs.push(message), error() {} } });
-  assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
+    log: { log: message => logs.push(message), error() {} } }), tokenFile, mcpToken);
   assert.ok(logs.some(message => message.includes("normal post-deployment verification enforces it")));
   assert.equal(legacy.requests.some(({ path }) => path === "/api/v1/trips"), false);
   assert.ok(legacy.requests.some(({ path }) => path === "/api/v1/mcp/authorizations"));
@@ -205,13 +216,12 @@ test("Azure standalone verification rejects another session's bearer token but r
 test("Azure preflight acquires and probes a fresh private MCP token before upload", async t => {
   const tokenFile = isolatedToken(t);
   const { requests, fetchImpl } = mock();
-  await verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
-    preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet });
+  const wroteToken = await settleMint(verify({ ...credentials, mcpToken: undefined, environment: "production", previewOrigin: "https://preview.test",
+    preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet }), tokenFile, mcpToken);
   assert.deepEqual(requests.map(item => item.path), ["/api/live", "/api/v1/auth/session", "/api/mcp",
     "/api/v1/auth/session", "/api/v1/auth/session/trips", "/api/v1/mcp/authorizations", "/api/v1/auth/session", "/api/v1/health",
     "/api/mcp", "/api/mcp", "/api/mcp"]);
-  assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
-  if (process.platform !== "win32") assert.equal((await import("node:fs")).statSync(tokenFile).mode & 0o777, 0o600);
+  if (wroteToken && process.platform !== "win32") assert.equal((await import("node:fs")).statSync(tokenFile).mode & 0o777, 0o600);
   for (const failure of ["grant", "wrong-grant-trip", "wrong-grant-scope", "malformed-grant-token"]) {
     const failed = mock(failure);
     await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
@@ -256,7 +266,7 @@ test("Azure preflight does not overwrite an existing token file or retry a local
   writeFileSync(tokenFile, "existing");
   const { requests, fetchImpl } = mock();
   const options = { ...credentials, preflight: true, mintToken: true, tokenFile, fetchImpl, sleep: noDelay, log: quiet };
-  await assert.rejects(verify(options), { code: "EEXIST" });
+  await assert.rejects(verify(options), noFollowSupported ? { code: "EEXIST" } : missingNoFollow);
   assert.equal(readFileSync(tokenFile, "utf8"), "existing");
   assert.equal(requests.filter(({ path }) => path === "/api/v1/mcp/authorizations").length, 1);
 });
@@ -368,13 +378,11 @@ test("Azure verifier CLI defaults unset and misspelled flags to the full gate", 
 
 test("Azure verifier accepts only the two fixed handoff paths", async t => {
   const tokenFile = isolatedToken(t);
-  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
-    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet });
-  assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
+  await settleMint(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
+    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), tokenFile, mcpToken);
   const production = isolatedToken(t, "azure-production-mcp-token");
-  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: production,
-    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet });
-  assert.equal(readFileSync(production, "utf8"), mcpToken);
+  await settleMint(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: production,
+    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), production, mcpToken);
   for (const value of [join(tmpdir(), "nested", "azure-preview-mcp-token"), join(process.cwd(), "nested", "azure-production-mcp-token")])
     await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: value,
       fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /private preview or production handoff/);
@@ -409,10 +417,18 @@ test("Azure verifier retains the resolved token parent when runner temp is retar
     }
     return fixture.fetchImpl(url, options);
   };
-  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(link, "azure-preview-mcp-token"),
+  const handoffName = "azure-preview-mcp-token";
+  if (!noFollowSupported) {
+    await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(link, handoffName),
+      fetchImpl, sleep: noDelay, log: quiet }), missingNoFollow);
+    assert.throws(() => readFileSync(join(first, handoffName)), { code: "ENOENT" });
+    assert.throws(() => readFileSync(join(second, handoffName)), { code: "ENOENT" });
+    return;
+  }
+  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(link, handoffName),
     fetchImpl, sleep: noDelay, log: quiet });
-  assert.equal(readFileSync(join(first, "azure-preview-mcp-token"), "utf8"), mcpToken);
-  assert.throws(() => readFileSync(join(second, "azure-preview-mcp-token")), { code: "ENOENT" });
+  assert.equal(readFileSync(join(first, handoffName), "utf8"), mcpToken);
+  assert.throws(() => readFileSync(join(second, handoffName)), { code: "ENOENT" });
 });
 
 test("Azure verifier CLI does not follow a symlinked token handoff", t => {
@@ -435,8 +451,70 @@ test("Azure verifier CLI does not follow a symlinked token handoff", t => {
     PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_ENVIRONMENT: "preview" };
   const result = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /must not be a symlink/);
+  assert.match(result.stderr, noFollowSupported ? /must not be a symlink/ : missingNoFollow);
   assert.doesNotMatch(`${result.stdout}${result.stderr}`, /sentinel-token-value/);
+});
+
+test("Azure verifier CLI does not open a handoff when no-follow support is unavailable", t => {
+  const root = mkdtempSync(join(tmpdir(), "travel-token-nofollow-"));
+  const outsideRoot = mkdtempSync(join(tmpdir(), "travel-token-substitute-"));
+  const substitute = join(outsideRoot, "substitute");
+  const sentinel = "substitute-token-value-not-for-logs";
+  const handoff = join(root, "azure-preview-mcp-token");
+  const log = join(root, "opens.log");
+  const hook = join(root, "nofollow-hook.mjs");
+  const wrapper = join(root, "nofollow-fs.mjs");
+  writeFileSync(substitute, sentinel);
+  writeFileSync(handoff, `${mcpToken}\n`, { mode: 0o600 });
+  writeFileSync(hook, `import { registerHooks } from "node:module";
+const wrapper = new URL("./nofollow-fs.mjs", import.meta.url).href;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "node:fs" && context.parentURL?.includes("verify-release.mjs"))
+      return { url: wrapper, shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
+});
+`);
+  writeFileSync(wrapper, `import * as fs from "node:fs";
+const log = process.env.TRAVEL_NOFOLLOW_LOG;
+const substitute = process.env.TRAVEL_NOFOLLOW_SUBSTITUTE;
+const constants = { ...fs.constants };
+if (process.env.TRAVEL_NOFOLLOW_MODE === "zero") constants.O_NOFOLLOW = 0;
+else delete constants.O_NOFOLLOW;
+fs.appendFileSync(log, "wrapper-loaded " + String(constants.O_NOFOLLOW) + "\\n");
+const note = kind => {
+  fs.appendFileSync(log, kind + " " + fs.readFileSync(substitute, "utf8") + "\\n");
+  throw Object.assign(new Error(kind + " followed a handoff"), { code: "EOPENED" });
+};
+export const closeSync = fs.closeSync;
+export const fstatSync = fs.fstatSync;
+export const readSync = () => note("readSync");
+export const realpathSync = fs.realpathSync;
+export const writeSync = fs.writeSync;
+export const openSync = (path, flags, mode) => note("openSync " + path + " " + flags + " " + mode);
+export { constants };
+`);
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outsideRoot, { recursive: true, force: true });
+  });
+  const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
+  for (const mode of ["missing", "zero"]) {
+    writeFileSync(log, "");
+    const env = { ...process.env, RUNNER_TEMP: root, RELEASE_MCP_TOKEN_FILE: handoff, RELEASE_MODE: "verify",
+      PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_ENVIRONMENT: "preview",
+      TRAVEL_NOFOLLOW_LOG: log, TRAVEL_NOFOLLOW_SUBSTITUTE: substitute, TRAVEL_NOFOLLOW_MODE: mode };
+    delete env.RELEASE_MCP_TOKEN;
+    const result = spawnSync(process.execPath, ["--import", pathToFileURL(hook).href, script], { env, encoding: "utf8" });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, missingNoFollow);
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(sentinel));
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(mcpToken));
+    assert.equal(readFileSync(log, "utf8"), mode === "zero" ? "wrapper-loaded 0\n" : "wrapper-loaded undefined\n");
+    assert.equal(readFileSync(substitute, "utf8"), sentinel);
+    assert.equal(readFileSync(handoff, "utf8"), `${mcpToken}\n`);
+  }
 });
 
 test("Azure verifier CLI reads a regular handoff into the authenticated MCP probes", t => {
@@ -477,6 +555,13 @@ globalThis.fetch = async (url, options = {}) => {
     RELEASE_CSRF: "csrf-secret", RELEASE_TRIP_ID: tripId, TRAVEL_TEST_FETCH_LOG: log, TRAVEL_TEST_TOKEN: mcpToken };
   delete env.RELEASE_MCP_TOKEN;
   const result = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, script], { env, encoding: "utf8" });
+  if (!noFollowSupported) {
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, missingNoFollow);
+    assert.throws(() => readFileSync(log, "utf8"), { code: "ENOENT" });
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(mcpToken));
+    return;
+  }
   assert.equal(result.status, 0, result.stderr);
   assert.match(readFileSync(log, "utf8"), new RegExp(`/api/mcp Bearer ${mcpToken}`));
   assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(mcpToken));
@@ -504,9 +589,8 @@ test("Azure verifier requests only approved origins and writes a reconstructed p
   const tokenFile = isolatedToken(t);
   const minted = "Az9_-".repeat(8) + "Az9";
   const granted = mock(undefined, minted);
-  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
-    fetchImpl: granted.fetchImpl, sleep: noDelay, log: quiet });
-  assert.equal(readFileSync(tokenFile, "utf8"), minted);
+  await settleMint(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
+    fetchImpl: granted.fetchImpl, sleep: noDelay, log: quiet }), tokenFile, minted);
   assert.equal(minted.length, 43);
   rmSync(tokenFile, { force: true });
   await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
