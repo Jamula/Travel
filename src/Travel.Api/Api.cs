@@ -213,7 +213,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                 Http.Stamp(now), target, principal.SessionId, Http.Stamp(now)], token);
             if (existing.First is not { } current) return Http.Error(InviteUnavailable);
             if (invite.Value.Text("role") != "owner")
+            {
+                context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(current.Text("trip_id"));
                 await TripItService.CleanupOwnership(data, current.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+            }
             var expiry = DateTimeOffset.Parse(current.Text("expires_at"), CultureInfo.InvariantCulture);
             var currentCsrf = Http.Cookie(context, Http.CsrfCookie) ?? context.Request.Headers[Http.CsrfHeader].ToString();
             Http.SessionCookies(context, Http.Cookie(context, Http.SessionCookie)!, currentCsrf, expiry);
@@ -348,10 +351,11 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.ChangeMember, [TokenService.NewId(), principal.UserId, tripId, userId, body.Role, Now,
             tripId, principal.UserId, tripId, userId, body.Role, tripId, userId, tripId], token);
-        if (result.First is not null && body.Role != "owner")
+        if (result.First is not null)
         {
             context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
-            await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+            if (body.Role != "owner")
+                await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
         }
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = body.Role });
     }

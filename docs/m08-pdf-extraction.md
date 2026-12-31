@@ -101,7 +101,7 @@ observed before that check, so a concurrent purge cannot be followed by a new
 draft from the earlier check. That generation is released once the trip has
 no drafts and no in-flight admission. A failed ownership check before the
 provider call also purges and is counted. Each ownership check revalidates the caller's session, including expiry and revocation, before reading the role. A data-store failure, including the initial ownership query, is recorded as
-`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A membership change or removal on this instance purges that trip's drafts. Drafts remain process-local, so another instance cannot return them. A cell
+`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A successful role change, removal, or owner demotion on this instance purges that trip's drafts. An allowlisted mode is recorded before the initial ownership query. Drafts remain process-local, so another instance cannot return them. A cell
 whose regions span more than one page, or name a page above 25, is rejected
 rather than attributed to the first page. Cells from every table share the
 400-cell page budget. The Functions host starts and stops the draft sweeper. Cleanup
@@ -122,7 +122,7 @@ as `Flight` or `Hotel`. Provider `columnHeader` and `stubHead` cells are
 headers. Header lines are matched by span or region first; text is used only
 when that line is unique and the cell has no placement. An unsupported cell is
 removed from the raw stream even when the row has no supported value. Every
-unplaced copy of an unsupported value is removed, including a copy that remains after a placed match, a repeated name, and a raw label/value form. A category header is removed only when placement ties it to that line. An unanchored row is inserted by span or region order, or rejected when its position cannot be established. A claim never crosses a category boundary. A category that follows its supported fields, or a page-only carried boundary that cannot be placed, is rejected. Headers are removed on their source page when a later page reconstructs the row. A single-word property remains a
+unplaced copy of an unsupported value is removed, including a copy that remains after a placed match, a repeated name, and a raw label/value form. A category header is removed only when placement ties it to that line. Rows that share an insertion point are ordered by span or region, using upward page coordinates. An unanchored row is rejected when existing lines are present but its position cannot be established. A claim never crosses a category boundary. A category that follows its supported fields, or a page-only carried boundary that cannot be placed, is rejected. Headers are removed on their source page when a later page reconstructs the row. A single-word property remains a
 value, not a new header, unless a later non-pair row places data under it. A row of
 alternating labels and values keeps pair order. An unsupported category value
 still ends the active booking. A recognized label, including `Hotel`, is not
