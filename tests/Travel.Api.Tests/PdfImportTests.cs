@@ -1133,10 +1133,10 @@ public sealed class PdfImportTests
         using var listener = new MeterListener();
         listener.InstrumentPublished = (instrument, observer) =>
         {
-            if (instrument.Meter == Observability.Meter && instrument.Name == "travel.pdf_import.count")
+            if (instrument.Meter == Observability.Meter && instrument.Name is "travel.pdf_import.count" or "travel.pdf_import.access.count")
                 observer.EnableMeasurementEvents(instrument);
         };
-        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        listener.SetMeasurementEventCallback<long>((instrument, _, tags, _) =>
         {
             string? operation = null, outcome = null;
             foreach (var tag in tags)
@@ -1144,7 +1144,7 @@ public sealed class PdfImportTests
                 if (tag.Key == "operation") operation = tag.Value as string;
                 if (tag.Key == "outcome") outcome = tag.Value as string;
             }
-            if (operation is not null) seen.Add(operation + ":" + outcome);
+            if (operation is not null) seen.Add(instrument.Name + ":" + operation + ":" + outcome);
         });
         listener.Start();
         var handler = new FakeHandler { Failure = "rejected" };
@@ -1158,7 +1158,23 @@ public sealed class PdfImportTests
         StringAssert.Contains(await failed.Content.ReadAsStringAsync(), "pdf_provider_unavailable");
         Assert.IsFalse((await failed.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
         Assert.AreEqual(0, host.Store.Count);
-        Assert.IsTrue(seen.Contains("pdf_import:failed"));
+        Assert.IsTrue(seen.Contains("travel.pdf_import.access.count:pdf_import.access:failed"));
+        Assert.IsFalse(seen.Contains("travel.pdf_import.count:pdf_import:failed"));
+        Assert.IsTrue(seen.Contains("travel.pdf_import.count:azure:pdf_provider_unavailable"));
+    }
+
+    [TestMethod]
+    public async Task Concurrent_purge_cannot_repopulate_a_draft_after_an_earlier_access_check()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        Assert.IsNotNull(host.Store.Create(owner.Trip, [], [], host.Clock.GetUtcNow()));
+        host.Store.BeforeAdmit = trip => host.Store.DeleteTrip(trip);
+        var rejected = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.Forbidden, rejected.StatusCode);
+        Assert.IsFalse((await rejected.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+        Assert.AreEqual(0, host.Store.Count);
     }
 
     [TestMethod]
