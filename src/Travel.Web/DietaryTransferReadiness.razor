@@ -179,17 +179,44 @@
     private void Invalidate()
     {
         request++;
-        Cancel(ref deadline);
+        AbandonDeadline();
         Cancel(ref poll);
         readiness = null;
         error = null;
     }
 
+    private void AbandonDeadline()
+    {
+        deadline?.Cancel();
+        deadline?.Dispose();
+        deadline = null;
+    }
+
     private void Schedule()
     {
-        Cancel(ref deadline);
         Cancel(ref poll);
-        if (readiness is null || Unavailable) return;
+        if (readiness is null || Unavailable)
+        {
+            AbandonDeadline();
+            return;
+        }
+        if (DeadlinesDue())
+        {
+            var hadTimer = deadline is not null;
+            AbandonDeadline();
+            if (!hadTimer)
+            {
+                poll = new CancellationTokenSource();
+                _ = Poll(TimeSpan.FromMinutes(1), poll.Token);
+                return;
+            }
+            readiness = null;
+            error = null;
+            loading = true;
+            _ = ReloadDue();
+            return;
+        }
+        AbandonDeadline();
         var remaining = PositiveRemaining();
         if (remaining.Count > 0)
         {
@@ -198,6 +225,31 @@
         }
         poll = new CancellationTokenSource();
         _ = Poll(TimeSpan.FromMinutes(1), poll.Token);
+    }
+
+    private async Task ReloadDue()
+    {
+        StateHasChanged();
+        await Load();
+        StateHasChanged();
+    }
+
+    private bool DeadlinesDue()
+    {
+        var any = false;
+        if (Remaining(readiness?.DietaryExpiresAt) is { } dietary)
+        {
+            any = true;
+            if (dietary > TimeSpan.Zero) return false;
+        }
+        if (readiness?.TransferBuffers is { } transfers)
+            foreach (var transfer in transfers)
+                if (Remaining(transfer.ExpiresAt) is { } buffer)
+                {
+                    any = true;
+                    if (buffer > TimeSpan.Zero) return false;
+                }
+        return any;
     }
 
     private async Task Expire(TimeSpan delay, CancellationToken token)
