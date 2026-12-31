@@ -156,7 +156,7 @@ Cross-cutting CI work: [#172](https://github.com/Jamula/Travel/issues/172) track
 The chart shows dependency order, not a delivery commitment. GitHub milestones M01–M08 are real; their links and open issue links are generated below. The roadmap updater recognizes milestone titles, issue titles and labels. An explicitly closed GitHub milestone is authoritative; without a linked milestone, an item is marked closed only when all mapped issues are closed. M06 is closed/manual-only; live provider access is not part of that milestone. The table uses issue numbers, not private issue titles or data.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-31 07:55 UTC**. 2 issue(s) are not mapped to M01-M08: [#219](https://github.com/Jamula/Travel/issues/219), [#220](https://github.com/Jamula/Travel/issues/220).
+Last GitHub refresh: **2026-12-31 09:12 UTC**. 2 issue(s) are not mapped to M01-M08: [#219](https://github.com/Jamula/Travel/issues/219), [#220](https://github.com/Jamula/Travel/issues/220).
 
 | Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- | --- |
