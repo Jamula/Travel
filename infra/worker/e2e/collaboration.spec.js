@@ -1164,6 +1164,7 @@ test("revoked session clears queued and cached private data and offers sign-in r
   await expect(page.getByText(offlineMessage, { exact: false })).toHaveCount(0);
   await expect.poll(() => privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
   expect(state.sessionRequests).toBeGreaterThan(sessionsBeforeReconnect);
+  // Explicit revocation must not replay the queued private mutation. The recorded attempt is only the offline rejection.
   expect(state.sessionAtReplay).toBe(0);
   expect(state.committed).toHaveLength(0);
   expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);

@@ -189,6 +189,21 @@ public sealed class WebBehaviorTests
     [TestMethod]
     [DataRow(200, false)]
     [DataRow(404, true)]
+    public async Task Trip_refresh_itinerary_404_clears_only_when_parent_access_is_denied(int parent, bool clear)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.ItineraryStatus = 404;
+        host.ParentStatus = parent;
+        await host.Invoke<Trip>("Refresh");
+        Assert.AreEqual(clear, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+        Assert.AreEqual(clear ? 404 : 200, host.Field<Trip, int>("status"));
+        if (!clear) Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
+    [DataRow(200, false)]
+    [DataRow(404, true)]
     public async Task Trip_stale_404_rechecks_parent_before_forgetting_private_trip(int parent, bool forget)
     {
         await using var host = new Host();
@@ -552,7 +567,7 @@ public sealed class WebBehaviorTests
         Assert.IsFalse(host.Field<Trip, bool>("readinessUnavailable"));
         Assert.AreEqual(0, host.Mutations.Count);
         Assert.AreEqual(3, host.Requests.Count(path => path == "/api/v1/auth/session"));
-        Assert.AreEqual(2, host.Runtime.Calls.Count(call => call.Identifier == "Travel.queue"));
+        Assert.AreEqual(1, host.Runtime.Calls.Count(call => call.Identifier == "Travel.queue"));
     }
 
     [TestMethod]
