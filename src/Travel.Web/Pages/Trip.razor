@@ -104,6 +104,9 @@ else if (trip is not null)
                                 @if (change.Key is not null && change.Title is not null) { <span> · Key: @change.Key</span> }
                                 @if (change.Action is not null) { <span> · Action: @change.Action</span> }
                                 @if (change.SourceReference is not null || change.SourceId is not null) { <span> · Source: @(change.SourceReference ?? change.SourceId)</span> }
+                                @if (change.Reference is not null) { <div>Proposed reference: @change.Reference</div> }
+                                @if (change.Location is not null) { <div>Proposed location: @change.Location</div> }
+                                @if (change.Description is not null) { <div>Proposed description: @change.Description</div> }
                                 @if (ImportValue(change.Unknowns, "") is { Length: > 0 } unknowns) { <div>Unknowns: @unknowns</div> }
                                 @if (TemporalFields(change) is { Count: > 0 } temporal)
                                 {
@@ -158,13 +161,17 @@ else if (trip is not null)
                                     @if (conflict.SourceId is not null) { <span> · Source: @conflict.SourceId</span> }
                                     @if (conflict.OtherSourceId is not null) { <span> · Other source: @conflict.OtherSourceId</span> }
                                     @if (conflict.Candidates.Length == 1) { <span> · Candidate: @CandidateLabel(conflict.Candidates[0])</span> }
+                                    @if (ConflictSource(conflict.SourceId) is { } provenance) { <span> · Conflict source: @provenance</span> }
+                                    @if (ConflictSource(conflict.OtherSourceId) is { } other) { <span> · Other source provenance: @other</span> }
+                                    @if (!conflict.CanKeepExisting) { <span> · There is no existing record to keep; choose an imported candidate.</span> }
+                                    @if (!conflict.CanAcceptImport) { <span> · This conflict cannot accept an import; keep the existing record.</span> }
                                 </p>
                                 <select id="@($"import-conflict-{item.index}")" aria-describedby="@($"import-conflict-detail-{item.index}")"
                                         value="@ImportChoice(conflict.Id)" @onchange="args => ChooseConflict(conflict.Id, args.Value?.ToString())"
                                         disabled="@(importBusy || importDraft.State != "draft" || importErrorStatus is 404 or 409)">
                                     <option value="" selected="@(ImportChoice(conflict.Id) == "")">Choose a resolution</option>
-                                    <option value="keep-existing" selected="@(ImportChoice(conflict.Id) == "keep-existing")">Keep existing</option>
-                                    <option value="accept-import" selected="@(ImportChoice(conflict.Id) == "accept-import")">Accept import</option>
+                                    <option value="keep-existing" disabled="@(!conflict.CanKeepExisting)" selected="@(ImportChoice(conflict.Id) == "keep-existing")">Keep existing</option>
+                                    <option value="accept-import" disabled="@(!conflict.CanAcceptImport)" selected="@(ImportChoice(conflict.Id) == "accept-import")">Accept import</option>
                                 </select>
                                 @if (conflict.Candidates.Length > 1)
                                 {
@@ -1196,13 +1203,15 @@ else if (trip is not null)
     private int ImportDuplicateCount => importDraft?.State == "committed" ? importDraft.Duplicates ?? importDraft.Counts.Duplicates :
         importDraft?.Counts.Duplicates ?? importDraft?.Duplicates ?? 0;
     private bool AllImportConflictsResolved => importDraft is not null && importDraft.Conflicts.All(conflict =>
-        ImportChoice(conflict.Id) == "keep-existing" || ImportChoice(conflict.Id) == "accept-import" &&
+        conflict.CanKeepExisting && ImportChoice(conflict.Id) == "keep-existing" || conflict.CanAcceptImport && ImportChoice(conflict.Id) == "accept-import" &&
         (conflict.Candidates.Length <= 1 || conflict.Candidates.Any(candidate => (candidate.CandidateId ?? candidate.Id) == ImportCandidateChoice(conflict.Id))));
     private string ImportChoice(string conflict) => importSelections.GetValueOrDefault(conflict, "");
     private string ImportCandidateChoice(string conflict) => importCandidates.GetValueOrDefault(conflict, "");
     private void ChooseConflict(string conflict, string? choice)
     {
-        if (importDraft?.State != "draft" || importErrorStatus is 404 or 409) return;
+        if (importDraft?.State != "draft" || importErrorStatus is 404 or 409 ||
+            importDraft.Conflicts.FirstOrDefault(item => item.Id == conflict) is not { } item) return;
+        if (choice == "keep-existing" && !item.CanKeepExisting || choice == "accept-import" && !item.CanAcceptImport) return;
         if (choice is "keep-existing" or "accept-import") importSelections[conflict] = choice;
         else importSelections.Remove(conflict);
         if (choice != "accept-import") importCandidates.Remove(conflict);
@@ -1417,12 +1426,20 @@ else if (trip is not null)
         message = result.Error;
         title = trip?.Title;
     }
+    private string? ConflictSource(string? id)
+    {
+        if (id is null || importDraft?.Sources.FirstOrDefault(source => source.Id == id) is not { } source) return null;
+        return $"{source.Reference ?? source.Key ?? source.Id}: checked {(string.IsNullOrWhiteSpace(source.CheckedAt) ? "not available" : source.CheckedAt)}, confidence {ImportValue(source.Confidence, "not available")}, unknowns {ImportValue(source.Unknowns, "none reported")}";
+    }
+    private static bool ReservationChange(ImportChange change) =>
+        change.Kind is not null && (change.Kind.Equals("reservation", StringComparison.OrdinalIgnoreCase) || change.Kind.Equals("reservations", StringComparison.OrdinalIgnoreCase));
     private static string ChangeLabel(ImportChange change)
     {
-        if (string.Equals(change.Kind, "reservation", StringComparison.OrdinalIgnoreCase))
+        if (ReservationChange(change))
             return string.Equals(change.Status, "confirmed", StringComparison.OrdinalIgnoreCase) ? "Confirmed reservation" :
                 change.Status is null ? "Reservation suggestion — not confirmed" : $"Reservation suggestion — not confirmed ({change.Status})";
-        return string.Join(" · ", new[] { change.Kind, change.Status }.Where(value => !string.IsNullOrWhiteSpace(value)));
+        var detail = string.Join(" · ", new[] { change.Kind, change.Status }.Where(value => !string.IsNullOrWhiteSpace(value)));
+        return string.IsNullOrWhiteSpace(detail) ? "Proposed change — not a confirmed reservation" : $"{detail} — not a confirmed reservation";
     }
     private static string CandidateLabel(ImportCandidate candidate) => string.Join(" · ", new[] { candidate.Title ?? candidate.Id,
         candidate.LocalDate, candidate.StartsAtUtc, candidate.EndsAtUtc, candidate.TimeZone }.Where(value => !string.IsNullOrWhiteSpace(value)));

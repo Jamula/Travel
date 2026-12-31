@@ -279,8 +279,8 @@ public static class TripImportReview
         }
         var known = owners.Keys.ToHashSet(StringComparer.Ordinal);
         var sources = root.GetProperty("sources").EnumerateArray().Select(item => new ReviewSource(item.Get("id"), item.Get("key"), item.Get("reference"), item.Get("type"),
-            item.Get("status"), item.Optional("checkedAt"), item.Optional("confidence") ?? (item.Get("status") == "confirmed" ? "confirmed" : "unverified"),
-            item.TryGetProperty("unknowns", out var unknowns) ? unknowns.EnumerateArray().Select(value => value.GetString()!).ToArray() : [])).ToArray();
+            item.Get("status"), item.Optional("checkedAt"), Confidence(item) ?? (item.Get("status") == "confirmed" ? "confirmed" : "unverified"),
+            Unknowns(item))).ToArray();
         var changes = new List<ReviewChange>();
         foreach (var section in new[] { "reservations", "itinerary", "documents", "transportation" })
             foreach (var item in root.GetProperty(section).EnumerateArray())
@@ -314,6 +314,17 @@ public static class TripImportReview
                     conflicts[index] = conflict with { Candidates = candidates.Where(candidate => candidate.Key == key).ToArray() };
                 }
             }
+        for (var index = 0; index < conflicts.Count; index++)
+        {
+            var conflict = conflicts[index];
+            if (source == "synthetic") conflicts[index] = conflict with { CanAcceptImport = false };
+            else if (source == "icalendar" && conflict.Id.StartsWith("duplicate:", StringComparison.Ordinal))
+            {
+                var key = conflict.Id["duplicate:".Length..];
+                var owner = owners.GetValueOrDefault(key);
+                conflicts[index] = conflict with { ExistingDraftId = owner, CanKeepExisting = owner is not null, CanAcceptImport = owner != "manual" };
+            }
+        }
         var duplicates = changes.SelectMany(change => change.DuplicateKeys).Distinct(StringComparer.Ordinal).ToArray();
         if (root.TryGetProperty("duplicates", out var inFile))
             duplicates = duplicates.Concat(inFile.EnumerateArray().Select(item => item.GetString()!)).Distinct(StringComparer.Ordinal).ToArray();
@@ -496,7 +507,24 @@ public static class TripImportReview
         bool AllDay = false, bool Floating = false, bool Cancelled = false, string? SourceTimeZone = null, string? RecurrenceRule = null, string[]? RecurrenceDates = null,
         string[]? ExcludedDates = null, string? Location = null, string? Description = null, string? Reference = null, IReadOnlyDictionary<string,string[]>? UnknownValues = null,
         bool ReviewOnly = false, string[]? ReviewReasons = null);
-    public sealed record ReviewConflict(string Id, string TargetType, string TargetId, string SourceId, string OtherSourceId, string Detail, ReviewChange[] Candidates, string? ExistingDraftId = null);
+    public sealed record ReviewConflict(string Id, string TargetType, string TargetId, string SourceId, string OtherSourceId, string Detail, ReviewChange[] Candidates,
+        string? ExistingDraftId = null, bool CanKeepExisting = true, bool CanAcceptImport = true);
+
+    private static string? Confidence(JsonElement item)
+    {
+        if (!item.TryGetProperty("confidence", out var value)) return null;
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Number => value.GetRawText(),
+            _ => null
+        };
+    }
+
+    private static string[] Unknowns(JsonElement item) =>
+        item.TryGetProperty("unknowns", out var unknowns) && unknowns.ValueKind == JsonValueKind.Array
+            ? unknowns.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String).Select(value => value.GetString()!).ToArray()
+            : [];
     public sealed record ReviewCounts(int Sources, int Reservations, int Itinerary, int Documents, int Conflicts, int Duplicates);
 }
 

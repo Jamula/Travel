@@ -637,6 +637,8 @@ public sealed record ImportChange(string? Kind, string? Key, string? Title, stri
 public sealed record ImportConflict(string Id, string? TargetType, string? TargetId, string? SourceId, string? OtherSourceId, string? Detail)
 {
     public ImportCandidate[] Candidates { get; init; } = [];
+    public bool CanKeepExisting { get; init; } = true;
+    public bool CanAcceptImport { get; init; } = true;
 }
 public sealed record ImportCandidate(string Id, string? Title = null, string? LocalDate = null, string? StartsAtUtc = null, string? EndsAtUtc = null, string? TimeZone = null, string? CandidateId = null);
 public sealed record ImportCounts(int Sources = 0, int Reservations = 0, int Itinerary = 0, int Documents = 0, int Conflicts = 0, int Duplicates = 0);

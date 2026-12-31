@@ -826,7 +826,13 @@ public sealed class TravelApiTests
         Assert.Contains("daily", html);
         Assert.Contains("cancelled", html);
         Assert.Contains("Confirmed reservation", html);
-        Assert.Contains("Reservation suggestion", html);
+        Assert.Contains("Reservation suggestion — not confirmed (suggested)", WebUtility.HtmlDecode(html));
+        Assert.DoesNotContain("reservations · confirmed", html);
+        Assert.Contains("Proposed reference: synthetic-reference", html);
+        Assert.Contains("itinerary · confirmed — not a confirmed reservation", WebUtility.HtmlDecode(html));
+        Assert.Contains("Conflict source: source-reference: checked 2026-12-01T12:00:00Z", html);
+        Assert.Contains("This conflict cannot accept an import; keep the existing record.", html);
+        Assert.Contains("value=\"accept-import\" disabled", html);
         Assert.Contains("duplicate-key", html);
         Assert.Contains("Resolve conflict 1", html);
         Assert.Contains("Resolve conflict 2", html);
@@ -1633,15 +1639,17 @@ public sealed class TravelApiTests
         sources = new[] { new { id = "source", key = "source-key", reference = "source-reference", type = "fixture", status = "checked", checkedAt = "2026-12-01T12:00:00Z", confidence = 0.9, unknowns = new[] { "missing-seat" } } },
         changes = new[]
         {
-            new { kind = "reservation", key = "first", title = "Confirmed stay", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = new[] { "duplicate-key" }, unknowns = new[] { "change-unknown" },
+            new { kind = "reservations", key = "first", title = "Confirmed stay", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = new[] { "duplicate-key" }, unknowns = new[] { "change-unknown" }, reference = (string?)"synthetic-reference",
                 localDate = (string?)"2026-12-01", startsAtUtc = (string?)"2026-12-02T02:00:00Z", endsAtUtc = (string?)"2026-12-02T04:00:00Z", timeZone = (string?)"Asia/Singapore", endLocalDate = (string?)"2026-12-02", recurrence = (string?)"daily", cancellation = (string?)"cancelled", proposed = (object?)null },
-            new { kind = "reservation", key = "second", title = "Suggested stay", status = "suggested", sourceId = "source", sourceReference = "source-reference", action = "review", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(),
-                localDate = (string?)null, startsAtUtc = (string?)null, endsAtUtc = (string?)null, timeZone = (string?)null, endLocalDate = (string?)null, recurrence = (string?)null, cancellation = (string?)null, proposed = (object?)new { localDate = "2026-12-03", timeZone = "UTC" } }
+            new { kind = "reservations", key = "second", title = "Suggested stay", status = "suggested", sourceId = "source", sourceReference = "source-reference", action = "review", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(), reference = (string?)null,
+                localDate = (string?)null, startsAtUtc = (string?)null, endsAtUtc = (string?)null, timeZone = (string?)null, endLocalDate = (string?)null, recurrence = (string?)null, cancellation = (string?)null, proposed = (object?)new { localDate = "2026-12-03", timeZone = "UTC" } },
+            new { kind = "itinerary", key = "arrival", title = "Synthetic arrival", status = "confirmed", sourceId = "source", sourceReference = "source-reference", action = "create", duplicateKeys = Array.Empty<string>(), unknowns = Array.Empty<string>(), reference = (string?)null,
+                localDate = (string?)null, startsAtUtc = (string?)null, endsAtUtc = (string?)null, timeZone = (string?)null, endLocalDate = (string?)null, recurrence = (string?)null, cancellation = (string?)null, proposed = (object?)null }
         },
         conflicts = new[]
         {
-            new { id = "first", targetType = "reservation", targetId = "target-one", sourceId = "source", otherSourceId = "other", detail = "Different time", candidates = Array.Empty<object>() },
-            new { id = "second", targetType = "reservation", targetId = "target-two", sourceId = "source", otherSourceId = "other", detail = "Different place", candidates = candidates ? new object[] {
+            new { id = "first", targetType = "reservation", targetId = "target-one", sourceId = "source", otherSourceId = "other", detail = "Different time", canAcceptImport = false, candidates = Array.Empty<object>() },
+            new { id = "second", targetType = "reservation", targetId = "target-two", sourceId = "source", otherSourceId = "other", detail = "Different place", canAcceptImport = true, candidates = candidates ? new object[] {
                 new { id = "candidate-one", title = "First candidate", localDate = "2026-12-01", startsAtUtc = "2026-12-01T01:00:00Z", endsAtUtc = "2026-12-01T02:00:00Z", timeZone = "UTC" },
                 new { id = "candidate-two", title = "Second candidate", localDate = "2026-12-02", startsAtUtc = "2026-12-02T01:00:00Z", endsAtUtc = "2026-12-02T02:00:00Z", timeZone = "Asia/Singapore" } } : Array.Empty<object>() }
         },
