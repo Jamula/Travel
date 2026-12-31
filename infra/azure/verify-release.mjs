@@ -103,6 +103,13 @@ export async function verify({
   const releaseTrips = async () => {
     const memberships = await call("/api/v1/auth/session/trips", { headers: auth });
     if (memberships.status === 404 && (preflight || rollback)) {
+      const body = memberships.body;
+      const empty = body == null || typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 0;
+      const missingRoute = body !== null && typeof body === "object" && !Array.isArray(body) &&
+        Object.keys(body).length === 1 && Object.hasOwn(body, "error") &&
+        body.error !== null && typeof body.error === "object" && !Array.isArray(body.error) &&
+        body.error.code === "not_found" && Object.keys(body.error).every(key => key === "code" || key === "message");
+      expected(empty || missingRoute, "Release account trips: expected only a missing-route 404");
       log.log("Azure legacy release API lacks minimal memberships; preflight or rollback skips trip-data reads without dashboard fallback; normal post-deployment verification enforces it");
       return false;
     }
