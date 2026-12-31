@@ -95,7 +95,10 @@ called. If it is lost during the provider call, including a provider failure,
 timeout, or cancellation, the original error is preserved and any draft for
 that trip is purged. If that ownership check times out or throws, including
 after a successful provider response, the drafts are still purged and the
-failed check is counted with fixed operation and outcome fields only. A cell
+failed check is counted on the access counter as `pdf_import.access` /
+`failed`, not on the upload counter. Draft creation uses the generation
+observed before that check, so a concurrent purge cannot be followed by a new
+draft from the earlier check. A cell
 whose regions span more than one page is rejected rather than attributed to
 the first page. The Functions host starts and stops the draft sweeper. Cleanup
 failures are logged as `pdf_import.sweep` with a fixed outcome, and that
