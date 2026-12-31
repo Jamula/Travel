@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { requireMcpOAuthRuntime, runMcpOAuthCli, validateMcpOAuthConfiguration, verifyMcpOAuth } from "../../azure/verify-mcp-oauth.mjs";
+import { requireMcpOAuthRuntime, runMcpOAuthCli, validateMcpOAuthConfiguration, verifyMcpOAuth, verifyMcpOAuthIssuer } from "../../azure/verify-mcp-oauth.mjs";
 import { readFile } from "node:fs/promises";
 
 const script = fileURLToPath(new URL("../../azure/configure-mcp-oauth.ps1", import.meta.url));
@@ -218,6 +218,7 @@ test("Azure MCP manifest is public, reproducible and WhatIf never contacts Azure
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__TokenAudience=49b3e142-2061-4918-8928-4ca4d638957e"));
   assert.ok(settings.written.includes("Travel__McpOAuthScopes__1=api://49b3e142-2061-4918-8928-4ca4d638957e/write"));
   assert.ok(settings.written.includes("Travel__McpOAuthIssuers__0__ScopeMappings__1__Grant=write"));
+  assert.equal(settings.written.some(value => value.split("=", 1)[0].toLowerCase().includes("discovery")), false);
   assert.deepEqual(settings.calls, ["show", "cloud", "token", "list", "put"]);
   const dryRun = invoke(`-ConfigurationFile ${quote(manifest)} -WhatIf`, {}, false);
   assert.ifError(dryRun.error);
@@ -365,19 +366,22 @@ test("Azure MCP rejects malformed manifest fields without writing settings", t =
 
 const publicKey = { kty: "RSA", kid: "synthetic", alg: "RS256", use: "sig", n: Buffer.alloc(256, 1).toString("base64url"), e: "AQAB" };
 const resource = { resource: audience, authorization_servers: [issuer], bearer_methods_supported: ["header"], scopes_supported: configuration.scopes };
+const rpcError = { jsonrpc: "2.0", id: 1, error: { code: -32001, message: "A valid session or MCP authorization is required." } };
+const revision = "0123456789abcdef".repeat(4);
 
 function fixture(overrides = {}) {
   const requests = [];
   const responses = {
-    [audience]: { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${audience}/.well-known/oauth-protected-resource"` } },
+    [audience]: { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${audience}/.well-known/oauth-protected-resource"` }, body: rpcError },
+    [`${origin}/api/live`]: { body: { status: "alive", buildId: revision } },
     [`${audience}/.well-known/oauth-protected-resource`]: { body: resource },
     [`${origin}/.well-known/oauth-protected-resource/api/mcp`]: { status: 302, headers: { location: "/api/.well-known/oauth-protected-resource/api/mcp" } },
     [`${origin}/api/.well-known/oauth-protected-resource/api/mcp`]: { body: resource },
     [discovery]: { status: 404 },
     [oidc]: { body: { issuer, jwks_uri: jwks, authorization_endpoint: "https://issuer.test/auth", token_endpoint: "https://issuer.test/token" } },
     [jwks]: { body: { keys: [publicKey] } },
-    ...overrides,
   };
+  for (const [url, value] of Object.entries(overrides)) responses[url] = url === audience ? { ...responses[url], ...value } : value;
   const fetchImpl = async (url, options) => {
     requests.push([url, options]);
     const result = responses[url];
@@ -393,11 +397,13 @@ test("owner manifest and read-only public verification agree on exact issuer, JW
   const approved = JSON.parse(await readFile(manifest, "utf8"));
   const isPublicSetting = key => key === "tokenAudience" || !/secret|credential|token/i.test(key);
   assert.equal(approved.audience, "https://travel.jamula.net/api/mcp");
+  assert.equal(approved.discoveryUrl, "https://traveljamula.ciamlogin.com/06b3fa70-2f4e-4e65-87fe-bad522ac2705/v2.0/.well-known/openid-configuration");
+  assert.equal(new URL(approved.discoveryUrl).origin, new URL(approved.jwksUri).origin);
   assert.equal(validateMcpOAuthConfiguration(approved), approved);
   assert.ok(Object.keys(approved).every(isPublicSetting));
   for (const key of ["secret", "clientSecret", "secretHint", "credential", "clientCredential", "credentialHint", "token", "accessToken", "tokenHint"])
     assert.equal(isPublicSetting(key), false, key);
-  for (const key of ["publicOrigin", "audience", "issuer", "jwksUri", "algorithms", "scopes", "scopeGrants", "tokenAudience"])
+  for (const key of ["publicOrigin", "audience", "issuer", "jwksUri", "discoveryUrl", "algorithms", "scopes", "scopeGrants", "tokenAudience"])
     assert.equal(isPublicSetting(key), true, key);
   const { requests, fetchImpl } = fixture();
   assert.deepEqual(await verifyMcpOAuth(configuration, { fetchImpl }), { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience });
@@ -409,8 +415,110 @@ test("owner manifest and read-only public verification agree on exact issuer, JW
     assert.equal(options.headers.Cookie, undefined);
   }
   assert.equal(requests[0][1].method, "POST");
-  assert.equal(JSON.parse(requests[0][1].body).method, "initialize");
+  assert.deepEqual(JSON.parse(requests[0][1].body), { jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "travel-mcp-verifier", version: "1.0.0" } } });
   assert.ok(requests.slice(1).every(([, options]) => options.method === undefined));
+});
+
+test("an owner-pinned JWKS origin can publish exact issuer metadata at its separate discovery URL", async () => {
+  const custom = "https://keys.test/approved-discovery";
+  const mock = fixture({
+    [discovery]: { body: { issuer, jwks_uri: issuerKey } },
+    [custom]: { body: { issuer, jwks_uri: jwks } },
+  });
+  assert.equal((await verifyMcpOAuthIssuer({ ...configuration, discoveryUrl: custom }, { fetchImpl: mock.fetchImpl })).jwksUri, jwks);
+  assert.deepEqual(mock.requests.map(([url]) => url), [custom, jwks]);
+  const invalid = fixture({ [custom]: { status: 404 } });
+  await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, discoveryUrl: custom }, { fetchImpl: invalid.fetchImpl }), /explicit endpoint returned HTTP 404/);
+  assert.deepEqual(invalid.requests.map(([url]) => url), [custom]);
+});
+
+test("issuer-only verification checks the exact discovery and keys without depending on Travel metadata", async () => {
+  const mock = fixture({ [audience]: { status: 401, headers: { "www-authenticate": "Bearer" } } });
+  const expected = { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience };
+  assert.deepEqual(await verifyMcpOAuthIssuer(configuration, { fetchImpl: mock.fetchImpl }), expected);
+  assert.deepEqual(mock.requests.map(([url]) => url), [discovery, oidc, jwks]);
+  assert.ok(mock.requests.every(([, options]) => options.redirect === "manual" && options.headers.Authorization === undefined &&
+    options.headers.Cookie === undefined && options.method === undefined));
+  const defaultMock = fixture({ [audience]: { status: 401, headers: { "www-authenticate": "Bearer" } } });
+  await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: defaultMock.fetchImpl }), /advertise resource_metadata \(observed bare Bearer\)/);
+  assert.deepEqual(defaultMock.requests.map(([url]) => url), [audience]);
+  for (const [overrides, error] of [
+    [{ [oidc]: { body: { issuer: "https://other.test", jwks_uri: jwks } } }, /issuer does not match/],
+    [{ [oidc]: { body: { issuer, jwks_uri: "https://other.test/keys" } } }, /jwks_uri does not match/],
+    [{ [jwks]: { body: { keys: [] } } }, /usable approved signing key/],
+  ]) {
+    const failed = fixture(overrides);
+    await assert.rejects(verifyMcpOAuthIssuer(configuration, { fetchImpl: failed.fetchImpl }), error);
+    assert.equal(failed.requests.some(([url]) => url.startsWith(origin)), false);
+  }
+  const invalid = fixture();
+  await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, issuer: "http://issuer.test" }, { fetchImpl: invalid.fetchImpl }), /issuer must/);
+  assert.deepEqual(invalid.requests, []);
+  const unconfigured = fixture();
+  assert.equal((await verifyMcpOAuthIssuer({ ...configuration, tokenAudience: undefined }, { fetchImpl: unconfigured.fetchImpl })).tokenAudience, null);
+});
+
+test("anonymous MCP must return the exact JSON-RPC denial without leaking malformed content", async () => {
+  for (const [body, error] of [
+    [null, /JSON-RPC 2.0 error -32001/], [[], /JSON-RPC 2.0 error -32001/],
+    [{ ...rpcError, jsonrpc: "1.0" }, /JSON-RPC 2.0 error -32001/], [{ ...rpcError, id: "1" }, /JSON-RPC 2.0 error -32001/],
+    [{ ...rpcError, id: 2 }, /JSON-RPC 2.0 error -32001/], [{ ...rpcError, error: { code: -32003, message: "private-sentinel" } }, /JSON-RPC 2.0 error -32001/],
+    [{ ...rpcError, error: { code: -32001 } }, /JSON-RPC 2.0 error -32001/],
+    [{ ...rpcError, error: { code: -32001, message: "" } }, /JSON-RPC 2.0 error -32001/],
+    [{ ...rpcError, result: "private-sentinel" }, /JSON-RPC 2.0 error -32001/],
+  ]) {
+    const mock = fixture({ [audience]: { body } });
+    await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }), error);
+    assert.deepEqual(mock.requests.map(([url]) => url), [audience]);
+  }
+  for (const raw of [
+    String.raw`{"jsonrpc":"2.0","id":1,"i\u0064":2,"error":{"code":-32001,"message":"private-sentinel"}}`,
+    String.raw`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"c\u006fde":-32001,"message":"private-sentinel"}}`,
+  ]) {
+    const mock = fixture({ [audience]: { raw } });
+    await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }), /duplicate property names/);
+  }
+  for (const raw of ["private-sentinel", "<html>private-sentinel</html>", ""]) {
+    const mock = fixture({ [audience]: { raw } });
+    await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl }), error => {
+      assert.equal(error.message, "Anonymous MCP: expected JSON.");
+      assert.equal(error.message.includes("private-sentinel"), false);
+      return true;
+    });
+  }
+});
+
+test("optional release revision verifies public liveness before MCP and never implies connector access", async () => {
+  const live = `${origin}/api/live`;
+  const matching = fixture({ [live]: { body: { status: "alive", buildId: revision.toUpperCase() } } });
+  assert.deepEqual(await verifyMcpOAuth(configuration, { fetchImpl: matching.fetchImpl, buildId: revision }),
+    { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience, buildId: revision });
+  assert.equal(matching.requests[0][0], live);
+  assert.equal(matching.requests[0][1].method, undefined);
+  assert.equal(matching.requests[0][1].headers.Authorization, undefined);
+  assert.equal(matching.requests[1][0], audience);
+  const without = fixture();
+  assert.equal(Object.hasOwn(await verifyMcpOAuth(configuration, { fetchImpl: without.fetchImpl }), "buildId"), false);
+  assert.equal(without.requests.some(([url]) => url === live), false);
+  for (const bad of ["a".repeat(40), "g".repeat(64), "a".repeat(65), "", null, 42]) {
+    const mock = fixture();
+    await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl, buildId: bad }), /64-character hexadecimal/);
+    assert.deepEqual(mock.requests, []);
+  }
+  for (const [value, error] of [
+    [{ status: 503 }, /expected HTTP 200, got 503/], [{ status: 404 }, /expected HTTP 200, got 404/],
+    [{ networkError: true }, /request failed/], [{ raw: "private-sentinel" }, /expected JSON/],
+    [{ body: null }, /status must be alive/], [{ body: { status: "private-sentinel", buildId: revision } }, /status must be alive/],
+    [{ body: { status: "alive", buildId: "private-sentinel" } }, /buildId does not match/],
+    [{ body: { status: "alive", buildId: "f".repeat(64) } }, /buildId does not match/],
+    [{ body: { status: "alive" } }, /buildId does not match/],
+    [{ raw: String.raw`{"status":"alive","buildId":"${revision}","buildI\u0064":"${revision}"}` }, /duplicate property names/],
+  ]) {
+    const mock = fixture({ [live]: value });
+    await assert.rejects(verifyMcpOAuth(configuration, { fetchImpl: mock.fetchImpl, buildId: revision }), error);
+    assert.deepEqual(mock.requests.map(([url]) => url), [live]);
+  }
 });
 
 test("public verification rejects mismatched resource, scopes, discovery issuer and JWKS without any token or mutation", async () => {
@@ -555,6 +663,7 @@ test("public request and response failures are explicit and never leak the respo
   for (const [overrides, error] of [
     [{ [audience]: { networkError: true } }, /Anonymous MCP: request failed/],
     [{ [audience]: { status: 200 } }, /expected HTTP 401, got 200/],
+    [{ [audience]: { status: 401, headers: {} } }, /WWW-Authenticate header is missing; bearer challenge must advertise resource_metadata/],
     [{ [audience]: { status: 401, headers: { "www-authenticate": "Basic ignored" } } }, /advertise resource_metadata/],
     [{ [audience]: { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="https://other.test/metadata"` } } }, /resource_metadata does not match/],
     [{ [resourceUrl]: { networkError: true } }, /Advertised resource metadata: request failed/],
@@ -613,16 +722,36 @@ test("CLI handles help, overrides, success output and failures without exposing 
   const mock = fixture();
   await runMcpOAuthCli(["--help"], { log });
   assert.match(output[0], /verify-mcp-oauth\.mjs/);
-  for (const args of [["--origin"], ["--audience", "--origin"], ["--unknown"], ["file.json", "another.json"]])
-    await assert.rejects(runMcpOAuthCli(args, { log }), args[0] === "--unknown" || args[1] === "another.json" ? /Unknown argument/ : /requires a value/);
+  assert.match(output[0], /--issuer-only/);
+  assert.match(output[0], /--build-id/);
+  for (const args of [["--origin"], ["--audience", "--origin"], ["--build-id"], ["--build-id", "--origin"], ["--unknown"], ["file.json", "another.json"], ["--issuer-only", "--issuer-only"]])
+    await assert.rejects(runMcpOAuthCli(args, { log }), args[0] === "--unknown" || args[1] === "another.json" ? /Unknown argument/ :
+      args[1] === "--issuer-only" ? /Duplicate --issuer-only/ : /requires a value/);
   const read = async () => JSON.stringify(configuration);
   await runMcpOAuthCli(["fixture.json", "--origin", origin, "--audience", audience], { fetchImpl: mock.fetchImpl, read, log });
   assert.deepEqual(JSON.parse(output[1]), { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience,
-    tokenClaimVerified: false, chatgptConnectionVerified: false });
+    resourceMetadataVerified: true, tokenClaimVerified: false, chatgptConnectionVerified: false });
+  const issuerOnly = fixture({ [audience]: { status: 401, headers: { "www-authenticate": "Bearer" } } });
+  const paths = [];
+  await runMcpOAuthCli(["--issuer-only", "fixture.json"], { fetchImpl: issuerOnly.fetchImpl, read: async (file, encoding) => {
+    paths.push([file, encoding]); return read();
+  }, log });
+  assert.deepEqual(paths, [[join(process.cwd(), "fixture.json"), "utf8"]]);
+  assert.deepEqual(JSON.parse(output[2]), { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience,
+    resourceMetadataVerified: false, tokenClaimVerified: false, chatgptConnectionVerified: false });
+  assert.deepEqual(issuerOnly.requests.map(([url]) => url), [discovery, oidc, jwks]);
+  const revised = fixture();
+  await runMcpOAuthCli(["--build-id", revision.toUpperCase()], { fetchImpl: revised.fetchImpl, read, log });
+  assert.deepEqual(JSON.parse(output[3]), { resource: audience, issuer, jwksUri: jwks, tokenAudience: configuration.tokenAudience,
+    buildId: revision, resourceMetadataVerified: true, tokenClaimVerified: false, chatgptConnectionVerified: false });
+  assert.equal(revised.requests[0][0], `${origin}/api/live`);
+  await assert.rejects(runMcpOAuthCli(["--build-id", revision, "--build-id", revision], { read, log }), /only be supplied once/);
+  await assert.rejects(runMcpOAuthCli(["--issuer-only", "--build-id", revision], { read, log }), /do not combine/);
   const custom = "https://keys.test/custom";
   const explicit = fixture({ [custom]: { body: { issuer, jwks_uri: jwks } } });
-  await runMcpOAuthCli(["--discovery-url", custom], { fetchImpl: explicit.fetchImpl, read, log });
+  await runMcpOAuthCli(["--discovery-url", custom, "--issuer-only"], { fetchImpl: explicit.fetchImpl, read, log });
   assert.equal(explicit.requests.some(([url]) => url === custom), true);
+  assert.equal(explicit.requests.some(([url]) => url === audience), false);
   await assert.rejects(runMcpOAuthCli([], { read: async () => "{private-sentinel", log }), error => {
     assert.equal(error.message, "OAuth configuration file must contain valid JSON.");
     assert.equal(error.message.includes("private-sentinel"), false);
@@ -633,6 +762,7 @@ test("CLI handles help, overrides, success output and failures without exposing 
   assert.ifError(help.error);
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /--discovery-url/);
+  assert.match(help.stdout, /--issuer-only/);
   const invalid = spawnSync(process.execPath, [verifier, "--unknown"], { encoding: "utf8" });
   assert.ifError(invalid.error);
   assert.equal(invalid.status, 1);
@@ -653,7 +783,7 @@ test("public verification supports direct canonical metadata and an origin-level
   const directResource = `${origin}/mcp`;
   const directMetadata = `${origin}/.well-known/oauth-protected-resource/mcp`;
   const local = fixture({
-    [directResource]: { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${directMetadata}"` } },
+    [directResource]: { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${directMetadata}"` }, body: rpcError },
     [directMetadata]: { body: { ...resource, resource: directResource } },
   });
   assert.equal((await verifyMcpOAuth({ ...configuration, audience: directResource }, { fetchImpl: local.fetchImpl })).resource, directResource);
