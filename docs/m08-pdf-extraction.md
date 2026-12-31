@@ -95,7 +95,9 @@ Structured table cells keep
 their row, column, and page. Headers carry to later pages of the same table,
 and each value's evidence stays on the page where that cell was read. A row
 of alternating labels and values is data, not a header. Placement and overlap
-use cell spans or regions, not page-wide text matching, so repeated bookings
+use cell spans or regions, not page-wide text matching. An absent `spans`
+property remains optional; a present span that is not an array or is invalid
+is rejected instead of treated as missing evidence. Repeated bookings
 stay separate and an unrelated line is not dropped or reused. Azure processing is **not guaranteed $0**: see
 [current Azure pricing](https://azure.microsoft.com/en-us/pricing/details/document-intelligence/).
 No Azure resource is provisioned by this work, no paid usage is authorized,
