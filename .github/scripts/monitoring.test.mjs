@@ -1091,7 +1091,7 @@ test("repeated notify reuses the recorded alert when the issue list is stale", a
   const cli = () => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "notify"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidencePath, REPORT_JSON: reportPath,
-      MOCK_STATE: statePath }, encoding: "utf8",
+      REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath }, encoding: "utf8",
   });
   const first = cli();
   assert.equal(first.status, 0, first.stderr);
