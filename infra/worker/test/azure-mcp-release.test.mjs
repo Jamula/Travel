@@ -290,19 +290,44 @@ test("Azure verifier rejects rollback and production exceptions that skip authen
     await assert.rejects(verify({ ...options, fetchImpl, sleep: noDelay, log: quiet }), message);
     assert.deepEqual(requests, []);
   }
-  for (const environment of [undefined, "", "typo"]) {
+  for (const [environment, foundationMessage, bootstrapMessage] of [
+    [undefined, /Foundation-only Azure verification requires RELEASE_ENVIRONMENT=preview/, /Initial owner bootstrap requires RELEASE_ENVIRONMENT to be preview or production/],
+    ["", /Foundation-only Azure verification requires RELEASE_ENVIRONMENT=preview/, /Initial owner bootstrap requires RELEASE_ENVIRONMENT to be preview or production/],
+    ["typo", /RELEASE_ENVIRONMENT must be preview or production/, /RELEASE_ENVIRONMENT must be preview or production/],
+  ]) {
     const foundation = mock();
     await assert.rejects(verify({ origin, buildId: sha, environment, requireApi: false, fetchImpl: foundation.fetchImpl, sleep: noDelay, log: quiet }),
-      /Foundation-only.*RELEASE_ENVIRONMENT=preview|RELEASE_ENVIRONMENT must be preview or production/);
+      foundationMessage);
     assert.deepEqual(foundation.requests, []);
     const bootstrap = mock();
     await assert.rejects(verify({ origin, buildId: sha, environment, initialBootstrap: true, fetchImpl: bootstrap.fetchImpl, sleep: noDelay, log: quiet }),
-      /Initial owner bootstrap requires RELEASE_ENVIRONMENT|RELEASE_ENVIRONMENT must be preview or production/);
+      bootstrapMessage);
     assert.deepEqual(bootstrap.requests, []);
   }
+  const typoAuthenticated = mock();
+  await assert.rejects(verify({ ...credentials, environment: "typo", fetchImpl: typoAuthenticated.fetchImpl, sleep: noDelay, log: quiet }),
+    /RELEASE_ENVIRONMENT must be preview or production/);
+  assert.deepEqual(typoAuthenticated.requests, []);
   const escaped = resolve(tmpdir(), "..", "travel-release-token-escape");
   await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: escaped,
     fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
+  for (const requireApi of [false, "false"]) {
+    const credentialed = mock();
+    await verify({ ...credentials, environment: "preview", initialBootstrap: true, requireApi,
+      fetchImpl: credentialed.fetchImpl, sleep: noDelay, log: quiet });
+    assert.ok(credentialed.requests.some(({ path }) => path === "/api/v1/health"));
+    assert.ok(credentialed.requests.some(({ body }) => body?.method === "tools/call"));
+    assert.equal(credentialed.requests.some(({ path }) => path === "/api/v1/auth/bootstrap"), false);
+    const failedTrip = mock("trip");
+    await assert.rejects(verify({ ...credentials, environment: "preview", initialBootstrap: true, requireApi,
+      fetchImpl: failedTrip.fetchImpl, sleep: noDelay, log: quiet }), /Authenticated MCP trip/);
+    const failedHealth = mock();
+    const healthFetch = async (url, options) => new URL(url).pathname === "/api/v1/health"
+      ? new Response(JSON.stringify({ status: "unavailable" }), { status: 503 })
+      : failedHealth.fetchImpl(url, options);
+    await assert.rejects(verify({ ...credentials, environment: "preview", initialBootstrap: true, requireApi,
+      fetchImpl: healthFetch, sleep: noDelay, log: quiet }), /Persistence readiness/);
+  }
   const supplied = mock();
   await verify({ ...credentials, ...production, rollback: true, initialBootstrap: true, fetchImpl: supplied.fetchImpl, sleep: noDelay, log: quiet });
   assert.ok(supplied.requests.some(({ path }) => path === "/api/v1/health"));
