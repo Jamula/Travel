@@ -144,6 +144,123 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Handler_owned_upload_buffers_are_cleared_on_every_exit()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        var seen = new List<byte[]>();
+        PdfImportPolicy.ObserveAllocated = seen.Add;
+        try
+        {
+            seen.Clear();
+            var created = await host.Send("POST", path, owner, PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+            Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+            AssertCleared(seen, content: true);
+
+            seen.Clear();
+            var header = await host.Send("POST", path, owner, Encoding.ASCII.GetBytes("not-a-pdf"));
+            Assert.AreEqual(HttpStatusCode.BadRequest, header.StatusCode);
+            AssertCleared(seen, content: true);
+
+            seen.Clear();
+            var oversized = await host.Send("POST", path, owner, new UnmeasuredContent(PdfImportPolicy.MaxBytes + 1, "application/pdf"));
+            Assert.AreEqual(HttpStatusCode.BadRequest, oversized.StatusCode);
+            StringAssert.Contains(await oversized.Content.ReadAsStringAsync(), "pdf_too_large");
+            AssertCleared(seen, content: false);
+
+            seen.Clear();
+            var corrupt = await host.Send("POST", path, owner, Encoding.ASCII.GetBytes("%PDF-1.7\ninvalid"));
+            Assert.AreEqual(HttpStatusCode.BadRequest, corrupt.StatusCode);
+            AssertCleared(seen, content: true);
+
+            seen.Clear();
+            using var cancel = new CancellationTokenSource();
+            var allocated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            PdfImportPolicy.ObserveAllocated = buffer =>
+            {
+                seen.Add(buffer);
+                if (buffer.Length == PdfImportPolicy.MaxBytes) allocated.TrySetResult();
+            };
+            var slow = new HoldContent("%PDF-"u8.ToArray(), new TaskCompletionSource().Task, "application/pdf");
+            var pending = host.Send("POST", path, owner, slow, token: cancel.Token);
+            await allocated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancel.Cancel();
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await pending);
+            AssertCleared(seen, content: false);
+        }
+        finally
+        {
+            PdfImportPolicy.ObserveAllocated = null;
+        }
+    }
+
+    [TestMethod]
+    public async Task Third_upload_does_not_allocate_until_a_slot_is_free()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
+        var seen = new List<byte[]>();
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        PdfImportPolicy.ObserveAllocated = buffer =>
+        {
+            int reserved;
+            lock (seen)
+            {
+                seen.Add(buffer);
+                reserved = seen.Count(item => item.Length == PdfImportPolicy.MaxBytes);
+            }
+            if (reserved == 1) first.TrySetResult();
+            if (reserved == 2) second.TrySetResult();
+        };
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseThird = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var one = host.Send("POST", path, owner, new HoldContent(pdf, releaseFirst.Task, "application/pdf"));
+            var two = host.Send("POST", path, owner, new HoldContent(pdf, releaseSecond.Task, "application/pdf"));
+            await first.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var three = host.Send("POST", path, owner, new HoldContent(pdf, releaseThird.Task, "application/pdf"));
+            await Task.Delay(200);
+            lock (seen) Assert.AreEqual(2, seen.Count(item => item.Length == PdfImportPolicy.MaxBytes));
+            releaseFirst.TrySetResult();
+            var until = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < until)
+            {
+                lock (seen) if (seen.Count(item => item.Length == PdfImportPolicy.MaxBytes) == 3) break;
+                await Task.Delay(20);
+            }
+            lock (seen) Assert.AreEqual(3, seen.Count(item => item.Length == PdfImportPolicy.MaxBytes));
+            releaseSecond.TrySetResult();
+            releaseThird.TrySetResult();
+            Assert.AreEqual(HttpStatusCode.Created, (await one).StatusCode);
+            Assert.AreEqual(HttpStatusCode.Created, (await two).StatusCode);
+            Assert.AreEqual(HttpStatusCode.Created, (await three).StatusCode);
+            lock (seen) Assert.IsTrue(seen.All(buffer => buffer.All(value => value == 0)));
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+            releaseSecond.TrySetResult();
+            releaseThird.TrySetResult();
+            PdfImportPolicy.ObserveAllocated = null;
+        }
+    }
+
+    private static void AssertCleared(List<byte[]> seen, bool content)
+    {
+        Assert.IsTrue(seen.Any(buffer => buffer.Length == PdfImportPolicy.MaxBytes), "storage");
+        Assert.IsTrue(seen.Any(buffer => buffer.Length == 8192), "chunk");
+        Assert.AreEqual(content, seen.Any(buffer => buffer.Length is not PdfImportPolicy.MaxBytes and not 8192), "content");
+        Assert.IsTrue(seen.All(buffer => buffer.All(value => value == 0)));
+    }
+
+    [TestMethod]
     public async Task Pdf_metrics_are_allowlisted_and_never_include_document_or_candidate_content()
     {
         await using var host = await Host.Start();
@@ -367,7 +484,7 @@ public sealed class PdfImportTests
         public Task<HttpResponseMessage> Send(string method, string path, Session? session, byte[] body, string type = "application/pdf", bool csrf = true) =>
             Send(method, path, session, new ByteArrayContent(body) { Headers = { ContentType = new(type) } }, csrf);
 
-        public async Task<HttpResponseMessage> Send(string method, string path, Session? session, HttpContent? content = null, bool csrf = true)
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session, HttpContent? content = null, bool csrf = true, CancellationToken token = default)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path) { Content = content };
             request.Headers.Add("Origin", Origin);
@@ -376,7 +493,7 @@ public sealed class PdfImportTests
                 request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
                 if (csrf) request.Headers.Add(Http.CsrfHeader, session.Csrf);
             }
-            return await client.SendAsync(request);
+            return await client.SendAsync(request, token);
         }
 
         private static async Task<Session> Auth(HttpResponseMessage response)
@@ -393,6 +510,58 @@ public sealed class PdfImportTests
     {
         public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) => new("fixture-token", DateTimeOffset.MaxValue);
         public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken) => ValueTask.FromResult(GetToken(requestContext, cancellationToken));
+    }
+
+    private sealed class UnmeasuredContent(int length) : HttpContent
+    {
+        public UnmeasuredContent(int length, string type) : this(length) => Headers.ContentType = new(type);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            var sent = 0;
+            var block = new byte[8192];
+            block[0] = (byte)'%';
+            while (sent <= length)
+            {
+                var count = Math.Min(block.Length, length - sent + 1);
+                await stream.WriteAsync(block.AsMemory(0, count), cancellationToken);
+                sent += count;
+            }
+        }
+
+        protected override bool TryComputeLength(out long value)
+        {
+            value = 0;
+            return false;
+        }
+    }
+
+    private sealed class HoldContent(byte[] body, Task? release = null) : HttpContent
+    {
+        public HoldContent(byte[] body, Task? release, string type) : this(body, release) => Headers.ContentType = new(type);
+
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            var first = Math.Min(8, body.Length);
+            await stream.WriteAsync(body.AsMemory(0, first), cancellationToken);
+            Started.TrySetResult();
+            if (release is not null) await release.WaitAsync(cancellationToken);
+            if (body.Length > first) await stream.WriteAsync(body.AsMemory(first), cancellationToken);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     private sealed class FakeHandler : HttpMessageHandler
