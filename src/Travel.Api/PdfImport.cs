@@ -381,9 +381,10 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         if (!options.Value.PdfImport.AzureRetentionApproved)
             throw new PdfImportException("pdf_provider_retention_unapproved", "Azure PDF processing requires explicit provider retention approval.");
         var uri = new Uri(new Uri(endpoint), "/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30");
+        var limit = timeout ?? TimeSpan.FromSeconds(15);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
-        try { return await ReadOperation(bytes, uri, deadline.Token); }
+        deadline.CancelAfter(limit + TimeSpan.FromSeconds(1));
+        try { return await ReadOperation(bytes, uri, deadline.Token, limit); }
         catch (Exception exception) when (exception is FormatException or InvalidOperationException or JsonException ||
             exception is OperationCanceledException && !token.IsCancellationRequested)
         {
@@ -391,7 +392,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         }
     }
 
-    private async Task<PdfPage[]> ReadOperation(byte[] bytes, Uri uri, CancellationToken token)
+    private async Task<PdfPage[]> ReadOperation(byte[] bytes, Uri uri, CancellationToken token, TimeSpan limit)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = new ByteArrayContent(bytes) };
         request.Content.Headers.ContentType = new("application/pdf");
@@ -407,7 +408,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         if (operation.Scheme != uri.Scheme || operation.Host != uri.Host || operation.Port != uri.Port || operation.UserInfo.Length != 0)
             throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an unsafe operation.", 503);
         var started = Stopwatch.StartNew();
-        while (started.Elapsed < TimeSpan.FromSeconds(15))
+        while (started.Elapsed < limit)
         {
             await Task.Delay(250, token);
             using var poll = new HttpRequestMessage(HttpMethod.Get, operation);
