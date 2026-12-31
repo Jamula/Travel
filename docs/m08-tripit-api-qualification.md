@@ -12,17 +12,25 @@ resources, secrets in chat, or live API verification.
 ## Decision
 
 **GO for public documentation and independent synthetic implementation in
-[#84](https://github.com/Jamula/Travel/issues/84). GO for owner-authorized,
-$0-only qualification and registration; NO-GO for live API verification
-without separate owner-approved access and an enforceable read-only grant.**
-Public evidence still does not establish current key issuance, fees or an
-enforceable read-only grant. The owner must explicitly approve live access,
-credentials, permitted use and a synthetic trip before
-[#99](https://github.com/Jamula/Travel/issues/99) can proceed.
+[#84](https://github.com/Jamula/Travel/issues/84). NO-GO for a new TripIt
+application and for live API verification.** The
+[official TripIt help article](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api)
+says the public API is no longer available for new developer integrations and
+that existing connections continue. Travel has no evidenced existing
+application or consumer key, so that continuation sentence is not a Travel go
+path. This is a public-documentation blocker, not an owner no-go and not
+closure of [#83](https://github.com/Jamula/Travel/issues/83) or
+[#99](https://github.com/Jamula/Travel/issues/99). The 2026-12-23 authorization
+to review $0 registration does not authorize bypassing the published
+unavailability, a paid path, secrets in chat, or a live call. @cyrusjamula can
+confirm this reading in #83. Until then, retain the `.ics`/PDF fallback and do
+not claim API sync. Fees, current API terms, an enforceable read-only grant
+and revocation remain unverified: no new key can be qualified from public
+pages, and no existing Travel connection is evidenced.
 
 | Gate | Evidence and qualification | Status |
 | --- | --- | --- |
-| Official API and access/key issuance | The [official API repository](https://github.com/tripit/api) points to the [developer portal](https://www.tripit.com/developer). An anonymous visit redirected to TripIt sign-in; no registration, eligibility, availability or issuance was verified. A 2016 [TripIt contributor reply](https://github.com/tripit/api/issues/156#issuecomment-192408573) says the developer console shows an application's consumer key/secret; the authorized key/secret is per user. | Public historical evidence; current self-service issuance, account eligibility and an active Travel application/key are **unverified**. |
+| Official API and access/key issuance | The [official API repository](https://github.com/tripit/api) points to the [developer portal](https://www.tripit.com/developer). An anonymous visit redirected to TripIt sign-in. A 2016 [TripIt contributor reply](https://github.com/tripit/api/issues/156#issuecomment-192408573) says the developer console shows an application's consumer key/secret; the authorized key/secret is per user. The [TripIt Help Center article "TripIt Public API"](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api) now states that the public API is no longer available for new developer integrations and that existing connections continue. | **Blocked for a new integration** by that official help article. Historical console evidence is not current issuance. No active Travel application or key is evidenced, so the existing-connection sentence is not a Travel go path. Owner confirmation of this reading is pending; this row is not that decision. |
 | OAuth 1.0 and user consent | The [official authentication section](https://tripit.github.io/api/doc/v1/index.html#authentication_section) prescribes OAuth 1.0, `HMAC-SHA1`, and a user redirect to TripIt's authorization page. The contributor reply above also describes the user's **Allow** action and callback. | Documented; not exercised. No OAuth 2.0, password or Basic-auth integration is approved. |
 | Read-only authorization | The [OAuth step 4](https://tripit.github.io/api/doc/v1/index.html#oauth) says an authorized token **may** grant less permission to read, create and modify than Basic authentication; it does not say how to obtain or enforce a read-only grant. The flow lists no read-only scope, permission selector or assurance that a token cannot write. The `get`/`list` methods are GET and do not modify data; this does not make the token read-only. | **Unverified** as an enforceable provider permission. Restrict Travel to `get`/`list`; do not call create, replace or delete. A server-side allowlist is not proof of provider-side scope. |
 | Revocation and disconnect | The [OAuth storage guidance](https://tripit.github.io/api/doc/v1/index.html#oauth) says to retain the authorized token/secret until the user asks the consumer to forget them. The [2015 TripIt contributor reply](https://github.com/tripit/api/issues/130#issuecomment-95667701) says there is no API session to log out of; the developer can forget the token and the user can revoke its validity in [TripIt account applications](https://www.tripit.com/account/edit/section/applications). The v1 document's [HTTP errors](https://tripit.github.io/api/doc/v1/index.html#http_status_codes_section) say `401` when the account no longer authorizes the consumer. | **Local deletion is distinct from provider revocation.** No remote programmatic token-revocation endpoint is documented in v1 or described in that official reply; do not guess one. The website revocation route is historical public evidence, not live-verified; an owner can be directed there without sharing credentials. |
@@ -165,24 +173,74 @@ normalized import contract is [#87](https://github.com/Jamula/Travel/issues/87).
 The original M06 [#14](https://github.com/Jamula/Travel/issues/14) remains
 closed/manual-only and does not authorize provider access or credentials.
 
+## 2026-12-31 official help recheck
+
+Only public pages were read on 2026-12-31 UTC. No TripIt sign-in, registration,
+provider contact, credential, or call to `api.tripit.com` was made. This
+recheck does not replace the owner's confirmation and does not authorize #99.
+
+The [TripIt Help Center article "TripIt Public API"](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api)
+states: "The TripIt public API is no longer available for new developer
+integrations. Existing API connections will continue to function normally."
+The page shows "Modified on Fri, Sep 25 at 6:08 PM" and does not display a
+year; do not infer one. The article does not publish a fee, a read-only scope,
+current API terms, a quota, or a revocation procedure.
+
+Same-day anonymous observations, with no credentials submitted:
+
+| Official URL | Observed result |
+| --- | --- |
+| [Developer portal](https://www.tripit.com/developer) | HTTP 302 to [account sign-in](https://www.tripit.com/account/login). No registration or pricing page was visible. |
+| [API Terms of Use](https://www.tripit.com/developer/termsOfUse) | HTTP 200 with title "Sign in to TripIt". The terms text was not visible. |
+| [Account creation](https://www.tripit.com/account/create) | HTTP 403 with title "Access Denied". This does not prove the owner cannot create an account. |
+| [API landing page](https://tripit.github.io/api/) and [v1 documentation](https://tripit.github.io/api/doc/v1/index.html) | HTTP 200. These remain the historical v1 documents, not a current issuance or terms statement. |
+
+Community reports on the public [TripIt API support forum](https://github.com/tripit/api/issues)
+are consistent with a closed registration path. They are not TripIt staff posts
+and are not the decision source:
+
+- [#287](https://github.com/tripit/api/issues/287) (2023-11-04): a user reports
+  the register-an-app control is gone. No provider reply.
+- [#288](https://github.com/tripit/api/issues/288) (opened 2024-05-30; last
+  comment 2026-06-22): users report registration links fail. One comment claims
+  support confirmed that new client IDs are not being issued. That claim is not
+  a TripIt post in the issue, and no TripIt member replied.
+- [#289](https://github.com/tripit/api/issues/289) (2024-10-24): a
+  commercial-contact question has no reply.
+
+Do not treat those comments, screenshots, or third-party summaries as provider
+confirmation. The help-center article is the official public statement.
+
+**Blocker:** a new $0 Travel application is not available on that published
+statement. Do not register, contact TripIt, or request an exception from this
+issue. If an existing Travel-owned connection is later evidenced, current
+terms, an enforceable read-only grant, and revocation still have to be
+qualified before #99. No such connection is evidenced. Retain the
+owner-provided `.ics` fallback and the PDF path; do not describe either as API
+sync.
+
 ## Handoff and verification gates
 
-- **#83 (this issue):** public qualification and conditional go/no-go recorded
-  here. The owner has authorized $0 qualification/registration, but no
-  authenticated portal review or registration is evidenced.
+- **#83 (this issue):** public qualification records an official help-center
+  blocker for new integrations. The owner authorized a $0 review; that review
+  does not evidence a registration, a key, or an owner no-go. Owner
+  confirmation of the help-article reading is still required before anyone
+  records an owner no-go or closes this issue. No credential or live call is
+  authorized.
 - **#84:** independent fixture implementation can proceed. It should cover
   OAuth 1.0 flow/denial, trip selection, object fields, missing data,
   pagination and surfaced throttling/denial using synthetic data. It must
   distinguish local token deletion from owner-side revocation; no remote
   endpoint should be invented. The #87 normalized contract remains separate.
 - **#99:** requires #83's owner-approved qualification **and** #84's
-  implementation. The owner authorized $0 qualification/registration; before
-  live verification, the owner must still explicitly approve key/consumer
-  credential custody, permitted scope and use, and a synthetic trip/approved
-  account. In a protected channel
-  (never chat), the owner must confirm current key issuance, current API
+  implementation. Official help says a new integration is unavailable, and
+  Travel has no evidenced existing connection, so do not start registration or
+  a live call from this issue. Before any live verification, the owner must
+  still explicitly approve an existing connection's credential custody,
+  permitted scope and use, and a synthetic trip/approved account. In a
+  protected channel (never chat), that confirmation would still need current
   terms, the actual consent/read-only capability, and the website revocation
-  path. No secrets or real trip data belong in GitHub, logs or chat. If access
-  is unavailable or disallowed, retain `.ics`/PDF fallback and have the owner
-  explicitly decide whether to close #99 as not planned; never silently
+  path. No secrets or real trip data belong in GitHub, logs or chat. If no
+  acceptable connection is evidenced, retain `.ics`/PDF fallback and have the
+  owner explicitly decide whether to close #99 as not planned; never silently
   waive it.
