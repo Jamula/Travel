@@ -349,7 +349,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.ChangeMember, [TokenService.NewId(), principal.UserId, tripId, userId, body.Role, Now,
             tripId, principal.UserId, tripId, userId, body.Role, tripId, userId, tripId], token);
         if (result.First is not null && body.Role != "owner")
+        {
+            context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
             await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+        }
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = body.Role });
     }
 
@@ -364,7 +367,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.RemoveMember, [TokenService.NewId(), principal.UserId, tripId, userId, Now,
             tripId, principal.UserId, tripId, userId, tripId, userId, tripId], token);
         if (result.First is not null)
+        {
+            context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
             await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+        }
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = (string?)null, removed = true });
     }
 
