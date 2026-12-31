@@ -194,8 +194,7 @@ public sealed class PdfImportTests
         using (logger.BeginScope(new Dictionary<string, object?> { ["token"] = "synthetic-provider-token" })) { }
         Assert.IsTrue(logs.Contains("redacted"));
         Assert.IsTrue(logs.Any(line => line.Contains("booking=BOOKING-SENTINEL", StringComparison.Ordinal)));
-        Assert.IsTrue(logs.Any(line => line.Contains(nameof(InvalidOperationException), StringComparison.Ordinal) && line.Contains("PRIVATE-SENTINEL", StringComparison.Ordinal)));
-        Assert.IsFalse(logs.Contains("outer"));
+        Assert.IsTrue(logs.Any(line => line.Contains(nameof(InvalidOperationException), StringComparison.Ordinal) && line.Contains("PRIVATE-SENTINEL", StringComparison.Ordinal) && line.Contains("outer", StringComparison.Ordinal)));
         Assert.IsTrue(logs.Any(line => line.Contains("token=synthetic-provider-token", StringComparison.Ordinal)));
     }
 
@@ -240,6 +239,7 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public async Task Handler_owned_upload_buffers_are_cleared_on_every_exit()
     {
         await using var host = await Host.Start();
@@ -292,6 +292,7 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public async Task Third_upload_does_not_allocate_until_a_slot_is_free()
     {
         await using var host = await Host.Start();

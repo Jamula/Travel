@@ -87,6 +87,7 @@ public sealed class PdfImportPrivacyTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void Observer_failure_clears_the_allocated_upload_buffer()
     {
         byte[]? retained = null;
