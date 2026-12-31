@@ -55,7 +55,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         var sequence = NewSessionRequest();
         var result = await SendAsync<SessionInfo>(HttpMethod.Get, "api/v1/auth/session", sessionSequence: sequence);
-        if (!CurrentSession(sequence)) return result.Status == 401 ? new(401, null, result.Error) : new(0, null, null);
+        if (!CurrentSession(sequence)) return result.Status == 401 ? new(401, null, result.Error, Code: "stale") : new(0, null, null);
         if (result.Value?.UserId is { } user && activeUser != user) { activeUser = user; InvalidateReadiness(); }
         if (result.Status == 401)
         {
@@ -66,6 +66,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 try { if (CurrentSession(sequence)) sessionDenied = true; }
                 finally { authorizationGate.Release(); }
             }
+            if (!CurrentSession(sequence)) return new(401, null, result.Error, Code: "stale");
         }
         return result;
     }
@@ -377,14 +378,15 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     public Task<bool> QueueMessageEditAsync(string user, string trip, string message, string body, long revision, string key, int? generation = null) =>
         Enqueue(user, trip, key, "message.edit", new { message, body, revision }, generation);
     public async Task DiscardAsync(string user, string trip, string key) => await PrivateAsync<object?>("dequeue", user, trip, key);
-    public async Task<int> ReplayAsync(string user, string trip, bool clearDenied = true)
+    public async Task<int> ReplayAsync(string user, string trip, bool clearDenied = true, Func<bool>? current = null)
     {
-        if (js is null) return 0;
+        if (js is null || current?.Invoke() == false) return 0;
         var start = Stopwatch.GetTimestamp();
         var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
         var done = 0;
         foreach (var mutation in queue)
         {
+            if (current?.Invoke() == false) return ReplayResult(0, start);
             if (observedUser is null && !sessionDenied)
             {
                 var session = await SessionAsync(false);
@@ -392,7 +394,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 if (session.Value?.UserId != user) return ReplayResult(401, start);
             }
             var authorization = AuthorizationGeneration;
+            if (current?.Invoke() == false) return ReplayResult(0, start);
             if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
+            if (current?.Invoke() == false) return ReplayResult(0, start);
             if (mutation.Conflict) return ReplayResult(409, start);
             var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
             if (operation is null) { if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue")) return ReplayResult(401, start); continue; }
