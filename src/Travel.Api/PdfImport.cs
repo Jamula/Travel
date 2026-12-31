@@ -26,6 +26,8 @@ public static class PdfImportPolicy
     public const int MaxPages = 25;
     public const int MaxCandidates = 100;
     public const int RetentionMinutes = 15;
+    public const int MaxConcurrentUploads = 2;
+    internal static Action<byte[]>? ObserveAllocated { get; set; }
 
     public static bool AllowsContentType(string? contentType) => contentType is not null &&
         MediaTypeHeaderValue.TryParse(contentType, out var value) && value.MediaType?.Equals("application/pdf", StringComparison.OrdinalIgnoreCase) == true;
@@ -34,6 +36,23 @@ public static class PdfImportPolicy
     public static bool AllowsProvider(string? mode, bool approved, bool owner) => mode is null or "local" || mode == "azure" && owner && approved;
     public static bool CanRead(string? role) => role == "owner";
     public static bool CanDelete(string? role) => role == "owner";
+
+    internal static MemoryStream CreateUploadBuffer(out byte[] storage)
+    {
+        storage = new byte[MaxBytes];
+        try
+        {
+            ObserveAllocated?.Invoke(storage);
+            var stream = new MemoryStream(storage, 0, storage.Length, writable: true, publiclyVisible: true);
+            stream.SetLength(0);
+            return stream;
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(storage);
+            throw;
+        }
+    }
 }
 
 public sealed record PdfPage(int Page, string[] Lines);
@@ -54,6 +73,7 @@ public static class PdfImport
     private static readonly Counter<long> Operations = Observability.Meter.CreateCounter<long>("travel.pdf_import.count");
     private static readonly Histogram<double> Duration = Observability.Meter.CreateHistogram<double>("travel.pdf_import.duration", "ms");
     private static readonly Regex DraftId = new(@"\A[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
+    private static readonly SemaphoreSlim Uploads = new(PdfImportPolicy.MaxConcurrentUploads, PdfImportPolicy.MaxConcurrentUploads);
 
     public static IServiceCollection AddPdfImport(this IServiceCollection services)
     {
@@ -89,6 +109,10 @@ public static class PdfImport
         var timer = Stopwatch.StartNew();
         var outcome = "invalid";
         var operation = "local";
+        byte[]? storage = null;
+        byte[]? chunk = null;
+        byte[]? content = null;
+        var slot = false;
         try
         {
             var access = await Access(tripId, context, data, token);
@@ -108,20 +132,22 @@ public static class PdfImport
             if (mode == "local" && (approved.Length != 0 || classification.Length != 0))
                 return Invalid("invalid_pdf_mode", "Approval and data classification are only accepted in Azure mode.");
             if (context.Request.ContentLength is > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
-            using var buffer = new MemoryStream();
-            var bytes = new byte[8192];
+            await Uploads.WaitAsync(token);
+            slot = true;
+            using var buffer = PdfImportPolicy.CreateUploadBuffer(out var allocated);
+            storage = allocated;
+            chunk = new byte[8192];
+            PdfImportPolicy.ObserveAllocated?.Invoke(chunk);
             int read;
-            while ((read = await context.Request.Body.ReadAsync(bytes, token)) != 0)
+            while ((read = await context.Request.Body.ReadAsync(chunk, token)) != 0)
             {
                 if (buffer.Length + read > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
-                buffer.Write(bytes, 0, read);
+                buffer.Write(chunk, 0, read);
             }
-            var content = buffer.ToArray();
+            content = buffer.ToArray();
+            PdfImportPolicy.ObserveAllocated?.Invoke(content);
             if (content.Length == 0 || !PdfImportPolicy.HasPdfHeader(content))
-            {
-                CryptographicOperations.ZeroMemory(content);
                 return Invalid("invalid_pdf", "A valid PDF header is required.");
-            }
             try
             {
                 var localPages = await local.Read(content, token);
@@ -163,10 +189,13 @@ public static class PdfImport
             {
                 return Invalid("invalid_pdf", "The PDF cannot be parsed safely.");
             }
-            finally { CryptographicOperations.ZeroMemory(content); }
         }
         finally
         {
+            if (storage is not null) CryptographicOperations.ZeroMemory(storage);
+            if (chunk is not null) CryptographicOperations.ZeroMemory(chunk);
+            if (content is not null) CryptographicOperations.ZeroMemory(content);
+            if (slot) Uploads.Release();
             Operations.Add(1, new KeyValuePair<string, object?>("operation", operation), new KeyValuePair<string, object?>("outcome", outcome));
             Duration.Record(timer.Elapsed.TotalMilliseconds, new("operation", operation), new("outcome", outcome));
         }

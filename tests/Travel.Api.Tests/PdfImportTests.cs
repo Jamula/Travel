@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -112,6 +113,100 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Import_privacy_denies_non_owners_and_drops_private_text()
+    {
+        var logs = new List<string>();
+        var samples = new List<string>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Meter.Name == Observability.Source && instrument.Name.StartsWith("travel.pdf_import.", StringComparison.Ordinal))
+                meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) => samples.Add(string.Join(" ", tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}"))));
+        listener.SetMeasurementEventCallback<double>((_, _, tags, _) => samples.Add(string.Join(" ", tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}"))));
+        listener.Start();
+        await using var host = await Host.Start(logs: logs);
+        var owner = await host.Bootstrap();
+        var editor = await host.Member(owner, "editor");
+        var viewer = await host.Member(owner, "viewer");
+        var separate = await host.Send("POST", "/api/v1/trips", editor, JsonContent.Create(new { title = "Separate trip", slug = "separate-trip" }));
+        Assert.AreEqual(HttpStatusCode.Created, separate.StatusCode, await separate.Content.ReadAsStringAsync());
+        var other = (await Body(separate)).GetProperty("id").GetString()!;
+        var otherOwner = editor with { Trip = other };
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN", "Destination: JFK", "Flight number: XY123",
+            "Booking reference: BOOKING-SENTINEL", "Passenger: PRIVATE-SENTINEL", "Token: synthetic-provider-token"]]);
+        var uploadPath = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("POST", uploadPath, null, pdf)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", uploadPath, editor, pdf)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", uploadPath, viewer, pdf)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("POST", $"/api/v1/trips/{other}/imports/pdf", owner, pdf)).StatusCode);
+        var before = (await Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/documents", owner))).GetProperty("documents").GetArrayLength();
+        var upload = await host.Send("POST", uploadPath, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.Created, upload.StatusCode, await upload.Content.ReadAsStringAsync());
+        var draft = await Body(upload);
+        var id = draft.GetProperty("id").GetString()!;
+        var raw = draft.GetRawText();
+        Assert.AreEqual("SIN", draft.GetProperty("candidates")[0].GetProperty("fields").EnumerateArray().Single(field => field.GetProperty("name").GetString() == "origin").GetProperty("value").GetString());
+        AssertNoPrivate(raw);
+        var path = $"{uploadPath}/{id}";
+        var otherPath = $"/api/v1/trips/{other}/imports/pdf/{id}";
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", path, editor)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", path, viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("DELETE", path, editor)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("DELETE", path, viewer)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", path, otherOwner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("DELETE", path, otherOwner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", otherPath, owner)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("DELETE", otherPath, otherOwner)).StatusCode);
+        var documents = await Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/documents", viewer));
+        Assert.AreEqual(before, documents.GetProperty("documents").GetArrayLength());
+        AssertNoPrivate(documents.GetRawText());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"/api/v1/trips/{owner.Trip}/documents/pdf-import/metadata", editor)).StatusCode);
+        var receipt = await Body(await host.Send("DELETE", path, owner));
+        CollectionAssert.AreEquivalent(new[] { "id", "draftId", "state", "expiresAt" }, receipt.EnumerateObject().Select(item => item.Name).ToArray());
+        Assert.AreEqual("deleted", receipt.GetProperty("state").GetString());
+        AssertNoPrivate(receipt.GetRawText());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", path, owner)).StatusCode);
+        var expiring = await Body(await host.Send("POST", uploadPath, owner, pdf));
+        AssertNoPrivate(expiring.GetRawText());
+        host.Clock.Advance(TimeSpan.FromMinutes(PdfImportPolicy.RetentionMinutes));
+        var expired = await host.Send("GET", $"{uploadPath}/{expiring.GetProperty("id").GetString()}", owner);
+        Assert.AreEqual(HttpStatusCode.NotFound, expired.StatusCode);
+        AssertNoPrivate(await expired.Content.ReadAsStringAsync());
+        var persisted = string.Join("\n", host.Gateway.Statements);
+        AssertNoPrivate(persisted);
+        Assert.IsFalse(persisted.Contains("pdf", StringComparison.OrdinalIgnoreCase));
+        Assert.IsTrue(samples.Count > 0);
+        Assert.IsTrue(samples.All(sample => sample.Split(' ').All(tag => tag.StartsWith("operation=", StringComparison.Ordinal) || tag.StartsWith("outcome=", StringComparison.Ordinal))));
+        Assert.IsTrue(samples.All(AssertNoPrivate));
+        Assert.IsTrue(logs.All(AssertNoPrivate));
+    }
+
+    [TestMethod]
+    public void Captured_logs_include_structured_state_and_full_exception_text()
+    {
+        var logs = new List<string>();
+        ILogger logger = new CapturingLogger(logs).CreateLogger("privacy");
+        var state = new KeyValuePair<string, object?>[] { new("booking", "BOOKING-SENTINEL") };
+        var error = new InvalidOperationException("outer", new InvalidOperationException("PRIVATE-SENTINEL"));
+        logger.Log(LogLevel.Error, new EventId(1, "pdf.import"), state, error, static (_, _) => "redacted");
+        using (logger.BeginScope(new Dictionary<string, object?> { ["token"] = "synthetic-provider-token" })) { }
+        Assert.IsTrue(logs.Contains("redacted"));
+        Assert.IsTrue(logs.Any(line => line.Contains("booking=BOOKING-SENTINEL", StringComparison.Ordinal)));
+        Assert.IsTrue(logs.Any(line => line.Contains(nameof(InvalidOperationException), StringComparison.Ordinal) && line.Contains("PRIVATE-SENTINEL", StringComparison.Ordinal) && line.Contains("outer", StringComparison.Ordinal)));
+        Assert.IsTrue(logs.Any(line => line.Contains("token=synthetic-provider-token", StringComparison.Ordinal)));
+    }
+
+    private static bool AssertNoPrivate(string value)
+    {
+        Assert.IsFalse(value.Contains("BOOKING-SENTINEL", StringComparison.Ordinal));
+        Assert.IsFalse(value.Contains("PRIVATE-SENTINEL", StringComparison.Ordinal));
+        Assert.IsFalse(value.Contains("synthetic-provider-token", StringComparison.Ordinal));
+        return true;
+    }
+
+    [TestMethod]
     public async Task Upload_failures_are_redacted_and_azure_is_disabled_by_default()
     {
         await using var host = await Host.Start();
@@ -141,6 +236,125 @@ public sealed class PdfImportTests
         var empty = await host.Send("POST", path, owner, PdfFixtures.Document([["Synthetic scanned page"]]));
         Assert.AreEqual(HttpStatusCode.UnprocessableEntity, empty.StatusCode);
         StringAssert.Contains(await empty.Content.ReadAsStringAsync(), "pdf_no_supported_fields");
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public async Task Handler_owned_upload_buffers_are_cleared_on_every_exit()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        var seen = new List<byte[]>();
+        PdfImportPolicy.ObserveAllocated = seen.Add;
+        try
+        {
+            seen.Clear();
+            var created = await host.Send("POST", path, owner, PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+            Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+            AssertCleared(seen, content: true);
+
+            seen.Clear();
+            var header = await host.Send("POST", path, owner, Encoding.ASCII.GetBytes("not-a-pdf"));
+            Assert.AreEqual(HttpStatusCode.BadRequest, header.StatusCode);
+            AssertCleared(seen, content: true);
+
+            seen.Clear();
+            var oversized = await host.Send("POST", path, owner, new UnmeasuredContent(PdfImportPolicy.MaxBytes + 1, "application/pdf"));
+            Assert.AreEqual(HttpStatusCode.BadRequest, oversized.StatusCode);
+            StringAssert.Contains(await oversized.Content.ReadAsStringAsync(), "pdf_too_large");
+            AssertCleared(seen, content: false);
+
+            seen.Clear();
+            var corrupt = await host.Send("POST", path, owner, Encoding.ASCII.GetBytes("%PDF-1.7\ninvalid"));
+            Assert.AreEqual(HttpStatusCode.BadRequest, corrupt.StatusCode);
+            AssertCleared(seen, content: true);
+
+            seen.Clear();
+            using var cancel = new CancellationTokenSource();
+            var allocated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            PdfImportPolicy.ObserveAllocated = buffer =>
+            {
+                seen.Add(buffer);
+                if (buffer.Length == PdfImportPolicy.MaxBytes) allocated.TrySetResult();
+            };
+            var slow = new HoldContent("%PDF-"u8.ToArray(), new TaskCompletionSource().Task, "application/pdf");
+            var pending = host.Send("POST", path, owner, slow, token: cancel.Token);
+            await allocated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancel.Cancel();
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await pending);
+            AssertCleared(seen, content: false);
+        }
+        finally
+        {
+            PdfImportPolicy.ObserveAllocated = null;
+        }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public async Task Third_upload_does_not_allocate_until_a_slot_is_free()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
+        var seen = new List<byte[]>();
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        PdfImportPolicy.ObserveAllocated = buffer =>
+        {
+            int reserved;
+            lock (seen)
+            {
+                seen.Add(buffer);
+                reserved = seen.Count(item => item.Length == PdfImportPolicy.MaxBytes);
+            }
+            if (reserved == 1) first.TrySetResult();
+            if (reserved == 2) second.TrySetResult();
+        };
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseThird = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var one = host.Send("POST", path, owner, new HoldContent(pdf, releaseFirst.Task, "application/pdf"));
+            var two = host.Send("POST", path, owner, new HoldContent(pdf, releaseSecond.Task, "application/pdf"));
+            await first.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var three = host.Send("POST", path, owner, new HoldContent(pdf, releaseThird.Task, "application/pdf"));
+            await Task.Delay(200);
+            lock (seen) Assert.AreEqual(2, seen.Count(item => item.Length == PdfImportPolicy.MaxBytes));
+            releaseFirst.TrySetResult();
+            var until = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < until)
+            {
+                lock (seen) if (seen.Count(item => item.Length == PdfImportPolicy.MaxBytes) == 3) break;
+                await Task.Delay(20);
+            }
+            lock (seen) Assert.AreEqual(3, seen.Count(item => item.Length == PdfImportPolicy.MaxBytes));
+            releaseSecond.TrySetResult();
+            releaseThird.TrySetResult();
+            Assert.AreEqual(HttpStatusCode.Created, (await one).StatusCode);
+            Assert.AreEqual(HttpStatusCode.Created, (await two).StatusCode);
+            Assert.AreEqual(HttpStatusCode.Created, (await three).StatusCode);
+            lock (seen) Assert.IsTrue(seen.All(buffer => buffer.All(value => value == 0)));
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+            releaseSecond.TrySetResult();
+            releaseThird.TrySetResult();
+            PdfImportPolicy.ObserveAllocated = null;
+        }
+    }
+
+    private static void AssertCleared(List<byte[]> seen, bool content)
+    {
+        Assert.IsTrue(seen.Any(buffer => buffer.Length == PdfImportPolicy.MaxBytes), "storage");
+        Assert.IsTrue(seen.Any(buffer => buffer.Length == 8192), "chunk");
+        Assert.AreEqual(content, seen.Any(buffer => buffer.Length is not PdfImportPolicy.MaxBytes and not 8192), "content");
+        Assert.IsTrue(seen.All(buffer => buffer.All(value => value == 0)));
     }
 
     [TestMethod]
@@ -323,12 +537,17 @@ public sealed class PdfImportTests
         public TestClock Clock { get; } = clock;
         public PdfDraftStore Store => app.Services.GetRequiredService<PdfDraftStore>();
 
-        public static async Task<Host> Start(bool azure = false, bool real = false, AzurePdfLayoutProvider? provider = null)
+        public static async Task<Host> Start(bool azure = false, bool real = false, AzurePdfLayoutProvider? provider = null, List<string>? logs = null)
         {
             var gateway = new TestGateway();
             var clock = new TestClock();
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
+            if (logs is not null)
+            {
+                builder.Logging.ClearProviders();
+                builder.Logging.AddProvider(new CapturingLogger(logs));
+            }
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = Secret, ["Travel:AllowedOrigins:0"] = Origin });
             if (azure) builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -367,7 +586,7 @@ public sealed class PdfImportTests
         public Task<HttpResponseMessage> Send(string method, string path, Session? session, byte[] body, string type = "application/pdf", bool csrf = true) =>
             Send(method, path, session, new ByteArrayContent(body) { Headers = { ContentType = new(type) } }, csrf);
 
-        public async Task<HttpResponseMessage> Send(string method, string path, Session? session, HttpContent? content = null, bool csrf = true)
+        public async Task<HttpResponseMessage> Send(string method, string path, Session? session, HttpContent? content = null, bool csrf = true, CancellationToken token = default)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path) { Content = content };
             request.Headers.Add("Origin", Origin);
@@ -376,7 +595,7 @@ public sealed class PdfImportTests
                 request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");
                 if (csrf) request.Headers.Add(Http.CsrfHeader, session.Csrf);
             }
-            return await client.SendAsync(request);
+            return await client.SendAsync(request, token);
         }
 
         private static async Task<Session> Auth(HttpResponseMessage response)
@@ -389,10 +608,110 @@ public sealed class PdfImportTests
         public async ValueTask DisposeAsync() { client.Dispose(); await app.DisposeAsync(); Gateway.Dispose(); }
     }
 
+    private sealed class CapturingLogger(List<string> logs) : ILoggerProvider
+    {
+        public ILogger CreateLogger(string categoryName) => new Logger(logs);
+        public void Dispose() { }
+
+        private sealed class Logger(List<string> logs) : ILogger
+        {
+            public IDisposable BeginScope<TState>(TState state) where TState : notnull
+            {
+                Capture(state, logs);
+                return NullScope.Instance;
+            }
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                logs.Add(formatter(state, exception));
+                Capture(state, logs);
+                if (exception is not null) logs.Add(exception.ToString());
+            }
+        }
+
+        private static void Capture(object? state, List<string> logs)
+        {
+            if (state is null) return;
+            if (state is System.Collections.IEnumerable pairs and not string)
+            {
+                var captured = false;
+                foreach (var pair in pairs)
+                {
+                    if (pair is KeyValuePair<string, object?> value)
+                    {
+                        logs.Add($"{value.Key}={value.Value}");
+                        captured = true;
+                    }
+                }
+                if (captured) return;
+            }
+            logs.Add(state.ToString() ?? "");
+        }
+
+        private sealed class NullScope : IDisposable
+        {
+            public static readonly NullScope Instance = new();
+            public void Dispose() { }
+        }
+    }
+
     private sealed class FakeCredential : TokenCredential
     {
         public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) => new("fixture-token", DateTimeOffset.MaxValue);
         public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken) => ValueTask.FromResult(GetToken(requestContext, cancellationToken));
+    }
+
+    private sealed class UnmeasuredContent(int length) : HttpContent
+    {
+        public UnmeasuredContent(int length, string type) : this(length) => Headers.ContentType = new(type);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            var sent = 0;
+            var block = new byte[8192];
+            block[0] = (byte)'%';
+            while (sent <= length)
+            {
+                var count = Math.Min(block.Length, length - sent + 1);
+                await stream.WriteAsync(block.AsMemory(0, count), cancellationToken);
+                sent += count;
+            }
+        }
+
+        protected override bool TryComputeLength(out long value)
+        {
+            value = 0;
+            return false;
+        }
+    }
+
+    private sealed class HoldContent(byte[] body, Task? release = null) : HttpContent
+    {
+        public HoldContent(byte[] body, Task? release, string type) : this(body, release) => Headers.ContentType = new(type);
+
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            var first = Math.Min(8, body.Length);
+            await stream.WriteAsync(body.AsMemory(0, first), cancellationToken);
+            Started.TrySetResult();
+            if (release is not null) await release.WaitAsync(cancellationToken);
+            if (body.Length > first) await stream.WriteAsync(body.AsMemory(first), cancellationToken);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     private sealed class FakeHandler : HttpMessageHandler
