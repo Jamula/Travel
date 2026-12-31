@@ -384,11 +384,11 @@ public sealed class CoverageGapServiceBranchesTests
         Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Send("POST", $"{reminders}/{id}/retry", owner, raw: """{"attempt":1,"extra":true}""")).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", $"{reminders}/{Guid.NewGuid()}", owner)).StatusCode);
 
-        await ForceRetry(host, id, "accepted", null);
-        await ForceRetry(host, id, "submitting", null);
-        await ForceRetry(host, id, "failed", 9);
-        await ForceRetry(host, id, "failed", 1);
-        await ForceRetry(host, id, null, null);
+        await ForceRetry(host, id, "accepted", null, HttpStatusCode.OK);
+        await ForceRetry(host, id, "submitting", null, HttpStatusCode.OK);
+        await ForceRetry(host, id, "failed", 9, HttpStatusCode.OK);
+        await ForceRetry(host, id, "failed", 1, HttpStatusCode.OK);
+        await ForceRetry(host, id, null, null, HttpStatusCode.Conflict);
         host.Delivery.Next = TravelNotificationStatus.Accepted;
         var retried = await host.Send("POST", $"{reminders}/{id}/retry", owner);
         Assert.AreEqual(HttpStatusCode.OK, retried.StatusCode, await retried.Content.ReadAsStringAsync());
@@ -627,7 +627,7 @@ public sealed class CoverageGapServiceBranchesTests
         Assert.AreEqual(parsed.Items[0].Key, Assert.ContainsSingle(again.KnownDuplicates!));
     }
 
-    private static async Task ForceRetry(Host host, string id, string? state, int? attempt)
+    private static async Task ForceRetry(Host host, string id, string? state, int? attempt, HttpStatusCode expected)
     {
         host.Gateway.Override = (sql, _) =>
         {
@@ -643,7 +643,7 @@ public sealed class CoverageGapServiceBranchesTests
             return ScriptGateway.Empty;
         };
         var response = await host.Send("POST", $"/api/v1/trips/{host.OwnerTrip}/reminders/{id}/retry", host.Owner, attempt is null ? null : new { attempt });
-        Assert.IsTrue(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Conflict, await response.Content.ReadAsStringAsync());
+        Assert.AreEqual(expected, response.StatusCode, await response.Content.ReadAsStringAsync());
         host.Gateway.Override = null;
         if (state is null)
             await host.Gateway.Inner.Query("INSERT INTO m07_reminders(id,trip_id,key,kind,message,due_at,idempotency_key,state,attempts,created_at,updated_at) VALUES(?,?,'retry','deadline','Synthetic retry','2026-12-21T12:00:00.0000000Z',?,'failed',1,'2026-12-21T12:00:00.0000000Z','2026-12-21T12:00:00.0000000Z')",
