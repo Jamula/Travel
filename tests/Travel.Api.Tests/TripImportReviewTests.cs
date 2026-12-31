@@ -311,6 +311,15 @@ public sealed class TripImportReviewTests
         gate.Mode = "commit-then-rollback-and-demote";
         await host.Query("UPDATE m08_import_drafts SET state='confirmed', revision=2 WHERE id=?", [committedId]);
         await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 2 });
+
+        await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
+        await host.Query("UPDATE m08_import_drafts SET state='committed', revision=3 WHERE id=?", [committedId]);
+        gate.Mode = "demote-during-view";
+        await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 3 });
+        await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
+        await host.Query("UPDATE m08_import_drafts SET state='confirmed', revision=2 WHERE id=?", [committedId]);
+        gate.Mode = "commit-then-rollback-demote-during-view";
+        await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 2 });
     }
 
     private static async Task AssertDenied(Host host, string method, string path, Session session, object body)
@@ -338,12 +347,18 @@ public sealed class TripImportReviewTests
                 await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND user_id=?", [parameters[0], parameters[1]], cancellationToken);
                 return result;
             }
-            if (Mode is "complete" or "complete-and-demote" or "commit-then-rollback" or "commit-then-rollback-and-demote" &&
+            if (Mode == "demote-during-view" && sql.Contains("FROM trip_imports WHERE trip_id", StringComparison.Ordinal))
+            {
+                Mode = null;
+                await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND role='owner'", [parameters[0]], cancellationToken);
+            }
+            if (Mode is "complete" or "complete-and-demote" or "commit-then-rollback" or "commit-then-rollback-and-demote" or "commit-then-rollback-demote-during-view" &&
                 sql.Contains("INSERT INTO m08_import_commands", StringComparison.Ordinal) && parameters.Length > 5 && parameters[5] is string kind)
             {
+                var demoteDuringView = Mode == "commit-then-rollback-demote-during-view";
                 var demote = Mode is "complete-and-demote" or "commit-then-rollback-and-demote";
-                var overtaken = Mode is "commit-then-rollback" or "commit-then-rollback-and-demote";
-                Mode = null;
+                var overtaken = demoteDuringView || Mode is "commit-then-rollback" or "commit-then-rollback-and-demote";
+                Mode = demoteDuringView ? "demote-during-view" : null;
                 var revision = Convert.ToInt64(parameters[4], System.Globalization.CultureInfo.InvariantCulture) + (overtaken ? 2 : 1);
                 await inner.Query("UPDATE m08_import_drafts SET state=?, revision=? WHERE trip_id=? AND id=?",
                     [overtaken ? "rolled_back" : kind == "commit" ? "committed" : "rolled_back", revision, parameters[1], parameters[2]], cancellationToken);

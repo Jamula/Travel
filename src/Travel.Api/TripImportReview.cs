@@ -106,7 +106,10 @@ public static class TripImportReview
         if (access != "owner") return Denied("import");
         if (!Guid.TryParseExact(draftId, "D", out _)) return Http.Error(Http.NotFound);
         var row = (await data.Query(ImportSql.Draft, [tripId, draftId], token)).First;
-        return row is null ? Http.Error(Http.NotFound) : Http.Json(await View(row.Value, data, token), status);
+        if (row is null) return Http.Error(Http.NotFound);
+        var view = await View(row.Value, data, token);
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        return Http.Json(view, status);
     }
 
     private static async Task<IResult> Confirm(string tripId, string draftId, ImportConfirmRequest body, HttpContext context, IWorkerGateway data, TimeProvider clock, CancellationToken token)
@@ -226,6 +229,7 @@ public static class TripImportReview
     {
         if (await Owner(tripId, context, data, token) is { } denied) return denied;
         var replay = await View(row, data, token);
+        if (await Owner(tripId, context, data, token) is { } lost) return lost;
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
         Duplicates.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
         return Http.Json(replay with { Imported = false, Duplicates = Math.Max(1, replay.Duplicates) });
@@ -234,7 +238,9 @@ public static class TripImportReview
     private static async Task<IResult> RolledBackReplay(string tripId, JsonElement row, HttpContext context, IWorkerGateway data, CancellationToken token)
     {
         if (await Owner(tripId, context, data, token) is { } denied) return denied;
-        return Http.Json(await View(row, data, token));
+        var replay = await View(row, data, token);
+        if (await Owner(tripId, context, data, token) is { } lost) return lost;
+        return Http.Json(replay);
     }
 
     private static async Task<IResult> CompletedReplay(string tripId, string draftId, long revision, string state, HttpContext context, IWorkerGateway data,

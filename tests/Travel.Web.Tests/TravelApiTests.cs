@@ -882,6 +882,28 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Import_page_recovers_when_a_commit_race_returns_rolled_back()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests) { CommitState = "rolled_back" };
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        await host.InvokeAsync("ConfirmImport");
+        var beforeRefresh = requests.Count;
+        await host.InvokeAsync("CommitImport");
+        var html = await host.RenderAsync();
+        Assert.Contains("This import was rolled back. No imported changes remain from this draft.", html);
+        Assert.Contains("Start a new preview", html);
+        Assert.DoesNotContain(">Commit import<", html);
+        Assert.DoesNotContain(">Confirm import<", html);
+        Assert.IsTrue(requests.Skip(beforeRefresh).Any(path => path.EndsWith("/itinerary")));
+        Assert.IsTrue(requests.Skip(beforeRefresh).Any(path => path.EndsWith("/history")));
+    }
+
+    [TestMethod]
     public async Task Import_page_reports_stale_revision_without_committing_or_losing_review()
     {
         var requests = new List<string>();
@@ -1674,6 +1696,7 @@ public sealed class TravelApiTests
         public bool IncludePreviewSource { get; set; } = true;
         public int ConfirmationStatus { get; set; }
         public int CommitStatus { get; set; } = 200;
+        public string CommitState { get; set; } = "committed";
         public int SessionStatus { get; set; } = 200;
         public int TripStatus { get; set; } = 200;
         public int CapabilityStatus { get; set; } = 200;
@@ -1714,7 +1737,9 @@ public sealed class TravelApiTests
                     path.EndsWith("/reservation-editor") ? """{"reservations":[],"conflicts":[]}""" :
                     path.EndsWith("/preview") ? ImportDraftResponse("draft", PreviewRevision, candidates: candidates, tripId: tripId,
                         draftId: PreviewDraftId, includeCalendar: IncludePreviewCalendar, includeSource: IncludePreviewSource) :
-                    path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2, candidates: candidates, tripId: tripId) : ImportDraftResponse("committed", 2, imported, candidates, tripId);
+                    path.EndsWith("/confirm") ? ImportDraftResponse("confirmed", 2, candidates: candidates, tripId: tripId) :
+                    path.EndsWith("/commit") ? ImportDraftResponse(CommitState, CommitState == "rolled_back" ? 4 : 2, imported, candidates, tripId) :
+                    ImportDraftResponse("committed", 2, imported, candidates, tripId);
                 return JsonResponse(response, (HttpStatusCode)responseStatus);
             });
             var collection = new ServiceCollection();

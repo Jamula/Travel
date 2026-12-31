@@ -50,7 +50,7 @@ else if (trip is not null)
                 <button type="button" @onclick="RetryImportCapability" disabled="@importCapabilityBusy">Check import availability again</button>
             }
             else if (importCapabilityBusy) { <p role="status">Checking import availability…</p> }
-            @if (importCapability == true && (importDraft is null || importDraft.State == "committed" || !importDraft.CanCommit || importErrorStatus is 404 or 409))
+            @if (importCapability == true && (importDraft is null || importDraft.State is "committed" or "rolled_back" || !importDraft.CanCommit || importErrorStatus is 404 or 409))
             {
                 <label for="import-source">Import source</label>
                 <select id="import-source" @bind="importInputSource"><option value="synthetic">Synthetic SG-TEST fixture</option><option value="icalendar">TripIt calendar (.ics)</option></select>
@@ -205,6 +205,10 @@ else if (trip is not null)
                     @if (importDraft.ImportId is not null) { <p>Import ID: @importDraft.ImportId</p> }
                     @if (importDraft.Imported is true) { <p>Import committed.</p> }
                     else if (importDraft.Imported is false) { <p>This import was already committed; no changes were applied again.</p> }
+                }
+                else if (importDraft.State == "rolled_back")
+                {
+                    <p>This import was rolled back. No imported changes remain from this draft. Start a new preview to review another import.</p>
                 }
             }
         </section>
@@ -1345,9 +1349,10 @@ else if (trip is not null)
                 "draft" => "Preview ready for owner review.",
                 "confirmed" => "Import confirmed. Commit is a separate action.",
                 "committed" => "Import commit completed.",
+                "rolled_back" => "Import rolled back. Start a new preview to review another import.",
                 _ => null
             };
-            if (draft.State == "committed")
+            if (draft.State is "committed" or "rolled_back")
             {
                 var itineraryTask = Api.ItineraryDetailsAsync(tripId);
                 var historyTask = Api.HistoryAsync(tripId);
@@ -1369,7 +1374,9 @@ else if (trip is not null)
                 }
                 if (!itineraryResult.IsSuccess || itineraryResult.Value is null || !historyResult.IsSuccess || historyResult.Value is null)
                 {
-                    importError = "Import commit completed. The itinerary or history refresh failed. Reload the page to see the latest trip data; do not commit again.";
+                    importError = draft.State == "rolled_back"
+                        ? "The import was rolled back. The itinerary or history refresh failed. Reload the page to see the latest trip data."
+                        : "Import commit completed. The itinerary or history refresh failed. Reload the page to see the latest trip data; do not commit again.";
                     importNotice = null;
                 }
                 if (itineraryResult.IsSuccess && itineraryResult.Value is not null)
