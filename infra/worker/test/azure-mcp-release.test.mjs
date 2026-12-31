@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { verify } from "../../azure/verify-release.mjs";
 
 const origin = "https://azure.test";
@@ -417,12 +417,13 @@ test("Azure verifier retains the resolved token parent when runner temp is retar
 
 test("Azure verifier CLI does not follow a symlinked token handoff", t => {
   const root = mkdtempSync(join(tmpdir(), "travel-token-cli-"));
-  const outside = join(tmpdir(), "travel-token-outside-" + process.pid);
+  const outsideRoot = mkdtempSync(join(tmpdir(), "travel-token-outside-"));
+  const outside = join(outsideRoot, "sentinel");
   const handoff = join(root, "azure-preview-mcp-token");
   writeFileSync(outside, "sentinel-token-value-not-for-logs");
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
-    rmSync(outside, { force: true });
+    rmSync(outsideRoot, { recursive: true, force: true });
   });
   try { symlinkSync(outside, handoff, "file"); }
   catch (error) {
@@ -436,6 +437,49 @@ test("Azure verifier CLI does not follow a symlinked token handoff", t => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /must not be a symlink/);
   assert.doesNotMatch(`${result.stdout}${result.stderr}`, /sentinel-token-value/);
+});
+
+test("Azure verifier CLI reads a regular handoff into the authenticated MCP probes", t => {
+  const root = mkdtempSync(join(tmpdir(), "travel-token-read-"));
+  const handoff = join(root, "azure-preview-mcp-token");
+  const log = join(root, "requests.log");
+  const preload = join(root, "mock-fetch.mjs");
+  writeFileSync(handoff, `${mcpToken}\n`, { mode: 0o600 });
+  writeFileSync(preload, `import { appendFileSync } from "node:fs";
+const record = process.env.TRAVEL_TEST_FETCH_LOG;
+globalThis.fetch = async (url, options = {}) => {
+  const path = new URL(url).pathname;
+  const headers = options.headers ?? {};
+  appendFileSync(record, path + " " + (headers.Authorization ?? "") + "\\n");
+  const json = (status, body) => new Response(JSON.stringify(body), { status });
+  const id = options.body ? JSON.parse(options.body).id : 1;
+  if (path === "/") return new Response("html", { status: 200 });
+  if (path === "/build.json" || path === "/api/live") return json(200, { status: "alive", buildId: process.env.EXPECTED_BUILD_ID });
+  if (path === "/api/v1/auth/session" && !headers.Cookie) return json(401, {});
+  if (path === "/api/mcp" && !headers.Authorization) return json(401, { jsonrpc: "2.0", id, error: { code: -32001 } });
+  if (path === "/api/v1/auth/session") return json(200, { userId: "synthetic", sessionId: "session", csrfToken: process.env.RELEASE_CSRF, isOwner: false });
+  if (path === "/api/v1/auth/session/trips") return json(200, { trips: [{ id: process.env.RELEASE_TRIP_ID, role: "viewer" }] });
+  if (path === "/api/v1/health") return json(200, { status: "ok" });
+  if (path === "/api/mcp" && headers.Authorization === "Bearer " + process.env.TRAVEL_TEST_TOKEN) {
+    const body = JSON.parse(options.body);
+    const result = body.method === "tools/call"
+      ? { isError: false, structuredContent: { tripId: process.env.RELEASE_TRIP_ID } }
+      : { tools: [{ name: "travel.get_trip" }, { name: "travel.send_feedback" }] };
+    return json(200, { jsonrpc: "2.0", id: body.id, result });
+  }
+  return json(404, {});
+};
+`);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL("../../azure/verify-release.mjs", import.meta.url));
+  const env = { ...process.env, RUNNER_TEMP: root, RELEASE_MCP_TOKEN_FILE: handoff, RELEASE_MODE: "verify",
+    PUBLIC_ORIGIN: origin, EXPECTED_BUILD_ID: sha, RELEASE_ENVIRONMENT: "preview", RELEASE_SESSION: "session-secret",
+    RELEASE_CSRF: "csrf-secret", RELEASE_TRIP_ID: tripId, TRAVEL_TEST_FETCH_LOG: log, TRAVEL_TEST_TOKEN: mcpToken };
+  delete env.RELEASE_MCP_TOKEN;
+  const result = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, script], { env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(readFileSync(log, "utf8"), new RegExp(`/api/mcp Bearer ${mcpToken}`));
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(mcpToken));
 });
 
 test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {

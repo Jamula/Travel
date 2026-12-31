@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
 
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 const buildPattern = /^[0-9a-f]{64}$/i;
@@ -84,18 +84,10 @@ function containedTokenPath(value) {
 }
 
 function openPrivateToken(path, flags) {
-  try {
-    if (lstatSync(path).isSymbolicLink()) {
-      const error = new Error("Release token file must not be a symlink");
-      error.code = "ELOOP";
-      throw error;
-    }
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  try { return openSync(path, flags | (constants.O_NOFOLLOW || 0), 0o600); }
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  try { return openSync(path, flags | noFollow, 0o600); }
   catch (error) {
-    if (error.code !== "ELOOP") throw error;
+    if (error.code !== "ELOOP" && error.code !== "EPERM") throw error;
     const rejected = new Error("Release token file must not be a symlink");
     rejected.code = "ELOOP";
     throw rejected;
