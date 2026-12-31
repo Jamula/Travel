@@ -440,7 +440,6 @@ public static class TripImportReview
     private static ReviewChange Change(string section, JsonElement item, bool duplicate, JsonElement normalized)
     {
         var key = item.Get("key");
-        var isCandidate = item.TryGetProperty("candidateId", out _);
         return new(section, key, item.Get("title"), item.Get("status"), item.Get("sourceId"), item.Get("sourceReference"), duplicate ? "duplicate" : "create",
             duplicate ? [key] : [], item.TryGetProperty("unknowns", out var unknown) ? unknown.EnumerateArray().Select(value => value.GetString()!).ToArray() : [],
             item.Optional("id"), item.Optional("kind"), item.Optional("reservationId"), item.Optional("localDate"), item.Optional("startsAtUtc"), item.Optional("endsAtUtc"),
@@ -521,18 +520,16 @@ public static class TripImportReview
     private static string? Confidence(JsonElement item)
     {
         if (!item.TryGetProperty("confidence", out var value)) return null;
-        return value.ValueKind switch
-        {
-            JsonValueKind.String => value.GetString(),
-            JsonValueKind.Number => value.GetRawText(),
-            _ => null
-        };
+        if (value.ValueKind == JsonValueKind.String) return value.GetString();
+        if (value.ValueKind == JsonValueKind.Number) return value.GetRawText();
+        return null;
     }
 
-    private static string[] Unknowns(JsonElement item) =>
-        item.TryGetProperty("unknowns", out var unknowns) && unknowns.ValueKind == JsonValueKind.Array
-            ? unknowns.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String).Select(value => value.GetString()!).ToArray()
-            : [];
+    private static string[] Unknowns(JsonElement item)
+    {
+        if (!item.TryGetProperty("unknowns", out var unknowns) || unknowns.ValueKind != JsonValueKind.Array) return [];
+        return unknowns.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String).Select(value => value.GetString()!).ToArray();
+    }
     public sealed record ReviewCounts(int Sources, int Reservations, int Itinerary, int Documents, int Conflicts, int Duplicates);
 }
 

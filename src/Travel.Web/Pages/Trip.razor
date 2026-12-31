@@ -1344,14 +1344,11 @@ else if (trip is not null)
             importDraft = draft;
             if (ImportValue(draft.Calendar, "") is { Length: > 0 } calendar) importCalendar = calendar;
             if (ImportValue(draft.Source, "") is { Length: > 0 } source) importSource = source;
-            importNotice = draft.State switch
-            {
-                "draft" => "Preview ready for owner review.",
-                "confirmed" => "Import confirmed. Commit is a separate action.",
-                "committed" => "Import commit completed.",
-                "rolled_back" => "Import rolled back. Start a new preview to review another import.",
-                _ => null
-            };
+            if (draft.State == "draft") importNotice = "Preview ready for owner review.";
+            else if (draft.State == "confirmed") importNotice = "Import confirmed. Commit is a separate action.";
+            else if (draft.State == "committed") importNotice = "Import commit completed.";
+            else if (draft.State == "rolled_back") importNotice = "Import rolled back. Start a new preview to review another import.";
+            else importNotice = null;
             if (draft.State is "committed" or "rolled_back")
             {
                 var itineraryTask = Api.ItineraryDetailsAsync(tripId);

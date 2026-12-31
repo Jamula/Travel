@@ -317,6 +317,13 @@ public sealed class TripImportReviewTests
         gate.Mode = "demote-during-view";
         await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 3 });
         await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
+        gate.Mode = "remove-during-view";
+        await AssertMissing(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 3 });
+        await host.Query("INSERT INTO trip_members(trip_id,user_id,role,created_at) VALUES(?,?, 'owner','2026-12-21T00:00:00Z')", [owner.Trip, owner.UserId]);
+        await host.Query("UPDATE m08_import_drafts SET state='rolled_back', revision=4 WHERE id=?", [committedId]);
+        gate.Mode = "demote-during-view";
+        await AssertDenied(host, "POST", path + "/" + committedId + "/rollback", owner, new { revision = 4 });
+        await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
         await host.Query("UPDATE m08_import_drafts SET state='confirmed', revision=2 WHERE id=?", [committedId]);
         gate.Mode = "commit-then-rollback-demote-during-view";
         await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 2 });
@@ -330,6 +337,54 @@ public sealed class TripImportReviewTests
         Assert.AreEqual("forbidden", JsonSerializer.Deserialize<JsonElement>(text).GetProperty("error").GetProperty("code").GetString());
         Assert.IsFalse(text.Contains("SG-TEST", StringComparison.Ordinal), text);
         Assert.IsFalse(text.Contains("draftId", StringComparison.Ordinal), text);
+    }
+
+    private static async Task AssertMissing(Host host, string method, string path, Session session, object body)
+    {
+        var response = await host.Send(method, path, session, body);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode, text);
+        Assert.IsFalse(text.Contains("SG-TEST", StringComparison.Ordinal), text);
+        Assert.IsFalse(text.Contains("draftId", StringComparison.Ordinal), text);
+    }
+
+    [TestMethod]
+    public async Task Preview_exposes_numeric_and_non_text_confidence_without_non_array_unknowns()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports";
+        var draft = await Body(await host.Send("POST", path + "/preview", owner, new { fixture = "SG-TEST" }));
+        var id = draft.Get("draftId");
+        var payload = (await host.Query("SELECT payload FROM m08_import_drafts WHERE id=?", [id])).First!.Value.Text("payload");
+        using var document = JsonDocument.Parse(payload);
+        var root = new Dictionary<string, object?>();
+        foreach (var property in document.RootElement.EnumerateObject()) root[property.Name] = property.Value.Clone();
+        var sources = document.RootElement.GetProperty("sources").EnumerateArray().Select(item => item.Clone()).ToArray();
+        root["sources"] = new object[]
+        {
+            With(sources[0], "confidence", 0.25, "unknowns", new object?[] { "missing-seat", 1, null }),
+            With(sources[1], "confidence", true, "unknowns", 1),
+            With(sources[2], "confidence", "high", "unknowns", new { note = "not-an-array" })
+        };
+        await host.Query("UPDATE m08_import_drafts SET payload=? WHERE id=?", [JsonSerializer.Serialize(root), id]);
+        var reviewed = await Body(await host.Send("GET", path + "/" + id, owner));
+        Assert.AreEqual("0.25", reviewed.GetProperty("sources")[0].Get("confidence"));
+        Assert.AreEqual("missing-seat", reviewed.GetProperty("sources")[0].GetProperty("unknowns")[0].GetString());
+        Assert.AreEqual(1, reviewed.GetProperty("sources")[0].GetProperty("unknowns").GetArrayLength());
+        Assert.AreEqual("unverified", reviewed.GetProperty("sources")[1].Get("confidence"));
+        Assert.AreEqual(0, reviewed.GetProperty("sources")[1].GetProperty("unknowns").GetArrayLength());
+        Assert.AreEqual("high", reviewed.GetProperty("sources")[2].Get("confidence"));
+        Assert.AreEqual(0, reviewed.GetProperty("sources")[2].GetProperty("unknowns").GetArrayLength());
+        Assert.IsFalse(reviewed.ToString().Contains("not-an-array", StringComparison.Ordinal));
+    }
+
+    private static Dictionary<string, object?> With(JsonElement item, string firstName, object? firstValue, string secondName, object? secondValue)
+    {
+        var values = item.EnumerateObject().ToDictionary(property => property.Name, property => (object?)property.Value.Clone());
+        values[firstName] = firstValue;
+        values[secondName] = secondValue;
+        return values;
     }
 
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
@@ -347,10 +402,11 @@ public sealed class TripImportReviewTests
                 await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND user_id=?", [parameters[0], parameters[1]], cancellationToken);
                 return result;
             }
-            if (Mode == "demote-during-view" && sql.Contains("FROM trip_imports WHERE trip_id", StringComparison.Ordinal))
+            if (Mode is "demote-during-view" or "remove-during-view" && sql.Contains("FROM trip_imports WHERE trip_id", StringComparison.Ordinal))
             {
+                var remove = Mode == "remove-during-view";
                 Mode = null;
-                await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND role='owner'", [parameters[0]], cancellationToken);
+                await inner.Query(remove ? "DELETE FROM trip_members WHERE trip_id=?" : "UPDATE trip_members SET role='editor' WHERE trip_id=? AND role='owner'", [parameters[0]], cancellationToken);
             }
             if (Mode is "complete" or "complete-and-demote" or "commit-then-rollback" or "commit-then-rollback-and-demote" or "commit-then-rollback-demote-during-view" &&
                 sql.Contains("INSERT INTO m08_import_commands", StringComparison.Ordinal) && parameters.Length > 5 && parameters[5] is string kind)

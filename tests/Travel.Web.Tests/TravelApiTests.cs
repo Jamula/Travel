@@ -896,11 +896,79 @@ public sealed class TravelApiTests
         await host.InvokeAsync("CommitImport");
         var html = await host.RenderAsync();
         Assert.Contains("This import was rolled back. No imported changes remain from this draft.", html);
+        Assert.Contains("Import rolled back. Start a new preview to review another import.", html);
         Assert.Contains("Start a new preview", html);
         Assert.DoesNotContain(">Commit import<", html);
         Assert.DoesNotContain(">Confirm import<", html);
         Assert.IsTrue(requests.Skip(beforeRefresh).Any(path => path.EndsWith("/itinerary")));
         Assert.IsTrue(requests.Skip(beforeRefresh).Any(path => path.EndsWith("/history")));
+
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        await host.InvokeAsync("ConfirmImport");
+        host.ItineraryStatus = 500;
+        await host.InvokeAsync("CommitImport");
+        html = await host.RenderAsync();
+        Assert.Contains("The import was rolled back. The itinerary or history refresh failed. Reload the page to see the latest trip data.", html);
+        Assert.DoesNotContain("Import rolled back. Start a new preview to review another import.", html);
+
+        await host.InvokeAsync("PreviewImport");
+        await host.InvokeAsync("ChooseConflict", "first", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "second", "accept-import");
+        await host.InvokeAsync("ChooseCandidate", "second", "candidate-two");
+        await host.InvokeAsync("ConfirmImport");
+        host.ItineraryStatus = 200;
+        host.CommitState = "archived";
+        await host.InvokeAsync("CommitImport");
+        html = await host.RenderAsync();
+        Assert.Contains("State: archived", html);
+        Assert.DoesNotContain("Import rolled back. Start a new preview to review another import.", html);
+        Assert.DoesNotContain("Import commit completed.", html);
+        Assert.DoesNotContain("Preview ready for owner review.", html);
+    }
+
+    [TestMethod]
+    public async Task Import_page_labels_unconfirmed_changes_and_rejects_unavailable_conflict_choices()
+    {
+        var requests = new List<string>();
+        await using var host = new ImportPageHost("owner", requests);
+        await host.RenderAsync();
+        await host.InvokeAsync("PreviewImport");
+        var draft = host.Field<ImportDraft>("importDraft");
+        host.SetField("importDraft", draft with
+        {
+            Changes =
+            [
+                ..draft.Changes,
+                new ImportChange("reservation", "unlabeled", "Unlabeled suggestion", null, "source", null, "review"),
+                new ImportChange(null, "empty", "Unlabeled proposal", null, "source", null, "review"),
+                new ImportChange(" ", "blank", "Blank proposal", " ", "source", null, "review")
+            ],
+            Conflicts =
+            [
+                ..draft.Conflicts,
+                new ImportConflict("unkeepable", "itinerary", "manual-target", null, null, "No existing calendar record")
+                {
+                    CanKeepExisting = false,
+                    CanAcceptImport = true,
+                    Candidates = [new("only", "Only candidate")]
+                }
+            ]
+        });
+        var html = WebUtility.HtmlDecode(await host.RenderAsync());
+        Assert.Contains("Reservation suggestion — not confirmed", html);
+        Assert.DoesNotContain("Reservation suggestion — not confirmed ()", html);
+        Assert.Contains("Proposed change — not a confirmed reservation", html);
+        Assert.Contains("There is no existing record to keep; choose an imported candidate.", html);
+        await host.InvokeAsync("ChooseConflict", "unkeepable", "keep-existing");
+        await host.InvokeAsync("ChooseConflict", "first", "accept-import");
+        await host.InvokeAsync("ChooseConflict", "missing", "keep-existing");
+        var selections = host.Field<Dictionary<string, string>>("importSelections");
+        Assert.IsFalse(selections.ContainsKey("unkeepable"));
+        Assert.IsFalse(selections.ContainsKey("first"));
+        Assert.IsFalse(selections.ContainsKey("missing"));
     }
 
     [TestMethod]
@@ -1771,6 +1839,12 @@ public sealed class TravelApiTests
         public T Property<T>(string name) => (T)typeof(Trip).GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(activator.Instance)!;
 
         public T Field<T>(string name) => (T)typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(activator.Instance)!;
+
+        public void SetField(string name, object? value) => renderer.Dispatcher.InvokeAsync(() =>
+        {
+            typeof(Trip).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(activator.Instance, value);
+            typeof(Trip).GetMethod("StateHasChanged", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(activator.Instance, null);
+        }).GetAwaiter().GetResult();
 
         public Task NavigateAsync(string trip) => renderer.Dispatcher.InvokeAsync(async () =>
         {
