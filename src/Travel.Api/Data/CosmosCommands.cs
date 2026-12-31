@@ -7,6 +7,7 @@ internal static class CosmosCommands
     private static readonly (string Sql, CosmosCommand Command)[] Commands =
     [
         (Sql.Health, new("health", true, 0)), (Sql.Session, new("session", true, 2)),
+        (Sql.SessionMember, new("session-member", true, 4)),
         (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 21)),
         (Sql.InviteNonmember, new("invite-nonmember", false, 23)),
         (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.CancelInvite, new("cancel-invite", false, 8)), (Sql.Redeem, new("redeem", false, 11)),
@@ -137,6 +138,13 @@ internal static class CosmosCommands
                 return session is null ? [] : (await c.User(session.Text("user_id"))) is { } user ?
                     [CosmosRow.Map(("id", session.Text("id")), ("user_id", session.Text("user_id")), ("csrf_hash", session.Text("csrf_hash")),
                         ("expires_at", session.Text("expires_at")), ("is_owner", user.Number("is_owner")))] : [];
+            case "session-member":
+                var memberSessions = await c.List("session");
+                var memberSession = memberSessions.FirstOrDefault(row => row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
+                    Active(row.Text("expires_at"), S(a[1])) && row.Text("user_id") == S(a[2]));
+                if (memberSession is null) return [];
+                var memberRole = await c.Member(S(a[3]), memberSession.Text("user_id"));
+                return memberRole is null ? [] : [CosmosRow.Map(("role", memberRole.Text("role")))];
             case "invite-target":
                 var invite = await c.Invite(S(a[0]));
                 return invite is not null && invite.Text("consumed_at") is null && Active(invite.Text("expires_at"), S(a[1])) &&

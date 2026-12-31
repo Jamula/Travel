@@ -10,6 +10,11 @@ public static class Sql
         FROM sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>?
         """;
+    public const string SessionMember = """
+        SELECT m.role
+        FROM sessions s JOIN trip_members m ON m.user_id=s.user_id
+        WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND s.user_id=? AND m.trip_id=?
+        """;
     public const string Bootstrap = """
         INSERT INTO auth_commands(id,kind,user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,role,expires_at,session_expires_at,trip_title,trip_slug,recovery_hash,created_at)
         SELECT ?, 'bootstrap', ?, ?, ?, ?, ?, ?, ?, 'owner', ?, ?, ?, ?, ?, ?

@@ -100,10 +100,12 @@ later check would succeed. It is not added to the upload counter. Draft creation
 observed before that check, so a concurrent purge cannot be followed by a new
 draft from the earlier check. That generation is released once the trip has
 no drafts and no in-flight admission. A failed ownership check before the
-provider call also purges and is counted. Each ownership check revalidates the caller's session, including expiry and revocation, before reading the role. A data-store failure, including the initial ownership query, is recorded as
-`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A successful role change, removal, or owner demotion on this instance purges that trip's drafts. An allowlisted mode is recorded before the initial ownership query. Drafts remain process-local, so another instance cannot return them. A cell
-whose regions span more than one page, or name a page above 25, is rejected
-rather than attributed to the first page. Cells from every table share the
+provider call also purges and is counted. Each ownership check reads the caller's session and trip role in one query, so a revocation cannot authorize the upload between those facts. A data-store failure, including the initial ownership query, is recorded as
+`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A successful role change, removal, owner demotion, targeted redemption, logout, or trip-scoped session revocation on this instance purges that trip's drafts. An allowlisted mode is recorded before the initial ownership query. Drafts remain process-local, so another instance cannot return them. A cell
+whose regions span more than one page is rejected as non-retryable
+`pdf_unsupported_layout` (422) rather than attributed to the first page. A
+page above 25, malformed provider JSON, and transport failures remain
+`pdf_provider_unavailable`. Cells from every table share the
 400-cell page budget. The Functions host starts and stops the draft sweeper. Cleanup
 failures are logged as `pdf_import.sweep` with a fixed outcome, and that
 operation remains after log redaction. They are retried without reviving
@@ -114,7 +116,7 @@ provider header metadata, the active columns, and a following data row. They
 carry to later pages, are removed from the raw line stream, and apply before
 the pair heuristic. A category cell with `rowSpan` opens one later row on its
 original page. A span that would open more than one later row before those
-values appear is rejected by comparing existing rows, not by walking every
+values appear is rejected as `pdf_unsupported_layout` by comparing existing rows, not by walking every
 integer in the span. A supported category value under a category column
 confirms a header, including a replacement header, before an active-column
 shortcut can reject it. A form row is not confirmed by a later form label such
@@ -122,7 +124,7 @@ as `Flight` or `Hotel`. Provider `columnHeader` and `stubHead` cells are
 headers. Header lines are matched by span or region first; text is used only
 when that line is unique and the cell has no placement. An unsupported cell is
 removed from the raw stream even when the row has no supported value. Every
-unplaced copy of an unsupported value is removed, including a copy that remains after a placed match, a repeated name, and a raw label/value form. A category header is removed only when placement ties it to that line. Rows that share an insertion point are ordered by span or region, using upward page coordinates. An unanchored row is rejected when existing lines are present but its position cannot be established. A claim never crosses a category boundary. A category that follows its supported fields, or a page-only carried boundary that cannot be placed, is rejected. Headers are removed on their source page when a later page reconstructs the row. A single-word property remains a
+unplaced copy of an unsupported value is removed, including a copy that remains after a placed match, a repeated name, a raw label/value form, a colon, pipe, or tab copy under a different label, and a wrapped copy that overlaps the cell. A category header is removed only when placement ties it to that line. Rows that share an insertion point are ordered by span or region, using upward page coordinates. An unanchored row is rejected as `pdf_unsupported_layout` when existing lines are present but its position cannot be established. A claim never crosses a category boundary. A category that follows its supported fields, or a page-only carried boundary that cannot be placed, is rejected as `pdf_unsupported_layout`. A page-only supported row that cannot be placed suppresses its confirmed headers before the raw-text fallback. Headers are removed on their source page when a later page reconstructs the row. A single-word property remains a
 value, not a new header, unless a later non-pair row places data under it. A row of
 alternating labels and values keeps pair order. An unsupported category value
 still ends the active booking. A recognized label, including `Hotel`, is not
