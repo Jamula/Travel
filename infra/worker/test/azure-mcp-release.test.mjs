@@ -52,7 +52,14 @@ function mock(failure) {
       if (fails("membership-empty-object")) return response(404, {});
       if (fails("membership-null")) return raw(404, "null");
       if (fails("membership-data-404")) return response(404, { trips: [{ id: tripId, role: "viewer", title: "private fixture title" }] });
-      if (fails("membership-error-data-404")) return response(404, { error: { code: "not_found", trips: ["private fixture title"] } });
+      if (fails("membership-error-data-404")) return response(404, {
+        error: { code: "not_found", message: "The resource was not found." },
+        trips: [{ id: tripId, role: "viewer", title: "private fixture title" }] });
+      if (fails("membership-error-extra-404")) return response(404, { error: { code: "not_found", trips: ["private fixture title"] } });
+      if (fails("membership-duplicate-message")) return raw(404,
+        '{"error":{"code":"not_found","message":{"trips":["private fixture title"]},"message":"missing"}}');
+      if (fails("membership-duplicate-code")) return raw(404,
+        '{"error":{"code":"unauthorized","code":"not_found","message":"missing"}}');
       if (fails("membership-nested-message")) return response(404, notFound({ trips: [{ id: tripId, title: "private fixture title" }] }));
       if (fails("membership-array-message")) return response(404, notFound(["private fixture title"]));
       if (fails("membership-number-message")) return response(404, notFound(404));
@@ -236,7 +243,8 @@ test("Azure release scope rejects malformed or data-carrying 404 payloads before
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const tokenFile = join(dir, "token");
   const rejected = ["membership-html-missing", "membership-malformed-missing", "membership-text-missing", "membership-error-404",
-    "membership-empty-object", "membership-null", "membership-data-404", "membership-error-data-404", "membership-nested-message",
+    "membership-empty-object", "membership-null", "membership-data-404", "membership-error-data-404", "membership-error-extra-404",
+    "membership-duplicate-message", "membership-duplicate-code", "membership-nested-message",
     "membership-array-message", "membership-number-message"];
   for (const failure of rejected) {
     for (const mode of [{ environment: "preview", productionOrigin: "https://production.test", preflight: true, mintToken: true, tokenFile },

@@ -83,9 +83,77 @@ export async function verify({
     }
     return { status: response.status, body, text, parsed };
   };
+  const duplicateMembers = text => {
+    let index = 0;
+    const skip = () => { while (index < text.length && " \n\r\t".includes(text[index])) index++; };
+    const string = () => {
+      index++;
+      while (index < text.length) {
+        const char = text[index++];
+        if (char === "\\") { index++; continue; }
+        if (char === '"') return;
+      }
+      throw new Error("unterminated");
+    };
+    const value = () => {
+      skip();
+      const char = text[index];
+      if (char === "{") return object();
+      if (char === "[") return array();
+      if (char === '"') return string();
+      if (char === "-" || char >= "0" && char <= "9") {
+        while (index < text.length && "0123456789eE+-.".includes(text[index])) index++;
+        return;
+      }
+      const literal = char === "t" ? "true" : char === "f" ? "false" : char === "n" ? "null" : "";
+      if (!literal || !text.startsWith(literal, index)) throw new Error("invalid");
+      index += literal.length;
+    };
+    const object = () => {
+      index++;
+      const keys = new Set();
+      skip();
+      if (text[index] === "}") { index++; return; }
+      for (;;) {
+        skip();
+        if (text[index] !== '"') throw new Error("key");
+        const start = index;
+        string();
+        const key = JSON.parse(text.slice(start, index));
+        if (keys.has(key)) throw new Error("duplicate");
+        keys.add(key);
+        skip();
+        if (text[index] !== ":") throw new Error("colon");
+        index++;
+        value();
+        skip();
+        if (text[index] === "}") { index++; return; }
+        if (text[index] !== ",") throw new Error("comma");
+        index++;
+      }
+    };
+    const array = () => {
+      index++;
+      skip();
+      if (text[index] === "]") { index++; return; }
+      for (;;) {
+        value();
+        skip();
+        if (text[index] === "]") { index++; return; }
+        if (text[index] !== ",") throw new Error("comma");
+        index++;
+      }
+    };
+    try {
+      value();
+      skip();
+      return index !== text.length;
+    } catch { return true; }
+  };
   const missingRoute = response => {
     if (!response.parsed) return false;
     if (response.text.trim() === "") return true;
+    if (duplicateMembers(response.text)) return false;
     const body = response.body;
     if (body === null || typeof body !== "object" || Array.isArray(body) ||
       Object.keys(body).length !== 1 || !Object.hasOwn(body, "error")) return false;
