@@ -183,6 +183,22 @@ public sealed class PdfImportTests
         Assert.IsTrue(logs.All(AssertNoPrivate));
     }
 
+    [TestMethod]
+    public void Captured_logs_include_structured_state_and_full_exception_text()
+    {
+        var logs = new List<string>();
+        ILogger logger = new CapturingLogger(logs).CreateLogger("privacy");
+        var state = new KeyValuePair<string, object?>[] { new("booking", "BOOKING-SENTINEL") };
+        var error = new InvalidOperationException("outer", new InvalidOperationException("PRIVATE-SENTINEL"));
+        logger.Log(LogLevel.Error, new EventId(1, "pdf.import"), state, error, static (_, _) => "redacted");
+        using (logger.BeginScope(new Dictionary<string, object?> { ["token"] = "synthetic-provider-token" })) { }
+        Assert.IsTrue(logs.Contains("redacted"));
+        Assert.IsTrue(logs.Any(line => line.Contains("booking=BOOKING-SENTINEL", StringComparison.Ordinal)));
+        Assert.IsTrue(logs.Any(line => line.Contains(nameof(InvalidOperationException), StringComparison.Ordinal) && line.Contains("PRIVATE-SENTINEL", StringComparison.Ordinal)));
+        Assert.IsFalse(logs.Contains("outer"));
+        Assert.IsTrue(logs.Any(line => line.Contains("token=synthetic-provider-token", StringComparison.Ordinal)));
+    }
+
     private static bool AssertNoPrivate(string value)
     {
         Assert.IsFalse(value.Contains("BOOKING-SENTINEL", StringComparison.Ordinal));
@@ -598,10 +614,38 @@ public sealed class PdfImportTests
 
         private sealed class Logger(List<string> logs) : ILogger
         {
-            public IDisposable BeginScope<TState>(TState state) where TState : notnull => NullScope.Instance;
+            public IDisposable BeginScope<TState>(TState state) where TState : notnull
+            {
+                Capture(state, logs);
+                return NullScope.Instance;
+            }
+
             public bool IsEnabled(LogLevel logLevel) => true;
-            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
-                logs.Add(formatter(state, exception) + exception?.Message);
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                logs.Add(formatter(state, exception));
+                Capture(state, logs);
+                if (exception is not null) logs.Add(exception.ToString());
+            }
+        }
+
+        private static void Capture(object? state, List<string> logs)
+        {
+            if (state is null) return;
+            if (state is System.Collections.IEnumerable pairs and not string)
+            {
+                var captured = false;
+                foreach (var pair in pairs)
+                {
+                    if (pair is KeyValuePair<string, object?> value)
+                    {
+                        logs.Add($"{value.Key}={value.Value}");
+                        captured = true;
+                    }
+                }
+                if (captured) return;
+            }
+            logs.Add(state.ToString() ?? "");
         }
 
         private sealed class NullScope : IDisposable

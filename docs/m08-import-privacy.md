@@ -113,7 +113,7 @@ uploads, drafts, absent generated documents, and deletion receipts. It includes
 editor, viewer, and cross-trip denial. It also checks that uploaded bytes are
 not stored, that extracted private text is removed on deletion and expiry, and
 that booking references, passenger sentinels, and provider tokens stay out of
-responses, SQL, logs, and telemetry. It does not verify live Azure processing
+responses, SQL, structured log state, exception text, and telemetry. It does not verify live Azure processing
 or retention settings.
 
 `PdfImportTests` covers explicit deletion, fixed-clock expiry, raw storage
