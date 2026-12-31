@@ -450,6 +450,11 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(owner, session.Text("user_id"));
         Assert.IsTrue(session.Boolean("is_owner"));
         Assert.AreEqual("owner", (await gateway.Query(Sql.Member, [trip, owner], default)).First!.Value.Text("role"));
+        Assert.AreEqual("owner", (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, owner, trip], default)).First!.Value.Text("role"));
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, TokenService.NewId(), trip], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, owner, TokenService.NewId()], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("missing"), now, owner, trip], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), "2028-01-01T00:00:00Z", owner, trip], default)).Rows.Count);
         var invite = TokenService.Hash("invite");
         var inviteId = TokenService.NewId();
         await Invite(gateway, inviteId, trip, owner, null, "editor", invite, now, expiry);
