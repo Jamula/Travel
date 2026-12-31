@@ -403,6 +403,156 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Azure_table_headers_carry_to_the_value_page()
+    {
+        var handler = new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[
+                  {"pageNumber":1,"lines":[
+                    {"content":"Category","polygon":[0,10,2,10,2,11,0,11]},
+                    {"content":"Origin","polygon":[3,10,5,10,5,11,3,11]},
+                    {"content":"Destination","polygon":[6,10,8,10,8,11,6,11]}]},
+                  {"pageNumber":2,"lines":[
+                    {"content":"flight","polygon":[0,0,2,0,2,1,0,1]},
+                    {"content":"SIN","polygon":[3,0,5,0,5,1,3,1]},
+                    {"content":"JFK","polygon":[6,0,8,0,8,1,6,1]}]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1,"polygon":[0,10,2,10,2,11,0,11]}]},
+                    {"rowIndex":0,"columnIndex":1,"content":"Origin","boundingRegions":[{"pageNumber":1,"polygon":[3,10,5,10,5,11,3,11]}]},
+                    {"rowIndex":0,"columnIndex":2,"content":"Destination","boundingRegions":[{"pageNumber":1,"polygon":[6,10,8,10,8,11,6,11]}]},
+                    {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":2,"polygon":[0,0,2,0,2,1,0,1]}]},
+                    {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":2,"polygon":[3,0,5,0,5,1,3,1]}]},
+                    {"rowIndex":1,"columnIndex":2,"content":"JFK","boundingRegions":[{"pageNumber":2,"polygon":[6,0,8,0,8,1,6,1]}]}
+                  ]}]}}
+                """
+        };
+        var pages = await ReadLayout(handler);
+        Assert.AreEqual(2, pages.Length);
+        Assert.IsFalse(pages[1].Lines.Contains("flight"));
+        var flight = PdfCandidates.Extract(pages).Single();
+        Assert.AreEqual("flight", flight.Type);
+        Assert.AreEqual("SIN", flight.Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreEqual("JFK", flight.Fields.Single(field => field.Name == "destination").Value);
+        Assert.AreEqual(2, flight.Fields.Single(field => field.Name == "origin").Evidence?.Page);
+        Assert.AreEqual("Origin: SIN", flight.Fields.Single(field => field.Name == "origin").Evidence?.Text);
+    }
+
+    [TestMethod]
+    public async Task Azure_alternating_label_rows_are_values_not_headers()
+    {
+        var handler = new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                    {"content":"Category","spans":[{"offset":0,"length":8}]},
+                    {"content":"flight","spans":[{"offset":9,"length":6}]},
+                    {"content":"Origin","spans":[{"offset":16,"length":6}]},
+                    {"content":"SIN","spans":[{"offset":23,"length":3}]},
+                    {"content":"Destination","spans":[{"offset":27,"length":11}]},
+                    {"content":"JFK","spans":[{"offset":39,"length":3}]},
+                    {"content":"Notes"}]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":8}]},
+                    {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":9,"length":6}]},
+                    {"rowIndex":0,"columnIndex":2,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":16,"length":6}]},
+                    {"rowIndex":0,"columnIndex":3,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":23,"length":3}]},
+                    {"rowIndex":0,"columnIndex":4,"content":"Destination","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":27,"length":11}]},
+                    {"rowIndex":0,"columnIndex":5,"content":"JFK","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":39,"length":3}]}
+                  ]}]}}
+                """
+        };
+        var pages = await ReadLayout(handler);
+        Assert.IsTrue(pages[0].Lines.Contains("Notes"));
+        Assert.IsFalse(pages[0].Lines.Contains("Category"));
+        var flight = PdfCandidates.Extract(pages).Single();
+        Assert.AreEqual("SIN", flight.Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreEqual("JFK", flight.Fields.Single(field => field.Name == "destination").Value);
+        Assert.AreEqual(1, flight.Fields.Single(field => field.Name == "destination").Evidence?.Page);
+    }
+
+    [TestMethod]
+    public async Task Azure_repeated_bookings_use_cell_spans_and_keep_unrelated_lines()
+    {
+        var handler = new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                    {"content":"Origin SIN","spans":[{"offset":0,"length":10}]},
+                    {"content":"Destination","spans":[{"offset":11,"length":11}]},
+                    {"content":"JFK","spans":[{"offset":23,"length":3}]},
+                    {"content":"Category","spans":[{"offset":100,"length":8}]},
+                    {"content":"flight","spans":[{"offset":109,"length":6}]},
+                    {"content":"Origin","spans":[{"offset":120,"length":6}]},
+                    {"content":"JFK","spans":[{"offset":127,"length":3}]},
+                    {"content":"Destination","spans":[{"offset":131,"length":11}]},
+                    {"content":"NRT","spans":[{"offset":143,"length":3}]},
+                    {"content":"Origin","spans":[{"offset":200,"length":6}]},
+                    {"content":"PRIVATE-SENTINEL","spans":[{"offset":300,"length":16}]}]}],
+                  "tables":[
+                    {"cells":[
+                      {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":8}]},
+                      {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":6}]},
+                      {"rowIndex":1,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":6}]},
+                      {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":7,"length":3}]},
+                      {"rowIndex":1,"columnIndex":2,"content":"Destination","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":11,"length":11}]},
+                      {"rowIndex":1,"columnIndex":3,"content":"JFK","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":23,"length":3}]}
+                    ]},
+                    {"cells":[
+                      {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":100,"length":8}]},
+                      {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":109,"length":6}]},
+                      {"rowIndex":1,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":120,"length":6}]},
+                      {"rowIndex":1,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":127,"length":3}]},
+                      {"rowIndex":1,"columnIndex":2,"content":"Destination","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":131,"length":11}]},
+                      {"rowIndex":1,"columnIndex":3,"content":"NRT","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":143,"length":3}]},
+                      {"rowIndex":1,"columnIndex":4,"content":"Passenger","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":300,"length":16}]},
+                      {"rowIndex":1,"columnIndex":5,"content":"PRIVATE-SENTINEL","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":300,"length":16}]}
+                    ]}]}}
+                """
+        };
+        var pages = await ReadLayout(handler);
+        Assert.IsFalse(pages[0].Lines.Contains("Origin SIN"));
+        Assert.AreEqual(1, pages[0].Lines.Count(line => line == "Origin"));
+        Assert.IsFalse(JsonSerializer.Serialize(pages).Contains("PRIVATE-SENTINEL", StringComparison.Ordinal));
+        var flights = PdfCandidates.Extract(pages);
+        Assert.AreEqual(2, flights.Length);
+        Assert.AreEqual("SIN", flights[0].Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreEqual("JFK", flights[0].Fields.Single(field => field.Name == "destination").Value);
+        Assert.AreEqual("JFK", flights[1].Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreEqual("NRT", flights[1].Fields.Single(field => field.Name == "destination").Value);
+        Assert.IsFalse(JsonSerializer.Serialize(flights).Contains("PRIVATE-SENTINEL", StringComparison.Ordinal));
+        Assert.AreEqual(1, pages[0].Lines.Count(line => line == "Origin: SIN"));
+    }
+
+    [TestMethod]
+    public async Task Azure_table_without_page_evidence_is_not_assigned_to_another_page()
+    {
+        var handler = new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight"}]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Origin"},
+                    {"rowIndex":0,"columnIndex":1,"content":"SIN"}
+                  ]}]}}
+                """
+        };
+        var pages = await ReadLayout(handler);
+        Assert.IsFalse(PdfCandidates.Extract(pages).Single().Fields.Any(field => field.Name == "origin"));
+        handler.Layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight"}]}],"tables":{}}}""";
+        var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(handler));
+        Assert.AreEqual(503, failure.Status);
+        Assert.AreEqual("pdf_provider_unavailable", failure.Code);
+    }
+
+    private static async Task<PdfPage[]> ReadLayout(FakeHandler handler)
+    {
+        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } });
+        var provider = new AzurePdfLayoutProvider(new HttpClient(handler), options, new FakeCredential());
+        return await provider.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default);
+    }
+
+    [TestMethod]
     public void Ambiguity_and_duplicate_fields_do_not_silently_choose_values()
     {
         var candidates = PdfCandidates.Extract([new(1, ["Category: flight", "Origin: SIN", "Origin: JFK", "Flight number: XY123", "Departure: 2027-04-02T09:30+08:00",
@@ -718,6 +868,7 @@ public sealed class PdfImportTests
     {
         public bool Unsafe { get; set; }
         public string? Failure { get; set; }
+        public string? Layout { get; set; }
         public int Calls { get; private set; }
         public Uri? Request { get; private set; }
         public System.Net.Http.Headers.AuthenticationHeaderValue? Authorization { get; private set; }
@@ -738,8 +889,10 @@ public sealed class PdfImportTests
             if (Failure == "oversized") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(new string('x', 2_097_153)) });
             if (Failure == "status") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":42}""") });
             if (Failure == "failed") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"failed"}""") });
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
-                """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""") });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Layout ?? """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""")
+            });
         }
     }
 }
