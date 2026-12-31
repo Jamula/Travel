@@ -15,10 +15,14 @@ const credentials = { origin, buildId: sha, session: "session-secret", csrf: "cs
 const quiet = { log() {}, error() {} };
 const noDelay = () => Promise.resolve();
 const response = (status, body) => new Response(body === undefined ? "html" : JSON.stringify(body), { status });
+const raw = (status, text) => new Response(text, { status });
+const notFound = message => ({ error: message === undefined ? { code: "not_found" } : { code: "not_found", message } });
 const rpc = (id, result) => ({ jsonrpc: "2.0", id, result });
 
 function mock(failure) {
   const requests = [];
+  const failures = new Set(Array.isArray(failure) ? failure : failure == null ? [] : [failure]);
+  const fails = name => failures.has(name);
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname;
     const body = options.body && JSON.parse(options.body);
@@ -30,21 +34,42 @@ function mock(failure) {
       if (!options.headers?.Cookie) return response(401);
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
       return response(200, { userId: "synthetic", sessionId: "session", csrfToken: "csrf-secret",
-        ...(failure === "missing-owner" ? {} : { isOwner: failure === "global-owner" }) });
+        ...(fails("missing-owner") ? {} : { isOwner: fails("global-owner") }) });
     }
     if (path === "/api/v1/auth/bootstrap") return response(403);
     if (path === "/api/v1/trips") return response(200, { trips: [{ id: tripId, title: "private fixture title" }] });
     if (path === "/api/v1/auth/session/trips") {
       assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
-      if (failure === "trips-unavailable") return response(503);
-      if (failure === "membership-endpoint-missing") return response(404);
+      if (fails("trips-unavailable")) return response(503);
+      if (fails("membership-endpoint-missing")) return response(404, notFound("The resource was not found."));
+      if (fails("membership-code-only-missing")) return response(404, notFound());
+      if (fails("membership-empty-missing")) return raw(404, "");
+      if (fails("membership-blank-missing")) return raw(404, " \n");
+      if (fails("membership-html-missing")) return raw(404, "<html>private fixture title</html>");
+      if (fails("membership-malformed-missing")) return raw(404, "{");
+      if (fails("membership-text-missing")) return raw(404, "The resource was not found.");
+      if (fails("membership-error-404")) return response(404, { error: { code: "unauthorized" } });
+      if (fails("membership-empty-object")) return response(404, {});
+      if (fails("membership-null")) return raw(404, "null");
+      if (fails("membership-data-404")) return response(404, { trips: [{ id: tripId, role: "viewer", title: "private fixture title" }] });
+      if (fails("membership-error-data-404")) return response(404, {
+        error: { code: "not_found", message: "The resource was not found." },
+        trips: [{ id: tripId, role: "viewer", title: "private fixture title" }] });
+      if (fails("membership-error-extra-404")) return response(404, { error: { code: "not_found", trips: ["private fixture title"] } });
+      if (fails("membership-duplicate-message")) return raw(404,
+        '{"error":{"code":"not_found","message":{"trips":["private fixture title"]},"message":"missing"}}');
+      if (fails("membership-duplicate-code")) return raw(404,
+        '{"error":{"code":"unauthorized","code":"not_found","message":"missing"}}');
+      if (fails("membership-nested-message")) return response(404, notFound({ trips: [{ id: tripId, title: "private fixture title" }] }));
+      if (fails("membership-array-message")) return response(404, notFound(["private fixture title"]));
+      if (fails("membership-number-message")) return response(404, notFound(404));
       const trips = [{ id: tripId, role: "viewer" }];
-      if (failure === "no-trips") trips.length = 0;
-      if (failure === "extra-trip" || failure === "multiple-trips") trips.push({ id: "other-synthetic-trip", role: "viewer" });
-      if (failure === "wrong-configured-trip") trips[0].id = "other-synthetic-trip";
-      if (failure === "wrong-role") trips[0].role = "owner";
-      if (failure === "missing-role") delete trips[0].role;
-      return response(200, failure === "invalid-trips" ? { trips: {} } : { trips });
+      if (fails("no-trips")) trips.length = 0;
+      if (fails("extra-trip") || fails("multiple-trips")) trips.push({ id: "other-synthetic-trip", role: "viewer" });
+      if (fails("wrong-configured-trip")) trips[0].id = "other-synthetic-trip";
+      if (fails("wrong-role")) trips[0].role = "owner";
+      if (fails("missing-role")) delete trips[0].role;
+      return response(200, fails("invalid-trips") ? { trips: {} } : { trips });
     }
     if (path === "/api/v1/mcp/authorizations") {
       assert.equal(options.method, "POST");
@@ -56,7 +81,7 @@ function mock(failure) {
       return response(201, { token: failure === "malformed-grant-token" ? `${mcpToken}\n` : mcpToken,
         tripId: failure === "wrong-grant-trip" ? "wrong-trip" : tripId, scope: failure === "wrong-grant-scope" ? "write" : "read" });
     }
-    if (path === "/api/v1/health") return response(200, { status: "ok" });
+    if (path === "/api/v1/health") return fails("readiness") ? response(503) : response(200, { status: "ok" });
     if (path === "/api/mcp") {
       assert.equal(options.method, "POST");
       assert.equal(options.headers["Content-Type"], "application/json");
@@ -66,13 +91,13 @@ function mock(failure) {
         assert.equal(options.headers.Cookie, "__Host-travel_session=session-secret; __Host-travel_csrf=csrf-secret");
         assert.equal(options.headers.Origin, origin);
         assert.equal(options.headers["X-Travel-CSRF"], "csrf-secret");
-        if (failure === "mismatched-session") return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
+        if (fails("mismatched-session")) return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
       } else {
         assert.equal(options.headers.Origin, undefined);
         assert.equal(options.headers["X-Travel-CSRF"], undefined);
       }
       if (!options.headers.Authorization) return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
-      if (bearerOnly && failure === "wrong-token" || options.headers.Authorization !== `Bearer ${mcpToken}`)
+      if (bearerOnly && fails("wrong-token") || options.headers.Authorization !== `Bearer ${mcpToken}`)
         return response(401, { jsonrpc: "2.0", id: body.id, error: { code: -32001 } });
       if (bearerOnly && failure === "missing-handler") return response(404);
       if (bearerOnly && failure === "rpc-error") return response(200, { jsonrpc: "2.0", id: body.id, error: { code: -32003 } });
@@ -161,6 +186,81 @@ test("Azure legacy preflight and production rollback tolerate only missing minim
     /only available for production rollback/);
   await assert.rejects(verify({ ...credentials, environment: "production", previewOrigin: "https://preview.test",
     rollback: true, preflight: true, fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /only available for production rollback/);
+});
+
+test("Azure legacy 404 stages preview and production and keeps restored baseline binding", async t => {
+  const dir = join(process.cwd(), ".azure-release-scope-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const preview = { environment: "preview", productionOrigin: "https://production.test" };
+  const production = { environment: "production", previewOrigin: "https://preview.test" };
+  const compatible = ["membership-endpoint-missing", "membership-code-only-missing", "membership-empty-missing", "membership-blank-missing"];
+  for (const [index, environment] of [preview, production].entries()) {
+    for (const failure of compatible) {
+      const legacy = mock(failure);
+      const tokenFile = join(dir, `${failure}-${index}`);
+      await verify({ ...credentials, ...environment, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
+        fetchImpl: legacy.fetchImpl, sleep: noDelay, log: quiet });
+      assert.equal(readFileSync(tokenFile, "utf8"), mcpToken);
+      assert.equal(legacy.requests.some(({ path }) => path === "/api/v1/trips"), false);
+      assert.equal(legacy.requests.some(({ body }) => body?.method === "tools/call"), false);
+      assert.equal(legacy.requests.filter(({ body }) => body?.method === "tools/list" && body.id > 1).length, 2);
+    }
+    const normal = mock("membership-empty-missing");
+    await assert.rejects(verify({ ...credentials, ...environment, fetchImpl: normal.fetchImpl, sleep: noDelay, log: quiet }),
+      /Release account trips: expected HTTP 200, got 404/);
+    assert.equal(normal.requests.some(({ path }) => path === "/api/v1/trips"), false);
+    assert.equal(normal.requests.some(({ body }) => body?.method === "tools/call"), false);
+  }
+  for (const failure of compatible) {
+    const restored = mock(failure);
+    await verify({ ...credentials, ...production, rollback: true, fetchImpl: restored.fetchImpl, sleep: noDelay, log: quiet });
+    assert.equal(restored.requests.some(({ path }) => path === "/api/v1/trips"), false);
+    assert.equal(restored.requests.some(({ body }) => body?.method === "tools/call"), false);
+    assert.equal(restored.requests.filter(({ body }) => body?.method === "tools/list" && body.id > 1).length, 2);
+  }
+  for (const [failure, message] of [["global-owner", /global-owner privilege/], ["mismatched-session", /Release session MCP binding/],
+    ["wrong-token", /Authenticated MCP tools/], ["readiness", /Persistence readiness/]]) {
+    const restored = mock(["membership-endpoint-missing", failure]);
+    await assert.rejects(verify({ ...credentials, ...production, rollback: true, fetchImpl: restored.fetchImpl, sleep: noDelay, log: quiet }), message);
+    assert.equal(restored.requests.some(({ path }) => path === "/api/v1/trips"), false);
+    assert.equal(restored.requests.some(({ body }) => body?.method === "tools/call"), false);
+  }
+  const current = mock();
+  await verify({ ...credentials, ...production, rollback: true, fetchImpl: current.fetchImpl, sleep: noDelay, log: quiet });
+  assert.equal(current.requests.some(({ body }) => body?.method === "tools/call"), true);
+  for (const failure of ["extra-trip", "wrong-configured-trip", "wrong-role", "missing-role", "invalid-trips"]) {
+    const failed = mock(failure);
+    await assert.rejects(verify({ ...credentials, ...production, rollback: true, fetchImpl: failed.fetchImpl, sleep: noDelay, log: quiet }),
+      /Release account trips/);
+    assert.equal(failed.requests.some(({ body }) => body?.method === "tools/call"), false);
+  }
+});
+
+test("Azure release scope rejects malformed or data-carrying 404 payloads before minting or rollback", async t => {
+  const dir = join(process.cwd(), ".azure-release-invalid-scope-" + process.pid);
+  mkdirSync(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "token");
+  const rejected = ["membership-html-missing", "membership-malformed-missing", "membership-text-missing", "membership-error-404",
+    "membership-empty-object", "membership-null", "membership-data-404", "membership-error-data-404", "membership-error-extra-404",
+    "membership-duplicate-message", "membership-duplicate-code", "membership-nested-message",
+    "membership-array-message", "membership-number-message"];
+  for (const failure of rejected) {
+    for (const mode of [{ environment: "preview", productionOrigin: "https://production.test", preflight: true, mintToken: true, tokenFile },
+      { environment: "production", previewOrigin: "https://preview.test", preflight: true, mintToken: true, tokenFile },
+      { environment: "production", previewOrigin: "https://preview.test", rollback: true }]) {
+      const failed = mock(failure);
+      const logs = [];
+      await assert.rejects(verify({ ...credentials, ...mode, fetchImpl: failed.fetchImpl, sleep: noDelay,
+        log: { log() {}, error: message => logs.push(message) } }), /Release account trips: expected only a missing-route 404/);
+      assert.equal(failed.requests.some(({ path }) => path === "/api/v1/trips" || path === "/api/v1/mcp/authorizations"), false);
+      assert.equal(failed.requests.some(({ path }) => path === "/api/v1/health"), false);
+      assert.equal(failed.requests.some(({ body }) => body?.method === "tools/call"), false);
+      assert.doesNotMatch(logs.join("\n"), /private fixture title|session-secret|csrf-secret|mcp-secret/);
+      assert.throws(() => readFileSync(tokenFile), { code: "ENOENT" });
+    }
+  }
 });
 
 test("Azure MCP verification fails closed when the bearer endpoint or trip-scoped token is unusable", async () => {

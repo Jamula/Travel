@@ -74,9 +74,94 @@ export async function verify({
   const call = async (path, options = {}) => {
     const response = await fetchImpl(`${root}${path}`, { ...options, redirect: "manual", signal: AbortSignal.timeout(10000) });
     const text = await response.text();
+    const empty = text.trim() === "";
     let body;
-    try { body = JSON.parse(text); } catch { /* HTML is valid for the PWA root, not for API checks. */ }
-    return { status: response.status, body };
+    let parsed = empty;
+    if (!empty) {
+      try { body = JSON.parse(text); parsed = true; }
+      catch { /* HTML is valid for the PWA root, not for API checks. */ }
+    }
+    return { status: response.status, body, text, parsed };
+  };
+  const duplicateMembers = text => {
+    let index = 0;
+    const skip = () => { while (index < text.length && " \n\r\t".includes(text[index])) index++; };
+    const string = () => {
+      index++;
+      while (index < text.length) {
+        const char = text[index++];
+        if (char === "\\") { index++; continue; }
+        if (char === '"') return;
+      }
+      throw new Error("unterminated");
+    };
+    const value = () => {
+      skip();
+      const char = text[index];
+      if (char === "{") return object();
+      if (char === "[") return array();
+      if (char === '"') return string();
+      if (char === "-" || char >= "0" && char <= "9") {
+        while (index < text.length && "0123456789eE+-.".includes(text[index])) index++;
+        return;
+      }
+      const literal = char === "t" ? "true" : char === "f" ? "false" : char === "n" ? "null" : "";
+      if (!literal || !text.startsWith(literal, index)) throw new Error("invalid");
+      index += literal.length;
+    };
+    const object = () => {
+      index++;
+      const keys = new Set();
+      skip();
+      if (text[index] === "}") { index++; return; }
+      for (;;) {
+        skip();
+        if (text[index] !== '"') throw new Error("key");
+        const start = index;
+        string();
+        const key = JSON.parse(text.slice(start, index));
+        if (keys.has(key)) throw new Error("duplicate");
+        keys.add(key);
+        skip();
+        if (text[index] !== ":") throw new Error("colon");
+        index++;
+        value();
+        skip();
+        if (text[index] === "}") { index++; return; }
+        if (text[index] !== ",") throw new Error("comma");
+        index++;
+      }
+    };
+    const array = () => {
+      index++;
+      skip();
+      if (text[index] === "]") { index++; return; }
+      for (;;) {
+        value();
+        skip();
+        if (text[index] === "]") { index++; return; }
+        if (text[index] !== ",") throw new Error("comma");
+        index++;
+      }
+    };
+    try {
+      value();
+      skip();
+      return index !== text.length;
+    } catch { return true; }
+  };
+  const missingRoute = response => {
+    if (!response.parsed) return false;
+    if (response.text.trim() === "") return true;
+    if (duplicateMembers(response.text)) return false;
+    const body = response.body;
+    if (body === null || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).length !== 1 || !Object.hasOwn(body, "error")) return false;
+    const error = body.error;
+    if (error === null || typeof error !== "object" || Array.isArray(error) || error.code !== "not_found") return false;
+    const keys = Object.keys(error);
+    return keys.every(key => key === "code" || key === "message") &&
+      (!Object.hasOwn(error, "message") || typeof error.message === "string");
   };
   const expected = (condition, message) => { if (!condition) throw new Error(message); };
   const status = (response, code, label) => expected(response.status === code, `${label}: expected HTTP ${code}, got ${response.status}`);
@@ -103,6 +188,7 @@ export async function verify({
   const releaseTrips = async () => {
     const memberships = await call("/api/v1/auth/session/trips", { headers: auth });
     if (memberships.status === 404 && (preflight || rollback)) {
+      expected(missingRoute(memberships), "Release account trips: expected only a missing-route 404");
       log.log("Azure legacy release API lacks minimal memberships; preflight or rollback skips trip-data reads without dashboard fallback; normal post-deployment verification enforces it");
       return false;
     }
