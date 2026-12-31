@@ -212,11 +212,9 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             var existing = await data.Query(Sql.RedeemTargeted, [TokenService.NewId(), principal!.SessionId, Http.Stamp(now), hash,
                 Http.Stamp(now), target, principal.SessionId, Http.Stamp(now)], token);
             if (existing.First is not { } current) return Http.Error(InviteUnavailable);
+            context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(current.Text("trip_id"));
             if (invite.Value.Text("role") != "owner")
-            {
-                context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(current.Text("trip_id"));
                 await TripItService.CleanupOwnership(data, current.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
-            }
             var expiry = DateTimeOffset.Parse(current.Text("expires_at"), CultureInfo.InvariantCulture);
             var currentCsrf = Http.Cookie(context, Http.CsrfCookie) ?? context.Request.Headers[Http.CsrfHeader].ToString();
             Http.SessionCookies(context, Http.Cookie(context, Http.SessionCookie)!, currentCsrf, expiry);
@@ -282,6 +280,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
+        var memberships = await data.Query(Sql.Memberships, [principal.UserId], token);
+        var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
+        foreach (var row in memberships.Rows)
+            drafts.DeleteTrip(row.Text("id"));
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }
@@ -294,7 +296,9 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (access != "owner") return Denied("revoke");
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.RevokeMemberSession, [Now, principal.UserId, sessionId, tripId, principal.UserId, tripId], token);
-        return result.First is null ? Http.Error(Http.NotFound) : Http.Json(new { revoked = true });
+        if (result.First is null) return Http.Error(Http.NotFound);
+        context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
+        return Http.Json(new { revoked = true });
     }
 
     public async Task<IResult> Health(CancellationToken token)
