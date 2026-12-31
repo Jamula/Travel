@@ -42,10 +42,12 @@ public static class TravelAzureHosting
 public sealed class TravelApiPipeline : IAsyncDisposable
 {
     private readonly WebApplication app;
+    internal IServiceProvider Services => app.Services;
     private readonly RequestDelegate pipeline;
     private bool schedulerStarted;
     private bool collaborationIndexStarted;
     private bool cleanupStarted;
+    private bool pdfSweepStarted;
 
     public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
 
@@ -89,6 +91,11 @@ public sealed class TravelApiPipeline : IAsyncDisposable
             await Cleanup.StartAsync(token);
             cleanupStarted = true;
         }
+        if (!pdfSweepStarted)
+        {
+            await PdfSweep.StartAsync(token);
+            pdfSweepStarted = true;
+        }
         if (options.UnattendedRemindersEnabled != true) return;
         if (options.ReminderSchedulingSeconds == 0 || schedulerStarted) return;
         await Scheduler.StartAsync(token);
@@ -111,10 +118,16 @@ public sealed class TravelApiPipeline : IAsyncDisposable
                 await Cleanup.StopAsync(token);
                 cleanupStarted = false;
             }
+            if (pdfSweepStarted)
+            {
+                await PdfSweep.StopAsync(token);
+                pdfSweepStarted = false;
+            }
         }
     }
     private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
     private TripItCleanupService Cleanup => app.Services.GetRequiredService<TripItCleanupService>();
+    private PdfDraftSweeper PdfSweep => app.Services.GetRequiredService<PdfDraftSweeper>();
 
     internal async Task StartCollaborationIndexAsync(CancellationToken token)
     {
