@@ -651,6 +651,148 @@ public sealed class CoverageGapCosmosBranchesTests
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => Task.FromResult(missingClient.BuildServiceProvider().GetRequiredService<CosmosClient>()));
     }
 
+    [TestMethod]
+    public async Task Remaining_filters_cover_null_ids_echo_mismatches_and_inactive_grants()
+    {
+        var (store, gateway, owner, trip, session) = await Open();
+        await Seed(store, "user", null, new { id = Other, display_name = "Other", is_owner = 0, created_at = Now }, Other);
+        await Seed(store, "user", null, new { id = Viewer, display_name = "Viewer", is_owner = 0, created_at = Now }, Viewer);
+        var stay = JsonSerializer.Serialize(new { key = "stay", id = "stay-id", title = "Stay", category = "hotel", status = "unverified", startsAtUtc = "2027-04-02T00:00:00Z", endsAtUtc = "2027-04-02T01:00:00Z", timeZone = "UTC" });
+        var confirmedStay = JsonSerializer.Serialize(new { key = "locked", id = "locked-id", title = "Locked", category = "hotel", status = "confirmed", startsAtUtc = "2027-04-02T00:00:00Z", endsAtUtc = "2027-04-02T01:00:00Z", timeZone = "UTC" });
+        foreach (var index in new[] { 7, 8, 9, 11, 12, 13 })
+            Assert.AreEqual(0, await Count(gateway, SqlText("ManualReservationSql", "Create", "Travel.Api.Data"), With(ManualCreate(trip, owner, "echo-" + index, "stay", stay), (index, "mismatch"))), "create-" + index);
+        Assert.AreEqual(0, await Count(gateway, SqlText("ManualReservationSql", "Create", "Travel.Api.Data"), ManualCreate(trip, owner, "confirmed-token", "locked", confirmedStay)));
+        Assert.AreEqual(1, await Count(gateway, SqlText("ManualReservationSql", "Create", "Travel.Api.Data"), ManualCreate(trip, owner, "echo-ok", "stay", stay)));
+        foreach (var index in new[] { 15, 16, 17, 18, 19, 20, 21, 22, 23 })
+            Assert.AreEqual(0, await Count(gateway, SqlText("ManualReservationSql", "Command", "Travel.Api.Data"), With(ManualEdit("edit", trip, owner, "stay", "stay-id", 1), (index, index == 23 ? 9L : "mismatch"))), "edit-" + index);
+
+        var imported = await CreateTrip(gateway, owner, "confirmed-overlay");
+        await Seed(store, "import", imported, new Dictionary<string, object?>
+        {
+            ["sources"] = new object?[] { Row(("id", "src"), ("key", "hotel"), ("reference", "ref"), ("type", "synthetic"), ("status", "confirmed"), ("checked_at", Now)) },
+            ["reservations"] = new object?[] { Row(("id", "hotel"), ("key", "hotel"), ("title", "Hotel"), ("category", "hotel"), ("status", "confirmed"), ("source_id", "src"), ("source_reference", "ref")) },
+            ["itinerary"] = Array.Empty<object?>(), ["documents"] = Array.Empty<object?>(), ["conflicts"] = Array.Empty<object?>(), ["transportation"] = Array.Empty<object?>(),
+            ["freshness"] = null
+        }, imported);
+        Assert.AreEqual(1, await Count(gateway, SqlText("ManualReservationSql", "Command", "Travel.Api.Data"), ManualEdit("edit", imported, owner, "hotel", "hotel", 1, status: null)));
+        await Seed(store, "template-itinerary", imported, new Dictionary<string, object?>
+        {
+            ["source"] = Row(("id", "tmpl"), ("key", "template"), ("reference", "template"), ("type", "template"), ("status", "suggested")),
+            ["freshness"] = new Dictionary<string, object?> { ["tmpl"] = Row(("stale", 1), ("max_age_seconds", 1)) }
+        }, imported);
+        Assert.IsTrue((await gateway.Query(SqlText("ImportSql", "Sources", "Travel.Api.Data"), [imported], default)).Rows.Count >= 1);
+
+        var suggested = await CreateTrip(gateway, owner, "suggested-import");
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Import", "Travel.Api.Data"), [Id(), suggested, "SG-TEST", owner, Now, ImportPayload(status: "suggested")]));
+        var optionalStatus = await CreateTrip(gateway, owner, "optional-status");
+        await Reject(gateway, SqlText("ImportSql", "Import", "Travel.Api.Data"), [Id(), optionalStatus, "SG-TEST", owner, Now, ImportPayload(status: "optional")]);
+        var conflicted = await CreateTrip(gateway, owner, "conflicted-import");
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Import", "Travel.Api.Data"), [Id(), conflicted, "SG-TEST", owner, Now, ImportPayload(status: "conflicted")]));
+        var missingSource = await CreateTrip(gateway, owner, "missing-readiness-source");
+        await Reject(gateway, SqlText("ImportSql", "Import", "Travel.Api.Data"), [Id(), missingSource, "SG-TEST", owner, Now, ImportPayload().Replace("\"sourceId\":\"src\"", "\"sourceId\":\"missing\"", StringComparison.Ordinal)]);
+        var wrongReference = await CreateTrip(gateway, owner, "wrong-readiness-reference");
+        await Reject(gateway, SqlText("ImportSql", "Import", "Travel.Api.Data"), [Id(), wrongReference, "SG-TEST", owner, Now, ImportPayload().Replace("\"sourceReference\":\"ref\"", "\"sourceReference\":\"other\"", StringComparison.Ordinal)]);
+
+        Assert.AreEqual(0, await Count(gateway, Sql.Invite, Invite(Id(), trip, owner, owner, "editor", TokenService.Hash("sole-owner"))));
+        await Seed(store, "invite", trip, Row(("id", "seeded-demote"), ("trip_id", trip), ("token_hash", "seeded-demote"), ("target_user_id", owner), ("role", "viewer"),
+            ("expires_at", Future), ("consumed_at", null), ("generation", "initial")), "seeded-demote");
+        Assert.AreEqual(0, await Count(gateway, Sql.RedeemTargeted, [Id(), session, Now, "seeded-demote", Now, owner, session, Now]));
+        Assert.AreEqual(0, await Count(gateway, Sql.ChangeMember, [Id(), owner, trip, owner, "editor", Now, trip, owner, trip, owner, "editor", trip, owner, trip]));
+        Assert.AreEqual(0, await Count(gateway, Sql.InviteTarget, [null, Now]));
+        Assert.AreEqual(0, await Count(gateway, Sql.Recovery, [Id(), TokenService.Hash("new-session"), Id(), TokenService.Hash("csrf"), TokenService.Hash("next"), Now, Future, Future, null, Now]));
+        var purgeHash = TokenService.Hash(string.Join('\0', trip, Other, "purge-key"));
+        await Seed(store, "collaboration", trip, Row(("id", "purge-id"), ("trip_id", trip), ("actor_id", Other), ("key", "purge-key"), ("status", "applied"), ("created_at", Now)), trip, Other, "purge-key");
+        Assert.AreEqual(0L, (await gateway.Query(SqlText("M04Sql", "Purge"), Purge(owner, trip, Other, JsonSerializer.Serialize(new[] { new { id = "purge-id", key = "purge-key", hash = "wrong" } })), default)).First!.Value.Number("purged"));
+        Assert.AreEqual(1, await Count(gateway, SqlText("M04Sql", "Purge"), Purge(owner, trip, Other, JsonSerializer.Serialize(new[] { new { id = "purge-id", key = "purge-key", hash = purgeHash } }))));
+        Assert.AreEqual(1, await Count(gateway, SqlText("M03Sql", "Member"), Member(owner, trip, "member_add", Other, "owner")));
+        var demote = TokenService.Hash("demote-second");
+        Assert.AreEqual(1, await Count(gateway, Sql.Invite, Invite(Id(), trip, owner, owner, "viewer", demote)));
+        Assert.AreEqual(1, await Count(gateway, Sql.RedeemTargeted, [Id(), session, Now, demote, Now, owner, session, Now]));
+        Assert.AreEqual(0, await Count(gateway, Sql.Redeem, Redeem(Id(), Id(), TokenService.Hash("ten"), Id(), "missing-invite", Now)[..10]));
+        var targeted = TokenService.Hash("targeted-open-redeem");
+        Assert.AreEqual(1, await Count(gateway, Sql.Invite, Invite(Id(), trip, Other, Viewer, "editor", targeted)));
+        Assert.AreEqual(1, await Count(gateway, Sql.Redeem, With(Redeem(Id(), Viewer, TokenService.Hash("viewer-session"), Id(), targeted, Now), (10, Viewer))));
+        Assert.AreEqual(0, await Count(gateway, Sql.EditTrip, ["Synthetic trip", Now, owner, null, 1L, null, owner]));
+        Assert.AreEqual(1, await Count(gateway, Sql.EditTrip, ["Synthetic trip", Now, Other, trip, 1L, trip, Other]));
+        Assert.AreEqual(0, await Count(gateway, Sql.EditTrip, ["Changed", Now, Other, trip, 2L, trip, null]));
+
+        Assert.AreEqual(0, await Count(gateway, SqlText("McpSql", "Grant"), [Id(), owner, trip, null, TokenService.Hash("null-session"), "read", Now, Future, owner, trip, session, owner, Now]));
+        var revokedSession = Id();
+        await Seed(store, "session", null, Row(("id", revokedSession), ("user_id", owner), ("token_hash", "revoked-session"), ("expires_at", Future), ("revoked_at", Past)), revokedSession);
+        Assert.AreEqual(0, await Count(gateway, SqlText("McpSql", "Grant"), [Id(), owner, trip, revokedSession, TokenService.Hash("revoked-grant"), "read", Now, Future, owner, trip, revokedSession, owner, Now]));
+        var expiredSession = Id();
+        await Seed(store, "session", null, Row(("id", expiredSession), ("user_id", owner), ("token_hash", "expired-session"), ("expires_at", Past), ("revoked_at", null)), expiredSession);
+        Assert.AreEqual(0, await Count(gateway, SqlText("McpSql", "Grant"), [Id(), owner, trip, expiredSession, TokenService.Hash("expired-grant"), "read", Now, Future, owner, trip, expiredSession, owner, Now]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("McpSql", "Grant"), [Id(), Viewer, trip, session, TokenService.Hash("wrong-user"), "read", Now, Future, Viewer, trip, session, Viewer, Now]));
+
+        var active = Id();
+        Assert.AreEqual(1, await Count(gateway, SqlText("McpSql", "Grant"), Grant(active, owner, trip, session, "active-grant")));
+        Assert.AreEqual(1, await Count(gateway, SqlText("McpSql", "Bind"), Bind("issuer-a", "subject-a", active, owner, session)));
+        Assert.AreEqual(1, await Count(gateway, SqlText("McpSql", "Revoke"), [Now, active, owner]));
+        var replacement = Id();
+        Assert.AreEqual(1, await Count(gateway, SqlText("McpSql", "Grant"), Grant(replacement, owner, trip, session, "replacement-grant")));
+        Assert.AreEqual(1, await Count(gateway, SqlText("McpSql", "Bind"), Bind("issuer-a", "subject-a", replacement, owner, session)));
+        SeedInactiveGrant(store, "expired-binding", owner, trip, session, "issuer-b", "subject-b", Past, null);
+        SeedInactiveGrant(store, "missing-session-binding", owner, trip, "missing-session", "issuer-c", "subject-c", Future, null);
+        var otherSession = Id();
+        await Seed(store, "session", null, Row(("id", otherSession), ("user_id", Other), ("token_hash", "other-session"), ("expires_at", Future), ("revoked_at", null)), otherSession);
+        SeedInactiveGrant(store, "wrong-session-binding", owner, trip, otherSession, "issuer-d", "subject-d", Future, null);
+        SeedInactiveGrant(store, "revoked-session-binding", owner, trip, revokedSession, "issuer-e", "subject-e", Future, null);
+        SeedInactiveGrant(store, "expired-session-binding", owner, trip, expiredSession, "issuer-f", "subject-f", Future, null);
+        foreach (var (issuer, subject) in new[] { ("issuer-b", "subject-b"), ("issuer-c", "subject-c"), ("issuer-d", "subject-d"), ("issuer-e", "subject-e"), ("issuer-f", "subject-f") })
+        {
+            var grant = Id();
+            Assert.AreEqual(1, await Count(gateway, SqlText("McpSql", "Grant"), Grant(grant, owner, trip, session, issuer)), issuer);
+            Assert.AreEqual(1, await Count(gateway, SqlText("McpSql", "Bind"), Bind(issuer, subject, grant, owner, session)), issuer);
+        }
+        await Seed(store, "identity", null, Row(("id", "orphan-link"), ("user_id", "44444444-4444-4444-8444-444444444444"), ("provider", "missing-user"), ("subject_hash", "missing-user"), ("linked_at", Now)), "orphan-link");
+        Assert.AreEqual(0, await Count(gateway, SqlText("M04Sql", "IdentitySignIn"), [Id(), TokenService.Hash("orphan"), TokenService.Hash("csrf"), Future, Now, "missing-user", "missing-user", Id(), TokenService.Hash("session")]));
+        var reminder = Id();
+        Assert.AreEqual(0, await Count(gateway, SqlText("M07Sql", "ClaimDue"), [Now, Now, Now, "missing", trip, Now]));
+        Assert.AreEqual(1, await Count(gateway, SqlText("M07Sql", "Schedule"), [reminder, trip, "reminder", "synthetic", "Body", Past, "idem-1", Now, Now, trip, Other, trip, "reminder"]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("M07Sql", "ClaimDue"), [Now, Now, Now, reminder, trip, null]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("M07Sql", "ScheduleWithSource"), [Id(), trip, "sourced", "synthetic", "Body", Now, "idem-2", Now, Now, trip, Other, trip, "sourced", "missing-source"]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("M07Sql", "Schedule"), [Id(), trip, "echo", "synthetic", "Body", Now, "idem-3", Now, Now, trip, Other, "other-trip", "echo"]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("M03Sql", "TemplateUpdate"), [Id(), owner, "missing-template", "Nope", null, Now, "missing-template", owner]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("M03Sql", "TemplateDelete"), [Id(), owner, "missing-template", Now, "missing-template", owner]));
+        var sparse = Id();
+        await Seed(store, "template", null, new Dictionary<string, object?>
+        {
+            ["id"] = sparse, ["owner_id"] = owner, ["name"] = "Sparse", ["created_at"] = Now,
+            ["entries"] = new object?[] { "not-a-dictionary", Row(("id", "row"), ("title", "Row")) }
+        }, sparse);
+        Assert.AreEqual(2, await Count(gateway, SqlText("M03Sql", "TemplateEntries"), [sparse]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("M03Sql", "Member"), Member(Other, trip, "member_add", null, "editor")));
+        Assert.AreEqual(1, await Count(gateway, Sql.Recovery, [Id(), TokenService.Hash("recovered-session"), Id(), TokenService.Hash("csrf-r"), TokenService.Hash("recovered"), Now, Future, Future, TokenService.Hash("recovery"), Now]));
+
+        var review = await CreateTrip(gateway, owner, "review-edges");
+        var otherFixture = Id();
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Preview", "Travel.Api.Data"), [otherFixture, review, owner, "OTHER", "synthetic", Now, Now, ImportPayload(), review, owner]));
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Confirm", "Travel.Api.Data"), [null, Now, ImportPayload(), review, otherFixture, 1L, review, owner]));
+        Assert.AreEqual(0, await Count(gateway, SqlText("ImportSql", "Command", "Travel.Api.Data"), Command(Id(), review, otherFixture, owner, 2, "commit", "confirmed")));
+        var bare = Id();
+        await Seed(store, "import-draft", review, Row(("id", bare), ("trip_id", review), ("actor_id", owner), ("revision", 2), ("state", "committed"),
+            ("source", "synthetic"), ("created_import", 0), ("payload", "{}")), review, bare);
+        Assert.AreEqual(0, await Count(gateway, SqlText("ImportSql", "Command", "Travel.Api.Data"), Command(Id(), review, bare, owner, 2, "rollback", "committed")));
+        var calendarDraft = Id();
+        var calendarPayload = JsonSerializer.Serialize(new { itinerary = new { }, candidates = Array.Empty<object>(), sources = Array.Empty<object>() });
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Preview", "Travel.Api.Data"), [calendarDraft, review, owner, "ICAL", "icalendar", Now, Now, calendarPayload, review, owner]));
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Confirm", "Travel.Api.Data"), ["null", Now, calendarPayload, review, calendarDraft, 1L, review, owner]));
+        await Seed(store, "import-calendar-page", review, new Dictionary<string, object?>
+        {
+            ["shard"] = "1", ["page"] = 0,
+            ["records"] = new Dictionary<string, object?> { ["cal-key"] = Row(("draft_id", "prior-draft"), ("entry", Row(("id", "cal-key"), ("key", "cal-key"), ("title", "Old"), ("revision", 1)))) }
+        }, review, "1", "0");
+        var owned = Id();
+        var ownedPayload = CalendarPayload("cal-key", "src-cal", "prior-draft");
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Preview", "Travel.Api.Data"), [owned, review, owner, "ICAL", "icalendar", Now, Now, ownedPayload, review, owner]));
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Confirm", "Travel.Api.Data"), [null, Now, ownedPayload, review, owned, 1L, review, owner]));
+        Assert.AreEqual(1, await Count(gateway, SqlText("ImportSql", "Command", "Travel.Api.Data"), Command(Id(), review, owned, owner, 2, "commit", "confirmed")));
+
+        await gateway.PutDocument("synthetic-repeat", [1], default);
+        await gateway.PutDocument("synthetic-repeat", [2, 3], default);
+    }
+
     private static async Task<(BranchStore Store, CosmosGateway Gateway, string Owner, string Trip, string Session)> Open()
     {
         var opened = New();
@@ -756,6 +898,26 @@ public sealed class CoverageGapCosmosBranchesTests
 
     private static object?[] ManualEdit(string kind, string trip, string actor, string key, string id, long revision, string title = "Synthetic", string category = "hotel", string? status = "optional") =>
         [Id(), kind, trip, actor, id, key, title, category, status, "2027-04-02T00:00:00Z", "2027-04-02T01:00:00Z", "UTC", "source", revision, Now, trip, actor, kind, trip, key, kind, trip, key, revision];
+
+    private static object?[] With(object?[] args, params (int Index, object? Value)[] edits)
+    {
+        var copy = (object?[])args.Clone();
+        foreach (var (index, value) in edits) copy[index] = value;
+        return copy;
+    }
+
+    private static object?[] Member(string actor, string trip, string operation, string? target, string role) =>
+        [Id(), operation, actor, trip, target, role, Now, trip, actor, target, operation, trip, target, operation, trip, target, operation, role, trip, target, trip];
+
+    private static object?[] Grant(string id, string actor, string trip, string sessionId, string secret) =>
+        [id, actor, trip, sessionId, TokenService.Hash(secret), "read", Now, Future, actor, trip, sessionId, actor, Now];
+
+    private static object?[] Bind(string issuer, string subject, string grant, string actor, string sessionId) =>
+        [issuer, subject, Now, grant, actor, sessionId, Now, Now, issuer, subject, Now, Now];
+
+    private static void SeedInactiveGrant(BranchStore store, string id, string actor, string trip, string sessionId, string issuer, string subject, string expires, string? revoked) =>
+        store.Put("grant", trip, Row(("id", id), ("actor_id", actor), ("trip_id", trip), ("session_id", sessionId), ("token_hash", id), ("scope", "read"),
+            ("expires_at", expires), ("revoked_at", revoked), ("external_issuer", issuer), ("external_subject_hash", subject)), id);
 
     private static object?[] Command(string id, string trip, string draft, string actor, long revision, string kind, string state) =>
         [id, trip, draft, actor, revision, kind, Now, draft, trip, revision, state, trip, actor, draft, trip, draft, trip, trip, draft, trip, draft];
