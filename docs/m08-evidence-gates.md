@@ -39,7 +39,7 @@ evidence. Configured Azure cost remains the separate M08-P02 live gate.
 
 Every row below is **NOT RUN**. Do not mark one passed because a fixture, a
 public document, or another live gate passed. @cyrusjamula owns each decision.
-No credential was present for this index, and none was requested.
+No TripIt, PDF, or Azure credential environment variables were present for this index, and none were requested. Other credential custody paths were not checked.
 
 | Gate | Status | Exact owner action |
 | --- | --- | --- |

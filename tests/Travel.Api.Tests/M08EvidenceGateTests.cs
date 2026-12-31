@@ -72,6 +72,8 @@ public sealed class M08EvidenceGateTests
 
         Assert.IsFalse(Regex.IsMatch(live, @"\|\s*PASS\s*\|"), "A live gate must not be marked passed.");
         StringAssert.Contains(live, "do not satisfy this gate");
+        StringAssert.Contains(live, "No TripIt, PDF, or Azure credential environment variables were present");
+        StringAssert.Contains(live, "Other credential custody paths were not checked");
         StringAssert.Contains(Section(gates, "## Issue map", null), "does not authorize a live provider");
     }
 
