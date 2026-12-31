@@ -451,7 +451,6 @@ test("issuer-only verification checks the exact discovery and keys without depen
     const failed = fixture(overrides);
     await assert.rejects(verifyMcpOAuthIssuer(configuration, { fetchImpl: failed.fetchImpl }), error);
     assert.equal(failed.requests.some(([url]) => new URL(url).origin === origin), false);
-    assert.notEqual(new URL(`${origin}.evil/api`).origin, origin);
   }
   const invalid = fixture();
   await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, issuer: "http://issuer.test" }, { fetchImpl: invalid.fetchImpl }), /issuer must/);
@@ -464,10 +463,20 @@ test("issuer-only verification checks the exact discovery and keys without depen
   await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, issuer: cohostedIssuer }, { fetchImpl: cohosted.fetchImpl }),
     /Issuer discovery: issuer-only verification must not request the Travel origin/);
   assert.deepEqual(cohosted.requests, []);
-  const cohostedJwks = fixture({ [`${origin}/keys`]: { body: { keys: [publicKey] } } });
-  await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, jwksUri: `${origin}/keys`, discoveryUrl: `${origin}/discovery` },
-    { fetchImpl: cohostedJwks.fetchImpl }), /Issuer discovery: issuer-only verification must not request the Travel origin/);
-  assert.deepEqual(cohostedJwks.requests, []);
+  const lookalike = "https://travel.test.evil";
+  const lookalikeDiscovery = `${lookalike}/.well-known/openid-configuration`;
+  const lookalikeKeys = `${lookalike}/keys`;
+  const adjacent = fixture({ [lookalikeDiscovery]: { body: { issuer: `${lookalike}/tenant`, jwks_uri: lookalikeKeys } },
+    [lookalikeKeys]: { body: { keys: [publicKey] } } });
+  assert.equal((await verifyMcpOAuthIssuer({ ...configuration, issuer: `${lookalike}/tenant`, jwksUri: lookalikeKeys,
+    discoveryUrl: lookalikeDiscovery }, { fetchImpl: adjacent.fetchImpl })).jwksUri, lookalikeKeys);
+  assert.deepEqual(adjacent.requests.map(([url]) => url), [lookalikeDiscovery, lookalikeKeys]);
+  const offOriginDiscovery = "https://issuer.test/approved-discovery";
+  const travelKeys = `${origin}/keys`;
+  const cohostedJwks = fixture({ [offOriginDiscovery]: { body: { issuer, jwks_uri: travelKeys } } });
+  await assert.rejects(verifyMcpOAuthIssuer({ ...configuration, discoveryUrl: offOriginDiscovery, jwksUri: travelKeys },
+    { fetchImpl: cohostedJwks.fetchImpl }), /Issuer JWKS: issuer-only verification must not request the Travel origin/);
+  assert.deepEqual(cohostedJwks.requests.map(([url]) => url), [offOriginDiscovery]);
 });
 
 test("anonymous MCP must return the exact JSON-RPC denial without leaking malformed content", async () => {
