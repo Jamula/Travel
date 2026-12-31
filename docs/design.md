@@ -293,7 +293,7 @@ The following are proposed testable requirements for owner approval; sources for
 **Current plan:** Run independent local/fixture lanes in parallel, then collect exact revision and sanitized live evidence for each milestone gate. M06 is closed/manual-only and does not block later milestones. M08 import/preview/commit foundations are merged; live TripIt qualification and sanitized owner data remain separate. The Gantt anchor is 2026-12-26 and its short bars are illustrative only; GitHub has no milestone due dates. External source access, physical-device receipts, protected release credentials and live provider/notification approvals can add an unbounded delay.
 
 <!-- roadmap:status:start -->
-Last GitHub refresh: **2026-12-31 18:30 UTC**. 2 issue(s) are not mapped to M01-M08: [#219](https://github.com/Jamula/Travel/issues/219), [#220](https://github.com/Jamula/Travel/issues/220).
+Last GitHub refresh: **2026-12-31 18:31 UTC**. 2 issue(s) are not mapped to M01-M08: [#219](https://github.com/Jamula/Travel/issues/219), [#220](https://github.com/Jamula/Travel/issues/220).
 
 | Milestone | GitHub milestone | Issues closed | Open issues | Status | Last closure (UTC) |
 | --- | --- | --- | --- | --- | --- |
