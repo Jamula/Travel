@@ -513,11 +513,12 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                     !cell.TryGetProperty("columnIndex", out var column) || !column.TryGetInt32(out var columnIndex) || columnIndex < 0 ||
                     !cell.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String ||
                     content.GetString() is not { } text || text.Length > 512) throw InvalidTable();
+                var spans = ReadSpans(cell);
                 var cellPages = Regions(cell);
                 if (cellPages.Length > 1) throw InvalidTable();
                 var pages = cellPages.Length == 0 ? tablePages.Length == 1 ? tablePages : [] : cellPages;
                 if (pages.Length == 0) continue;
-                parsed.Cells.Add(new(pages[0], rowIndex, columnIndex, text.Trim(), ReadSpans(cell), ReadBox(cell, pages[0])));
+                parsed.Cells.Add(new(pages[0], rowIndex, columnIndex, text.Trim(), spans, ReadBox(cell, pages[0])));
             }
             result.Add(parsed);
         }
