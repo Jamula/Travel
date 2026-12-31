@@ -580,6 +580,36 @@ public sealed class TravelApiTests
         });
     }
 
+    [TestMethod]
+    public async Task Dietary_transfer_initial_unconfirmed_expiry_is_marked_stale_without_reloading()
+    {
+        var requests = 0;
+        var expired = """
+            {"tripId":"trip","dietaryStatus":"unverified","suitableOptions":[],"transferStatus":"unverified","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"unverified","evidenceStatus":"unverified","verificationStatus":"unverified","bufferStatus":"unverified","bookingConfirmed":false,"expiresAt":"2000-01-01T00:00:00Z"}]}
+            """;
+        var handler = new StubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            return JsonResponse(expired);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await Task.Delay(100);
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.AreEqual(1, Volatile.Read(ref requests));
+            Assert.IsTrue(renderer.HasText(page, "Transfer source evidence is stale"));
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+        });
+    }
+
     private static string ConfirmedReadiness() => """
         {"tripId":"trip","dietaryStatus":"confirmed","dietaryEvidenceStatus":"confirmed","suitableOptions":["Synthetic option"],"transferStatus":"confirmed","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"confirmed","evidenceStatus":"confirmed","verificationStatus":"confirmed","bufferStatus":"sufficient","bookingConfirmed":true,"expiresAt":"2099-01-01T00:00:00Z"}]}
         """;

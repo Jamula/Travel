@@ -240,11 +240,10 @@
     {
         if (readiness is null) return;
         var dietaryDue = Remaining(readiness.DietaryExpiresAt) is { } dietary && dietary <= TimeSpan.Zero;
+        var transferDue = readiness.TransferBuffers?.Any(transfer => Remaining(transfer.ExpiresAt) is { } buffer && buffer <= TimeSpan.Zero) == true;
         var transfers = readiness.TransferBuffers?.Select(transfer => Remaining(transfer.ExpiresAt) is { } buffer && buffer <= TimeSpan.Zero
-            ? transfer with { BookingConfirmed = false, VerificationStatus = "unverified", BufferStatus = "unverified", EvidenceStatus = transfer.EvidenceStatus is "confirmed" or "suggested" ? "stale" : transfer.EvidenceStatus, Stale = true }
+            ? transfer with { BookingConfirmed = false, VerificationStatus = "unverified", BufferStatus = "unverified", EvidenceStatus = transfer.EvidenceStatus is "confirmed" or "suggested" or "unverified" ? "stale" : transfer.EvidenceStatus, Stale = true }
             : transfer).ToArray();
-        var transferDue = transfers is not null && readiness.TransferBuffers is { } current &&
-            !transfers.Select(transfer => transfer.BookingConfirmed).SequenceEqual(current.Select(transfer => transfer.BookingConfirmed));
         if (!dietaryDue && !transferDue) return;
         readiness = readiness with
         {
