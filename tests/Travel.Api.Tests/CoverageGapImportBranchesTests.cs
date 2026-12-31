@@ -153,8 +153,8 @@ public sealed class CoverageGapImportBranchesTests
         await AssertUnavailable("content-number", static (request, _) => request.Method == HttpMethod.Post ? Accepted() : Ok(Succeeded("""[{"pageNumber":1,"lines":[{"content":7}]}]""")));
         await AssertUnavailable("content-null", static (request, _) => request.Method == HttpMethod.Post ? Accepted() : Ok(Succeeded("""[{"pageNumber":1,"lines":[{"content":null}]}]""")));
         await AssertUnavailable("content-empty", static (request, _) => request.Method == HttpMethod.Post ? Accepted() : Ok(Succeeded("""[{"pageNumber":1,"lines":[{"content":""}]}]""")));
-        await AssertUnavailable("content-long", static (request, _) => request.Method == HttpMethod.Post ? Accepted() : Ok(Succeeded(Page(1, new string('A', 513)))));
-        await AssertUnavailable("too-many-lines", static (request, _) => request.Method == HttpMethod.Post ? Accepted() : Ok(Succeeded(Page(1, Enumerable.Repeat("Synthetic", 401).ToArray()))));
+        await AssertUnavailable("content-long", static (request, _) => request.Method == HttpMethod.Post ? Accepted() : Ok(Succeeded("[" + Page(1, new string('A', 513)) + "]")), "invalid text");
+        await AssertUnavailable("too-many-lines", static (request, _) => request.Method == HttpMethod.Post ? Accepted() : Ok(Succeeded("[" + Page(1, Enumerable.Repeat("Synthetic", 401).ToArray()) + "]")), "invalid text");
         var tooManyPages = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await Provider(static (request, _) => request.Method == HttpMethod.Post
             ? Accepted()
             : Ok(Succeeded("[" + string.Join(',', Enumerable.Range(1, 26).Select(number => Page(number, "Synthetic"))) + "]"))).Read(bytes, default));
@@ -219,10 +219,24 @@ public sealed class CoverageGapImportBranchesTests
         Assert.IsNull(store.Get("SG-TEST-trip", fresh.Id));
         Assert.AreEqual(0, store.Sweep());
 
-        var sweeper = new PdfDraftSweeper(store);
+        var expiring = store.Create("SG-TEST-trip", [], ["synthetic"], clock.GetUtcNow());
+        Assert.IsNotNull(expiring);
+        clock.Advance(TimeSpan.FromMinutes(16));
+        var sweepClock = new SweepClock();
+        var swept = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sweeper = new PdfDraftSweeper(new SignalingSweep(store, swept), sweepClock);
         await sweeper.StartAsync(CancellationToken.None);
-        await Task.Delay(1100);
-        await sweeper.StopAsync(CancellationToken.None);
+        try
+        {
+            await sweepClock.Created.WaitAsync(TimeSpan.FromSeconds(5));
+            sweepClock.Tick();
+            Assert.AreEqual(1, await swept.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(0, store.Sweep());
+        }
+        finally
+        {
+            await sweeper.StopAsync(CancellationToken.None);
+        }
     }
 
     [TestMethod]
@@ -484,11 +498,12 @@ public sealed class CoverageGapImportBranchesTests
 
     private static string? Value(PdfCandidate candidate, string name) => candidate.Fields.SingleOrDefault(field => field.Name == name)?.Value;
 
-    private static async Task AssertUnavailable(string name, Func<HttpRequestMessage, int, HttpResponseMessage> respond)
+    private static async Task AssertUnavailable(string name, Func<HttpRequestMessage, int, HttpResponseMessage> respond, string? detail = null)
     {
         var error = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await Provider(respond).Read("%PDF-1.7"u8.ToArray(), default));
         Assert.AreEqual("pdf_provider_unavailable", error.Code, name);
         Assert.AreEqual(503, error.Status, name);
+        if (detail is not null) Assert.Contains(detail, error.Message, StringComparison.Ordinal, name);
     }
 
     private static AzurePdfLayoutProvider Provider(Func<HttpRequestMessage, int, HttpResponseMessage> respond, TimeSpan? timeout = null) =>
@@ -635,6 +650,48 @@ public sealed class CoverageGapImportBranchesTests
         private int calls;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(respond(request, Interlocked.Increment(ref calls)));
+    }
+
+    private sealed class SignalingSweep(IPdfDraftSweep inner, TaskCompletionSource<int> swept) : IPdfDraftSweep
+    {
+        public int Sweep()
+        {
+            var removed = inner.Sweep();
+            swept.TrySetResult(removed);
+            return removed;
+        }
+    }
+
+    private sealed class SweepClock : TimeProvider
+    {
+        private SweepTimer? timer;
+        private readonly TaskCompletionSource created = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Created => created.Task;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            timer = new SweepTimer(callback, state);
+            created.TrySetResult();
+            return timer;
+        }
+
+        public void Tick() => (timer ?? throw new InvalidOperationException("Sweep timer was not created.")).Fire();
+
+        private sealed class SweepTimer(TimerCallback callback, object? state) : ITimer
+        {
+            private int disposed;
+            public void Fire()
+            {
+                if (disposed == 0) callback(state);
+            }
+            public bool Change(TimeSpan dueTime, TimeSpan period) => disposed == 0;
+            public void Dispose() => Interlocked.Exchange(ref disposed, 1);
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private sealed class HiddenLengthStream(byte[] data) : Stream

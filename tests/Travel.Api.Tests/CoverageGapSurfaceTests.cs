@@ -633,10 +633,7 @@ public sealed class CoverageGapSurfaceTests
         {
             calls++;
             if (calls == 1) throw new IntegrationProviderException(IntegrationFailure.RateLimited, TimeSpan.FromMilliseconds(1));
-            if (calls == 2) throw new HttpRequestException("synthetic");
-            if (calls == 3) throw new TimeoutException("synthetic");
-            if (calls == 4) throw new OperationCanceledException();
-            return Task.FromResult<IReadOnlyList<IntegrationEvent>>([Event(clock.GetUtcNow())]);
+            throw new HttpRequestException("synthetic");
         });
         var integrations = new IntegrationService(gateway, credentials, [adapter], clock, new IntegrationRetryPolicy(2, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.FromSeconds(1)));
         gateway.Handler = _ => new([]);
@@ -644,7 +641,11 @@ public sealed class CoverageGapSurfaceTests
         Assert.AreEqual(IntegrationFailure.Forbidden, (await integrations.FetchAsync(trip, user, IntegrationKind.Email, "synthetic", "credential")).Failure);
         gateway.Handler = sql => sql.Contains("trip_members", StringComparison.Ordinal) ? new([Row(new { role = "owner" })]) : new([]);
         var fetched = await integrations.FetchAsync(trip, user, IntegrationKind.Email, "synthetic", "credential");
-        Assert.IsTrue(fetched.Failure is IntegrationFailure.RateLimited or IntegrationFailure.Unavailable or IntegrationFailure.Timeout || fetched.Succeeded);
+        Assert.AreEqual(IntegrationFailure.Unavailable, fetched.Failure);
+        Assert.IsFalse(fetched.Succeeded);
+        Assert.IsTrue(fetched.Retryable);
+        Assert.AreEqual(2, fetched.Attempts);
+        Assert.AreEqual(2, calls);
         credentials.Exception = new HttpRequestException("synthetic");
         Assert.AreEqual(IntegrationFailure.CredentialUnavailable, (await integrations.FetchAsync(trip, user, IntegrationKind.Email, "synthetic", "credential")).Failure);
         credentials.Exception = null;

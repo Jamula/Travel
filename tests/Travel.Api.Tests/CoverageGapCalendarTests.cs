@@ -439,6 +439,7 @@ public sealed class CoverageGapCalendarTests
             "RDATE:20270405/PT1H",
             "RDATE;VALUE=PERIOD:20270405T090000Z/20270405T090000Z",
             "RDATE;VALUE=PERIOD:20270405T090000Z/20270405T080000Z",
+            "RDATE;VALUE=PERIOD:20270405T090000Z/20270405T080000",
             "RDATE;VALUE=PERIOD:20270405T090000/20270405T090000",
             "RDATE;VALUE=PERIOD:20270405T090000/20270405T080000",
             "RDATE;VALUE=PERIOD:20270405T090000Z/P0D",
@@ -464,7 +465,6 @@ public sealed class CoverageGapCalendarTests
             RDATE;VALUE=PERIOD:20270405T090000Z/P1W,20270406T090000Z/+PT30M
             RDATE;VALUE=PERIOD:20270407T090000/20270407T100000
             RDATE;TZID=Private/Missing;VALUE=PERIOD:20270408T090000/20270408T100000
-            RDATE;VALUE=PERIOD:20270405T090000Z/20270405T080000
             RDATE;TZID=Synthetic/Period;VALUE=PERIOD:20270409T090000/20270409T100000
             EXDATE:20270410,20270411T090000Z
             EXDATE;VALUE=DATE:20270412
@@ -475,7 +475,6 @@ public sealed class CoverageGapCalendarTests
         var item = Assert.ContainsSingle(draft.Items);
         CollectionAssert.Contains(item.RecurrenceDates!.ToArray(), "20270405T090000Z/P1W");
         CollectionAssert.Contains(item.RecurrenceDates!.ToArray(), "20270406T090000Z/+PT30M");
-        CollectionAssert.Contains(item.RecurrenceDates!.ToArray(), "20270405T090000Z/20270405T080000");
         CollectionAssert.Contains(item.ExcludedDates!.ToArray(), "20270410");
         CollectionAssert.Contains(item.ExcludedDates!.ToArray(), "20270412");
         Assert.AreEqual("Synthetic/Period", item.RecurrenceDateDetails!.Single(d => d.Value.StartsWith("20270409", StringComparison.Ordinal)).Parameters["TZID"]);

@@ -2441,6 +2441,7 @@ public sealed class TravelApiTests
         {
             if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(envelope == 0 ? """{"userId":"synthetic-user"}""" : """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            if (request.RequestUri.AbsolutePath == "/api/v1/trips/dashboard") throw new TaskCanceledException("timeout");
             envelope++;
             var body = envelope switch
             {
@@ -2452,7 +2453,6 @@ public sealed class TravelApiTests
             };
             var status = envelope == 5 ? HttpStatusCode.OK : HttpStatusCode.BadRequest;
             if (envelope == 6) throw new HttpRequestException("offline");
-            if (envelope == 7) throw new TaskCanceledException("timeout");
             return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, envelope == 4 ? "text/plain" : "application/json") };
         })) { BaseAddress = new Uri("https://travel.test/") });
         var missingCsrf = await client.CreateTripAsync(new { title = "Synthetic trip" });

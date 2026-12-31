@@ -2600,8 +2600,9 @@ public sealed class WebBehaviorTests
         await readiness.Invoke<ReadinessChecklist>("Revalidate");
         Assert.Contains("Synthetic mutation failure", await readiness.Html<ReadinessChecklist>());
         readiness.Set<ReadinessChecklist>("reference", null);
+        readiness.Runtime.Calls.Clear();
         await readiness.Invoke<ReadinessChecklist>("Watch");
-        Assert.IsFalse(readiness.Runtime.Calls.Any(call => call.Identifier == "Travel.watchReadiness" && call.Arguments.Length > 0) && readiness.Field<ReadinessChecklist, DotNetObjectReference<ReadinessChecklist>>("reference") is not null);
+        Assert.IsFalse(readiness.Runtime.Calls.Any(call => call.Identifier == "Travel.watchReadiness"));
         readiness.Reference<ReadinessChecklist>("reference");
         readiness.Runtime.ThrowOn.Add("Travel.watchReadiness");
         await readiness.Invoke<ReadinessChecklist>("Watch");
