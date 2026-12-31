@@ -114,6 +114,10 @@ public sealed class CosmosCollaborationIndexService(ICosmosStore store, ILogger<
 
 public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logger = null) : ICosmosStore
 {
+    private readonly Func<QueryDefinition, QueryRequestOptions, CancellationToken, Task<MembershipPage>>? membershipPages;
+
+    internal CosmosStore(Func<QueryDefinition, QueryRequestOptions, CancellationToken, Task<MembershipPage>> membershipPages)
+        : this(null!, null) => this.membershipPages = membershipPages;
     public const string Partition = "travel";
     private const int LegacyPageSize = 10;
     private const int LegacyPageLimit = 4;
@@ -255,13 +259,16 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
     }
 
     public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) =>
-        ReadMembershipSnapshot(user, async (query, options, cancellation) =>
-        {
-            using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: options);
-            if (!iterator.HasMoreResults) return new MembershipPage([], false);
-            var page = await iterator.ReadNextAsync(cancellation);
-            return new MembershipPage(page.Resource.ToArray(), page.ContinuationToken is not null);
-        }, token);
+        ReadMembershipSnapshot(user, membershipPages ?? ReadMembershipPage, token);
+
+    private async Task<MembershipPage> ReadMembershipPage(QueryDefinition query, QueryRequestOptions options, CancellationToken token)
+    {
+        if (container is null) throw new DataUnavailableException();
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: options);
+        if (!iterator.HasMoreResults) return new MembershipPage([], false);
+        var page = await iterator.ReadNextAsync(token);
+        return new MembershipPage(page.Resource.ToArray(), page.ContinuationToken is not null);
+    }
 
     public async Task<IReadOnlyList<CosmosItem>> TripItOlder(string type, string trip, string owner, long generation, int limit, CancellationToken token)
     {
@@ -691,6 +698,8 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
                     HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed or HttpStatusCode.TooManyRequests) return false;
         throw new DataUnavailableException();
     }
+
+    internal static Dictionary<string, string> EncodeDocument(CosmosItem item) => Encode(item);
 
     private static Dictionary<string, string> Encode(CosmosItem item)
     {

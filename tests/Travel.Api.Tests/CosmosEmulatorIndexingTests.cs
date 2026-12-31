@@ -73,6 +73,7 @@ public sealed class CosmosEmulatorIndexingTests
         }
     }
 
+    // Supplementary only. The required cross-instance regression does not use this emulator or TRAVEL_TEST_COSMOS.
     [TestMethod]
     [TestCategory("Emulator")]
     public async Task Membership_scope_is_one_strong_read_across_clients_or_fails_closed()
