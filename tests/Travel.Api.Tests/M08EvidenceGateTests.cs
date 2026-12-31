@@ -24,9 +24,7 @@ public sealed class M08EvidenceGateTests
         ("M08-S01", "PdfImportTests", "Owner_only_drafts_and_deletion_are_scoped_expiring_and_never_store_raw_pdf"),
         ("M08-S01", "PdfImportPrivacyTests", "Only_the_trip_owner_can_read_or_delete_import_artifacts"),
         ("M08-S01", "PdfImportTests", "Pdf_metrics_are_allowlisted_and_never_include_document_or_candidate_content"),
-        ("M08-E01", "ExistingTripImportE2ETests", "Calendar_source_requires_owner_approval_and_replays_without_duplicate_records"),
-        ("M08-P01", "PdfImportTests", "Upload_failures_are_redacted_and_azure_is_disabled_by_default"),
-        ("M08-P01", "PdfImportPrivacyTests", "Local_processing_needs_no_external_approval_but_azure_requires_owner_and_approval")
+        ("M08-E01", "ExistingTripImportE2ETests", "Calendar_source_requires_owner_approval_and_replays_without_duplicate_records")
     ];
 
     [TestMethod]
@@ -44,15 +42,21 @@ public sealed class M08EvidenceGateTests
         StringAssert.Contains(gates, "does not prove live provider access");
         StringAssert.Contains(gates, "does not duplicate");
 
-        var local = Section(gates, "## What can pass locally", "## Live gates");
+        var local = Section(gates, "## What can pass locally", "## Not locally complete");
+        var rows = local.Split('\n').Select(line => line.TrimEnd('\r')).Where(line => line.StartsWith("| M08-", StringComparison.Ordinal)).ToArray();
+        Assert.IsFalse(rows.Any(line => line.StartsWith("| M08-P01 ", StringComparison.Ordinal)), "M08-P01 must not be listed as locally complete.");
         foreach (var evidence in LocalEvidence)
         {
-            StringAssert.Contains(local, "| " + evidence.CaseId + " |", evidence.CaseId);
-            StringAssert.Contains(local, "`" + evidence.Type + "." + evidence.Method + "`", evidence.Method);
+            var row = rows.Single(line => line.StartsWith("| " + evidence.CaseId + " ", StringComparison.Ordinal));
+            StringAssert.Contains(row, "`" + evidence.Type + "." + evidence.Method + "`", evidence.CaseId);
             var source = File.ReadAllText(Path.Combine(root, "tests", "Travel.Api.Tests", evidence.Type + ".cs"));
             StringAssert.Contains(source, "class " + evidence.Type);
             StringAssert.Contains(source, evidence.Method + "(");
         }
+
+        var incomplete = Section(gates, "## Not locally complete", "## Live gates");
+        StringAssert.Contains(incomplete, "M08-P01 is not locally complete");
+        StringAssert.Contains(incomplete, "not satisfy that combined spy");
 
         var live = Section(gates, "## Live gates", "## Issue map");
         foreach (var gate in new[] { "M08-L01", "M08-L02", "M08-L03", "M08-P02" })
