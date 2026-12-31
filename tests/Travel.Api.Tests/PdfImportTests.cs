@@ -1019,7 +1019,7 @@ public sealed class PdfImportTests
         {
             Layout = """
                 {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
-                    {"content":"Property"},{"content":"Passenger"},{"content":"Category: lodging"}]}],
+                    {"content":"Property","spans":[{"offset":0,"length":8}]},{"content":"Passenger","spans":[{"offset":9,"length":9}]},{"content":"Category: lodging"}]}],
                   "tables":[{"cells":[
                     {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":8}]},
                     {"rowIndex":0,"columnIndex":1,"content":"Passenger","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":9,"length":9}]},
@@ -1384,6 +1384,24 @@ public sealed class PdfImportTests
                 """
         });
         Assert.AreEqual(2, PdfCandidates.Extract(numbered).Count(item => item.Type == "flight"));
+        var titled = await ReadLayout(new FakeHandler
+        {
+            Layout = """
+                {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+                  "tables":[{"cells":[
+                    {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":0,"columnIndex":1,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":0,"columnIndex":2,"content":"Booking reference","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]},
+                    {"rowIndex":1,"columnIndex":2,"content":"ABC123","boundingRegions":[{"pageNumber":1}]}
+                  ]}]}}
+                """
+        });
+        var titledFlight = PdfCandidates.Extract(titled).Single();
+        Assert.AreEqual("flight", titledFlight.Type);
+        Assert.AreEqual("SIN", titledFlight.Fields.Single(field => field.Name == "origin").Value);
+        Assert.IsFalse(JsonSerializer.Serialize(titledFlight).Contains("ABC123", StringComparison.Ordinal));
     }
 
     [TestMethod]
