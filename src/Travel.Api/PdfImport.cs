@@ -414,20 +414,14 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             {
                 if (!json.RootElement.TryGetProperty("analyzeResult", out var analysis) || !analysis.TryGetProperty("pages", out var pageList) || pageList.ValueKind != JsonValueKind.Array)
                     throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid result.", 503);
+                var tables = ReadTables(analysis);
                 var pages = new List<PdfPage>();
                 foreach (var page in pageList.EnumerateArray())
                 {
                     if (pages.Count >= PdfImportPolicy.MaxPages) throw new PdfImportException("pdf_too_many_pages", "The PDF exceeds 25 pages.");
-                    if (!page.TryGetProperty("pageNumber", out var number) || !number.TryGetInt32(out var pageNumber) || pageNumber < 1 || !page.TryGetProperty("lines", out var lines) ||
-                        lines.ValueKind != JsonValueKind.Array) throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid page.", 503);
-                    var values = new List<string>();
-                    foreach (var line in lines.EnumerateArray())
-                    {
-                        if (values.Count >= 400 || !line.TryGetProperty("content", out var value) || value.ValueKind != JsonValueKind.String ||
-                            value.GetString() is not { Length: > 0 and <= 512 } text) throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned invalid text.", 503);
-                        values.Add(text);
-                    }
-                    pages.Add(new(pageNumber, values.ToArray()));
+                    if (!page.TryGetProperty("pageNumber", out var number) || !number.TryGetInt32(out var pageNumber) || pageNumber < 1 || pages.Exists(item => item.Page == pageNumber))
+                        throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid page.", 503);
+                    pages.Add(new(pageNumber, ReadPage(page, pageNumber, tables)));
                 }
                 return pages.ToArray();
             }
@@ -436,6 +430,264 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         }
         throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service timed out.", 503);
     }
+
+    private sealed record AzureCell(int Page, int Row, int Column, string Text, (int Start, int End)[] Spans, (double Left, double Bottom, double Right, double Top)? Box);
+
+    private sealed class AzureTable
+    {
+        public List<AzureCell> Cells { get; } = [];
+    }
+
+    private static string[] ReadPage(JsonElement page, int pageNumber, List<AzureTable> tables)
+    {
+        var hasLines = page.TryGetProperty("lines", out var lines);
+        if (!hasLines && tables.Count == 0 || hasLines && lines.ValueKind != JsonValueKind.Array)
+            throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid page.", 503);
+        var layout = hasLines ? lines.EnumerateArray().ToArray() : [];
+        if (layout.Length > 400) throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned invalid text.", 503);
+        var texts = new string[layout.Length];
+        for (var index = 0; index < layout.Length; index++)
+        {
+            if (!layout[index].TryGetProperty("content", out var value) || value.ValueKind != JsonValueKind.String ||
+                value.GetString() is not { Length: > 0 and <= 512 } text)
+                throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned invalid text.", 503);
+            texts[index] = text;
+        }
+        if (tables.Count == 0) return texts;
+        var suppressed = new bool[layout.Length];
+        var inserted = new List<(int Anchor, int Order, string Text)>();
+        var order = 0;
+        foreach (var table in tables) MapTable(table, pageNumber, layout, suppressed, inserted, ref order);
+        var values = new List<string>();
+        for (var index = 0; index < texts.Length; index++)
+        {
+            foreach (var row in inserted.Where(item => item.Anchor == index)) AddLimited(values, row.Text);
+            if (!suppressed[index]) AddLimited(values, texts[index]);
+        }
+        foreach (var row in inserted.Where(item => item.Anchor < 0)) AddLimited(values, row.Text);
+        return values.ToArray();
+    }
+
+    private static void AddLimited(List<string> values, string text)
+    {
+        if (values.Count >= 400) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+        values.Add(text);
+    }
+
+    private static List<AzureTable> ReadTables(JsonElement analysis)
+    {
+        var result = new List<AzureTable>();
+        if (!analysis.TryGetProperty("tables", out var tables)) return result;
+        if (tables.ValueKind != JsonValueKind.Array) throw InvalidTable();
+        if (tables.GetArrayLength() > PdfImportPolicy.MaxCandidates) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+        var cellCount = 0;
+        foreach (var table in tables.EnumerateArray())
+        {
+            if (!table.TryGetProperty("cells", out var cells) || cells.ValueKind != JsonValueKind.Array) throw InvalidTable();
+            var parsed = new AzureTable();
+            var tablePages = Regions(table);
+            foreach (var cell in cells.EnumerateArray())
+            {
+                if (++cellCount > 10_000) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+                if (!cell.TryGetProperty("rowIndex", out var row) || !row.TryGetInt32(out var rowIndex) || rowIndex < 0 ||
+                    !cell.TryGetProperty("columnIndex", out var column) || !column.TryGetInt32(out var columnIndex) || columnIndex < 0 ||
+                    !cell.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String ||
+                    content.GetString() is not { } text || text.Length > 512) throw InvalidTable();
+                var cellPages = Regions(cell);
+                var pages = cellPages.Length == 0 ? tablePages.Length == 1 ? tablePages : [] : cellPages;
+                if (pages.Length == 0) continue;
+                parsed.Cells.Add(new(pages[0], rowIndex, columnIndex, text.Trim(), ReadSpans(cell), ReadBox(cell, pages[0])));
+            }
+            result.Add(parsed);
+        }
+        return result;
+    }
+
+    private static void MapTable(AzureTable table, int pageNumber, JsonElement[] layout, bool[] suppressed, List<(int Anchor, int Order, string Text)> inserted, ref int order)
+    {
+        var onPage = 0;
+        foreach (var cell in table.Cells)
+            if (cell.Page == pageNumber && ++onPage > 400) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+        var headers = new Dictionary<int, string>();
+        foreach (var group in table.Cells.GroupBy(cell => cell.Row).OrderBy(group => group.Key))
+        {
+            var cells = group.OrderBy(cell => cell.Column).ToArray();
+            if (cells.Select(cell => cell.Column).Distinct().Count() != cells.Length) throw InvalidTable();
+            SuppressRow(cells, pageNumber, layout, suppressed);
+            if (IsAlternatingPairs(cells))
+            {
+                EmitFields(PairFields(cells, pageNumber), layout, inserted, ref order);
+                continue;
+            }
+            if (IsHeader(cells))
+            {
+                headers = cells.ToDictionary(cell => cell.Column, cell => cell.Text);
+                continue;
+            }
+            EmitFields(headers.Count == 0 ? AdjacentFields(cells, pageNumber) : HeaderFields(cells, headers, pageNumber), layout, inserted, ref order);
+        }
+    }
+
+    private static List<(string Label, string Source, string Value, AzureCell Cell)> PairFields(AzureCell[] cells, int pageNumber)
+    {
+        var fields = new List<(string Label, string Source, string Value, AzureCell Cell)>();
+        for (var index = 0; index < cells.Length; index += 2)
+        {
+            var source = cells[index];
+            var value = cells[index + 1];
+            if (value.Page != pageNumber || value.Text.Length is 0 or > 180) continue;
+            var label = PdfCandidates.TableLabel(source.Text);
+            if (label.Length == 0 || label == "category" && !IsCategoryValue(value.Text)) continue;
+            fields.Add((label, source.Text, value.Text, value));
+        }
+        return fields;
+    }
+
+    private static List<(string Label, string Source, string Value, AzureCell Cell)> HeaderFields(AzureCell[] cells, Dictionary<int, string> headers, int pageNumber)
+    {
+        var fields = new List<(string Label, string Source, string Value, AzureCell Cell)>();
+        foreach (var cell in cells)
+        {
+            if (cell.Page != pageNumber || cell.Text.Length is 0 or > 180) continue;
+            if (!headers.TryGetValue(cell.Column, out var source) || PdfCandidates.TableLabel(source) is not { Length: > 0 } label) continue;
+            if (label == "category" && !IsCategoryValue(cell.Text)) continue;
+            fields.Add((label, source, cell.Text, cell));
+        }
+        return fields;
+    }
+
+    private static List<(string Label, string Source, string Value, AzureCell Cell)> AdjacentFields(AzureCell[] cells, int pageNumber)
+    {
+        var fields = new List<(string Label, string Source, string Value, AzureCell Cell)>();
+        foreach (var cell in cells)
+        {
+            var label = PdfCandidates.TableLabel(cell.Text);
+            AzureCell? value = null;
+            foreach (var candidate in cells)
+                if (candidate.Column == cell.Column + 1) value = candidate;
+            if (label.Length == 0 || value is null || value.Text.Length is 0 or > 180 || value.Page != pageNumber) continue;
+            if (PdfCandidates.TableLabel(value.Text).Length != 0 && !IsCategoryValue(value.Text) && !IsPropertyValue(cell.Text, value.Text)) continue;
+            if (label == "category" && !IsCategoryValue(value.Text)) continue;
+            fields.Add((label, cell.Text, value.Text, value));
+        }
+        return fields;
+    }
+
+    private static void EmitFields(List<(string Label, string Source, string Value, AzureCell Cell)> fields, JsonElement[] layout, List<(int Anchor, int Order, string Text)> inserted, ref int order)
+    {
+        var anchor = -1;
+        foreach (var field in fields)
+        {
+            var index = AnchorOf(field.Cell, layout);
+            if (index >= 0 && (anchor < 0 || index < anchor)) anchor = index;
+        }
+        foreach (var field in fields.OrderBy(field => field.Label == "category" ? 0 : 1).ThenBy(field => field.Cell.Column))
+        {
+            var line = $"{field.Source.TrimEnd(':')}: {field.Value}";
+            if (line.Length is > 0 and <= 512) inserted.Add((anchor, order++, line));
+        }
+    }
+
+    private static void SuppressRow(AzureCell[] cells, int pageNumber, JsonElement[] layout, bool[] suppressed)
+    {
+        foreach (var cell in cells)
+            if (cell.Page == pageNumber)
+                for (var index = 0; index < layout.Length; index++)
+                    if (Overlaps(cell, layout[index])) suppressed[index] = true;
+    }
+
+    private static int AnchorOf(AzureCell cell, JsonElement[] layout)
+    {
+        for (var index = 0; index < layout.Length; index++)
+            if (Overlaps(cell, layout[index])) return index;
+        return -1;
+    }
+
+    private static bool Overlaps(AzureCell cell, JsonElement line)
+    {
+        if (cell.Spans.Length != 0 && line.TryGetProperty("spans", out var spans) && spans.ValueKind == JsonValueKind.Array)
+            foreach (var span in spans.EnumerateArray())
+                if (Span(span) is { } range && cell.Spans.Any(item => range.Start < item.End && item.Start < range.End))
+                    return true;
+        if (cell.Box is { } box && line.TryGetProperty("polygon", out var polygon) && Box(polygon) is { } lineBox)
+            return box.Left < lineBox.Right && lineBox.Left < box.Right && box.Bottom < lineBox.Top && lineBox.Bottom < box.Top;
+        return false;
+    }
+
+    private static bool IsAlternatingPairs(AzureCell[] cells)
+    {
+        if (cells.Length < 2 || cells.Length % 2 != 0) return false;
+        for (var index = 0; index < cells.Length; index += 2)
+        {
+            if (PdfCandidates.TableLabel(cells[index].Text).Length == 0 || cells[index + 1].Text.Length == 0) return false;
+            var value = cells[index + 1].Text;
+            if (PdfCandidates.TableLabel(value).Length != 0 && !IsCategoryValue(value) && !IsPropertyValue(cells[index].Text, value)) return false;
+        }
+        return true;
+    }
+
+    private static bool IsHeader(AzureCell[] cells) => cells.Length >= 2 && cells.All(cell => PdfCandidates.TableLabel(cell.Text).Length != 0) &&
+        !(cells.Length == 2 && (IsCategoryValue(cells[1].Text) || IsPropertyValue(cells[0].Text, cells[1].Text)));
+
+    private static bool IsCategoryValue(string value) => value.ToLowerInvariant() is "flight" or "lodging" or "hotel" or "ground" or "ground transport";
+    private static bool IsPropertyValue(string label, string value) => PdfCandidates.TableLabel(label) == "property" && value.Equals("Hotel", StringComparison.OrdinalIgnoreCase);
+
+    private static int[] Regions(JsonElement element)
+    {
+        if (!element.TryGetProperty("boundingRegions", out var regions)) return [];
+        if (regions.ValueKind != JsonValueKind.Array) throw InvalidTable();
+        var pages = new List<int>();
+        foreach (var region in regions.EnumerateArray())
+        {
+            if (!region.TryGetProperty("pageNumber", out var number) || !number.TryGetInt32(out var page) || page < 1) throw InvalidTable();
+            if (!pages.Contains(page)) pages.Add(page);
+        }
+        return pages.ToArray();
+    }
+
+    private static (int Start, int End)[] ReadSpans(JsonElement cell)
+    {
+        if (!cell.TryGetProperty("spans", out var spans) || spans.ValueKind != JsonValueKind.Array) return [];
+        var ranges = new List<(int Start, int End)>();
+        foreach (var span in spans.EnumerateArray())
+            if (Span(span) is { } range) ranges.Add(range);
+        return ranges.ToArray();
+    }
+
+    private static (double Left, double Bottom, double Right, double Top)? ReadBox(JsonElement cell, int page)
+    {
+        if (!cell.TryGetProperty("boundingRegions", out var regions) || regions.ValueKind != JsonValueKind.Array) return null;
+        foreach (var region in regions.EnumerateArray())
+        {
+            if (!region.TryGetProperty("pageNumber", out var number) || !number.TryGetInt32(out var regionPage) || regionPage != page) continue;
+            if (region.TryGetProperty("polygon", out var polygon) && Box(polygon) is { } box) return box;
+        }
+        return null;
+    }
+
+    private static (int Start, int End)? Span(JsonElement span)
+    {
+        if (!span.TryGetProperty("offset", out var offset) || !offset.TryGetInt32(out var start) || start < 0 ||
+            !span.TryGetProperty("length", out var length) || !length.TryGetInt32(out var size) || size <= 0 || size > int.MaxValue - start) return null;
+        return (start, start + size);
+    }
+
+    private static (double Left, double Bottom, double Right, double Top)? Box(JsonElement polygon)
+    {
+        if (polygon.ValueKind != JsonValueKind.Array || polygon.GetArrayLength() < 8 || polygon.GetArrayLength() % 2 != 0) return null;
+        double left = double.MaxValue, bottom = double.MaxValue, right = double.MinValue, top = double.MinValue;
+        var index = 0;
+        foreach (var point in polygon.EnumerateArray())
+        {
+            if (!point.TryGetDouble(out var value)) return null;
+            if (index % 2 == 0) { left = Math.Min(left, value); right = Math.Max(right, value); }
+            else { bottom = Math.Min(bottom, value); top = Math.Max(top, value); }
+            index++;
+        }
+        return right <= left || top <= bottom ? null : (left, bottom, right, top);
+    }
+
+    private static PdfImportException InvalidTable() => new("pdf_provider_unavailable", "The approved Azure layout service returned an invalid table.", 503);
 }
 
 public interface IPdfDraftSweep { int Sweep(); }
@@ -652,6 +904,8 @@ public static class PdfCandidates
         "checkoutdate" or "checkout" => "checkOutDate",
         _ => ""
     };
+
+    internal static string TableLabel(string value) => Normalize(value.TrimEnd().TrimEnd(':'));
 
     private static bool Supported(string key, string value)
     {
