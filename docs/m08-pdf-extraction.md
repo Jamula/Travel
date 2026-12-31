@@ -98,7 +98,10 @@ after a successful provider response, that failure purges the drafts and is
 counted on the access counter as `pdf_import.access` / `failed` even if a
 later check would succeed. It is not added to the upload counter. Draft creation uses the generation
 observed before that check, so a concurrent purge cannot be followed by a new
-draft from the earlier check. A cell
+draft from the earlier check. That generation is released once the trip has
+no drafts and no in-flight admission. A failed ownership check before the
+provider call also purges and is counted. A data-store failure is recorded as
+`unavailable`, not `invalid`. A cell
 whose regions span more than one page is rejected rather than attributed to
 the first page. The Functions host starts and stops the draft sweeper. Cleanup
 failures are logged as `pdf_import.sweep` with a fixed outcome, and that
