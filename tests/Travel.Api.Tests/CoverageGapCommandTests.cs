@@ -395,11 +395,11 @@ public sealed class CoverageGapCommandTests
                 Assert.AreEqual(1L, (await gateway.Query(SqlText("M04Sql", "IdentityUnlink"), [otherGeneration, other, "fresh-provider", Now], default)).First!.Value.Number("linked"));
         Assert.AreEqual(1, await Count(gateway, SqlText("M04Sql", "IdentityUnlink"), [Id(), other, "fresh-provider", Now]));
 
-        await Complete(gateway, owner, session, "link-provider", TokenService.Hash("linked-subject"), false);
+        await Complete(gateway, owner, session, "link-provider", TokenService.Hash("linked-subject"));
         await Seed(store, "identity", null, new { id = "conflict-link", user_id = other, provider = "conflict-provider", subject_hash = TokenService.Hash("conflict-subject"), linked_at = Now }, "conflict-link");
-        Assert.AreEqual("conflict", await Complete(gateway, owner, session, "conflict-provider", TokenService.Hash("conflict-subject"), true));
+        Assert.AreEqual("conflict", await Complete(gateway, owner, session, "conflict-provider", TokenService.Hash("conflict-subject")));
         await gateway.Query(SqlText("M04Sql", "IdentityLink"), [Id(), owner, "own-provider", TokenService.Hash("own-subject"), Now, "own-provider", TokenService.Hash("own-subject"), owner, "own-provider"], default);
-        Assert.AreEqual("linked", await Complete(gateway, owner, session, "own-provider", TokenService.Hash("own-subject"), true));
+        Assert.AreEqual("linked", await Complete(gateway, owner, session, "own-provider", TokenService.Hash("own-subject")));
 
         var grant = Id();
         var hash = TokenService.Hash("grant");
@@ -591,15 +591,12 @@ public sealed class CoverageGapCommandTests
         _ = confirmed;
     }
 
-    private static async Task<string> Complete(CosmosGateway gateway, string owner, string session, string provider, string subject, bool existing)
+    private static async Task<string> Complete(CosmosGateway gateway, string owner, string session, string provider, string subject)
     {
         var flow = TokenService.NewToken();
         var continuation = TokenService.Hash(flow);
         await gateway.Query(SqlText("M04Sql", "ContinuationCreate"), [continuation, owner, provider, session, Future, Now, owner, provider, session, owner, Now], default);
-        if (!existing)
-            await gateway.Query(SqlText("M04Sql", "ContinuationBind"), [subject, Id(), Future, continuation, owner, provider, session, Now, owner, provider], default);
-        else
-            await gateway.Query(SqlText("M04Sql", "ContinuationBind"), [subject, Id(), Future, continuation, owner, provider, session, Now, owner, provider], default);
+        await gateway.Query(SqlText("M04Sql", "ContinuationBind"), [subject, Id(), Future, continuation, owner, provider, session, Now, owner, provider], default);
         return (await gateway.Query(SqlText("M04Sql", "ContinuationComplete"), [Now, provider, subject, owner, provider, subject, owner, provider, continuation, owner, provider, session, subject, Now, session, owner, Now, owner, provider], default)).First!.Value.Text("result");
     }
 
