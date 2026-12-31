@@ -375,6 +375,35 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_keeps_loaded_title_when_only_the_reservation_endpoint_is_missing()
+    {
+        await using var host = new Host();
+        host.ReservationStatus = 404;
+        await host.Render<Trip>(("Id", "trip"));
+        Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+        Assert.AreEqual(200, host.Field<Trip, int>("status"));
+        Assert.Contains("Synthetic trip", await host.Html<Trip>());
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Reservation_endpoint_404_preserves_parent_until_trip_access_is_denied()
+    {
+        await using var host = new Host();
+        var denied = new List<(string, int)>();
+        host.ReservationStatus = 404;
+        await host.Render<ReservationEditor>(("Trip", "trip"), ("Role", "editor"), ("AccessDenied", (Func<string, int, Task>)((trip, status) =>
+        { denied.Add((trip, status)); return Task.CompletedTask; })));
+        await host.Invoke<ReservationEditor>("Refresh");
+        Assert.IsEmpty(denied);
+        Assert.Contains("Synthetic mutation failure", await host.Html<ReservationEditor>());
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+        host.ParentStatus = 404;
+        await host.Invoke<ReservationEditor>("Refresh");
+        CollectionAssert.AreEqual(new[] { ("trip", 404) }, denied);
+    }
+
+    [TestMethod]
     public async Task Reservation_editor_denial_hides_data_and_reports_to_parent()
     {
         await using var host = new Host();

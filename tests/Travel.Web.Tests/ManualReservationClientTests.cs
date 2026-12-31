@@ -160,6 +160,29 @@ public sealed class ManualReservationClientTests
         if (status == 404) Assert.AreEqual("trip", call.Arguments[0]);
     }
 
+    [TestMethod]
+    public async Task Reservation_list_404_preserves_trip_when_parent_access_remains()
+    {
+        var runtime = new Runtime();
+        var handler = new Handler((request, _) =>
+        {
+            var missing = request.RequestUri!.AbsolutePath.EndsWith("/reservation-editor", StringComparison.Ordinal);
+            var body = missing
+                ? """{"error":{"code":"not_found","message":"Not found."}}"""
+                : """{"id":"trip","title":"Synthetic trip","role":"editor","revision":1}""";
+            return Task.FromResult(new HttpResponseMessage(missing ? HttpStatusCode.NotFound : HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var result = await api.ReservationsAsync("trip");
+        Assert.AreEqual(404, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsTrue(result.AccessVerified);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
     private static HttpResponseMessage JsonResponse(string value) => new(HttpStatusCode.OK) { Content = new StringContent(value, Encoding.UTF8, "application/json") };
 
     private sealed class Runtime : IJSRuntime
