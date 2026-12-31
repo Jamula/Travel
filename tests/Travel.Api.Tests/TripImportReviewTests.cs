@@ -229,26 +229,115 @@ public sealed class TripImportReviewTests
         Assert.IsTrue(measurements.All(item => item.Tags.All(tag => tag.StartsWith("outcome=", StringComparison.Ordinal))));
     }
 
+    [TestMethod]
+    public async Task Completed_import_replay_reauthorizes_before_returning_a_private_draft()
+    {
+        var store = new TestGateway();
+        var gate = new OwnershipGate(store);
+        await using var host = await Host.Start(store, gate);
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports";
+        var draft = await Body(await host.Send("POST", path + "/preview", owner, new { fixture = "SG-TEST" }));
+        var id = draft.Get("draftId");
+        var conflict = draft.GetProperty("conflicts")[0].Get("id");
+        var confirm = new { revision = 1, selections = new[] { new { conflictId = conflict, choice = "keep-existing" } } };
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", path + "/" + id + "/confirm", owner, confirm)).StatusCode);
+
+        gate.Mode = "complete";
+        var raced = await host.Send("POST", path + "/" + id + "/commit", owner, new { revision = 2 });
+        var racedBody = await raced.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.OK, raced.StatusCode, racedBody);
+        var racedJson = JsonSerializer.Deserialize<JsonElement>(racedBody);
+        Assert.AreEqual("committed", racedJson.Get("state"));
+        Assert.IsFalse(racedJson.GetProperty("imported").GetBoolean());
+        Assert.IsTrue(racedJson.GetProperty("duplicates").GetInt32() >= 1);
+        Assert.AreEqual(0, await host.Count("trip_imports"));
+
+        await host.Query("UPDATE m08_import_drafts SET state='confirmed', revision=2 WHERE id=?", [id]);
+        gate.Mode = "complete-and-demote";
+        await AssertDenied(host, "POST", path + "/" + id + "/commit", owner, new { revision = 2 });
+
+        await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
+        var committed = await Body(await host.Send("POST", path + "/preview", owner, new { fixture = "SG-TEST" }));
+        var committedId = committed.Get("draftId");
+        var committedConflict = committed.GetProperty("conflicts")[0].Get("id");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", path + "/" + committedId + "/confirm", owner, new { revision = 1, selections = new[] { new { conflictId = committedConflict, choice = "keep-existing" } } })).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", path + "/" + committedId + "/commit", owner, new { revision = 2 })).StatusCode);
+
+        gate.Mode = "demote-after-access";
+        await AssertDenied(host, "POST", path + "/" + committedId + "/commit", owner, new { revision = 2 });
+
+        await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
+        gate.Mode = "complete-and-demote";
+        await AssertDenied(host, "POST", path + "/" + committedId + "/rollback", owner, new { revision = 3 });
+
+        await host.Query("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", [owner.Trip, owner.UserId]);
+        await host.Query("UPDATE m08_import_drafts SET state='committed', revision=3 WHERE id=?", [committedId]);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", path + "/" + committedId + "/rollback", owner, new { revision = 3 })).StatusCode);
+        gate.Mode = "demote-after-access";
+        await AssertDenied(host, "POST", path + "/" + committedId + "/rollback", owner, new { revision = 3 });
+    }
+
+    private static async Task AssertDenied(Host host, string method, string path, Session session, object body)
+    {
+        var response = await host.Send(method, path, session, body);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.Forbidden, response.StatusCode, text);
+        Assert.AreEqual("forbidden", JsonSerializer.Deserialize<JsonElement>(text).GetProperty("error").GetProperty("code").GetString());
+        Assert.IsFalse(text.Contains("SG-TEST", StringComparison.Ordinal), text);
+        Assert.IsFalse(text.Contains("draftId", StringComparison.Ordinal), text);
+    }
+
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
     private sealed record Session(string Trip, string UserId, string Token, string Csrf);
 
+    private sealed class OwnershipGate(TestGateway inner) : IWorkerGateway
+    {
+        public string? Mode { get; set; }
+        public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
+        {
+            if (Mode == "demote-after-access" && sql == Sql.Member)
+            {
+                Mode = null;
+                var result = await inner.Query(sql, parameters, cancellationToken);
+                await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND user_id=?", [parameters[0], parameters[1]], cancellationToken);
+                return result;
+            }
+            if (Mode is "complete" or "complete-and-demote" && sql.Contains("INSERT INTO m08_import_commands", StringComparison.Ordinal) && parameters.Length > 5 && parameters[5] is string kind)
+            {
+                var demote = Mode == "complete-and-demote";
+                Mode = null;
+                await inner.Query("UPDATE m08_import_drafts SET state=?, revision=? WHERE trip_id=? AND id=?",
+                    [kind == "commit" ? "committed" : "rolled_back", Convert.ToInt64(parameters[4], System.Globalization.CultureInfo.InvariantCulture) + 1, parameters[1], parameters[2]], cancellationToken);
+                if (demote)
+                    await inner.Query("UPDATE trip_members SET role='editor' WHERE trip_id=? AND user_id=?", [parameters[1], parameters[3]], cancellationToken);
+            }
+            return await inner.Query(sql, parameters, cancellationToken);
+        }
+        public Task<bool> Health(CancellationToken cancellationToken) => inner.Health(cancellationToken);
+        public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => inner.DocumentExists(key, cancellationToken);
+        public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) => inner.GetDocument(key, cancellationToken);
+        public Task PutDocument(string key, byte[] content, CancellationToken cancellationToken) => inner.PutDocument(key, content, cancellationToken);
+    }
+
     private sealed class Host(WebApplication app, TestGateway gateway, HttpClient client) : IAsyncDisposable
     {
-        public static async Task<Host> Start()
+        public static async Task<Host> Start(TestGateway? store = null, IWorkerGateway? data = null)
         {
-            var gateway = new TestGateway();
+            store ??= new TestGateway();
+            data ??= store;
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = "synthetic-m08-bootstrap-test-only", ["Travel:AllowedOrigins:0"] = Origin });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             builder.Services.RemoveAll<IWorkerGateway>();
-            builder.Services.AddSingleton<IWorkerGateway>(gateway);
+            builder.Services.AddSingleton(data);
             builder.Services.RemoveAll<TimeProvider>();
             builder.Services.AddSingleton<TimeProvider>(new TestClock());
             var app = builder.Build();
             app.UseTravelApi();
             await app.StartAsync();
-            return new(app, gateway, app.GetTestClient());
+            return new(app, store, app.GetTestClient());
         }
         public async Task<int> Count(string table) => (int)(await gateway.Query($"SELECT COUNT(*) AS count FROM {table}", [], default)).First!.Value.Number("count");
         public Task<QueryResult> Query(string sql, object?[] parameters) => gateway.Query(sql, parameters, default);

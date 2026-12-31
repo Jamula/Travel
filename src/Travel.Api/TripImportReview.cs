@@ -165,12 +165,7 @@ public static class TripImportReview
         if (row is null) return Http.Error(Http.NotFound);
         var state = row.Value.Text("state");
         if (state == "committed" && (body.Revision == row.Value.Number("revision") || body.Revision == row.Value.Number("revision") - 1))
-        {
-            var replay = await View(row.Value, data, token);
-            Operations.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
-            Duplicates.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
-            return Http.Json(replay with { Imported = false, Duplicates = Math.Max(1, replay.Duplicates) });
-        }
+            return await CommittedReplay(tripId, row.Value, context, data, token);
         if (state != "confirmed" || row.Value.Number("revision") != body.Revision)
             return Http.Error(new ApiError(409, "import_not_confirmed", "The owner must confirm this exact draft revision before commit."));
         if (row.Value.Text("source") == "synthetic" && (await data.Query(ImportSql.Existing, [tripId], token)).First is null)
@@ -197,7 +192,10 @@ public static class TripImportReview
         if (body.Scenario is not null) return Invalid("invalid_scenario", "The synthetic scenario is not supported.");
         var command = await data.Query(ImportSql.Command, [TokenService.NewId(), tripId, draftId, Http.Principal(context).UserId, body.Revision, "commit",
             Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "confirmed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId, tripId, draftId, tripId, draftId], token);
-        if (command.First is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before committing it."));
+        if (command.First is null)
+            return await CompletedReplay(tripId, draftId, body.Revision, "committed", context, data, token,
+                current => CommittedReplay(tripId, current, context, data, token),
+                new ApiError(409, "import_revision", "Refresh this draft before committing it."));
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "committed"));
         return await Read(tripId, draftId, context, data, token);
     }
@@ -211,14 +209,48 @@ public static class TripImportReview
         if (row is null) return Http.Error(Http.NotFound);
         var state = row.Value.Text("state");
         if (state == "rolled_back" && (body.Revision == row.Value.Number("revision") || body.Revision == row.Value.Number("revision") - 1))
-            return Http.Json(await View(row.Value, data, token));
+            return await RolledBackReplay(tripId, row.Value, context, data, token);
         if (state != "committed" || row.Value.Number("revision") != body.Revision || row.Value.Number("created_import") != 1)
             return Http.Error(new ApiError(409, "import_rollback", "Only an import created by this draft can be rolled back."));
         var command = await data.Query(ImportSql.Command, [TokenService.NewId(), tripId, draftId, Http.Principal(context).UserId, body.Revision, "rollback",
             Http.Stamp(clock.GetUtcNow()), draftId, tripId, body.Revision, "committed", tripId, Http.Principal(context).UserId, draftId, tripId, draftId, tripId, tripId, draftId, tripId, draftId], token);
-        if (command.First is null) return Http.Error(new ApiError(409, "import_revision", "Refresh this draft before rolling it back."));
+        if (command.First is null)
+            return await CompletedReplay(tripId, draftId, body.Revision, "rolled_back", context, data, token,
+                current => RolledBackReplay(tripId, current, context, data, token),
+                new ApiError(409, "import_revision", "Refresh this draft before rolling it back."));
         Operations.Add(1, new KeyValuePair<string, object?>("outcome", "rollback"));
         return await Read(tripId, draftId, context, data, token);
+    }
+
+    private static async Task<IResult> CommittedReplay(string tripId, JsonElement row, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        var replay = await View(row, data, token);
+        Operations.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
+        Duplicates.Add(1, new KeyValuePair<string, object?>("outcome", "duplicate"));
+        return Http.Json(replay with { Imported = false, Duplicates = Math.Max(1, replay.Duplicates) });
+    }
+
+    private static async Task<IResult> RolledBackReplay(string tripId, JsonElement row, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        return Http.Json(await View(row, data, token));
+    }
+
+    private static async Task<IResult> CompletedReplay(string tripId, string draftId, long revision, string state, HttpContext context, IWorkerGateway data,
+        CancellationToken token, Func<JsonElement, Task<IResult>> replay, ApiError stale)
+    {
+        if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        var latest = (await data.Query(ImportSql.Draft, [tripId, draftId], token)).First;
+        if (latest is { } current && current.Text("state") == state && current.Number("revision") == revision + 1)
+            return await replay(current);
+        return Http.Error(stale);
+    }
+
+    private static async Task<IResult?> Owner(string tripId, HttpContext context, IWorkerGateway data, CancellationToken token)
+    {
+        if (await Access(tripId, context, data, token) is not { } access) return Http.Error(Http.NotFound);
+        return access == "owner" ? null : Denied("import");
     }
 
     private static async Task<ReviewView> View(JsonElement row, IWorkerGateway data, CancellationToken token)
