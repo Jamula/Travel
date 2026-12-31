@@ -93,18 +93,25 @@ retention exception; it is not a substitute for owner approval of the transfer.
 If the owner role is lost while the local extractor is reading, Azure is not
 called. If it is lost during the provider call, including a provider failure,
 timeout, or cancellation, the original error is preserved and any draft for
-that trip is purged. If that ownership check times out or throws, the drafts
-are still purged and the failed check is counted with fixed operation and
-outcome fields only. A cell whose regions span more than one page is rejected
-rather than attributed to the first page. The Functions host starts and stops
-the draft sweeper. Cleanup failures are logged with fixed operation and
-outcome fields only, then retried without reviving expired drafts.
+that trip is purged. If that ownership check times out or throws, including
+after a successful provider response, the drafts are still purged and the
+failed check is counted with fixed operation and outcome fields only. A cell
+whose regions span more than one page is rejected rather than attributed to
+the first page. The Functions host starts and stops the draft sweeper. Cleanup
+failures are logged as `pdf_import.sweep` with a fixed outcome, and that
+operation remains after log redaction. They are retried without reviving
+expired drafts.
 Structured table cells keep their row, column, and page. Headers, including a
 column the field allowlist does not recognize, are distinguished from data by
 provider header metadata, the active columns, and a following data row. They
 carry to later pages, are removed from the raw line stream, and apply before
-the pair heuristic. A category cell with `rowSpan` opens each covered row on
-its original page and is not emitted again on a later page. A row of
+the pair heuristic. A category cell with `rowSpan` opens one later row on its
+original page. A span that would open more than one later row before those
+values appear is rejected. Provider `columnHeader` and `stubHead` cells are
+headers. Header lines are matched by span or region first; text is used only
+when that line is unique and the cell has no placement. An unsupported cell is
+removed from the raw stream even when the row has no supported value. A
+single-word property remains a value, not a new header. A row of
 alternating labels and values keeps pair order. An unsupported category value
 still ends the active booking. A recognized label, including `Hotel`, is not
 consumed as another field's value. Placement is parsed once per line. Only a
