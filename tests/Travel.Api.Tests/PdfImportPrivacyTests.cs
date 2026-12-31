@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Api;
@@ -62,6 +63,27 @@ public sealed class PdfImportPrivacyTests
         Assert.IsTrue(PdfImportPolicy.AllowsProvider("azure", approved: true, owner: true));
         Assert.IsFalse(PdfImportPolicy.AllowsProvider("external", approved: true, owner: true));
         Assert.IsFalse(PdfImportPolicy.AllowsProvider("synthetic-provider-token", approved: true, owner: true));
+    }
+
+    [TestMethod]
+    public void Upload_buffer_is_fixed_capacity_and_does_not_reallocate()
+    {
+        using var buffer = PdfImportPolicy.CreateUploadBuffer(out var storage);
+        Assert.AreEqual(PdfImportPolicy.MaxBytes, storage.Length);
+        Assert.AreEqual(0, buffer.Length);
+        Assert.AreEqual(PdfImportPolicy.MaxBytes, buffer.Capacity);
+        Assert.IsTrue(buffer.TryGetBuffer(out var exposed));
+        Assert.AreSame(storage, exposed.Array);
+        buffer.Write("%PDF-"u8);
+        var same = exposed.Array;
+        buffer.Write(new byte[PdfImportPolicy.MaxBytes - (int)buffer.Length]);
+        Assert.AreEqual(PdfImportPolicy.MaxBytes, buffer.Length);
+        Assert.ThrowsExactly<NotSupportedException>(() => buffer.WriteByte(1));
+        Assert.IsTrue(buffer.TryGetBuffer(out var after));
+        Assert.AreSame(same, after.Array);
+        Assert.AreEqual(PdfImportPolicy.MaxBytes, buffer.Capacity);
+        CryptographicOperations.ZeroMemory(storage);
+        Assert.IsFalse(storage.Any(value => value != 0));
     }
 
     [TestMethod]
