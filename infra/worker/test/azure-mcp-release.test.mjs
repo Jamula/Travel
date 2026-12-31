@@ -386,10 +386,9 @@ test("Azure verifier rejects a token parent that resolves outside the allowed ro
     rmSync(inside, { recursive: true, force: true });
   });
   symlinkSync(inside, insideLink, process.platform === "win32" ? "junction" : "dir");
-  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: "azure-preview-mcp-token",
+  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(insideLink, "azure-preview-mcp-token"),
     fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet });
-  assert.equal(readFileSync(join(process.cwd(), "azure-preview-mcp-token"), "utf8"), mcpToken);
-  rmSync(join(process.cwd(), "azure-preview-mcp-token"), { force: true });
+  assert.equal(readFileSync(join(inside, "azure-preview-mcp-token"), "utf8"), mcpToken);
 });
 
 test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {
