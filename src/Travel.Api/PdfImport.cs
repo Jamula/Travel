@@ -40,9 +40,9 @@ public static class PdfImportPolicy
     internal static MemoryStream CreateUploadBuffer(out byte[] storage)
     {
         storage = new byte[MaxBytes];
-        ObserveAllocated?.Invoke(storage);
         try
         {
+            ObserveAllocated?.Invoke(storage);
             var stream = new MemoryStream(storage, 0, storage.Length, writable: true, publiclyVisible: true);
             stream.SetLength(0);
             return stream;

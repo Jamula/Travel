@@ -87,6 +87,29 @@ public sealed class PdfImportPrivacyTests
     }
 
     [TestMethod]
+    public void Observer_failure_clears_the_allocated_upload_buffer()
+    {
+        byte[]? retained = null;
+        PdfImportPolicy.ObserveAllocated = buffer =>
+        {
+            retained = buffer;
+            buffer[0] = 1;
+            throw new InvalidOperationException("observer failed");
+        };
+        try
+        {
+            var error = Assert.ThrowsExactly<InvalidOperationException>(() => PdfImportPolicy.CreateUploadBuffer(out _));
+            Assert.AreEqual("observer failed", error.Message);
+            Assert.IsNotNull(retained);
+            Assert.IsFalse(retained.Any(value => value != 0));
+        }
+        finally
+        {
+            PdfImportPolicy.ObserveAllocated = null;
+        }
+    }
+
+    [TestMethod]
     public void Only_the_trip_owner_can_read_or_delete_import_artifacts()
     {
         Assert.IsTrue(PdfImportPolicy.CanRead("owner"));
