@@ -37,16 +37,24 @@ public static class Api
         services.AddRateLimiter(limiter =>
         {
             limiter.RejectionStatusCode = 429;
-            limiter.OnRejected = async (context, token) => await Http.Error(Http.TooMany).ExecuteAsync(context.HttpContext);
+            limiter.OnRejected = async (context, token) =>
+            {
+                var path = context.HttpContext.Request.Path.Value ?? "";
+                if (path is "/healthz" or "/api/healthz") context.HttpContext.Response.Headers.CacheControl = "no-store";
+                await Http.Error(Http.TooMany).ExecuteAsync(context.HttpContext);
+            };
             limiter.AddPolicy("public-auth", context => RateLimitPartition.GetFixedWindowLimiter("public-auth", _ =>
                 new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
             limiter.AddPolicy("public-feedback", context => RateLimitPartition.GetFixedWindowLimiter("public-feedback", _ =>
                 new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+            if (azureFunctions)
+                limiter.AddPolicy("readiness", _ => RateLimitPartition.GetFixedWindowLimiter("readiness", _ =>
+                    new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
         });
         services.AddLogging(logging => Observability.Configure(services, logging, options));
     }
 
-    public static void UseTravelApi(this WebApplication app, bool includeImportReview = true)
+    public static void UseTravelApi(this WebApplication app, bool includeImportReview = true, bool azureFunctions = false)
     {
         if (app.Environment.IsProduction()) app.UseHsts();
         app.UseRouting();
@@ -56,11 +64,12 @@ public static class Api
             context.RequestServices.GetRequiredService<IOptions<TravelOptions>>(), context.RequestServices.GetRequiredService<ILoggerFactory>()));
         app.UseRateLimiter();
         app.UseAuthentication();
-        app.MapGet("/healthz", async (HttpContext context, IWorkerGateway gateway, CancellationToken token) =>
+        var readiness = app.MapGet("/healthz", Readiness);
+        if (azureFunctions)
         {
-            context.Response.Headers.CacheControl = "no-store";
-            return await gateway.Health(token) ? Http.Json(new { status = "ok" }) : Http.Error(Http.Unavailable);
-        });
+            readiness.RequireRateLimiting("readiness");
+            app.MapGet("/api/healthz", Readiness).RequireRateLimiting("readiness");
+        }
         var api = app.MapGroup("/api/v1");
         api.MapGet("/feedback", (FeedbackService service) => service.Availability()).WithMetadata(new OperationName("feedback.availability"));
         api.MapPost("/feedback", (HttpContext context, FeedbackService service, CancellationToken token) =>
@@ -107,6 +116,12 @@ public static class Api
             service.Document(tripId, key, context, token)).WithMetadata(new OperationName("document.read"));
         api.MapPut("/trips/{tripId}/documents/{key}", (string tripId, string key, HttpContext context, AccessService service, CancellationToken token) =>
             service.SaveDocument(tripId, key, context, token)).WithMetadata(new OperationName("document.write"));
+    }
+
+    private static async Task<IResult> Readiness(HttpContext context, IWorkerGateway gateway, CancellationToken token)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return await gateway.Health(token) ? Http.Json(new { status = "ok" }) : Http.Error(Http.Unavailable);
     }
 }
 

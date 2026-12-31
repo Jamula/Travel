@@ -390,6 +390,63 @@ public sealed class TravelHttpTests
     }
 
     [TestMethod]
+    public async Task Managed_readiness_checks_persistence_at_the_prefixed_route_and_preserves_the_direct_alias()
+    {
+        var gateway = new Gateway();
+        await using var pipeline = Pipeline(gateway);
+        var functions = new TravelHttp(pipeline);
+        foreach (var path in new[] { "/api/healthz", "/healthz" })
+        {
+            gateway.Available = true;
+            var ready = Request("GET", path);
+            Assert.IsInstanceOfType<EmptyResult>(await functions.Readiness(ready.Request));
+            Assert.AreEqual(path, ready.Request.Path.Value);
+            Assert.AreEqual(200, ready.Response.StatusCode);
+            Assert.AreEqual("no-store", ready.Response.Headers.CacheControl.ToString());
+            Assert.AreEqual("ok", Body(ready).GetProperty("status").GetString());
+
+            gateway.Available = false;
+            var unavailable = Request("GET", path);
+            await functions.Readiness(unavailable.Request);
+            Assert.AreEqual(503, unavailable.Response.StatusCode);
+            Assert.AreEqual("no-store", unavailable.Response.Headers.CacheControl.ToString());
+            Assert.AreEqual("unavailable", Body(unavailable).GetProperty("error").GetProperty("code").GetString());
+        }
+        Assert.AreEqual(4, gateway.HealthChecks);
+        Assert.AreEqual(0, gateway.Queries);
+    }
+
+    [TestMethod]
+    public async Task Managed_readiness_limiter_does_not_consume_the_login_limiter_or_reach_persistence_when_rejected()
+    {
+        var gateway = new Gateway();
+        await using var pipeline = Pipeline(gateway);
+        var functions = new TravelHttp(pipeline);
+        var rejected = false;
+        for (var attempt = 0; attempt < 64; attempt++)
+        {
+            var ready = Request("GET", attempt % 2 == 0 ? "/api/healthz" : "/healthz");
+            await functions.Readiness(ready.Request);
+            if (ready.Response.StatusCode == 429)
+            {
+                rejected = true;
+                Assert.AreEqual("no-store", ready.Response.Headers.CacheControl.ToString());
+                Assert.AreEqual("too_many_requests", Body(ready).GetProperty("error").GetProperty("code").GetString());
+                Assert.IsTrue(gateway.HealthChecks < attempt + 1);
+                break;
+            }
+            Assert.AreEqual(200, ready.Response.StatusCode);
+        }
+        Assert.IsTrue(rejected);
+        Assert.IsTrue(gateway.HealthChecks is > 0 and < 64);
+
+        var session = Request("GET", "/api/v1/auth/session");
+        await functions.Api(session.Request);
+        Assert.AreEqual(401, session.Response.StatusCode);
+        Assert.AreEqual(0, gateway.Queries);
+    }
+
+    [TestMethod]
     public async Task Collaboration_scan_pending_from_the_outer_pipeline_sets_retry_and_removes_cookies()
     {
         var gateway = new Gateway { Pending = true };
@@ -559,6 +616,7 @@ public sealed class TravelHttpTests
         public bool Available { get; set; } = true;
         public bool Pending { get; set; }
         public int Queries { get; private set; }
+        public int HealthChecks { get; private set; }
         private string? sessionHash, sessionId, userId, csrfHash, tripId, grantHash;
         private long tripRevision = 1;
         private string? archivedAt;
@@ -612,7 +670,11 @@ public sealed class TravelHttpTests
             return Task.FromResult(new QueryResult([]));
         }
 
-        public Task<bool> Health(CancellationToken cancellationToken) => Task.FromResult(Available);
+        public Task<bool> Health(CancellationToken cancellationToken)
+        {
+            HealthChecks++;
+            return Task.FromResult(Available);
+        }
         public Task<byte[]?> GetDocument(string key, CancellationToken cancellationToken) =>
             Task.FromResult(documents.GetValueOrDefault(key));
         public Task<bool> DocumentExists(string key, CancellationToken cancellationToken) => Task.FromResult(documents.ContainsKey(key));

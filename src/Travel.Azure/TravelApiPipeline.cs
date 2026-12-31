@@ -71,7 +71,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         app = builder.Build();
         _ = app.Services.GetRequiredService<TracerProvider>();
         _ = app.Services.GetRequiredService<MeterProvider>();
-        app.UseTravelApi();
+        app.UseTravelApi(azureFunctions: true);
         app.MapMcp();
         app.UseEndpoints(_ => { });
         pipeline = ((IApplicationBuilder)app).Build();
