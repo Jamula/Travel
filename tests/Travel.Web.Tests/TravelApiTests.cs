@@ -717,7 +717,30 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403, false)]
+    [DataRow(404, true)]
+    public async Task Documents_denial_forgets_the_trip_without_clearing_the_session(int documentsStatus, bool recheckForbidden)
+    {
+        var js = new PrivateRuntime();
+        var handler = new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var status = path.EndsWith("/documents", StringComparison.Ordinal) ? (HttpStatusCode)documentsStatus :
+                recheckForbidden ? HttpStatusCode.Forbidden : HttpStatusCode.OK;
+            return new HttpResponseMessage(status);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(documentsStatus, result.Status);
+        Assert.AreEqual(403, result.AccessStatus);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        CollectionAssert.AreEqual(new[] { "trip" }, js.Calls.Where(call => call.Identifier == "Travel.forgetTrip")
+            .Select(call => (string)call.Arguments[0]!).ToArray());
+    }
+
+    [TestMethod]
     [DataRow(401)]
+    [DataRow(403)]
     [DataRow(404)]
     public async Task Documents_delayed_parent_denial_after_account_switch_does_not_clear_the_new_session(int parentStatus)
     {

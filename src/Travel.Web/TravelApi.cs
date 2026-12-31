@@ -135,7 +135,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (result.Status != 404) return new(result.Status, result.Value?.Documents, result.Error);
         var access = await TripAsync(trip, false);
         if (await SessionReplaced(generation, false)) return SuppressedDocuments();
-        if (access.Status is 401 or 404) return await DocumentDenial(result, trip, generation, access.Status);
+        if (access.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, access.Status);
         return new(result.Status, result.Value?.Documents, result.Error, AccessVerified: access.IsSuccess);
     }
 
@@ -148,7 +148,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (!await ClearPrivateAsync(generation)) return SuppressedDocuments();
             clearedPrivate = true;
         }
-        else if (access == 404) await ForgetTripAsync(trip, generation);
+        else if (access is 403 or 404) await ForgetTripAsync(trip, generation);
         if (await SessionReplaced(generation, clearedPrivate)) return SuppressedDocuments();
         return new(result.Status, result.Value?.Documents, result.Error, access);
     }
