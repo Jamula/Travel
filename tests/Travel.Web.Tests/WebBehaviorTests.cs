@@ -773,8 +773,35 @@ public sealed class WebBehaviorTests
         await host.Render<ReadinessChecklist>(("Trip", trip));
         var html = await host.Html<ReadinessChecklist>();
         Assert.Contains("Synthetic document", html);
-        Assert.Contains(status == 503 ? "Synthetic mutation failure" : "Readiness and protected documents are unavailable for this trip.", html);
+        Assert.Contains(status == 503 ? "Synthetic mutation failure" : "Readiness and protected documents are unavailable. Retry to check again.", html);
+        Assert.DoesNotContain("Readiness and protected documents are unavailable for this trip.", html);
+        Assert.Contains("Retry travel readiness", html);
         Assert.DoesNotContain("Synthetic entry requirement", html);
+        if (status == 404)
+        {
+            host.ReadinessStatus = 200;
+            await host.Invoke<ReadinessChecklist>("RetryReadiness");
+            html = await host.Html<ReadinessChecklist>();
+            Assert.Contains("Synthetic entry requirement", html);
+            Assert.DoesNotContain("Retry travel readiness", html);
+        }
+    }
+
+    [TestMethod]
+    public async Task Documents_endpoint_404_keeps_readiness_and_does_not_deny_trip_access()
+    {
+        await using var host = new Host();
+        host.DocumentsStatus = 404;
+        host.Readiness = new("trip", "Synthetic entry requirement", "unverified", "unverified", null, null, null, "unverified", null);
+        var denied = 0;
+        var trip = new TripSummary("trip", "trip", "Synthetic trip", 1, "viewer");
+        await host.Render<ReadinessChecklist>(("Trip", trip), ("AccessDenied", EventCallback.Factory.Create<int>(host, status => { denied = status; return Task.CompletedTask; })));
+        var html = await host.Html<ReadinessChecklist>();
+        Assert.Contains("Synthetic entry requirement", html);
+        Assert.Contains("Readiness and protected documents are unavailable. Retry to check again.", html);
+        Assert.Contains("Retry travel documents", html);
+        Assert.DoesNotContain("Readiness and protected documents are unavailable for this trip.", html);
+        Assert.AreEqual(0, denied);
     }
 
     [TestMethod]

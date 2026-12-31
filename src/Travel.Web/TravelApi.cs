@@ -128,9 +128,43 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     public async Task<ApiResult<TravelDocument[]>> DocumentsAsync(string trip)
     {
+        var generation = AuthorizationGeneration;
         var result = await GetAsync<TravelDocuments>($"api/v1/trips/{Uri.EscapeDataString(trip)}/documents");
-        await ClearDeniedAsync(trip, result.Status);
-        return new(result.Status, result.Value?.Documents, result.Error);
+        if (await SessionReplaced(generation, false)) return SuppressedDocuments();
+        if (result.Status is 401 or 403) return await DocumentDenial(result, trip, generation, result.Status);
+        if (result.Status != 404) return new(result.Status, result.Value?.Documents, result.Error);
+        var access = await TripAsync(trip, false);
+        if (await SessionReplaced(generation, false)) return SuppressedDocuments();
+        if (access.Status is 401 or 404) return await DocumentDenial(result, trip, generation, access.Status);
+        return new(result.Status, result.Value?.Documents, result.Error, AccessVerified: access.IsSuccess);
+    }
+
+    private async Task<ApiResult<TravelDocument[]>> DocumentDenial(ApiResult<TravelDocuments> result, string trip, int generation, int access)
+    {
+        if (await SessionReplaced(generation, false)) return SuppressedDocuments();
+        var clearedPrivate = false;
+        if (access == 401)
+        {
+            if (!await ClearPrivateAsync(generation)) return SuppressedDocuments();
+            clearedPrivate = true;
+        }
+        else if (access == 404) await ForgetTripAsync(trip, generation);
+        if (await SessionReplaced(generation, clearedPrivate)) return SuppressedDocuments();
+        return new(result.Status, result.Value?.Documents, result.Error, access);
+    }
+
+    private static ApiResult<TravelDocument[]> SuppressedDocuments() => new(0, null, null);
+
+    private async Task<bool> SessionReplaced(int generation, bool clearedPrivate)
+    {
+        await authorizationGate.WaitAsync();
+        try
+        {
+            if (clearedPrivate && observedUser is not null) return true;
+            var current = AuthorizationGeneration;
+            return clearedPrivate ? current != generation + 1 : current != generation;
+        }
+        finally { authorizationGate.Release(); }
     }
     public string DocumentUrl(string trip, string key) =>
         new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), $"api/v1/trips/{Uri.EscapeDataString(trip)}/documents/{Uri.EscapeDataString(key)}").AbsoluteUri;
