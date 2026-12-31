@@ -425,6 +425,45 @@ public sealed class TravelApiTests
         });
     }
 
+    [TestMethod]
+    public async Task Dietary_transfer_retry_keeps_retained_confirmation_until_the_response_arrives()
+    {
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncStubHandler((_, _) =>
+        {
+            var count = Interlocked.Increment(ref requests);
+            if (count == 1) return Task.FromResult(JsonResponse(ConfirmedReadiness()));
+            if (count == 2) return Task.FromResult(JsonResponse("""{"error":{"message":"Synthetic refresh failure"}}""", HttpStatusCode.ServiceUnavailable));
+            return release.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        await renderer.Invoke(page, "Refresh");
+        var deadline = renderer.Deadline(page);
+        var retrying = renderer.Dispatcher.InvokeAsync(() => renderer.Retry(page));
+        Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref requests) >= 3, TimeSpan.FromSeconds(5)));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            StringAssert.Contains(renderer.Text(page), "Booking: confirmed.");
+            Assert.IsFalse(deadline.IsCancellationRequested);
+        });
+        release.SetResult(JsonResponse("""{"tripId":"trip","suitableOptions":[],"dietaryStatus":"unverified","transferBuffers":[]}"""));
+        await retrying;
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsTrue(renderer.HasText(page, "No transfer buffer evidence is available."));
+        });
+    }
+
     private static string ConfirmedReadiness() => """
         {"tripId":"trip","dietaryStatus":"confirmed","dietaryEvidenceStatus":"confirmed","suitableOptions":["Synthetic option"],"transferStatus":"confirmed","transferBuffers":[{"id":"leg","key":"leg","title":"Synthetic transfer","status":"confirmed","evidenceStatus":"confirmed","verificationStatus":"confirmed","bufferStatus":"sufficient","bookingConfirmed":true,"expiresAt":"2099-01-01T00:00:00Z"}]}
         """;
