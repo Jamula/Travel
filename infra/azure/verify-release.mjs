@@ -1,5 +1,5 @@
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 
@@ -81,10 +81,12 @@ function containedTokenPath(value) {
   const parent = realDirectory(dirname(resolved));
   const root = parent && roots.find(candidate => insideRealRoot(parent, candidate));
   if (!root) throw new Error("Release token file must stay inside the working directory or a private temp directory");
-  const realRoot = realDirectory(root);
-  for (const name of ["azure-preview-mcp-token", "azure-production-mcp-token"])
-    if (resolved === join(realRoot, name)) return join(realRoot, name);
-  throw new Error("Release token file must use the private preview or production handoff name");
+  const name = basename(resolved);
+  switch (name) {
+    case "azure-preview-mcp-token": return join(parent, "azure-preview-mcp-token");
+    case "azure-production-mcp-token": return join(parent, "azure-production-mcp-token");
+    default: throw new Error("Release token file must use the private preview or production handoff name");
+  }
 }
 
 function verificationMode({ environment, requireApi, initialBootstrap, rollback, session, csrf, tripId, mcpToken }) {
