@@ -615,9 +615,9 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
 
     private static bool Overlaps(AzureCell cell, JsonElement line)
     {
-        if (cell.Spans.Length != 0 && line.TryGetProperty("spans", out var spans) && spans.ValueKind == JsonValueKind.Array)
-            foreach (var span in spans.EnumerateArray())
-                if (Span(span) is { } range && cell.Spans.Any(item => range.Start < item.End && item.Start < range.End))
+        if (cell.Spans.Length != 0 && line.TryGetProperty("spans", out var spans))
+            foreach (var range in ReadSpanList(spans))
+                if (cell.Spans.Any(item => range.Start < item.End && item.Start < range.End))
                     return true;
         if (cell.Box is { } box && line.TryGetProperty("polygon", out var polygon) && Box(polygon) is { } lineBox)
             return box.Left < lineBox.Right && lineBox.Left < box.Right && box.Bottom < lineBox.Top && lineBox.Bottom < box.Top;
@@ -655,12 +655,14 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         return pages.ToArray();
     }
 
-    private static (int Start, int End)[] ReadSpans(JsonElement cell)
+    private static (int Start, int End)[] ReadSpans(JsonElement cell) =>
+        cell.TryGetProperty("spans", out var spans) ? ReadSpanList(spans) : [];
+
+    private static (int Start, int End)[] ReadSpanList(JsonElement spans)
     {
-        if (!cell.TryGetProperty("spans", out var spans) || spans.ValueKind != JsonValueKind.Array) return [];
+        if (spans.ValueKind != JsonValueKind.Array) throw InvalidTable();
         var ranges = new List<(int Start, int End)>();
-        foreach (var span in spans.EnumerateArray())
-            if (Span(span) is { } range) ranges.Add(range);
+        foreach (var span in spans.EnumerateArray()) ranges.Add(RequiredSpan(span));
         return ranges.ToArray();
     }
 
@@ -675,10 +677,11 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         return null;
     }
 
-    private static (int Start, int End)? Span(JsonElement span)
+    private static (int Start, int End) RequiredSpan(JsonElement span)
     {
-        if (!span.TryGetProperty("offset", out var offset) || !offset.TryGetInt32(out var start) || start < 0 ||
-            !span.TryGetProperty("length", out var length) || !length.TryGetInt32(out var size) || size <= 0 || size > int.MaxValue - start) return null;
+        if (span.ValueKind != JsonValueKind.Object || !span.TryGetProperty("offset", out var offset) || !offset.TryGetInt32(out var start) || start < 0 ||
+            !span.TryGetProperty("length", out var length) || !length.TryGetInt32(out var size) || size <= 0 || size > int.MaxValue - start)
+            throw InvalidTable();
         return (start, start + size);
     }
 

@@ -539,6 +539,12 @@ public sealed class PdfImportTests
         };
         var pages = await ReadLayout(handler);
         Assert.IsFalse(PdfCandidates.Extract(pages).Single().Fields.Any(field => field.Name == "origin"));
+        foreach (var spans in new[] { "\"bad\"", """[{"offset":-1,"length":3}]""", """[{"offset":0}]""" })
+        {
+            handler.Layout = "{\"status\":\"succeeded\",\"analyzeResult\":{\"pages\":[{\"pageNumber\":1,\"lines\":[{\"content\":\"Origin\",\"spans\":[{\"offset\":0,\"length\":6}]}]}],\"tables\":[{\"cells\":[{\"rowIndex\":0,\"columnIndex\":0,\"content\":\"Origin\",\"boundingRegions\":[{\"pageNumber\":1}],\"spans\":" + spans + "},{\"rowIndex\":0,\"columnIndex\":1,\"content\":\"SIN\",\"boundingRegions\":[{\"pageNumber\":1}]}]}]}}";
+            var malformed = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(handler));
+            Assert.AreEqual("pdf_provider_unavailable", malformed.Code);
+        }
         handler.Layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight"}]}],"tables":{}}}""";
         var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(handler));
         Assert.AreEqual(503, failure.Status);
