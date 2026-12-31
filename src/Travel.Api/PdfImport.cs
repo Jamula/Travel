@@ -71,6 +71,7 @@ public interface IPdfLayoutProvider
 public static class PdfImport
 {
     private static readonly Counter<long> Operations = Observability.Meter.CreateCounter<long>("travel.pdf_import.count");
+    private static readonly Counter<long> AccessChecks = Observability.Meter.CreateCounter<long>("travel.pdf_import.access.count");
     private static readonly Histogram<double> Duration = Observability.Meter.CreateHistogram<double>("travel.pdf_import.duration", "ms");
     private static readonly Regex DraftId = new(@"\A[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
     private static readonly SemaphoreSlim Uploads = new(PdfImportPolicy.MaxConcurrentUploads, PdfImportPolicy.MaxConcurrentUploads);
@@ -170,6 +171,7 @@ public static class PdfImport
                     await PurgeIfRevoked(tripId, context, data, drafts, token);
                     throw;
                 }
+                var generation = drafts.Generation(tripId);
                 string? currentAccess;
                 try { currentAccess = await Access(tripId, context, data, token); }
                 catch
@@ -192,7 +194,9 @@ public static class PdfImport
                     return Http.Error(new ApiError(422, outcome, "No supported booking fields were found; scanned PDFs need an approved OCR path."));
                 }
                 var warnings = Array.Empty<string>();
-                var draft = drafts.Create(tripId, candidates, warnings, clock.GetUtcNow());
+                var admitted = drafts.Admit(tripId, candidates, warnings, clock.GetUtcNow(), generation);
+                if (admitted.Superseded) return Denied();
+                var draft = admitted.Draft;
                 if (draft is null)
                 {
                     outcome = "pdf_capacity";
@@ -265,7 +269,7 @@ public static class PdfImport
         catch (Exception)
         {
             drafts.DeleteTrip(tripId);
-            Operations.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import"), new KeyValuePair<string, object?>("outcome", "failed"));
+            AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
         }
     }
 
@@ -945,19 +949,39 @@ public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
 {
     public const int Capacity = 1000;
     private readonly ConcurrentDictionary<string, PdfDraft> entries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> generations = new(StringComparer.Ordinal);
     private readonly object gate = new();
+    internal Action<string>? BeforeAdmit { get; set; }
+
+    public int Generation(string tripId)
+    {
+        lock (gate) return generations.GetOrAdd(tripId, 0);
+    }
 
     public PdfDraft? Create(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now)
     {
+        lock (gate) return Insert(tripId, candidates, warnings, now, generations.GetOrAdd(tripId, 0));
+    }
+
+    internal (PdfDraft? Draft, bool Superseded) Admit(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now, int generation)
+    {
+        BeforeAdmit?.Invoke(tripId);
+        lock (gate)
+        {
+            if (generations.GetOrAdd(tripId, 0) != generation) return (null, true);
+            return (Insert(tripId, candidates, warnings, now, generation), false);
+        }
+    }
+
+    private PdfDraft? Insert(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now, int generation)
+    {
+        if (generations.GetOrAdd(tripId, 0) != generation) return null;
+        Sweep();
+        if (entries.Count >= Capacity) return null;
         var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var expires = now.AddMinutes(PdfImportPolicy.RetentionMinutes);
         var draft = new PdfDraft(id, tripId, "pdf", $"pdf:{id}", now, expires, "draft", candidates, warnings);
-        lock (gate)
-        {
-            Sweep();
-            if (entries.Count >= Capacity) return null;
-            return entries.TryAdd(Key(tripId, id), draft) ? draft : null;
-        }
+        return entries.TryAdd(Key(tripId, id), draft) ? draft : null;
     }
 
     public PdfDraft? Get(string tripId, string id)
@@ -984,11 +1008,15 @@ public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
 
     public int DeleteTrip(string tripId)
     {
-        var prefix = $"pdf-draft:{tripId}:";
-        var removed = 0;
-        foreach (var key in entries.Keys)
-            if (key.StartsWith(prefix, StringComparison.Ordinal) && entries.TryRemove(key, out _)) removed++;
-        return removed;
+        lock (gate)
+        {
+            generations.AddOrUpdate(tripId, 1, (_, current) => current + 1);
+            var prefix = $"pdf-draft:{tripId}:";
+            var removed = 0;
+            foreach (var key in entries.Keys)
+                if (key.StartsWith(prefix, StringComparison.Ordinal) && entries.TryRemove(key, out _)) removed++;
+            return removed;
+        }
     }
 
     public int Sweep()
