@@ -2246,7 +2246,7 @@ public sealed class WebBehaviorTests
         Assert.AreEqual("Confirmed reservation", ChangeLabel(change));
         Assert.AreEqual("Reservation suggestion — not confirmed", ChangeLabel(change with { Status = null }));
         Assert.AreEqual("Reservation suggestion — not confirmed (optional)", ChangeLabel(change with { Status = "optional" }));
-        Assert.AreEqual("activity · unverified", ChangeLabel(new ImportChange("activity", null, null, "unverified", null, null, null)));
+        Assert.AreEqual("activity · unverified — not a confirmed reservation", ChangeLabel(new ImportChange("activity", null, null, "unverified", null, null, null)));
         Assert.Contains("All day", ChangeTimes(change));
         Assert.AreEqual("", ChangeTimes(new ImportChange(null, null, null, null, null, null, null)));
         Assert.AreEqual("Synthetic candidate", CandidateLabel(new ImportCandidate("candidate", "Synthetic candidate")));
@@ -2577,11 +2577,11 @@ public sealed class WebBehaviorTests
         await dietary.Invoke<DietaryTransferReadiness>("Retry");
         Assert.AreEqual(before, dietary.Requests.Count);
         dietary.Set<DietaryTransferReadiness>("readiness", null);
-        await dietary.Invoke<DietaryTransferReadiness>("ScheduleExpiry");
-        Assert.IsNull(dietary.Field<DietaryTransferReadiness, CancellationTokenSource>("expiry"));
+        await dietary.Invoke<DietaryTransferReadiness>("Schedule");
+        Assert.IsNull(dietary.Field<DietaryTransferReadiness, CancellationTokenSource>("deadline"));
         dietary.ReadinessStatus = 200;
         dietary.BodyOverride = request => request.RequestUri!.AbsolutePath.EndsWith("/readiness") ? "null" : null;
-        await dietary.Invoke<DietaryTransferReadiness>("Load");
+        await dietary.Invoke<DietaryTransferReadiness>("Load", false);
         Assert.AreEqual("The service returned an unreadable response.", dietary.Field<DietaryTransferReadiness, string>("error"));
         await dietary.Invoke<DietaryTransferReadiness>("Expire", TimeSpan.FromDays(2), new CancellationToken(true));
 
