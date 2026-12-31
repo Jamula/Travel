@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -311,6 +311,9 @@ test("Azure verifier rejects rollback and production exceptions that skip authen
   const escaped = resolve(tmpdir(), "..", "travel-release-token-escape");
   await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: escaped,
     fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
+  await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true,
+    tokenFile: join(process.cwd(), ".azure-missing-token-parent-" + process.pid, "token"),
+    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
   for (const requireApi of [false, "false"]) {
     const credentialed = mock();
     await verify({ ...credentials, environment: "preview", initialBootstrap: true, requireApi,
@@ -365,6 +368,35 @@ test("Azure verifier CLI defaults unset and misspelled flags to the full gate", 
   assert.equal(rejectedRollback.status, 1);
   assert.match(rejectedRollback.stderr, /Production rollback requires authenticated Azure verification/);
   assert.doesNotMatch(`${rejectedRollback.stdout}${rejectedRollback.stderr}`, /passed/);
+});
+
+test("Azure verifier rejects a token parent that resolves outside the allowed roots", async t => {
+  const outside = resolve(tmpdir(), "..", "travel-token-outside-" + process.pid);
+  const linkParent = join(process.cwd(), ".azure-token-link-" + process.pid);
+  mkdirSync(outside);
+  t.after(() => {
+    rmSync(linkParent, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  try { symlinkSync(outside, linkParent, process.platform === "win32" ? "junction" : "dir"); }
+  catch (error) {
+    if (error.code === "EPERM" || error.code === "ENOTSUP" || error.code === "EACCES") return;
+    throw error;
+  }
+  await assert.rejects(verify({ ...credentials, preflight: true, mintToken: true, tokenFile: join(linkParent, "token"),
+    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet }), /working directory or a private temp directory/);
+  assert.throws(() => readFileSync(join(outside, "token")), { code: "ENOENT" });
+  const inside = join(process.cwd(), ".azure-token-inside-" + process.pid);
+  const insideLink = join(process.cwd(), ".azure-token-inside-link-" + process.pid);
+  mkdirSync(inside);
+  t.after(() => {
+    rmSync(insideLink, { recursive: true, force: true });
+    rmSync(inside, { recursive: true, force: true });
+  });
+  symlinkSync(inside, insideLink, process.platform === "win32" ? "junction" : "dir");
+  await verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile: join(insideLink, "token"),
+    fetchImpl: mock().fetchImpl, sleep: noDelay, log: quiet });
+  assert.equal(readFileSync(join(inside, "token"), "utf8"), mcpToken);
 });
 
 test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {

@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
-import { resolve, sep } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 const buildPattern = /^[0-9a-f]{64}$/i;
@@ -60,19 +60,28 @@ function canonicalReleaseToken(value) {
   return token;
 }
 
+function realDirectory(value) {
+  try { return realpathSync(value); }
+  catch { return undefined; }
+}
+
+function insideRealRoot(parent, root) {
+  const realRoot = realDirectory(root);
+  if (!realRoot) return false;
+  const rel = relative(realRoot, parent);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
+}
+
 function containedTokenPath(value) {
   if (typeof value !== "string" || value.trim() === "" || value.includes("\0"))
     throw new Error("Preflight token acquisition requires a private token file");
   const resolved = resolve(value);
-  const workspace = resolve(process.cwd()) + sep;
-  if (resolved.startsWith(workspace)) return resolved;
-  const temp = resolve(tmpdir()) + sep;
-  if (resolved.startsWith(temp)) return resolved;
-  if (typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.trim() !== "") {
-    const runner = resolve(process.env.RUNNER_TEMP) + sep;
-    if (resolved.startsWith(runner)) return resolved;
-  }
-  throw new Error("Release token file must stay inside the working directory or a private temp directory");
+  const parent = realDirectory(dirname(resolved));
+  const roots = [process.cwd(), tmpdir()];
+  if (typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.trim() !== "") roots.push(process.env.RUNNER_TEMP);
+  if (!parent || !roots.some(root => insideRealRoot(parent, root)))
+    throw new Error("Release token file must stay inside the working directory or a private temp directory");
+  return resolved;
 }
 
 function verificationMode({ environment, requireApi, initialBootstrap, rollback, session, csrf, tripId, mcpToken }) {
