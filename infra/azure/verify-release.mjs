@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
 
 const mcp = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 const buildPattern = /^[0-9a-f]{64}$/i;
@@ -60,31 +60,63 @@ function canonicalReleaseToken(value) {
   return token;
 }
 
+function realDirectory(value) {
+  try { return realpathSync(value); }
+  catch { return undefined; }
+}
+
 function containedTokenPath(value) {
   if (typeof value !== "string" || value.trim() === "" || value.includes("\0"))
     throw new Error("Preflight token acquisition requires a private token file");
   const resolved = resolve(value);
-  const candidates = [
-    ["workspace-preview", join(process.cwd(), "azure-preview-mcp-token")],
-    ["workspace-production", join(process.cwd(), "azure-production-mcp-token")],
-    ["temp-preview", join(tmpdir(), "azure-preview-mcp-token")],
-    ["temp-production", join(tmpdir(), "azure-production-mcp-token")],
-  ];
-  if (typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.trim() !== "") {
-    candidates.push(["runner-preview", join(process.env.RUNNER_TEMP, "azure-preview-mcp-token")]);
-    candidates.push(["runner-production", join(process.env.RUNNER_TEMP, "azure-production-mcp-token")]);
+  const name = basename(resolved);
+  if (name !== "azure-preview-mcp-token" && name !== "azure-production-mcp-token")
+    throw new Error("Release token file must use a private preview or production handoff inside the working directory, system temp, or runner temp");
+  const parent = realDirectory(dirname(resolved));
+  const roots = [process.cwd(), tmpdir()];
+  if (typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.trim() !== "") roots.push(process.env.RUNNER_TEMP);
+  const realRoot = parent && roots.map(realDirectory).find(root => root === parent);
+  if (!realRoot) throw new Error("Release token file must use a private preview or production handoff inside the working directory, system temp, or runner temp");
+  const anchored = join(realRoot, name);
+  if (!anchored.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep))
+    throw new Error("Release token file must use a private preview or production handoff inside the working directory, system temp, or runner temp");
+  return anchored;
+}
+
+function openPrivateToken(path, flags) {
+  try {
+    if (lstatSync(path).isSymbolicLink()) {
+      const error = new Error("Release token file must not be a symlink");
+      error.code = "ELOOP";
+      throw error;
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
   }
-  const selected = candidates.find(([, candidate]) => resolve(candidate) === resolved);
-  if (!selected) throw new Error("Release token file must use a private preview or production handoff inside the working directory, system temp, or runner temp");
-  switch (selected[0]) {
-    case "workspace-preview": return join(process.cwd(), "azure-preview-mcp-token");
-    case "workspace-production": return join(process.cwd(), "azure-production-mcp-token");
-    case "temp-preview": return join(tmpdir(), "azure-preview-mcp-token");
-    case "temp-production": return join(tmpdir(), "azure-production-mcp-token");
-    case "runner-preview": return join(process.env.RUNNER_TEMP, "azure-preview-mcp-token");
-    case "runner-production": return join(process.env.RUNNER_TEMP, "azure-production-mcp-token");
-    default: throw new Error("Release token file must use a private preview or production handoff inside the working directory, system temp, or runner temp");
+  try { return openSync(path, flags | (constants.O_NOFOLLOW || 0), 0o600); }
+  catch (error) {
+    if (error.code !== "ELOOP") throw error;
+    const rejected = new Error("Release token file must not be a symlink");
+    rejected.code = "ELOOP";
+    throw rejected;
   }
+}
+
+function readPrivateToken(path) {
+  const fd = openPrivateToken(path, constants.O_RDONLY);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("Release token file must be a regular file");
+    const buffer = Buffer.alloc(stat.size);
+    readSync(fd, buffer, 0, buffer.length, 0);
+    return buffer.toString("utf8");
+  } finally { closeSync(fd); }
+}
+
+function writePrivateToken(path, token) {
+  const fd = openPrivateToken(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+  try { writeSync(fd, token); }
+  finally { closeSync(fd); }
 }
 
 function verificationMode({ environment, requireApi, initialBootstrap, rollback, session, csrf, tripId, mcpToken }) {
@@ -283,7 +315,7 @@ export async function verify({
     }
     // The verified token is intentionally handed to later steps in the same runner job.
     // Never follow a symlink or reuse an existing file's permissions.
-    if (token !== undefined) writeFileSync(privateTokenPath, canonicalReleaseToken(token), { mode: 0o600, flag: "wx" });
+    if (token !== undefined) writePrivateToken(privateTokenPath, canonicalReleaseToken(token));
     log.log(`Azure ${preflight ? "preflight" : "verification"} ${mode === "authenticated" ? "API and persistence" : "liveness"} passed on attempt ${attempt}`);
     return;
   }
@@ -297,7 +329,7 @@ async function runReleaseCli() {
     let mcpToken = process.env.RELEASE_MCP_TOKEN;
     if (process.env.RELEASE_MCP_TOKEN_FILE && !mode.preflight) {
       const tokenPath = containedTokenPath(process.env.RELEASE_MCP_TOKEN_FILE);
-      try { mcpToken = readFileSync(tokenPath, "utf8").trim(); }
+      try { mcpToken = readPrivateToken(tokenPath).trim(); }
       catch (error) { if (error.code !== "ENOENT") throw error; }
     }
     await verify({
