@@ -11,26 +11,28 @@ resources, secrets in chat, or live API verification.
 
 ## Decision
 
-**GO for public documentation and independent synthetic implementation in
-[#84](https://github.com/Jamula/Travel/issues/84). NO-GO for a new TripIt
-application and for live API verification.** The
-[official TripIt help article](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api)
+**Public-documentation gate:** a new TripIt application is blocked by official
+help, and live API verification stays separately gated.
+**Owner decision: pending.** GO for public documentation and independent
+synthetic implementation in [#84](https://github.com/Jamula/Travel/issues/84).
+The [official TripIt help article](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api)
 says the public API is no longer available for new developer integrations and
 that existing connections continue. Travel has no evidenced existing
 application or consumer key, so that continuation sentence is not a Travel go
-path. This is a public-documentation blocker, not an owner no-go and not
-closure of [#83](https://github.com/Jamula/Travel/issues/83) or
+path. This gate is not an owner decision and does not close
+[#83](https://github.com/Jamula/Travel/issues/83) or
 [#99](https://github.com/Jamula/Travel/issues/99). The 2026-12-23 authorization
 to review $0 registration does not authorize bypassing the published
 unavailability, a paid path, secrets in chat, or a live call. @cyrusjamula can
-confirm this reading in #83. Until then, retain the `.ics`/PDF fallback and do
-not claim API sync. Fees, current API terms, an enforceable read-only grant
-and revocation remain unverified: no new key can be qualified from public
-pages, and no existing Travel connection is evidenced.
+confirm this reading in #83. Until that separate decision is recorded, retain
+the `.ics`/PDF fallback and do not claim API sync. Fees, current API terms,
+an enforceable read-only grant and revocation remain unverified: no new key
+can be qualified from public pages, and no existing Travel connection is
+evidenced.
 
 | Gate | Evidence and qualification | Status |
 | --- | --- | --- |
-| Official API and access/key issuance | The [official API repository](https://github.com/tripit/api) points to the [developer portal](https://www.tripit.com/developer). An anonymous visit redirected to TripIt sign-in. A 2016 [TripIt contributor reply](https://github.com/tripit/api/issues/156#issuecomment-192408573) says the developer console shows an application's consumer key/secret; the authorized key/secret is per user. The [TripIt Help Center article "TripIt Public API"](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api) now states that the public API is no longer available for new developer integrations and that existing connections continue. | **Blocked for a new integration** by that official help article. Historical console evidence is not current issuance. No active Travel application or key is evidenced, so the existing-connection sentence is not a Travel go path. Owner confirmation of this reading is pending; this row is not that decision. |
+| Official API and access/key issuance | The [official API repository](https://github.com/tripit/api) points to the [developer portal](https://www.tripit.com/developer). An anonymous visit redirected to TripIt sign-in. A 2016 [TripIt contributor reply](https://github.com/tripit/api/issues/156#issuecomment-192408573) says the developer console shows an application's consumer key/secret; the authorized key/secret is per user. The [TripIt Help Center article "TripIt Public API"](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api) now states that the public API is no longer available for new developer integrations and that existing connections continue. | Public-documentation blocker for a new integration. Historical console evidence is not current issuance. No active Travel application or key is evidenced, so the existing-connection sentence is not a Travel go path. Owner decision remains **pending**; this row is not that decision. |
 | OAuth 1.0 and user consent | The [official authentication section](https://tripit.github.io/api/doc/v1/index.html#authentication_section) prescribes OAuth 1.0, `HMAC-SHA1`, and a user redirect to TripIt's authorization page. The contributor reply above also describes the user's **Allow** action and callback. | Documented; not exercised. No OAuth 2.0, password or Basic-auth integration is approved. |
 | Read-only authorization | The [OAuth step 4](https://tripit.github.io/api/doc/v1/index.html#oauth) says an authorized token **may** grant less permission to read, create and modify than Basic authentication; it does not say how to obtain or enforce a read-only grant. The flow lists no read-only scope, permission selector or assurance that a token cannot write. The `get`/`list` methods are GET and do not modify data; this does not make the token read-only. | **Unverified** as an enforceable provider permission. Restrict Travel to `get`/`list`; do not call create, replace or delete. A server-side allowlist is not proof of provider-side scope. |
 | Revocation and disconnect | The [OAuth storage guidance](https://tripit.github.io/api/doc/v1/index.html#oauth) says to retain the authorized token/secret until the user asks the consumer to forget them. The [2015 TripIt contributor reply](https://github.com/tripit/api/issues/130#issuecomment-95667701) says there is no API session to log out of; the developer can forget the token and the user can revoke its validity in [TripIt account applications](https://www.tripit.com/account/edit/section/applications). The v1 document's [HTTP errors](https://tripit.github.io/api/doc/v1/index.html#http_status_codes_section) say `401` when the account no longer authorizes the consumer. | **Local deletion is distinct from provider revocation.** No remote programmatic token-revocation endpoint is documented in v1 or described in that official reply; do not guess one. The website revocation route is historical public evidence, not live-verified; an owner can be directed there without sharing credentials. |
