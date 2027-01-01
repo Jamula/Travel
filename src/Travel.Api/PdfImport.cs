@@ -886,29 +886,28 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 {
                     if (categories.Select(cell => cell.Page).Concat(values.Select(cell => cell.Page)).Distinct().Count() != 1)
                         throw UnsupportedLayout();
-                    if (layouts.TryGetValue(categories[0].Page, out var segmentLayout))
+                    var segmentPage = categories[0].Page;
+                    var all = fields.Where(field => field.Cell.Page == segmentPage).OrderBy(field => field.Cell.Column).ToArray();
+                    var currentCategory = 0;
+                    layouts.TryGetValue(segmentPage, out var segmentLayout);
+                    for (var segment = 0; segment < all.Length; segment++)
                     {
-                        var all = fields.Where(field => field.Cell.Page == categories[0].Page).OrderBy(field => field.Cell.Column).ToArray();
-                        var currentCategory = 0;
-                        for (var segment = 0; segment < all.Length; segment++)
+                        if (all[segment].Label == "category") { currentCategory = segment; continue; }
+                        if (currentCategory == 0 && all[0].Label != "category") continue;
+                        var segmentCategory = all[currentCategory].Cell;
+                        var segmentValue = all[segment].Cell;
+                        foreach (var (_, boundary) in byPage.GetValueOrDefault(segmentPage, []).Where(item => item.Table != tableIndex))
                         {
-                            if (all[segment].Label == "category") { currentCategory = segment; continue; }
-                            if (currentCategory == 0 && all[0].Label != "category") continue;
-                            var segmentCategory = all[currentCategory].Cell;
-                            var segmentValue = all[segment].Cell;
-                            foreach (var (otherTable, boundary) in byPage.GetValueOrDefault(categories[0].Page, []).Where(item => item.Table != tableIndex))
-                            {
-                                work.Charge(1);
-                                if (OverlapsCells(boundary, segmentValue)) throw UnsupportedLayout();
-                                if (Comparable(segmentCategory, segmentValue) && Comparable(effective[boundary], segmentValue) &&
-                                    (PlacedBefore(segmentCategory, effective[boundary]) && PlacedBefore(effective[boundary], segmentValue) ||
-                                     PlacedBefore(segmentValue, effective[boundary]) && PlacedBefore(effective[boundary], segmentCategory)))
-                                    throw UnsupportedLayout();
-                            }
-                            if (Comparable(segmentCategory, segmentValue))
-                                foreach (var line in segmentLayout)
-                                    if (IsCategoryBoundary(line.Text) && Separates(segmentCategory, segmentValue, line)) throw UnsupportedLayout();
+                            work.Charge(1);
+                            if (OverlapsCells(boundary, segmentValue)) throw UnsupportedLayout();
+                            if (Comparable(segmentCategory, segmentValue) && Comparable(effective[boundary], segmentValue) &&
+                                (PlacedBefore(segmentCategory, effective[boundary]) && PlacedBefore(effective[boundary], segmentValue) ||
+                                 PlacedBefore(segmentValue, effective[boundary]) && PlacedBefore(effective[boundary], segmentCategory)))
+                                throw UnsupportedLayout();
                         }
+                        if (segmentLayout is not null && Comparable(segmentCategory, segmentValue))
+                            foreach (var line in segmentLayout)
+                                if (IsCategoryBoundary(line.Text) && Separates(segmentCategory, segmentValue, line)) throw UnsupportedLayout();
                     }
                     continue;
                 }
@@ -1326,6 +1325,11 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 SuppressHeaderLines(cells, pageNumber, layout, suppressed);
                 continue;
             }
+            if (cells.Length == 1 && ClosingCategory(cells[0]) && InlineCategory(cells[0]) is null &&
+                cells[0].Text.IndexOfAny([':', '|', '\t']) < 0 &&
+                rows.Take(rowIndex).Any(row => row.Any(cell => IsCategoryValue(cell.Text) || InlineCategory(cell) is not null)) &&
+                rows.Skip(rowIndex + 1).Any(row => row.Any(cell => PdfCandidates.TableLabel(cell.Text) is { Length: > 0 } and not "category")))
+                throw UnsupportedLayout();
             foreach (var cell in cells)
                 if (cell.RowSpan > 1) carried[cell.Column] = cell;
             var own = cells.Where(cell => cell.Page == pageNumber).ToArray();
