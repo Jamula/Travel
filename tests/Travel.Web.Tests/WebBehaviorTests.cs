@@ -1171,7 +1171,7 @@ public sealed class WebBehaviorTests
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.PauseRequest = async (path, method) =>
         {
-            if (path.EndsWith("/history", StringComparison.Ordinal) && method == HttpMethod.Get && !started.Task.IsCompleted)
+            if (path.EndsWith("/itinerary", StringComparison.Ordinal) && method == HttpMethod.Get && !started.Task.IsCompleted)
             {
                 started.TrySetResult();
                 await release.Task;
@@ -1191,6 +1191,48 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(401)]
+    [DataRow(404)]
+    public async Task Trip_import_denial_is_handled_while_successful_sibling_is_still_held(int denied)
+    {
+        await using var host = new Host { TripRole = "owner" };
+        await host.Render<Trip>(("Id", "trip"));
+        var generation = host.Field<Trip, int>("importGeneration");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/history", StringComparison.Ordinal) && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.StatusFor = (path, method) => path.EndsWith("/itinerary", StringComparison.Ordinal) ? denied : null;
+        host.ParentStatus = 404;
+        host.SessionStatus = denied == 401 ? 401 : 200;
+        var pending = host.Invoke<Trip>("ApplyImport", new ApiResult<ImportDraft>(200, new ImportDraft("draft", "trip", 1, "committed"), null), "trip", "synthetic-user", generation, false);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(release.Task.IsCompleted);
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == (denied == 401 ? "Travel.clearPrivate" : "Travel.forgetTrip")));
+        release.SetResult();
+    }
+
+    [TestMethod]
+    public async Task Trip_document_restoration_event_reloads_a_provisionally_hidden_trip()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("hiddenDeniedTrip", "trip");
+        host.Set<Trip>("trip", null);
+        await host.Invoke<Trip>("OnTripAccessRestored", "trip");
+        await Task.Delay(100);
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+        Assert.IsNull(host.Field<Trip, string>("hiddenDeniedTrip"));
+    }
+
+    [TestMethod]
     [DataRow(200)]
     [DataRow(403)]
     public async Task Trip_late_import_403_reprobes_same_route_after_a_newer_refresh(int current)
@@ -1207,6 +1249,8 @@ public sealed class WebBehaviorTests
         };
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parentStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parentRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.PauseRequest = async (path, method) =>
         {
             if (path.EndsWith("/history", StringComparison.Ordinal) && method == HttpMethod.Get && !started.Task.IsCompleted)
@@ -1214,10 +1258,17 @@ public sealed class WebBehaviorTests
                 started.TrySetResult();
                 await release.Task;
             }
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !parentStarted.Task.IsCompleted)
+            {
+                parentStarted.TrySetResult();
+                await parentRelease.Task;
+            }
         };
         var pending = host.Invoke<Trip>("ApplyImport", new ApiResult<ImportDraft>(200, new ImportDraft("draft", "trip", 1, "committed"), null), "trip", "synthetic-user", generation, false);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await parentStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        parentRelease.SetResult();
         release.SetResult();
         await pending.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(3, parents);
@@ -1414,7 +1465,7 @@ public sealed class WebBehaviorTests
         host.Set<Trip>("pageReconnect", ("trip", reconnect));
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.Api.TrackReconnectReplay("trip", reconnect, release.Task);
-        var baseline = host.Field<Trip, int>("refreshVersion");
+        var baseline = host.Field<Trip, long>("latestManualRefresh");
         var first = host.Result<Trip, ApiResult<ItineraryResult>>("Refresh");
         var second = host.Result<Trip, ApiResult<ItineraryResult>>("Refresh");
         await Task.Delay(100);
@@ -1422,7 +1473,7 @@ public sealed class WebBehaviorTests
         Assert.IsFalse(second.IsCompleted);
         release.SetResult();
         await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(host.Field<Trip, int>("refreshVersion") >= baseline + 2);
+        Assert.IsTrue(host.Field<Trip, long>("latestManualRefresh") >= baseline + 2);
         host.Api.EndReconnect("trip", reconnect);
     }
 
@@ -1610,7 +1661,7 @@ public sealed class WebBehaviorTests
         release.SetResult();
         await pending.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(navigate, host.Field<Trip, bool>("busy"));
-        Assert.AreEqual(!navigate && parent == 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual(parent is 403 or 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
     [TestMethod]

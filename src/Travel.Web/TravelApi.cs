@@ -44,6 +44,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     public event Action? SessionRevoked;
     public event Action<string>? SessionUserChanged;
     public event Action<string, int>? TripAccessDenied;
+    public event Action<string>? TripAccessRestored;
     public void NotifySessionRevoked() => SessionRevoked?.Invoke();
     private void NotifyTripAccessDenied(string trip, int status, int? authorization = null)
     {
@@ -168,13 +169,14 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, generation);
         if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, authorization: generation) is { } refreshed)
         {
-            if (refreshed.IsSuccess) return result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true);
+            if (refreshed.IsSuccess) { TripAccessRestored?.Invoke(trip); return result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true); }
             if (refreshed.Status is not (401 or 403 or 404)) return new(refreshed.Status, null, refreshed.Error);
             access = refreshed;
             sessionSequence = Interlocked.Read(ref latestSessionRequest);
         }
         if (access.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, access.Status, sessionSequence);
         if (result.Status == 403) return await DocumentDenial(result, trip, generation, 403, sessionSequence);
+        if (access.IsSuccess) TripAccessRestored?.Invoke(trip);
         return new(result.Status, result.Value?.Documents, result.Error, AccessVerified: access.IsSuccess);
     }
 
@@ -185,11 +187,12 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (await DelayedDenial(trip, 404, authorization: generation, sessionSequence: sessionSequence) is { } direct)
         {
             if (direct.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, direct.Status, sessionSequence);
-            if (direct.IsSuccess) return result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true);
+            if (direct.IsSuccess) { TripAccessRestored?.Invoke(trip); return result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true); }
             return new(direct.Status, null, direct.Error);
         }
         var parent = await TripAsync(trip, false);
         if (parent.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, parent.Status, sessionSequence);
+        if (parent.IsSuccess) TripAccessRestored?.Invoke(trip);
         return parent.IsSuccess ? result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true) : new(parent.Status, null, parent.Error);
     }
 
@@ -226,7 +229,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         var session = await SessionAsync(false);
         if (authorization != AuthorizationGeneration || session.Code == "stale") return false;
         if (session.Status != 401 && !(session.IsSuccess && session.Value?.UserId is null)) return false;
-        return await ClearPrivateCore(authorization, Interlocked.Read(ref latestSessionRequest));
+        var cleared = await ClearPrivateCore(authorization, Interlocked.Read(ref latestSessionRequest));
+        if (cleared && authorization + 1 == AuthorizationGeneration) NotifySessionRevoked();
+        return cleared;
     }
     public string DocumentUrl(string trip, string key) =>
         new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), $"api/v1/trips/{Uri.EscapeDataString(trip)}/documents/{Uri.EscapeDataString(key)}").AbsoluteUri;
@@ -639,7 +644,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             var probe = SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
             _ = probe.ContinueWith(task =>
             {
-                if (!token.IsCancellationRequested && CurrentSession(sessionSequence.Value) && task.IsCompletedSuccessfully && task.Result.Status is 403 or 404 && ReconnectWait(trip) == pending)
+                if (!token.IsCancellationRequested && CurrentSession(sessionSequence.Value) && task.IsCompletedSuccessfully && task.Result.Status is 401 or 403 or 404 && ReconnectWait(trip) == pending)
                     NotifyTripAccessDenied(trip, task.Result.Status, authorization);
             }, TaskContinuationOptions.ExecuteSynchronously);
         }

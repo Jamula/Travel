@@ -2609,6 +2609,36 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Readiness_invalidation_cancels_a_replacement_reconnect_gate_without_parent_cleanup()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = new List<string>();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            if (path.EndsWith("/readiness", StringComparison.Ordinal))
+            {
+                started.TrySetResult(Task.CompletedTask);
+                return pending.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        })) { BaseAddress = new Uri("https://travel.test/") });
+        var readiness = api.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var old = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        await Task.Delay(100);
+        var replacement = api.BeginReconnect("trip");
+        api.InvalidateReadiness();
+        Assert.AreEqual(0, (await readiness.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.IsFalse(requests.Any(path => path == "/api/v1/trips/trip"));
+        api.EndReconnect("trip", old);
+        api.EndReconnect("trip", replacement);
+    }
+
+    [TestMethod]
     [DataRow(403, 200)]
     [DataRow(403, 401)]
     [DataRow(403, 403)]
