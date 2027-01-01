@@ -3280,6 +3280,40 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Structured_split_values_are_preserved_only_when_independently_positioned()
+    {
+        var fields = new (string Label, string Value)[]
+        {
+            ("Destination","JFK"), ("Flight number","XY123"), ("Departure","2027-04-02T09:30+08:00"),
+            ("Arrival","2027-04-02T12:30+08:00"), ("Check-in","2027-04-02"), ("Check-out","2027-04-03"),
+            ("Time zone","Asia/Singapore"), ("Property","Hilton")
+        };
+        foreach (var (label, value) in fields)
+        {
+            var layout = JsonSerializer.Serialize(new
+            {
+                status = "succeeded",
+                analyzeResult = new
+                {
+                    pages = new object[] { new { pageNumber = 1, lines = Array.Empty<object>() }, new { pageNumber = 2, lines = new object[] {
+                        new { content = label == "Property" || label.StartsWith("Check-", StringComparison.Ordinal) ? "Category: lodging" : "Category: flight", spans = new[] { new { offset = 0, length = 16 } } },
+                        new { content = label + ":", spans = new[] { new { offset = 70, length = label.Length + 1 } } },
+                        new { content = value, spans = new[] { new { offset = 90, length = value.Length } } } } } },
+                    tables = new[] { new { cells = new object[] {
+                        new { rowIndex = 0, columnIndex = 0, content = "Booking reference", boundingRegions = new[] { new { pageNumber = 1 } } },
+                        new { rowIndex = 0, columnIndex = 1, content = value, boundingRegions = new[] { new { pageNumber = 1 } }, spans = new[] { new { offset = 20, length = value.Length } } }
+                    } } }
+                }
+            });
+            var result = await ReadLayout(new FakeHandler { Layout = layout });
+            if (label is "Departure" or "Arrival")
+                Assert.IsFalse(JsonSerializer.Serialize(result).Contains(value, StringComparison.Ordinal), label);
+            else
+                Assert.IsTrue(result[1].Lines.Contains(value), label);
+        }
+    }
+
+    [TestMethod]
     public async Task Overlapping_private_values_and_raw_fragments_do_not_become_properties()
     {
         const string overlap = """
