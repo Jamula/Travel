@@ -32,9 +32,16 @@ async function privateOperation(store, mode, action) {
 const tripKey = (user, trip) => `${user}:${trip}`;
 const queueKey = (user, trip, key) => `${tripKey(user, trip)}:${key}`;
 let reconnectReference;
+let reconnectSequence = 0, reconnectPending = 0, readinessRequested = false;
 let readinessReference, readinessTimer;
 function revalidateReadiness() {
+  if (reconnectPending) { readinessRequested = true; return; }
   if (readinessReference) readinessReference.invokeMethodAsync("Revalidate").catch(() => {});
+}
+function releaseReconnectReadiness(sequence) {
+  if (!reconnectPending || sequence !== reconnectPending) return;
+  reconnectPending = 0;
+  if (readinessRequested) { readinessRequested = false; revalidateReadiness(); }
 }
 function pollReadiness() {
   if (!globalThis.document?.hidden) revalidateReadiness();
@@ -118,7 +125,8 @@ globalThis.Travel = {
     return { enabled: Boolean(itinerary), pending: queue.length, conflict: queue.some(item => item.conflict) };
   },
   listenReconnect(reference) { reconnectReference = reference; },
-  stopReconnect() { reconnectReference = null; },
+  stopReconnect() { reconnectReference = null; reconnectPending = 0; readinessRequested = false; },
+  reconnectReadinessReady() { releaseReconnectReadiness(reconnectPending); },
   watchReadiness(reference, delay) {
     readinessReference = reference;
     if (readinessTimer) clearTimeout(readinessTimer);
@@ -135,9 +143,12 @@ if (globalThis.navigator?.serviceWorker && (location.protocol === "https:" || lo
   globalThis.navigator.serviceWorker.register("service-worker.js", { updateViaCache: "none" }).catch(() => {});
 }
 globalThis.addEventListener("online", () => {
-  // Readiness can purge a removed trip; replay must finish before that revalidation.
-  if (reconnectReference) reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}).finally(revalidateReadiness);
-  else revalidateReadiness();
+  if (!reconnectReference) { revalidateReadiness(); return; }
+  const sequence = ++reconnectSequence;
+  reconnectPending = sequence;
+  revalidateReadiness();
+  // Readiness can purge a removed trip; wait for replay dispatch, not for its response.
+  reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}).finally(() => releaseReconnectReadiness(sequence));
 });
 globalThis.addEventListener("offline", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Disconnected").catch(() => {}); });
 globalThis.addEventListener("focus", () => { if (!document.hidden) revalidateReadiness(); });

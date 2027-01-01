@@ -222,12 +222,15 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         return result;
     }
-    public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) =>
-        SendAsync<CollaborationMessageView>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages", new { kind, body, idempotencyKey = key });
-    public Task<ApiResult<CollaborationMessageView>> EditMessageAsync(string trip, string message, string body, long revision, string key) =>
-        SendAsync<CollaborationMessageView>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages/{Uri.EscapeDataString(message)}", new { body, revision, idempotencyKey = key });
-    public Task<ApiResult<TripSummary>> EditTripAsync(string trip, string title, long revision, string key) =>
-        SendAsync<TripSummary>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/collaboration", new { title, revision, idempotencyKey = key });
+    public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) => MessageAsync(trip, kind, body, key, null);
+    private Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key, Action? dispatched) =>
+        SendAsync<CollaborationMessageView>(HttpMethod.Post, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages", new { kind, body, idempotencyKey = key }, dispatched: dispatched);
+    public Task<ApiResult<CollaborationMessageView>> EditMessageAsync(string trip, string message, string body, long revision, string key) => EditMessageAsync(trip, message, body, revision, key, null);
+    private Task<ApiResult<CollaborationMessageView>> EditMessageAsync(string trip, string message, string body, long revision, string key, Action? dispatched) =>
+        SendAsync<CollaborationMessageView>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/messages/{Uri.EscapeDataString(message)}", new { body, revision, idempotencyKey = key }, dispatched: dispatched);
+    public Task<ApiResult<TripSummary>> EditTripAsync(string trip, string title, long revision, string key) => EditTripAsync(trip, title, revision, key, null);
+    private Task<ApiResult<TripSummary>> EditTripAsync(string trip, string title, long revision, string key, Action? dispatched) =>
+        SendAsync<TripSummary>(HttpMethod.Patch, $"api/v1/trips/{Uri.EscapeDataString(trip)}/collaboration", new { title, revision, idempotencyKey = key }, dispatched: dispatched);
     public async Task<ApiResult<CollaborationHistory>> HistoryAsync(string trip, bool clearDenied = true)
     {
         var result = await GetAsync<CollaborationHistory>($"api/v1/trips/{Uri.EscapeDataString(trip)}/history");
@@ -383,6 +386,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (js is null || current?.Invoke() == false) return 0;
         var start = Stopwatch.GetTimestamp();
         var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
+        if (queue.Length == 0 && current?.Invoke() == true) _ = PrivateAsync<object?>("reconnectReadinessReady");
         var done = 0;
         foreach (var mutation in queue)
         {
@@ -400,11 +404,12 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (mutation.Conflict) return ReplayResult(409, start);
             var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
             if (operation is null) { if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue")) return ReplayResult(401, start); continue; }
+            Action? dispatched = current is null ? null : () => { if (current()) _ = PrivateAsync<object?>("reconnectReadinessReady"); };
             var result = operation switch
             {
-                "message" => await MessageAsync(trip, mutation.Payload.GetProperty("kind").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Key) is { } message ? (message.Status, message.Error) : (0, null),
-                "trip.edit" => await EditTripAsync(trip, mutation.Payload.GetProperty("title").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key) is { } edit ? (edit.Status, edit.Error) : (0, null),
-                _ => await EditMessageAsync(trip, mutation.Payload.GetProperty("message").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key) is { } edit ? (edit.Status, edit.Error) : (0, null)
+                "message" => await MessageAsync(trip, mutation.Payload.GetProperty("kind").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Key, dispatched) is { } message ? (message.Status, message.Error) : (0, null),
+                "trip.edit" => await EditTripAsync(trip, mutation.Payload.GetProperty("title").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key, dispatched) is { } edit ? (edit.Status, edit.Error) : (0, null),
+                _ => await EditMessageAsync(trip, mutation.Payload.GetProperty("message").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key, dispatched) is { } edit ? (edit.Status, edit.Error) : (0, null)
             };
             if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
             if (result.Status is >= 200 and < 300)
@@ -482,7 +487,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
 
     private Task<ApiResult<T>> GetAsync<T>(string path) => SendAsync<T>(HttpMethod.Get, path);
 
-    private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null, CancellationToken token = default, long? sessionSequence = null)
+    private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null, CancellationToken token = default, long? sessionSequence = null, Action? dispatched = null)
     {
         if (method != HttpMethod.Get && csrfToken is null && path != "api/v1/auth/session")
         {
@@ -503,7 +508,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         var start = Stopwatch.GetTimestamp();
         try
         {
-            using var response = await http.SendAsync(request, token);
+            var pending = http.SendAsync(request, token);
+            dispatched?.Invoke();
+            using var response = await pending;
             if (response.IsSuccessStatusCode)
             {
                 if (response.StatusCode == HttpStatusCode.NoContent) return Complete<T>(path, (int)response.StatusCode, default, null, start);
