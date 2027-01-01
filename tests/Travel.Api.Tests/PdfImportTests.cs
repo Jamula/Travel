@@ -3627,6 +3627,40 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Header_followers_and_unsupported_pair_rows_keep_their_data_distinct()
+    {
+        const string layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Notes","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Synthetic","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":0,"content":"Status","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":1,"content":"Confirmed","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":3,"columnIndex":0,"content":"SIN","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":3,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = layout });
+        var flight = PdfCandidates.Extract([new(1, ["Category: flight"]), .. pages]).Single(item => item.Type == "flight");
+        Assert.IsFalse(JsonSerializer.Serialize(flight).Contains("Confirmed", StringComparison.Ordinal));
+        const string pair = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Hilton","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Notes","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Synthetic","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":0,"content":"Status","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":1,"content":"Confirmed","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var stay = PdfCandidates.Extract([new(1, ["Category: lodging"]), .. await ReadLayout(new FakeHandler { Layout = pair })]).Single(item => item.Type == "lodging");
+        Assert.IsFalse(JsonSerializer.Serialize(stay).Contains("Synthetic", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task Positioned_and_unpositioned_private_copies_preserve_independent_properties()
     {
         const string positioned = """
