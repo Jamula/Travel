@@ -120,6 +120,12 @@ public static class PdfImport
         int? generation = null;
         try
         {
+            if (Guid.TryParseExact(tripId, "D", out _) && context.Items.TryGetValue(typeof(Principal), out var principal) &&
+                principal is Principal caller && !string.IsNullOrEmpty(caller.UserId) && !string.IsNullOrEmpty(caller.SessionId))
+            {
+                user = caller.UserId;
+                generation = drafts.Pin(tripId, user, caller.SessionId);
+            }
             var access = await Access(tripId, context, data, token);
             if (access is null) return NotFound();
             if (!PdfImportPolicy.CanRead(access)) return Denied();
@@ -141,8 +147,7 @@ public static class PdfImport
             if (context.Request.ContentLength is > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
             await Uploads.WaitAsync(token);
             slot = true;
-            user = Http.Principal(context).UserId;
-            generation = drafts.Pin(tripId, user, Http.Principal(context).SessionId);
+            if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
             using var buffer = PdfImportPolicy.CreateUploadBuffer(out var allocated);
             storage = allocated;
             chunk = new byte[8192];
@@ -166,34 +171,35 @@ public static class PdfImport
                     try { beforeProvider = await Access(tripId, context, data, token); }
                     catch
                     {
-                        drafts.DeleteTrip(tripId);
+                        drafts.PurgeIfCurrent(tripId, user, generation);
                         AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
                         throw;
                     }
                     if (beforeProvider is null || !PdfImportPolicy.CanRead(beforeProvider))
                     {
-                        drafts.DeleteTrip(tripId);
+                        drafts.PurgeIfCurrent(tripId, user, generation);
                         return beforeProvider is null ? NotFound() : Denied();
                     }
+                    if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
                 }
                 PdfPage[] pages;
                 try { pages = mode == "azure" ? await azure.Read(content, token) : localPages; }
                 catch
                 {
-                    await PurgeIfRevoked(tripId, context, data, drafts, token);
+                    await PurgeIfRevoked(tripId, context, data, drafts, user, generation);
                     throw;
                 }
                 string? currentAccess;
                 try { currentAccess = await Access(tripId, context, data, token); }
                 catch
                 {
-                    drafts.DeleteTrip(tripId);
+                    drafts.PurgeIfCurrent(tripId, user, generation);
                     AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
                     throw;
                 }
                 if (currentAccess is null || !PdfImportPolicy.CanRead(currentAccess))
                 {
-                    drafts.DeleteTrip(tripId);
+                    drafts.PurgeIfCurrent(tripId, user, generation);
                     return currentAccess is null ? NotFound() : Denied();
                 }
                 if (pages.Length == 0) return Invalid("pdf_no_pages", "The PDF contains no supported pages.");
@@ -206,12 +212,10 @@ public static class PdfImport
                     return Http.Error(new ApiError(422, outcome, "No supported booking fields were found; scanned PDFs need an approved OCR path."));
                 }
                 var warnings = Array.Empty<string>();
-                var admitted = drafts.Admit(tripId, candidates, warnings, clock.GetUtcNow(), generation.Value);
+                if (generation is not int uploadToken) return NotFound();
+                var admitted = drafts.Admit(tripId, candidates, warnings, clock.GetUtcNow(), uploadToken);
                 if (admitted.Superseded)
-                {
-                    outcome = "superseded";
-                    return Http.Error(new ApiError(409, "conflict", "The PDF draft was superseded and can be retried."));
-                }
+                    return Superseded();
                 var draft = admitted.Draft;
                 if (draft is null)
                 {
@@ -259,6 +263,7 @@ public static class PdfImport
         IResult NotFound() { outcome = "not_found"; return Http.Error(Http.NotFound); }
         IResult Denied() { outcome = "forbidden"; Observability.Denials.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import")); return Http.Error(Http.Forbidden); }
         IResult Invalid(string code, string message) { outcome = code; return Http.Error(new ApiError(400, code, message)); }
+        IResult Superseded() { outcome = "superseded"; return Http.Error(new ApiError(409, "conflict", "The PDF draft was superseded and can be retried.")); }
     }
 
     private static async Task<IResult> Read(string tripId, string draftId, HttpContext context, IWorkerGateway data, PdfDraftStore drafts, CancellationToken token)
@@ -279,18 +284,18 @@ public static class PdfImport
         return drafts.Delete(tripId, draftId) is { } receipt ? Http.Json(receipt) : Http.Error(Http.NotFound);
     }
 
-    private static async Task PurgeIfRevoked(string tripId, HttpContext context, IWorkerGateway data, PdfDraftStore drafts, CancellationToken _)
+    private static async Task PurgeIfRevoked(string tripId, HttpContext context, IWorkerGateway data, PdfDraftStore drafts, string? user, int? generation)
     {
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
         bounded.CancelAfter(TimeSpan.FromSeconds(2));
         try
         {
             var access = await Access(tripId, context, data, bounded.Token);
-            if (access is null || !PdfImportPolicy.CanRead(access)) drafts.DeleteTrip(tripId);
+            if (access is null || !PdfImportPolicy.CanRead(access)) drafts.PurgeIfCurrent(tripId, user, generation);
         }
         catch (Exception)
         {
-            drafts.DeleteTrip(tripId);
+            drafts.PurgeIfCurrent(tripId, user, generation);
             AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
         }
     }
@@ -506,6 +511,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                         throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned an invalid page.", 503);
                     layouts.Add(pageNumber, ReadLayout(page, pageNumber, tables.Count != 0));
                 }
+                ResolveTablePages(tables, layouts, work);
                 ValidateSplitBookings(tables, layouts, work);
                 var exclusions = UnsupportedValues(tables);
                 return layouts.OrderBy(page => page.Key).Select(page => new PdfPage(page.Key, ReadPage(page.Value, page.Key, tables, exclusions, work))).ToArray();
@@ -669,8 +675,22 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     {
         if (field.Label == "category") return false;
         if (exclusions.TryGetValue(NormalizeSpace(field.Value), out var exact) && exact.Any(cell => !SeparateCells(cell, field.Cell))) return true;
+        var embedded = EmbeddedPrivateValue(field.Value);
+        if (embedded is not null && exclusions.TryGetValue(embedded, out var embeddedCells) &&
+            embeddedCells.Any(cell => !SeparateCells(cell, field.Cell))) return true;
         return exclusions.Values.Any(cells => cells.Any(cell => cell.Page == field.Cell.Page && OverlapsCells(cell, field.Cell) &&
-            (field.Value.Length == 0 || NormalizeSpace(cell.Text).Contains(NormalizeSpace(field.Value), StringComparison.OrdinalIgnoreCase))));
+            (field.Value.Length == 0 || NormalizeSpace(cell.Text).Contains(NormalizeSpace(field.Value), StringComparison.OrdinalIgnoreCase) ||
+             embedded is not null && NormalizeSpace(cell.Text).Equals(embedded, StringComparison.OrdinalIgnoreCase))));
+    }
+
+    private static string? EmbeddedPrivateValue(string text)
+    {
+        var normalized = NormalizeSpace(text);
+        var separator = normalized.IndexOfAny([':', '|', '\t']);
+        if (separator > 0 && IsKnownFormLabel(normalized[..separator]))
+            return normalized[(separator + 1)..].Trim() is { Length: > 0 } value ? value : null;
+        var label = KnownLabelPrefix(normalized);
+        return label is not null && normalized.Length > label.Length ? normalized[(label.Length + 1)..] : null;
     }
 
     private static bool OverlapsCells(AzureCell left, AzureCell right)
@@ -737,7 +757,15 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                     .Where(field => field.Label.Length != 0 && field.Cell.Text.Length is > 0 and <= 180).ToArray();
                 var categories = fields.Where(field => field.Label == "category").Select(field => field.Cell).ToArray();
                 var values = fields.Where(field => field.Label != "category").Select(field => field.Cell).ToArray();
-                if (categories.Length == 0 || values.Length == 0) continue;
+                if (categories.Length == 0)
+                {
+                    foreach (var page in values.GroupBy(value => value.Page))
+                        if (page.Count() > 1 && layouts.TryGetValue(page.Key, out var layout))
+                            RejectRowBoundaries(fields.Where(field => field.Cell.Page == page.Key)
+                                .Select(field => (field.Label, "", field.Cell.Text, field.Cell)).ToList(), cells, layout, page.Key);
+                    continue;
+                }
+                if (values.Length == 0) continue;
                 if (categories.Length != 1)
                 {
                     if (categories.Select(cell => cell.Page).Concat(values.Select(cell => cell.Page)).Distinct().Count() != 1)
@@ -954,6 +982,12 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         if (tables.GetArrayLength() > PdfImportPolicy.MaxCandidates) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
         var preliminary = new Dictionary<int, int>();
         var preliminaryCells = 0;
+        var unlocated = 0;
+        if (analysis.TryGetProperty("pages", out var pageList) && pageList.ValueKind == JsonValueKind.Array)
+            foreach (var page in pageList.EnumerateArray())
+                if (page.ValueKind == JsonValueKind.Object && page.TryGetProperty("pageNumber", out var number) &&
+                    number.TryGetInt32(out var pageNumber) && pageNumber is >= 1 and <= PdfImportPolicy.MaxPages)
+                    preliminary.TryAdd(pageNumber, 0);
         foreach (var table in tables.EnumerateArray())
         {
             if (!table.TryGetProperty("cells", out var cells) || cells.ValueKind != JsonValueKind.Array) throw InvalidTable();
@@ -963,11 +997,12 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 if (++preliminaryCells > 10_000) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
                 var cellPages = Regions(cell);
                 var pages = cellPages.Length == 0 ? tablePages.Length == 1 ? tablePages : [] : cellPages;
-                if (pages.Length == 0) continue;
+                if (pages.Length == 0) { unlocated++; continue; }
                 preliminary[pages[0]] = preliminary.GetValueOrDefault(pages[0]) + 1;
-                if (preliminary[pages[0]] > 400) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
             }
         }
+        if (preliminary.Count == 0 ? unlocated > 400 : preliminary.Values.Any(count => count + unlocated > 400))
+            throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
         var cellCount = 0;
         var onPage = new Dictionary<int, int>();
         foreach (var table in tables.EnumerateArray())
@@ -996,7 +1031,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                     onPage[pages[0]] = onPage.GetValueOrDefault(pages[0]) + 1;
                     if (onPage[pages[0]] > 400) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
                 }
-                parsed.Cells.Add(new(pages.Length == 0 ? 0 : pages[0], rowIndex, columnIndex, rowSpan, text.Trim(), spans, pages.Length == 0 ? null : ReadBox(cell, pages[0]), kind, columnSpan));
+                parsed.Cells.Add(new(pages.Length == 0 ? 0 : pages[0], rowIndex, columnIndex, rowSpan, text.Trim(), spans, ReadBox(cell, pages.Length == 0 ? 0 : pages[0]), kind, columnSpan));
             }
             foreach (var row in parsed.Cells.GroupBy(cell => cell.Row))
                 RejectColumnOverlap(row.OrderBy(cell => cell.Column).ToArray());
@@ -1004,6 +1039,33 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             result.Add(parsed);
         }
         return result;
+    }
+
+    private static void ResolveTablePages(List<AzureTable> tables, Dictionary<int, PlacedLine[]> layouts, PdfLayoutWork work)
+    {
+        var onPage = new Dictionary<int, int>();
+        foreach (var table in tables)
+        {
+            for (var index = 0; index < table.Cells.Count; index++)
+            {
+                var cell = table.Cells[index];
+                if (cell.Page == 0 && cell.Spans.Length != 0)
+                {
+                    var matches = new List<int>();
+                    foreach (var layout in layouts)
+                    {
+                        work.Charge(layout.Value.Length);
+                        if (layout.Value.Any(line => line.Spans.Length != 0 && RangesOverlap(cell.Spans, line.Spans))) matches.Add(layout.Key);
+                    }
+                    if (matches.Count != 1) throw UnsupportedLayout();
+                    cell = cell with { Page = matches[0] };
+                    table.Cells[index] = cell;
+                }
+                if (cell.Page == 0) continue;
+                onPage[cell.Page] = onPage.GetValueOrDefault(cell.Page) + 1;
+                if (onPage[cell.Page] > 400) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
+            }
+        }
     }
 
     private static void MapTable(AzureTable table, int pageNumber, PlacedLine[] layout, bool[] suppressed, bool[] claimed, List<(int Anchor, int Span, double Top, int Order, string Text)> inserted, ref int order, Dictionary<string, List<AzureCell>> exclusions)
@@ -1415,6 +1477,13 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         for (var index = start; index < limit; index++)
         {
             if (claimed[index] || layout[index].Spans.Length != 0 || layout[index].Box is not null) continue;
+            if (index + 1 < limit && PdfCandidates.TableLabel(layout[index].Text.Trim().TrimEnd(':')) == field.Label &&
+                LineValue(layout[index].Text) is null && !claimed[index + 1] && layout[index + 1].Spans.Length == 0 &&
+                layout[index + 1].Box is null && NormalizeSpace(layout[index + 1].Text).Equals(NormalizeSpace(field.Value), StringComparison.OrdinalIgnoreCase))
+            {
+                claimed[index] = claimed[index + 1] = true;
+                return true;
+            }
             if (!RawMatches(field, layout[index].Text)) continue;
             claimed[index] = true;
             return true;
@@ -1432,15 +1501,22 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
 
     private static bool RawMatches((string Label, string Source, string Value, AzureCell Cell) field, string text)
     {
-        var source = field.Source.Trim().TrimEnd(':');
         var trimmed = text.Trim();
-        return trimmed.Equals($"{source}: {field.Value}", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals($"{source} {field.Value}", StringComparison.OrdinalIgnoreCase);
+        var separator = trimmed.IndexOfAny([':', '|', '\t']);
+        return separator > 0 && PdfCandidates.TableLabel(trimmed[..separator]) == field.Label &&
+            NormalizeSpace(trimmed[(separator + 1)..]).Equals(NormalizeSpace(field.Value), StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool RawAlreadyHas((string Label, string Source, string Value, AzureCell Cell) field, PlacedLine[] layout)
     {
-        return layout.Any(line => RawMatches(field, line.Text));
+        for (var index = 0; index < layout.Length; index++)
+        {
+            if (RawMatches(field, layout[index].Text)) return true;
+            if (index + 1 < layout.Length && PdfCandidates.TableLabel(layout[index].Text.Trim().TrimEnd(':')) == field.Label &&
+                LineValue(layout[index].Text) is null && NormalizeSpace(layout[index + 1].Text).Equals(NormalizeSpace(field.Value), StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static void SuppressPairSources(AzureCell[] cells, List<(string Label, string Source, string Value, AzureCell Cell)> fields, int pageNumber, PlacedLine[] layout, bool[] suppressed)
@@ -2233,6 +2309,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     private string? lastRetryUser;
     internal Action<string>? BeforeAdmit { get; set; }
     internal int TrackedTrips { get { lock (gate) return generations.Count; } }
+    internal int ActivePins(string tripId) { lock (gate) return pins.TryGetValue(tripId, out var tripPins) ? tripPins.Count : 0; }
 
     internal int Pin(string tripId, string user, string? session = null)
     {
@@ -2243,6 +2320,23 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             tripPins[token] = new(user, ++sequence, session);
             if (!generations.ContainsKey(tripId)) generations[tripId] = 0;
             return token;
+        }
+    }
+
+    internal bool IsCurrent(string tripId, string? user, int? token)
+    {
+        if (user is null || token is null) return false;
+        lock (gate) return pins.TryGetValue(tripId, out var tripPins) && tripPins.TryGetValue(token.Value, out var pin) &&
+            pin.User == user && !pin.Invalidated;
+    }
+
+    internal void PurgeIfCurrent(string tripId, string? user, int? token)
+    {
+        if (user is null || token is null) return;
+        lock (gate)
+        {
+            if (pins.TryGetValue(tripId, out var tripPins) && tripPins.TryGetValue(token.Value, out var pin) &&
+                pin.User == user && !pin.Invalidated) DeleteTripUnlocked(tripId);
         }
     }
 
@@ -2401,7 +2495,11 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             .Concat(pins.Keys).Distinct(StringComparer.Ordinal);
         foreach (var trip in trips)
         {
-            if (!scope.Trips.ContainsKey(trip)) scope.Trips.Add(trip, null);
+            if (!scope.Trips.ContainsKey(trip))
+            {
+                scope.Trips.Add(trip, null);
+                scope.TripOrder.Add(trip);
+            }
         }
     }
 
@@ -2490,11 +2588,17 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             var succeeded = false;
             foreach (var (user, request) in requests)
             {
+                if (reads >= RetryCheckLimit || started.Elapsed >= RetryBudget) break;
                 Exception? userFailure = null;
                 foreach (var scope in request.Scopes)
                 {
                     string[] trips;
-                    lock (gate) trips = scope.Trips.Keys.ToArray();
+                    lock (gate)
+                    {
+                        var index = scope.LastTrip is null ? -1 : scope.TripOrder.IndexOf(scope.LastTrip);
+                        trips = index < 0 ? scope.TripOrder.Where(scope.Trips.ContainsKey).ToArray() :
+                            scope.TripOrder.Skip(index + 1).Concat(scope.TripOrder.Take(index + 1)).Where(scope.Trips.ContainsKey).ToArray();
+                    }
                     foreach (var trip in trips)
                     {
                         bool? owner;
@@ -2507,6 +2611,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                         {
                             if (reads >= RetryCheckLimit || started.Elapsed >= RetryBudget) break;
                             reads++;
+                            lock (gate) scope.LastTrip = trip;
                             try
                             {
                                 var current = (await data.Query(Sql.PdfMember, [trip, user], budget.Token)).First?.Text("role") == "owner";
@@ -2532,9 +2637,8 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                         failure ??= userFailure;
                         RecordRetryFailureUnlocked(user);
                     }
-                    else
+                    else if (!request.Scopes.Any(scope => scope.Trips.Count != 0))
                     {
-                        if (request.Scopes.Any(scope => scope.Trips.Count != 0)) continue;
                         succeeded = true;
                         if (logoutCleanup.TryGetValue(user, out var current) && ReferenceEquals(current, request))
                         {
@@ -2569,21 +2673,23 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
 
     public int DeleteTrip(string tripId)
     {
-        lock (gate)
+        lock (gate) return DeleteTripUnlocked(tripId);
+    }
+
+    private int DeleteTripUnlocked(string tripId)
+    {
+        generations[tripId] = generations.GetValueOrDefault(tripId) + 1;
+        var removed = 0;
+        foreach (var entry in entries.Where(entry => entry.Value.Draft.TripId == tripId).ToArray())
+            if (entries.Remove(entry.Key)) removed++;
+        if (pins.TryGetValue(tripId, out var tripPins))
+            foreach (var pin in tripPins.Values) pin.Invalidated = true;
+        else
         {
-            generations[tripId] = generations.GetValueOrDefault(tripId) + 1;
-            var removed = 0;
-            foreach (var entry in entries.Where(entry => entry.Value.Draft.TripId == tripId).ToArray())
-                if (entries.Remove(entry.Key)) removed++;
-            if (pins.TryGetValue(tripId, out var tripPins))
-                foreach (var pin in tripPins.Values) pin.Invalidated = true;
-            else
-            {
-                generations.Remove(tripId);
-                ownership.Remove(tripId);
-            }
-            return removed;
+            generations.Remove(tripId);
+            ownership.Remove(tripId);
         }
+        return removed;
     }
 
     public int Sweep()
@@ -2624,6 +2730,8 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     {
         public long Cutoff { get; set; } = cutoff;
         public Dictionary<string, bool?> Trips { get; } = new(StringComparer.Ordinal);
+        public List<string> TripOrder { get; } = [];
+        public string? LastTrip { get; set; }
     }
     private sealed class LogoutRequest(LogoutScope[] scopes)
     {
@@ -2693,6 +2801,7 @@ public static class PdfCandidates
                 var match = Separator.Match(raw);
                 var rawLabel = match.Success ? Normalize(match.Groups["key"].Value) : Normalize(raw);
                 var categoryValue = pending == "category" && IsCategoryValue(raw);
+                if (pending.Length != 0 && raw.Length > 180 && rawLabel.Length == 0) { pending = ""; continue; }
                 if (pending.Length != 0 && raw.Length <= 180 && (rawLabel.Length == 0 || categoryValue))
                 {
                     Add(pending, raw.Trim(), page.Page, $"{pending}: {raw.Trim()}");

@@ -3147,6 +3147,140 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Unlocated_spans_resolve_uniquely_and_reject_ambiguous_or_overlimit_cells()
+    {
+        const string unique = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: flight","spans":[{"offset":0,"length":16}]},
+              {"content":"Origin","spans":[{"offset":20,"length":6}]},
+              {"content":"SIN","spans":[{"offset":30,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","spans":[{"offset":20,"length":6}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","spans":[{"offset":30,"length":3}]}
+              ]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = unique });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(pages).Single().Fields.Single(field => field.Name == "origin").Value);
+        const string ambiguous = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+              {"pageNumber":1,"lines":[{"content":"SIN","spans":[{"offset":20,"length":3}]}]},
+              {"pageNumber":2,"lines":[{"content":"SIN","spans":[{"offset":20,"length":3}]}]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"SIN","spans":[{"offset":20,"length":3}]}]}]}}
+            """;
+        var ambiguousError = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = ambiguous }));
+        Assert.AreEqual("pdf_unsupported_layout", ambiguousError.Code);
+        var cells = Enumerable.Range(0, 401).Select(index =>
+            $$"""{"rowIndex":{{index}},"columnIndex":0,"content":"Synthetic"{{(index == 400 ? ",\"spans\":\"bad\"" : "")}}}""");
+        var overflow = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],"tables":[{"cells":[""" +
+            string.Join(',', cells) + """]}]}}""";
+        var complex = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = overflow }));
+        Assert.AreEqual("pdf_too_complex", complex.Code);
+    }
+
+    [TestMethod]
+    public async Task Embedded_private_labels_are_excluded_from_reconstructed_property_fields()
+    {
+        const string layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: lodging"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"PNR","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":3}]},
+                {"rowIndex":0,"columnIndex":1,"content":"ABC123","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":0,"columnIndex":2,"content":"Property","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":30,"length":8}]},
+                {"rowIndex":0,"columnIndex":3,"content":"Booking reference ABC123","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]}
+              ]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = layout });
+        Assert.IsFalse(JsonSerializer.Serialize(pages).Contains("ABC123", StringComparison.Ordinal));
+        Assert.IsFalse(PdfCandidates.Extract(pages).Any(item => item.Fields.Any(field => field.Name == "property" && field.Value is not null)));
+    }
+
+    [TestMethod]
+    public async Task Category_free_rows_reject_a_boundary_before_mapping_and_space_only_raw_does_not_claim()
+    {
+        const string crossed = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: flight","spans":[{"offset":0,"length":16}]},
+              {"content":"SIN","spans":[{"offset":20,"length":3}]},
+              {"content":"Category: ground","spans":[{"offset":50,"length":16}]},
+              {"content":"JFK","spans":[{"offset":100,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":6}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":3}]},
+                {"rowIndex":0,"columnIndex":2,"content":"Destination","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":90,"length":11}]},
+                {"rowIndex":0,"columnIndex":3,"content":"JFK","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":100,"length":3}]}
+              ]}]}}
+            """;
+        var crossedError = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = crossed }));
+        Assert.AreEqual("pdf_unsupported_layout", crossedError.Code);
+        const string raw = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: flight"},{"content":"Origin SIN"},
+              {"content":"Origin","spans":[{"offset":40,"length":6}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":40,"length":6}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = raw });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(pages).Single().Fields.Single(field => field.Name == "origin").Value);
+    }
+
+    [TestMethod]
+    public void An_overlong_value_clears_the_pending_field()
+    {
+        var candidates = PdfCandidates.Extract([new(1, ["Category: lodging", "Property:", new string('A', 181), "Notes"])]);
+        Assert.IsFalse(candidates.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+    }
+
+    [TestMethod]
+    public async Task An_invalidated_pin_stops_before_azure_transfer()
+    {
+        var local = new BlockingLocal();
+        var handler = new FakeHandler();
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: ApprovedProvider(handler), local: local);
+        var owner = await host.Bootstrap();
+        var upload = host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        try
+        {
+            var until = DateTime.UtcNow.AddSeconds(5);
+            while (local.Entered == 0 && DateTime.UtcNow < until) await Task.Delay(10);
+            Assert.AreEqual(1, local.Entered);
+            host.Store.DeleteTrip(owner.Trip);
+            local.Release.TrySetResult(true);
+            Assert.AreEqual(HttpStatusCode.Conflict, (await upload).StatusCode);
+            Assert.AreEqual(0, handler.Calls);
+        }
+        finally { local.Release.TrySetResult(true); }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public async Task A_third_upload_is_pinned_before_waiting_for_a_slot()
+    {
+        var local = new BlockingLocal();
+        await using var host = await Host.Start(local: local);
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
+        var first = host.Send("POST", path, owner, pdf);
+        var second = host.Send("POST", path, owner, pdf);
+        try
+        {
+            await local.BothEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var third = host.Send("POST", path, owner, pdf);
+            var until = DateTime.UtcNow.AddSeconds(5);
+            while (host.Store.ActivePins(owner.Trip) < 3 && DateTime.UtcNow < until) await Task.Delay(10);
+            Assert.AreEqual(3, host.Store.ActivePins(owner.Trip));
+            host.Store.DeleteTrip(owner.Trip);
+            local.Release.TrySetResult(true);
+            var results = await Task.WhenAll(first, second, third);
+            Assert.IsTrue(results.All(result => result.StatusCode == HttpStatusCode.Conflict));
+        }
+        finally { local.Release.TrySetResult(true); }
+    }
+
+    [TestMethod]
     public async Task Positioned_split_fields_and_embedded_private_copies_keep_independent_values()
     {
         const string split = """
