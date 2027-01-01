@@ -24,6 +24,7 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
+    Task<CosmosItem?> GetStrong(string id, CancellationToken token) => Get(id, token);
     async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
     {
         var items = new List<CosmosItem>();
@@ -152,6 +153,18 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
     }
+
+    public async Task<CosmosItem?> GetStrong(string id, CancellationToken token)
+    {
+        try
+        {
+            var result = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, StrongPointOptions(), token);
+            return Decode(result.Resource, result.ETag);
+        }
+        catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+    }
+
+    internal static ItemRequestOptions StrongPointOptions() => new() { ConsistencyLevel = ConsistencyLevel.Strong };
 
     public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token) => Etags(ids, null, token);
 
@@ -1204,7 +1217,7 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
             return result;
         }
         catch (Exception exception) when (exception is CosmosException or HttpRequestException or JsonException or InvalidOperationException ||
-            command.Name == "memberships" && exception is ArgumentException ||
+            command.Name is "memberships" or "session-member" && exception is ArgumentException ||
             exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             Observability.DataResult(activity, "query", "failure");
@@ -1467,19 +1480,24 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
         writes[row.Key] = new(row.Item, true);
     }
 
-    public async Task<IReadOnlyList<CosmosRow>> FreshList(string type)
+    public async Task<CosmosRow?> FreshSession(string? id)
     {
-        var result = new List<CosmosRow>();
-        foreach (var item in await store.List(type, null, token))
-            result.Add(new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag));
-        return result;
+        if (string.IsNullOrEmpty(id)) return null;
+        return await Fresh("session", id);
     }
 
     public async Task<CosmosRow?> FreshMember(string? trip, string? user)
     {
-        if (trip is null || user is null) return null;
-        var item = await store.Get(CosmosRow.Id("member", [trip, user]), token);
-        return item is null ? null : new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
+        if (string.IsNullOrEmpty(trip) || string.IsNullOrEmpty(user)) return null;
+        return await Fresh("member", trip, user);
+    }
+
+    private async Task<CosmosRow?> Fresh(string type, params string[] keys)
+    {
+        var item = await store.GetStrong(CosmosRow.Id(type, keys), token);
+        if (item is null) return null;
+        if (item.Type != type || string.IsNullOrEmpty(item.ETag)) throw new DataUnavailableException();
+        return new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
     }
 
     public async Task<CosmosRow?> User(string? id) => id is null ? null : await Read("user", id);
