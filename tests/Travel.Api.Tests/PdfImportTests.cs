@@ -4667,6 +4667,41 @@ public sealed class PdfImportTests
         Assert.AreEqual("Guest House Lisbon", leading.Single().Fields.Single(field => field.Name == "property").Value);
         var independentName = PdfCandidates.Extract([new(1, ["Category: lodging", "Guest: Lee", "Property: Sleep Inn"])]);
         Assert.AreEqual("Sleep Inn", independentName.Single().Fields.Single(field => field.Name == "property").Value);
+        var flightReference = PdfCandidates.Extract([new(1, ["Category: flight", "Flight number: PNR 123"])]);
+        Assert.IsFalse(flightReference.Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
+        var suffix = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Alice Mary Smith", "Property: Mary Smith"])]);
+        Assert.IsFalse(suffix.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var property = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Alice Mary Smith", "Property: Smith Hotel"])]);
+        Assert.IsFalse(property.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+    }
+
+    [TestMethod]
+    public async Task Mapping_large_positioned_tables_observes_the_work_budget()
+    {
+        var json = new StringBuilder("""{"status":"succeeded","analyzeResult":{"pages":[""");
+        for (var page = 1; page <= 25; page++)
+        {
+            if (page > 1) json.Append(',');
+            json.Append($"{{\"pageNumber\":{page},\"lines\":[");
+            for (var line = 0; line < 400; line++)
+            {
+                if (line > 0) json.Append(',');
+                json.Append($"{{\"content\":\"N\",\"spans\":[{{\"offset\":{page * 100000 + line},\"length\":1}}]}}");
+            }
+            json.Append("]}");
+        }
+        json.Append("""],"tables":[{"cells":[""");
+        for (var row = 0; row < 5000; row++)
+        {
+            if (row > 0) json.Append(',');
+            var page = row / 200 + 1;
+            var offset = page * 100000 + 50000 + row * 10;
+            json.Append($"{{\"rowIndex\":{row},\"columnIndex\":0,\"content\":\"Origin\",\"boundingRegions\":[{{\"pageNumber\":{page}}}],\"spans\":[{{\"offset\":{offset},\"length\":6}}]}},");
+            json.Append($"{{\"rowIndex\":{row},\"columnIndex\":1,\"content\":\"SIN\",\"boundingRegions\":[{{\"pageNumber\":{page}}}],\"spans\":[{{\"offset\":{offset + 6},\"length\":3}}]}}");
+        }
+        json.Append("]}]}}");
+        var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = json.ToString() }));
+        Assert.AreEqual("pdf_too_complex", failure.Code);
     }
 
     [TestMethod]
