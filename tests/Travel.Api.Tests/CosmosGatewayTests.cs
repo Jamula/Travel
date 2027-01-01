@@ -645,6 +645,7 @@ public sealed class CosmosGatewayTests
         Assert.IsNotNull(drafts.Get(trip, draft.Id));
         await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => drafts.RetryCleanup(default));
         store.FailMemberList = false;
+        store.FailMemberships = false;
         await drafts.RetryCleanup(default);
         Assert.IsNull(drafts.Get(trip, draft.Id));
         Assert.IsNull((await gateway.Query(Sql.Session, [TokenService.Hash("owner-session"), now], default)).First);

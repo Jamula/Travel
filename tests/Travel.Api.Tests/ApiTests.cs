@@ -93,10 +93,14 @@ public sealed class ApiTests
         Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode, await logout.Content.ReadAsStringAsync());
         Assert.IsTrue((await Body(logout)).GetProperty("revoked").GetBoolean());
         Assert.IsTrue(logout.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=;", StringComparison.Ordinal)));
-        Assert.IsNull(drafts.Get(trip, owned.Id));
+        Assert.IsNotNull(drafts.Get(trip, owned.Id));
         Assert.IsNotNull(drafts.Get(otherTrip, unowned.Id));
         factory.Sessions[ownerSession.Id] = ownerToken;
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", $"/api/v1/trips/{trip}", ownerSession)).StatusCode);
+        factory.Gateway.FailSql = null;
+        await drafts.RetryCleanup(default);
+        Assert.IsNull(drafts.Get(trip, owned.Id));
+        Assert.IsNotNull(drafts.Get(otherTrip, unowned.Id));
     }
 
     [TestMethod]

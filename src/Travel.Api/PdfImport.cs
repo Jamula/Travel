@@ -1945,9 +1945,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
 
     internal static async Task<string[]> OwnedTrips(IWorkerGateway data, string user, CancellationToken token)
     {
-        QueryResult memberships;
-        try { memberships = await data.Query(Sql.Memberships, [user], token); }
-        catch (DataUnavailableException) { memberships = await data.Query(Sql.Trips, [user], token); }
+        var memberships = await data.Query(Sql.Memberships, [user], token);
         return memberships.Rows.Where(row => row.Text("role") == "owner").Select(row => row.Text("id")).ToArray();
     }
 
@@ -1962,10 +1960,13 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
 
     public async Task RetryCleanup(CancellationToken token)
     {
-        if (entries.IsEmpty)
+        lock (gate)
         {
-            logoutCleanup.Clear();
-            return;
+            if (entries.IsEmpty && pins.Count == 0)
+            {
+                logoutCleanup.Clear();
+                return;
+            }
         }
         if (data is null) return;
         foreach (var user in logoutCleanup.Keys)
