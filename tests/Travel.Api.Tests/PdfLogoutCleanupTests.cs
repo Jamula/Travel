@@ -76,6 +76,24 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Failed_foreground_read_marks_cached_role_unresolved_for_retry()
+    {
+        var gateway = new Gateway();
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "editor");
+        var scope = store.BeginLogout("owner");
+        store.SetLogoutOwnership(scope, "trip", "editor");
+        store.NoteLogoutReadFailed(scope, "trip");
+        store.QueueLogoutCleanup("owner", scope);
+        gateway.Roles["trip:owner"] = "owner";
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", draft.Id));
+        Assert.AreEqual(1, gateway.MemberCalls);
+    }
+
+    [TestMethod]
     public async Task Logout_queues_failed_point_reads_without_deleting_unowned_trips()
     {
         var gateway = new Gateway();

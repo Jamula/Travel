@@ -685,6 +685,15 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         var embedded = EmbeddedPrivateValue(field.Value);
         if (embedded is not null && exclusions.TryGetValue(embedded, out var embeddedCells) &&
             embeddedCells.Any(cell => !SeparateCells(cell, field.Cell))) return true;
+        if (KnownPrivateFragment(field.Value, null))
+        {
+            var suffix = EmbeddedPrivateValue(field.Value);
+            if (suffix is not null && exclusions.TryGetValue(suffix, out var suffixCells) &&
+                suffixCells.Any(cell => !SeparateCells(cell, field.Cell))) return true;
+            if (field.Label == "property" && (field.Cell.Spans.Length == 0 && field.Cell.Box is null ||
+                exclusions.Values.Any(cells => cells.Any(cell => cell.Page == field.Cell.Page && OverlapsCells(cell, field.Cell)))))
+                return true;
+        }
         return exclusions.Values.Any(cells => cells.Any(cell => cell.Page == field.Cell.Page && OverlapsCells(cell, field.Cell) &&
             (field.Value.Length == 0 || NormalizeSpace(cell.Text).Contains(NormalizeSpace(field.Value), StringComparison.OrdinalIgnoreCase) ||
              NormalizeSpace(field.Value).Contains(NormalizeSpace(cell.Text), StringComparison.OrdinalIgnoreCase) ||
@@ -697,8 +706,16 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         var separator = normalized.IndexOfAny([':', '|', '\t']);
         if (separator > 0 && IsKnownFormLabel(normalized[..separator]))
             return normalized[(separator + 1)..].Trim() is { Length: > 0 } value ? value : null;
-        var label = KnownLabelPrefix(normalized);
-        return label is not null && normalized.Length > label.Length ? normalized[(label.Length + 1)..] : null;
+        var words = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (var index = 0; index < words.Length; index++)
+        {
+            var label = KnownLabelPrefix(string.Join(' ', words.Skip(index)));
+            if (label is null) continue;
+            var offset = index + label.Split(' ').Length;
+            if (offset < words.Length && words[offset].All(char.IsDigit)) offset++;
+            if (offset < words.Length) return string.Join(' ', words.Skip(offset));
+        }
+        return null;
     }
 
     private static bool OverlapsCells(AzureCell left, AzureCell right)
@@ -2708,7 +2725,11 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
 
     internal void NoteLogoutReadFailed(LogoutScope scope, string trip)
     {
-        lock (gate) scope.FailedReads.Add(trip);
+        lock (gate)
+        {
+            scope.FailedReads.Add(trip);
+            if (scope.Trips.ContainsKey(trip)) scope.Trips[trip] = null;
+        }
     }
 
     internal void SetLogoutOwnership(LogoutScope scope, string trip, string? role)

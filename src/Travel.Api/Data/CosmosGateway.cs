@@ -163,7 +163,9 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound)
         {
-            if (!await Health(token)) throw new DataUnavailableException();
+            if (exception.SubStatusCode is 1003 or 1004) throw new DataUnavailableException();
+            if (exception.SubStatusCode is 0 or 1002 && exception.Message.Contains("Owner resource does not exist", StringComparison.OrdinalIgnoreCase))
+                throw new DataUnavailableException();
             return null;
         }
         catch (Exception exception) when (exception is CosmosException or HttpRequestException or ArgumentException or JsonException ||
