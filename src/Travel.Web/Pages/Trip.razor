@@ -443,6 +443,7 @@ else if (trip is not null)
     {
         var generation = ++pageGeneration;
         var tripId = Id;
+        if (hiddenDeniedTrip == tripId) hiddenDeniedTrip = null;
         if (importTripId != tripId)
         {
             ResetImport();
@@ -586,7 +587,11 @@ else if (trip is not null)
         }
         if (!CurrentRequest(tripId, navigation, version, authorization))
         {
-            if (parent.Status is 401 or 404) await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+            if (parent.Status is 401 or 404)
+            {
+                await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+                if (Current(tripId, navigation)) StateHasChanged();
+            }
             return;
         }
         if (parent.Status is 401 or 403 or 404)
@@ -720,14 +725,20 @@ else if (trip is not null)
     private async Task<ApiResult<ItineraryResult>> Refresh()
     {
         var tripId = Id;
-        var version = ++refreshVersion;
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
         var pendingReplay = Api.ReconnectReplayAsync(tripId);
-        if (pendingReplay is null) SupersedePageReconnect(tripId);
+        if (pendingReplay is null)
+        {
+            if (pageReconnect is not null) SupersedePageReconnect(tripId);
+            return await RefreshCore(tripId, navigation, ++refreshVersion, authorization);
+        }
         if (pageReconnect is { } current && current.Trip == tripId && pendingReplay is not null)
+        {
+            var version = refreshVersion;
             return await RefreshAfterReconnect(tripId, navigation, version, authorization);
-        return await RefreshCore(tripId, navigation, version, authorization);
+        }
+        return await RefreshCore(tripId, navigation, ++refreshVersion, authorization);
     }
     private async Task<ApiResult<ItineraryResult>> RefreshAfterReconnect(string tripId, int navigation, int version, int authorization)
     {
@@ -736,6 +747,7 @@ else if (trip is not null)
         {
             await replay;
         }
+        if (version == refreshVersion) version = ++refreshVersion;
         if (!CurrentRequest(tripId, navigation, version, authorization)) return new(0, null, null);
         return await RefreshCore(tripId, navigation, version, authorization);
     }
@@ -1199,6 +1211,10 @@ else if (trip is not null)
     private async Task SaveItinerary()
     {
         if (busy || trip?.Role is not ("owner" or "editor") || string.IsNullOrWhiteSpace(itineraryTitle)) return;
+        var tripId = Id;
+        var navigation = navigationVersion;
+        var version = refreshVersion;
+        var authorization = Api.AuthorizationGeneration;
         var fields = new Dictionary<string, object?> { ["title"] = itineraryTitle, ["kind"] = itineraryKind };
         var current = selectedItinerary;
         if (current is null || current.Status != itineraryStatus) fields["status"] = itineraryStatus;
@@ -1220,16 +1236,18 @@ else if (trip is not null)
         if (pendingItineraryFingerprint != fingerprint) { pendingItineraryKey = Guid.NewGuid().ToString("D"); pendingItineraryFingerprint = fingerprint; }
         fields["idempotencyKey"] = pendingItineraryKey;
         busy = true; itineraryError = null;
-        var result = current is null ? await Api.CreateItineraryAsync(Id, fields) : await Api.EditItineraryAsync(Id, current.Id, fields);
+        var result = current is null ? await Api.CreateItineraryAsync(tripId, fields) : await Api.EditItineraryAsync(tripId, current.Id, fields);
         if (result.Status is 401 or 403 or 404)
         {
-            var tripId = Id;
-            var navigation = navigationVersion;
-            var version = refreshVersion;
-            var authorization = Api.AuthorizationGeneration;
             if (result.Status is 403 or 404 && await Api.DelayedDenial(tripId, result.Status, authorization: authorization) is { } refreshed)
             {
-                if (refreshed.IsSuccess || refreshed.Status is not (401 or 403 or 404)) { busy = false; return; }
+                if (refreshed.IsSuccess || refreshed.Status is not (401 or 403 or 404))
+                {
+                    if (CurrentRequest(tripId, navigation, version, authorization)) itineraryError = result.Error;
+                    if (refreshed.IsSuccess && CurrentRequest(tripId, navigation, version, authorization)) { pendingItineraryKey = null; pendingItineraryFingerprint = null; }
+                    if (Current(tripId, navigation)) busy = false;
+                    return;
+                }
                 result = result with { Status = refreshed.Status };
             }
             if (!CurrentRequest(tripId, navigation, version, authorization)) return;
@@ -1238,6 +1256,7 @@ else if (trip is not null)
                 var access = await Api.TripAsync(tripId, false);
                 if (access.IsSuccess) { itineraryError = result.Error; pendingItineraryKey = null; pendingItineraryFingerprint = null; busy = false; return; }
                 if (access.Status == 0 || access.Status >= 500) { itineraryError = result.Error; busy = false; return; }
+                if (access.Status is 401 or 403 or 404) result = result with { Status = access.Status };
             }
             if (result.Status == 401) { await AccessDenied(tripId, 401, navigation, false, version, authorization); if (CurrentRequest(tripId, navigation, version, authorization)) { status = 401; trip = null; } busy = false; return; }
             await Api.ForgetTripAsync(tripId, authorization);

@@ -246,7 +246,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
             if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status);
             if (direct.Status == 401) return await ReadinessRevoked(result);
-            if (direct.Status == 404) await ClearDeniedAsync(trip, direct.Status);
+            if (direct.Status is 403 or 404) await ForgetTripAsync(trip);
             if (direct.Status is 403 or 404) return new(result.Status, null, result.Error, direct.Status);
             if (direct.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
             return result;
@@ -505,6 +505,11 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         await WaitForReconnect(trip, token);
         if (token.IsCancellationRequested) return null;
         var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
+        if (access.Status is 403 or 404 && await WaitForReconnect(trip, token))
+        {
+            if (token.IsCancellationRequested) return null;
+            access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
+        }
         if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
         return access;
     }

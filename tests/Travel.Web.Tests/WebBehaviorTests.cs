@@ -760,6 +760,34 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_refresh_waits_for_reconnect_queue_read_without_invalidating_replay()
+    {
+        await using var host = new Host();
+        host.Runtime.OfflineEnabled = true;
+        host.Runtime.Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        await host.Render<Trip>(("Id", "trip"));
+        var queueStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queueRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.queue" && !queueStarted.Task.IsCompleted)
+            {
+                queueStarted.TrySetResult();
+                await queueRelease.Task;
+            }
+        };
+        var reconnect = host.Invoke<Trip>("Reconnect");
+        await queueStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var refresh = host.Invoke<Trip>("Refresh");
+        await Task.Delay(100);
+        Assert.IsFalse(refresh.IsCompleted);
+        queueRelease.SetResult();
+        await reconnect.WaitAsync(TimeSpan.FromSeconds(5));
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Mutations.Any(item => item.Method == HttpMethod.Post && item.Path.EndsWith("/messages")));
+    }
+
+    [TestMethod]
     public async Task Trip_stale_reconnect_401_revalidates_the_current_session_without_clearing()
     {
         await using var host = new Host();
