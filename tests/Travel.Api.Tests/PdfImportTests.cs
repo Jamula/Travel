@@ -3557,6 +3557,32 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Numeric_and_hyphenated_private_labels_exclude_values_without_dropping_guest_houses()
+    {
+        var raw = PdfCandidates.Extract([new(1, ["Category: flight", "Booking reference: XY123", "Flight number: XY123",
+            "Category: lodging", "Property: Seaside Guest House", "Property: Guest-name Alice Smith"])]);
+        var flight = raw.Single(item => item.Type == "flight");
+        Assert.IsFalse(flight.Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
+        var stay = raw.Single(item => item.Type == "lodging");
+        Assert.IsFalse(JsonSerializer.Serialize(stay).Contains("Alice", StringComparison.Ordinal));
+        var named = PdfCandidates.Extract([new(1, ["Category: lodging", "Property: Seaside Guest House"])]);
+        Assert.AreEqual("Seaside Guest House", named.Single().Fields.Single(field => field.Name == "property").Value);
+        var numeric = PdfCandidates.Extract([new(1, ["Category: lodging", "Property: Booking reference 123456"])]);
+        Assert.IsFalse(JsonSerializer.Serialize(numeric).Contains("123456", StringComparison.Ordinal));
+        const string empty = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":2,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":3,"content":"SIN","boundingRegions":[{"pageNumber":1}]}]}]}}
+            """;
+        var result = await ReadLayout(new FakeHandler { Layout = empty });
+        Assert.IsFalse(PdfCandidates.Extract(result).Any(item => item.Fields.Any(field => field.Name == "origin" && field.Value == "SIN")));
+    }
+
+    [TestMethod]
     public async Task Table_and_single_field_boundaries_reject_crossings_and_inline_private_values()
     {
         const string table = """
