@@ -286,15 +286,21 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 NotifyTripAccessDenied(trip, result.Status, authorization);
                 if (await DelayedDenial(trip, result.Status, token, authorization) is { } stale)
                 {
-                    if (stale.Status is 401 or 403 or 404) return stale.Status == 401
-                        ? await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest))
-                        : new(result.Status, null, result.Error, stale.Status);
+                    if (stale.Status == 401) return await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest));
+                    if (stale.Status is 403 or 404)
+                    {
+                        await ForgetTripAsync(trip, authorization);
+                        return new(result.Status, null, result.Error, stale.Status);
+                    }
                     return stale.IsSuccess ? await FreshReadiness(trip) : new(stale.Status, null, stale.Error);
                 }
                 var parent = await TripAsync(trip, false);
-                if (parent.Status is 401 or 403 or 404) return parent.Status == 401
-                    ? await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest))
-                    : new(result.Status, null, result.Error, parent.Status);
+                if (parent.Status == 401) return await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest));
+                if (parent.Status is 403 or 404)
+                {
+                    await ForgetTripAsync(trip, authorization);
+                    return new(result.Status, null, result.Error, parent.Status);
+                }
                 return parent.IsSuccess ? await FreshReadiness(trip) : new(parent.Status, null, parent.Error);
             }
             if (result.IsSuccess) return await FreshReadiness(trip);
