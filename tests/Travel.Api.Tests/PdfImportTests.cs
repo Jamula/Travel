@@ -3306,6 +3306,33 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Structured_private_suffixes_are_excluded_without_dropping_independent_properties()
+    {
+        const string suffix = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: lodging"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Hilton Booking reference ABC123","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Hilton Passenger 1 Alice Smith","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = suffix });
+        Assert.IsFalse(JsonSerializer.Serialize(pages).Contains("ABC123", StringComparison.Ordinal));
+        Assert.IsFalse(JsonSerializer.Serialize(pages).Contains("Alice Smith", StringComparison.Ordinal));
+        const string independent = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: lodging","spans":[{"offset":0,"length":17}]},
+              {"content":"Hilton","spans":[{"offset":90,"length":6}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":80,"length":8}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Hilton","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":90,"length":6}]}
+              ]}]}}
+            """;
+        var safe = await ReadLayout(new FakeHandler { Layout = independent });
+        Assert.AreEqual("Hilton", PdfCandidates.Extract(safe).Single().Fields.Single(field => field.Name == "property").Value);
+    }
+
+    [TestMethod]
     public async Task Odd_offset_pairs_and_cross_table_categories_keep_their_identity()
     {
         const string pairs = """
