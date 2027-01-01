@@ -96,6 +96,7 @@ public static class Sql
         JOIN trip_members m ON m.trip_id=t.id LEFT JOIN trip_lifecycle l ON l.trip_id=t.id WHERE m.user_id=? AND t.id=?
         """;
     public const string Member = "SELECT role FROM trip_members WHERE trip_id=? AND user_id=?";
+    public const string PdfMember = "SELECT m.role FROM trip_members m WHERE m.trip_id=? AND m.user_id=?";
     public const string EditTrip = """
         UPDATE trips SET title=?, revision=revision+1, updated_at=?, updated_by=?
         WHERE id=? AND revision=? AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))

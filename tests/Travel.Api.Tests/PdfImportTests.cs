@@ -1933,7 +1933,7 @@ public sealed class PdfImportTests
         var editorLogout = await host.Send("POST", "/api/v1/auth/logout", editor);
         Assert.AreEqual(HttpStatusCode.OK, editorLogout.StatusCode);
         Assert.AreEqual(1, host.Store.Count);
-        host.Gateway.FailSql = Sql.Member;
+        host.Gateway.FailSql = Sql.PdfMember;
         var loggedOut = await host.Send("POST", "/api/v1/auth/logout", owner);
         Assert.AreEqual(HttpStatusCode.OK, loggedOut.StatusCode);
         Assert.AreEqual(1, host.Store.Count);
@@ -1953,7 +1953,7 @@ public sealed class PdfImportTests
         var other = (await Body(separate)).GetProperty("id").GetString()!;
         var owned = host.Store.Create(owner.Trip, [], [], host.Clock.GetUtcNow())!;
         var unowned = host.Store.Create(other, [], [], host.Clock.GetUtcNow())!;
-        host.Gateway.FailSqls[Sql.Member] = 0;
+        host.Gateway.FailSqls[Sql.PdfMember] = 0;
         var logout = await host.Send("POST", "/api/v1/auth/logout", owner);
         Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode, await logout.Content.ReadAsStringAsync());
         Assert.IsTrue(logout.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=;", StringComparison.Ordinal)));
@@ -2993,6 +2993,107 @@ public sealed class PdfImportTests
             """;
         var unplaced = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler { Layout = categoryOnly }));
         Assert.AreEqual("pdf_unsupported_layout", unplaced.Code);
+    }
+
+    [TestMethod]
+    public async Task Positioned_split_fields_and_embedded_private_copies_keep_independent_values()
+    {
+        const string split = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+                {"pageNumber":1,"lines":[]},
+                {"pageNumber":2,"lines":[{"content":"Category: flight","spans":[{"offset":0,"length":16}]},
+                  {"content":"Origin:","spans":[{"offset":30,"length":7}]},{"content":"SIN","spans":[{"offset":50,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Booking reference","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":3}]}
+              ]}]}}
+            """;
+        var separate = await ReadLayout(new FakeHandler { Layout = split });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(separate).Single().Fields.Single(field => field.Name == "origin").Value);
+        const string embedded = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: flight"},{"content":"Property: Booking reference ABC123"},{"content":"Flight: ABC123"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"PNR","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"ABC123","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var privateCopy = await ReadLayout(new FakeHandler { Layout = embedded });
+        Assert.IsFalse(JsonSerializer.Serialize(privateCopy).Contains("ABC123", StringComparison.Ordinal));
+        Assert.IsFalse(PdfCandidates.Extract(privateCopy).Any(item => item.Fields.Any(field => field.Name == "flightNumber" && field.Value is not null)));
+    }
+
+    [TestMethod]
+    public async Task Raw_and_inline_boundaries_block_same_page_or_split_bookings()
+    {
+        const string raw = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: lodging","spans":[{"offset":50,"length":17}]},
+                {"content":"SIN","spans":[{"offset":100,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":100,"length":3}]}
+              ]}]}}
+            """;
+        var samePage = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = raw }));
+        Assert.AreEqual("pdf_unsupported_layout", samePage.Code);
+        const string inline = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]},{"pageNumber":2,"lines":[]}],
+              "tables":[
+                {"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category: lodging","boundingRegions":[{"pageNumber":2}]}]},
+                {"cells":[
+                  {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":1,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":2}]}
+                ]}]}}
+            """;
+        var split = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = inline }));
+        Assert.AreEqual("pdf_unsupported_layout", split.Code);
+        const string standalone = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category: lodging","boundingRegions":[{"pageNumber":1}]}]}]}}
+            """;
+        var stay = PdfCandidates.Extract(await ReadLayout(new FakeHandler { Layout = standalone })).Single();
+        Assert.AreEqual("lodging", stay.Type);
+        const string partial = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: lodging","spans":[{"offset":0,"length":17}]},
+                {"content":"Category: flight Origin: SIN","spans":[{"offset":30,"length":28}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":30,"length":28}]}
+              ]}]}}
+            """;
+        var ambiguous = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = partial }));
+        Assert.AreEqual("pdf_unsupported_layout", ambiguous.Code);
+    }
+
+    [TestMethod]
+    public async Task A_purge_while_the_body_is_pinned_cannot_repopulate_the_draft()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var body = new HoldContent(pdf, release.Task, "application/pdf");
+        var upload = host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf", owner, body);
+        try
+        {
+            await body.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var until = DateTime.UtcNow.AddSeconds(5);
+            while (host.Store.TrackedTrips == 0 && DateTime.UtcNow < until) await Task.Delay(10);
+            Assert.AreEqual(1, host.Store.TrackedTrips);
+            host.Store.DeleteTrip(owner.Trip);
+            release.SetResult();
+            var rejected = await upload;
+            Assert.AreEqual(HttpStatusCode.Conflict, rejected.StatusCode, await rejected.Content.ReadAsStringAsync());
+            Assert.AreEqual(0, host.Store.Count);
+            Assert.AreEqual(0, host.Store.TrackedTrips);
+        }
+        finally { release.TrySetResult(); }
     }
 
     private static AzurePdfLayoutProvider ApprovedProvider(FakeHandler handler) => new(new HttpClient(handler), Options.Create(new TravelOptions
