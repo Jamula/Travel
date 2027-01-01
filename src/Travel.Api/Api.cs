@@ -278,12 +278,12 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     public async Task<IResult> Logout(HttpContext context, CancellationToken token)
     {
         var principal = Http.Principal(context);
+        var memberships = await data.Query(Sql.Memberships, [principal.UserId], token);
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
-        var memberships = await data.Query(Sql.Memberships, [principal.UserId], token);
         var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
         foreach (var row in memberships.Rows)
-            drafts.DeleteTrip(row.Text("id"));
+            if (row.Text("role") == "owner") drafts.DeleteTrip(row.Text("id"));
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }

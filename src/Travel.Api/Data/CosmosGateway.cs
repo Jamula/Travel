@@ -1467,6 +1467,21 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
         writes[row.Key] = new(row.Item, true);
     }
 
+    public async Task<IReadOnlyList<CosmosRow>> FreshList(string type)
+    {
+        var result = new List<CosmosRow>();
+        foreach (var item in await store.List(type, null, token))
+            result.Add(new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag));
+        return result;
+    }
+
+    public async Task<CosmosRow?> FreshMember(string? trip, string? user)
+    {
+        if (trip is null || user is null) return null;
+        var item = await store.Get(CosmosRow.Id("member", [trip, user]), token);
+        return item is null ? null : new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
+    }
+
     public async Task<CosmosRow?> User(string? id) => id is null ? null : await Read("user", id);
     public async Task<CosmosRow?> Trip(string? id) => id is null ? null : await Read("trip", id);
     public async Task<CosmosRow?> Member(string? trip, string? user) => trip is null || user is null ? null : await Read("member", trip, user);
