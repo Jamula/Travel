@@ -37,6 +37,7 @@ const receipt = () => ({
   review: {
     headOid: head, reviewedOid: head, independent: true, reviewerIsAuthor: false, reviewerIsBot: false,
     reviewerInPolicy: true, reviewerIsAgent: false, reviewer: "travel-reviewer", policyReviewers: ["travel-reviewer"], implementationAgent: "travel-agent", state: "APPROVED",
+    latestEffectiveApproval: true,
     protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, mergeEvidence: url, threadsResolved: true,
     noOutstandingChangeRequests: true, noBlockingDismissedReview: true, noPendingReviews: true, noBlockingSummary: true,
     requiredChecksPassed: true, checkedCommitOid: head, checksEvidence: url,
@@ -616,6 +617,29 @@ test("approval and resolved threads require no pending reviews or blocking summa
   assert.deepEqual(checkEvidence(value, head), ["review.evidence must link complete review history, not a single review or thread"]);
   value.review.evidence = "https://github.com/Jamula/Travel/pull/261";
   assert.deepEqual(checkEvidence(value, head), []);
+});
+
+test("an earlier exact-head approval cannot stand in for the latest effective approval from the same reviewer", () => {
+  const value = receipt();
+  delete value.review.latestEffectiveApproval;
+  assert.deepEqual(checkEvidence(value, head), ["review.latestEffectiveApproval must be true"]);
+  for (const invalid of [false, "true", null]) {
+    value.review.latestEffectiveApproval = invalid;
+    assert.deepEqual(checkEvidence(value, head), ["review.latestEffectiveApproval must be true"]);
+  }
+  value.review.latestEffectiveApproval = true;
+  value.review.evidence = "https://github.com/Jamula/Travel/pull/261#pullrequestreview-123";
+  assert.deepEqual(checkEvidence(value, head), ["review.evidence must link complete review history, not a single review or thread"]);
+  value.review.evidence = "https://github.com/Jamula/Travel/pull/261";
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261/files#r123";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence must link complete review history, not a single review or thread"]);
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261";
+  assert.deepEqual(checkEvidence(value, head), []);
+  delete value.review.latestEffectiveApproval;
+  value.review.latestEffectiveApprovalOnHead = true;
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.latestEffectiveApprovalMatchesHead = false;
+  assert.deepEqual(checkEvidence(value, head), ["review.latestEffectiveApprovalMatchesHead must be true"]);
 });
 
 test("approving reviewer must be in the policy and distinct from the implementation agent", () => {
