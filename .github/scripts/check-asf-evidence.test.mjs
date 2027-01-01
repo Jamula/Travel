@@ -10,6 +10,8 @@ const head = "abcdef01".repeat(8);
 const otherHead = "12345678".repeat(8);
 const mergeCommit = "fedcba98".repeat(8);
 const pin = "12345678".repeat(5);
+const priorCommit = "87654321".repeat(5);
+const rollbackCommit = "abcdef12".repeat(8);
 const url = "https://github.com/Jamula/Travel/actions/runs/123";
 const baselineUrl = "https://github.com/Jamula/Travel/actions/runs/122";
 const external = "https://github.com/Jamula/SoftwareFactory/issues/316#issuecomment-123";
@@ -18,8 +20,12 @@ const receipt = () => ({
   schemaVersion: 1, repository: "Jamula/Travel", commitOid: head,
   registration: {
     mode: "disabled", callerPin: pin, configuration: external, evidence: external, ownership: "travel",
-    killSwitch: { enabled: true, scope: "travel-only", evidence: external },
-    rollback: { scope: "travel-only", kind: "one-commit", evidence: external },
+    disabledAtRest: { noWork: true, noWrites: true, evidence: external },
+    killSwitch: { enabled: true, scope: "travel-only", stopped: true, noWorkOrWrites: true, peersUnaffected: true, evidence: external },
+    rollback: {
+      scope: "travel-only", kind: "one-commit", priorCommitOid: priorCommit, rollbackCommitOid: rollbackCommit, commitCount: 1,
+      priorMode: "disabled", restoredMode: "disabled", restoredDisabled: true, stopped: true, noWorkOrWrites: true, peersUnaffected: true, evidence: external,
+    },
   },
   coverage: {
     commitOid: head, producer: url, evidence: url, lines: { covered: 98, total: 100 },
@@ -27,7 +33,11 @@ const receipt = () => ({
     baseline: { lines: { covered: 98, total: 100 }, branches: { covered: 98, total: 100 }, evidence: baselineUrl },
     negativeEvidence: { lineBelowFloor: true, branchBelowFloor: true, missingFailsClosed: true, staleFailsClosed: true, evidence: url },
   },
-  review: { headOid: head, independent: true, protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, threadsResolved: true, evidence: url },
+  review: {
+    headOid: head, reviewedOid: head, independent: true, reviewerIsAuthor: false, reviewerIsBot: false, state: "APPROVED",
+    protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, mergeEvidence: url, threadsResolved: true,
+    requiredChecksPassed: true, checksEvidence: url, unauthorizedMergeBlocked: true, unauthorizedEvidence: url, evidence: url,
+  },
 });
 
 async function fixture(t, name) {
@@ -48,6 +58,10 @@ test("valid disabled registration evidence preserves the stronger 98% rule and T
   value.registration.callerPin = "ABCDEF01".repeat(8);
   value.coverage.lines = { covered: 980, total: 1000 };
   value.coverage.branches = { covered: 49, total: 50 };
+  value.review.reviewer = "travel-reviewer";
+  value.review.author = "travel-author";
+  value.registration.rollback.priorCommitOid = rollbackCommit.toUpperCase();
+  value.registration.rollback.rollbackCommitOid = priorCommit;
   assert.deepEqual(checkEvidence(value, head.toUpperCase()), []);
 });
 
@@ -152,7 +166,7 @@ test("baseline counts and sanitized evidence are mandatory and cannot bypass zer
   fields.coverage.baseline.lines.privateToken = "do-not-copy";
   fields.coverage.baseline.branches.covered = 9007199254740992;
   assert.deepEqual(checkEvidence(fields, head), [
-    "coverage.baseline.evidence is invalid", "coverage.baseline.lines.privateToken is not allowed",
+    "coverage.baseline.evidence is invalid", "coverage.baseline.lines contains an unknown field",
     "coverage.baseline.branches must contain integer covered/total counts with 0 <= covered <= total and total > 0",
   ]);
   fields.coverage.baseline.evidence = `${baselineUrl}?token=do-not-copy`;
@@ -173,8 +187,16 @@ test("protected squash merge commit cannot be the reviewed head", () => {
   assert.deepEqual(checkEvidence(invalid, head), ["review.mergeCommitOid must be a 64-character Travel commit"]);
   const distinct = receipt();
   distinct.review.headOid = head.toUpperCase();
+  distinct.review.reviewedOid = head.toUpperCase();
   distinct.review.mergeCommitOid = mergeCommit.toUpperCase();
   assert.deepEqual(checkEvidence(distinct, head), []);
+  const wrongReviewed = receipt();
+  wrongReviewed.review.reviewedOid = otherHead;
+  assert.deepEqual(checkEvidence(wrongReviewed, head), ["review.reviewedOid does not match the expected commit"]);
+  wrongReviewed.review.headOid = otherHead;
+  assert.deepEqual(checkEvidence(wrongReviewed, head), [
+    "review.headOid does not match the expected commit", "review.reviewedOid does not match the expected commit",
+  ]);
 });
 
 test("registration, ownership, stop and independent protected review cannot silently weaken", () => {
@@ -188,14 +210,162 @@ test("registration, ownership, stop and independent protected review cannot sile
   value.registration.rollback.scope = "shared";
   value.coverage.floorPercent = 95;
   value.coverage.maxDrop = 1;
-  value.review = { ...value.review, headOid: otherHead, independent: false, protectedMerge: false, mergeMethod: "merge", threadsResolved: false };
+  value.review = {
+    ...value.review, headOid: otherHead, reviewedOid: otherHead, independent: false, protectedMerge: false,
+    mergeMethod: "merge", threadsResolved: false,
+  };
   assert.deepEqual(checkEvidence(value, head), [
     "registration.mode must be disabled", "registration.callerPin is invalid", "registration.ownership must be travel",
     "registration.killSwitch.enabled must be true", "registration.killSwitch.scope must be travel-only", "registration.rollback.scope must be travel-only",
     "registration.rollback.kind must be one-commit", "coverage.floorPercent must be 98", "coverage.maxDrop must be 0",
-    "review.headOid does not match the expected commit", "review.independent must be true", "review.protectedMerge must be true",
-    "review.mergeMethod must be squash", "review.threadsResolved must be true",
+    "review.headOid does not match the expected commit", "review.reviewedOid does not match the expected commit",
+    "review.independent must be true", "review.protectedMerge must be true", "review.mergeMethod must be squash", "review.threadsResolved must be true",
   ]);
+});
+
+test("disabled-at-rest, stop and rollback require separate evidence and Travel-only no-work outcomes", () => {
+  const missing = receipt();
+  delete missing.registration.disabledAtRest;
+  delete missing.registration.killSwitch;
+  delete missing.registration.rollback;
+  assert.deepEqual(checkEvidence(missing, head), [
+    "registration.disabledAtRest must be an object", "registration.killSwitch must be an object", "registration.rollback must be an object",
+  ]);
+  const value = receipt();
+  const { disabledAtRest, killSwitch, rollback } = value.registration;
+  disabledAtRest.noWork = false;
+  disabledAtRest.noWrites = "true";
+  disabledAtRest.evidence = "https://example.com/disabled";
+  killSwitch.stopped = false;
+  killSwitch.noWorkOrWrites = false;
+  killSwitch.peersUnaffected = false;
+  delete killSwitch.evidence;
+  rollback.restoredDisabled = false;
+  rollback.stopped = false;
+  rollback.noWorkOrWrites = false;
+  rollback.peersUnaffected = false;
+  delete rollback.evidence;
+  assert.deepEqual(checkEvidence(value, head), [
+    "registration.disabledAtRest.noWork must be true", "registration.disabledAtRest.noWrites must be true",
+    "registration.disabledAtRest.evidence is invalid", "registration.killSwitch.stopped must be true",
+    "registration.killSwitch.noWorkOrWrites must be true", "registration.killSwitch.peersUnaffected must be true",
+    "registration.killSwitch.evidence is invalid", "registration.rollback.restoredDisabled must be true",
+    "registration.rollback.stopped must be true", "registration.rollback.noWorkOrWrites must be true",
+    "registration.rollback.peersUnaffected must be true", "registration.rollback.evidence is invalid",
+  ]);
+  delete value.registration.killSwitch.noWorkOrWrites;
+  delete value.registration.rollback.noWorkOrWrites;
+  assert.ok(checkEvidence(value, head).includes("registration.killSwitch.noWorkOrWrites must be true"));
+  assert.ok(checkEvidence(value, head).includes("registration.rollback.noWorkOrWrites must be true"));
+});
+
+test("rollback requires distinct immutable revisions, a single commit and a restored disabled mode", () => {
+  const value = receipt();
+  value.registration.rollback = {
+    ...value.registration.rollback, priorCommitOid: "main", rollbackCommitOid: "main", commitCount: 2,
+    priorMode: "enabled", restoredMode: "enabled",
+  };
+  assert.deepEqual(checkEvidence(value, head), [
+    "registration.rollback.priorCommitOid must be a 40- or 64-character immutable commit",
+    "registration.rollback.rollbackCommitOid must be a 40- or 64-character immutable commit",
+    "registration.rollback.rollbackCommitOid must differ from the prior commit", "registration.rollback.commitCount must be 1",
+    "registration.rollback.priorMode must be disabled", "registration.rollback.restoredMode must be disabled",
+  ]);
+  value.registration.rollback.priorCommitOid = priorCommit;
+  value.registration.rollback.rollbackCommitOid = priorCommit.toUpperCase();
+  assert.ok(checkEvidence(value, head).includes("registration.rollback.rollbackCommitOid must differ from the prior commit"));
+  value.registration.rollback.rollbackCommitOid = rollbackCommit;
+  value.registration.rollback.priorCommitOid = undefined;
+  assert.ok(checkEvidence(value, head).includes("registration.rollback.priorCommitOid must be a 40- or 64-character immutable commit"));
+  const aliases = receipt();
+  delete aliases.registration.rollback.priorCommitOid;
+  delete aliases.registration.rollback.rollbackCommitOid;
+  aliases.registration.rollback.priorCommit = "1".repeat(41);
+  aliases.registration.rollback.rollbackCommit = "main";
+  assert.deepEqual(checkEvidence(aliases, head), [
+    "registration.rollback.priorCommit must be a 40- or 64-character immutable commit",
+    "registration.rollback.rollbackCommit must be a 40- or 64-character immutable commit",
+  ]);
+  aliases.registration.rollback.priorCommit = priorCommit;
+  aliases.registration.rollback.rollbackCommit = rollbackCommit;
+  assert.deepEqual(checkEvidence(aliases, head), []);
+  aliases.registration.rollback.priorCommitOid = priorCommit.toUpperCase();
+  aliases.registration.rollback.rollbackCommitOid = rollbackCommit.toUpperCase();
+  assert.deepEqual(checkEvidence(aliases, head), []);
+  aliases.registration.rollback.priorCommit = rollbackCommit;
+  aliases.registration.rollback.rollbackCommit = priorCommit;
+  assert.deepEqual(checkEvidence(aliases, head), [
+    "registration.rollback.priorCommit must match priorCommitOid", "registration.rollback.rollbackCommit must match rollbackCommitOid",
+  ]);
+  const restored = receipt();
+  delete restored.registration.rollback.restoredMode;
+  assert.deepEqual(checkEvidence(restored, head), []);
+  delete restored.registration.rollback.restoredDisabled;
+  assert.deepEqual(checkEvidence(restored, head), ["registration.rollback.restoredMode must be disabled"]);
+});
+
+test("separate and combined no-work observations must agree for disabled-at-rest, stop and rollback", () => {
+  for (const name of ["disabledAtRest", "killSwitch", "rollback"]) {
+    const value = receipt();
+    const operation = value.registration[name];
+    operation.noWork = true;
+    operation.noWrites = true;
+    operation.noWorkOrWrites = true;
+    assert.deepEqual(checkEvidence(value, head), []);
+    operation.noWrites = false;
+    assert.deepEqual(checkEvidence(value, head), [
+      `registration.${name}.noWrites must be true`, `registration.${name}.noWorkOrWrites must match noWrites`,
+    ]);
+    delete operation.noWorkOrWrites;
+    delete operation.noWork;
+    operation.noWrites = true;
+    assert.deepEqual(checkEvidence(value, head), [`registration.${name}.noWork must be true`]);
+    delete operation.noWrites;
+    assert.deepEqual(checkEvidence(value, head), [`registration.${name}.noWorkOrWrites must be true`]);
+    operation.noWorkOrWrites = false;
+    assert.deepEqual(checkEvidence(value, head), [`registration.${name}.noWorkOrWrites must be true`]);
+  }
+});
+
+test("formal independent approval, protected checks and unauthorized merge refusal require exact evidence", () => {
+  const value = receipt();
+  value.review = {
+    ...value.review, reviewedOid: otherHead, reviewerIsAuthor: true, reviewerIsBot: true, state: "COMMENTED",
+    mergeCommitOid: "main", mergeEvidence: "https://example.com/merge",
+    requiredChecksPassed: false, checksEvidence: "https://example.com/checks",
+    unauthorizedMergeBlocked: false, unauthorizedEvidence: "https://example.com/negative",
+  };
+  assert.deepEqual(checkEvidence(value, head), [
+    "review.reviewedOid does not match the expected commit", "review.reviewerIsAuthor must be false", "review.reviewerIsBot must be false",
+    "review.state must be APPROVED", "review.mergeCommitOid must be a 64-character Travel commit", "review.mergeEvidence is invalid",
+    "review.requiredChecksPassed must be true", "review.checksEvidence is invalid",
+    "review.unauthorizedMergeBlocked must be true", "review.unauthorizedEvidence is invalid",
+  ]);
+  const missing = receipt();
+  for (const key of ["reviewedOid", "state", "mergeCommitOid", "mergeEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence"])
+    delete missing.review[key];
+  assert.deepEqual(checkEvidence(missing, head), [
+    "review.reviewedOid must be a 64-character Travel commit", "review.state must be APPROVED",
+    "review.mergeCommitOid must be a 64-character Travel commit", "review.mergeEvidence is invalid",
+    "review.unauthorizedMergeBlocked must be true", "review.unauthorizedEvidence is invalid",
+  ]);
+});
+
+test("public reviewer identities cannot contradict independence or identify a known bot", () => {
+  const value = receipt();
+  value.review.reviewer = "Travel-Author";
+  value.review.author = "travel-author";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer must differ from the PR author"]);
+  for (const bot of ["copilot-pull-request-reviewer[bot]", "copilot-pull-request-reviewer", "github-actions", "dependabot[bot]", "another[bot]"]) {
+    value.review.reviewer = bot;
+    assert.deepEqual(checkEvidence(value, head), ["review.reviewer cannot be a bot"]);
+  }
+  value.review.reviewer = "https://example.com/private";
+  value.review.author = "invalid login";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer is invalid", "review.author is invalid"]);
+  value.review.reviewer = "travel-reviewer";
+  value.review.author = "github-actions[bot]";
+  assert.deepEqual(checkEvidence(value, head), []);
 });
 
 test("rejects missing inputs, wrong revisions, untrusted evidence URLs and extra fields", () => {
@@ -207,9 +377,19 @@ test("rejects missing inputs, wrong revisions, untrusted evidence URLs and extra
   value.review.evidence = "https://example.com/run";
   value.privateToken = "do-not-copy";
   assert.deepEqual(checkEvidence(value, head), [
-    "evidence.privateToken is not allowed", "commitOid does not match the expected commit",
+    "evidence contains an unknown field", "commitOid does not match the expected commit",
     "registration.evidence is invalid", "review.evidence is invalid",
   ]);
+  const secret = receipt();
+  secret.review["synthetic-do-not-print"] = "value";
+  secret.review.anotherUnknown = "value";
+  assert.deepEqual(checkEvidence(secret, head), ["review contains an unknown field"]);
+  assert.doesNotMatch(checkEvidence(secret, head).join("\n"), /synthetic-do-not-print|anotherUnknown/);
+  const credential = receipt();
+  credential.registration.configuration = "https://synthetic-user:synthetic-token@github.com/Jamula/SoftwareFactory/issues/316";
+  credential.review.unauthorizedEvidence = "https://github.com/Jamula/Travel/pull/215?token=synthetic-token";
+  assert.deepEqual(checkEvidence(credential, head), ["registration.configuration is invalid", "review.unauthorizedEvidence is invalid"]);
+  assert.doesNotMatch(checkEvidence(credential, head).join("\n"), /synthetic-user|synthetic-token/);
 });
 
 test("CLI reports failed gates and does not leak the supplied invalid JSON input", async t => {
@@ -241,6 +421,14 @@ test("CLI reports failed gates and does not leak the supplied invalid JSON input
   const baselineFail = cli(path);
   assert.equal(baselineFail.status, 1);
   assert.match(baselineFail.stderr, /coverage\.lines dropped below the baseline/);
+  const unverified = receipt();
+  unverified.review.unauthorizedMergeBlocked = false;
+  unverified.registration.rollback.peersUnaffected = false;
+  await writeFile(path, JSON.stringify(unverified));
+  const blocked = cli(path);
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /registration\.rollback\.peersUnaffected must be true/);
+  assert.match(blocked.stderr, /review\.unauthorizedMergeBlocked must be true/);
   await writeFile(path, "synthetic-do-not-print");
   const malformed = cli(path);
   assert.equal(malformed.status, 1);

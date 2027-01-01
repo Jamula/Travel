@@ -5,6 +5,8 @@ import { pathToFileURL } from "node:url";
 const travelCommit = /^[0-9a-f]{64}$/i;
 const callerPin = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const githubEvidence = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?:#[A-Za-z0-9_-]+)?$/;
+const githubLogin = /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?(?:\[bot\])?$/i;
+const botLogin = /^(?:copilot(?:-.*)?|github-(?:actions|advanced-security|code-scanning)|dependabot)(?:\[bot\])?$/i;
 
 async function readEvidence(file) {
   const root = await realpath(process.cwd());
@@ -33,8 +35,7 @@ export function checkEvidence(value, expectedCommit) {
       add(`${label} must be an object`);
       return false;
     }
-    for (const key of Object.keys(record))
-      if (!allowed.includes(key)) add(`${label}.${key} is not allowed`);
+    if (Object.keys(record).some(key => !allowed.includes(key))) add(`${label} contains an unknown field`);
     return true;
   };
   const equals = (actual, expected, label) => {
@@ -46,6 +47,36 @@ export function checkEvidence(value, expectedCommit) {
   const head = (actual, label) => {
     if (typeof actual !== "string" || !travelCommit.test(actual)) add(`${label} must be a 64-character Travel commit`);
     else if (expectedIsValid && actual.toLowerCase() !== expectedCommit.toLowerCase()) add(`${label} does not match the expected commit`);
+  };
+  const immutable = (actual, label) => {
+    if (typeof actual !== "string" || !callerPin.test(actual)) add(`${label} must be a 40- or 64-character immutable commit`);
+  };
+  const login = (actual, label) => {
+    if (typeof actual !== "string" || !githubLogin.test(actual)) add(`${label} is invalid`);
+  };
+  const sameLogin = (left, right) => typeof left === "string" && typeof right === "string" && left.toLowerCase() === right.toLowerCase();
+  const isBot = value => typeof value === "string" && (value.toLowerCase().endsWith("[bot]") || botLogin.test(value));
+  const alias = (record, name, alternative) => Object.hasOwn(record, alternative) && !Object.hasOwn(record, name) ? alternative : name;
+  const paired = (record, name, alternative, label) => {
+    if (Object.hasOwn(record, name) && Object.hasOwn(record, alternative) &&
+      (typeof record[name] !== "string" || typeof record[alternative] !== "string" ||
+        record[name].toLowerCase() !== record[alternative].toLowerCase())) add(`${label}.${alternative} must match ${name}`);
+  };
+  const work = (record, label) => {
+    const separate = Object.hasOwn(record, "noWork") || Object.hasOwn(record, "noWrites");
+    const combined = Object.hasOwn(record, "noWorkOrWrites");
+    if (separate) {
+      equals(record.noWork, true, `${label}.noWork`);
+      equals(record.noWrites, true, `${label}.noWrites`);
+    }
+    if (!separate && !combined) equals(record.noWorkOrWrites, true, `${label}.noWorkOrWrites`);
+    if (combined) {
+      equals(record.noWorkOrWrites, true, `${label}.noWorkOrWrites`);
+      if (Object.hasOwn(record, "noWork") && record.noWork !== record.noWorkOrWrites)
+        add(`${label}.noWorkOrWrites must match noWork`);
+      if (Object.hasOwn(record, "noWrites") && record.noWrites !== record.noWorkOrWrites)
+        add(`${label}.noWorkOrWrites must match noWrites`);
+    }
   };
   const evidence = (actual, label) => match(actual, githubEvidence, label);
   const metric = (counts, label, floor = false) => {
@@ -70,21 +101,46 @@ export function checkEvidence(value, expectedCommit) {
   equals(value.schemaVersion, 1, "schemaVersion");
   equals(value.repository, "Jamula/Travel", "repository");
   head(value.commitOid, "commitOid");
-  if (fields(value.registration, ["mode", "callerPin", "configuration", "evidence", "ownership", "killSwitch", "rollback"], "registration")) {
+  if (fields(value.registration, ["mode", "callerPin", "configuration", "evidence", "ownership", "disabledAtRest", "killSwitch", "rollback"], "registration")) {
     const registration = value.registration;
     equals(registration.mode, "disabled", "registration.mode");
     match(registration.callerPin, callerPin, "registration.callerPin");
     evidence(registration.configuration, "registration.configuration");
     evidence(registration.evidence, "registration.evidence");
     equals(registration.ownership, "travel", "registration.ownership");
-    if (fields(registration.killSwitch, ["enabled", "scope", "evidence"], "registration.killSwitch")) {
+    if (fields(registration.disabledAtRest, ["noWork", "noWrites", "noWorkOrWrites", "evidence"], "registration.disabledAtRest")) {
+      work(registration.disabledAtRest, "registration.disabledAtRest");
+      evidence(registration.disabledAtRest.evidence, "registration.disabledAtRest.evidence");
+    }
+    if (fields(registration.killSwitch, ["enabled", "scope", "stopped", "noWork", "noWrites", "noWorkOrWrites", "peersUnaffected", "evidence"], "registration.killSwitch")) {
       equals(registration.killSwitch.enabled, true, "registration.killSwitch.enabled");
       equals(registration.killSwitch.scope, "travel-only", "registration.killSwitch.scope");
+      equals(registration.killSwitch.stopped, true, "registration.killSwitch.stopped");
+      work(registration.killSwitch, "registration.killSwitch");
+      equals(registration.killSwitch.peersUnaffected, true, "registration.killSwitch.peersUnaffected");
       evidence(registration.killSwitch.evidence, "registration.killSwitch.evidence");
     }
-    if (fields(registration.rollback, ["scope", "kind", "evidence"], "registration.rollback")) {
+    if (fields(registration.rollback, ["scope", "kind", "priorCommit", "rollbackCommit", "priorCommitOid", "rollbackCommitOid", "commitCount", "priorMode", "restoredMode", "restoredDisabled", "stopped", "noWork", "noWrites", "noWorkOrWrites", "peersUnaffected", "evidence"], "registration.rollback")) {
       equals(registration.rollback.scope, "travel-only", "registration.rollback.scope");
       equals(registration.rollback.kind, "one-commit", "registration.rollback.kind");
+      const prior = alias(registration.rollback, "priorCommitOid", "priorCommit");
+      const rollback = alias(registration.rollback, "rollbackCommitOid", "rollbackCommit");
+      immutable(registration.rollback[prior], `registration.rollback.${prior}`);
+      immutable(registration.rollback[rollback], `registration.rollback.${rollback}`);
+      paired(registration.rollback, "priorCommitOid", "priorCommit", "registration.rollback");
+      paired(registration.rollback, "rollbackCommitOid", "rollbackCommit", "registration.rollback");
+      if (typeof registration.rollback[prior] === "string" && typeof registration.rollback[rollback] === "string" &&
+        registration.rollback[prior].toLowerCase() === registration.rollback[rollback].toLowerCase())
+        add(`registration.rollback.${rollback} must differ from the prior commit`);
+      equals(registration.rollback.commitCount, 1, "registration.rollback.commitCount");
+      equals(registration.rollback.priorMode, "disabled", "registration.rollback.priorMode");
+      if (Object.hasOwn(registration.rollback, "restoredMode") || !Object.hasOwn(registration.rollback, "restoredDisabled"))
+        equals(registration.rollback.restoredMode, "disabled", "registration.rollback.restoredMode");
+      if (Object.hasOwn(registration.rollback, "restoredDisabled"))
+        equals(registration.rollback.restoredDisabled, true, "registration.rollback.restoredDisabled");
+      equals(registration.rollback.stopped, true, "registration.rollback.stopped");
+      work(registration.rollback, "registration.rollback");
+      equals(registration.rollback.peersUnaffected, true, "registration.rollback.peersUnaffected");
       evidence(registration.rollback.evidence, "registration.rollback.evidence");
     }
   }
@@ -110,17 +166,30 @@ export function checkEvidence(value, expectedCommit) {
       evidence(coverage.negativeEvidence.evidence, "coverage.negativeEvidence.evidence");
     }
   }
-  if (fields(value.review, ["headOid", "independent", "protectedMerge", "mergeMethod", "mergeCommitOid", "threadsResolved", "evidence"], "review")) {
+  if (fields(value.review, ["headOid", "reviewedOid", "independent", "reviewerIsAuthor", "reviewerIsBot", "reviewer", "author", "state", "protectedMerge", "mergeMethod", "mergeCommitOid", "mergeEvidence", "threadsResolved", "requiredChecksPassed", "checksEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence", "evidence"], "review")) {
     const review = value.review;
     head(review.headOid, "review.headOid");
+    head(review.reviewedOid, "review.reviewedOid");
     equals(review.independent, true, "review.independent");
+    equals(review.reviewerIsAuthor, false, "review.reviewerIsAuthor");
+    equals(review.reviewerIsBot, false, "review.reviewerIsBot");
+    if (Object.hasOwn(review, "reviewer")) login(review.reviewer, "review.reviewer");
+    if (Object.hasOwn(review, "author")) login(review.author, "review.author");
+    if (sameLogin(review.reviewer, review.author)) add("review.reviewer must differ from the PR author");
+    if (isBot(review.reviewer)) add("review.reviewer cannot be a bot");
+    equals(review.state, "APPROVED", "review.state");
     equals(review.protectedMerge, true, "review.protectedMerge");
     equals(review.mergeMethod, "squash", "review.mergeMethod");
     if (typeof review.mergeCommitOid !== "string" || !travelCommit.test(review.mergeCommitOid))
       add("review.mergeCommitOid must be a 64-character Travel commit");
     else if (typeof review.headOid === "string" && review.mergeCommitOid.toLowerCase() === review.headOid.toLowerCase())
       add("review.mergeCommitOid must differ from the reviewed head");
+    evidence(review.mergeEvidence, "review.mergeEvidence");
     equals(review.threadsResolved, true, "review.threadsResolved");
+    equals(review.requiredChecksPassed, true, "review.requiredChecksPassed");
+    evidence(review.checksEvidence, "review.checksEvidence");
+    equals(review.unauthorizedMergeBlocked, true, "review.unauthorizedMergeBlocked");
+    evidence(review.unauthorizedEvidence, "review.unauthorizedEvidence");
     evidence(review.evidence, "review.evidence");
   }
   return failures;
