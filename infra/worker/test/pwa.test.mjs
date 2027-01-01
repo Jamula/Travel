@@ -91,47 +91,62 @@ test("private offline data is opt-in, isolated across users, and purged with rev
 });
 
 test("readiness gates all triggers for the latest reconnect and releases at dispatch", async () => {
-  const source = await readFile(new URL("../../../src/Travel.Web/wwwroot/app.js", import.meta.url), "utf8");
   const handlers = new Map(), documentHandlers = new Map(), timers = new Map();
   const calls = [];
   const document = { hidden: false, addEventListener(name, callback) { documentHandlers.set(name, callback); } };
-  const global = { navigator: {}, document, addEventListener(name, callback) { handlers.set(name, callback); }, location: { protocol: "http:", hostname: "travel.test" }, Blazor: { start() {} } };
-  vm.runInNewContext(source, {
-    globalThis: global, location: global.location, document, Blazor: global.Blazor, Set, Promise, Error,
-    setTimeout(callback, delay) { timers.set(delay, callback); return delay; }, clearTimeout(delay) { timers.delete(delay); },
-  });
-  const pending = [];
-  const reconnect = { invokeMethodAsync(method) {
-    assert.equal(method, "Reconnect");
-    calls.push("reconnect");
-    return new Promise(resolve => pending.push(resolve));
-  } };
-  const readiness = { invokeMethodAsync(method) { assert.equal(method, "Revalidate"); calls.push("readiness"); return Promise.resolve(); } };
-  global.Travel.listenReconnect(reconnect);
-  global.Travel.watchReadiness(readiness, 100);
-  const triggers = () => { handlers.get("focus")(); documentHandlers.get("visibilitychange")(); timers.get(100)(); };
-  handlers.get("online")();
-  triggers();
-  assert.deepEqual(calls, ["reconnect"]);
-  handlers.get("online")();
-  pending[0]();
-  await new Promise(resolve => setImmediate(resolve));
-  triggers();
-  assert.deepEqual(calls, ["reconnect", "reconnect"]);
-  global.Travel.reconnectReadinessReady();
-  assert.deepEqual(calls, ["reconnect", "reconnect", "readiness"]);
-  triggers();
-  assert.deepEqual(calls, ["reconnect", "reconnect", "readiness", "readiness", "readiness", "readiness"]);
-  handlers.get("online")();
-  triggers();
-  const duringLatest = calls.length;
-  pending[1]();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(calls.length, duringLatest);
-  pending[2]();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(calls.length, duringLatest + 1);
-  assert.equal(calls.at(-1), "readiness");
+  const originals = new Map();
+  const replace = (name, value) => {
+    originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+  try {
+    replace("navigator", {});
+    replace("location", { protocol: "http:", hostname: "travel.test" });
+    replace("document", document);
+    replace("addEventListener", (name, callback) => handlers.set(name, callback));
+    replace("Blazor", { start() {} });
+    replace("Travel", undefined);
+    replace("setTimeout", (callback, delay) => { timers.set(delay, callback); return delay; });
+    replace("clearTimeout", delay => timers.delete(delay));
+    await import("../../../src/Travel.Web/wwwroot/app.js");
+    const pending = [];
+    const reconnect = { invokeMethodAsync(method) {
+      assert.equal(method, "Reconnect");
+      calls.push("reconnect");
+      return new Promise(resolve => pending.push(resolve));
+    } };
+    const readiness = { invokeMethodAsync(method) { assert.equal(method, "Revalidate"); calls.push("readiness"); return Promise.resolve(); } };
+    globalThis.Travel.listenReconnect(reconnect);
+    globalThis.Travel.watchReadiness(readiness, 100);
+    const triggers = () => { handlers.get("focus")(); documentHandlers.get("visibilitychange")(); timers.get(100)(); };
+    handlers.get("online")();
+    triggers();
+    assert.deepEqual(calls, ["reconnect"]);
+    handlers.get("online")();
+    pending[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    triggers();
+    assert.deepEqual(calls, ["reconnect", "reconnect"]);
+    globalThis.Travel.reconnectReadinessReady();
+    assert.deepEqual(calls, ["reconnect", "reconnect", "readiness"]);
+    triggers();
+    assert.deepEqual(calls, ["reconnect", "reconnect", "readiness", "readiness", "readiness", "readiness"]);
+    handlers.get("online")();
+    triggers();
+    const duringLatest = calls.length;
+    pending[1]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, duringLatest);
+    pending[2]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, duringLatest + 1);
+    assert.equal(calls.at(-1), "readiness");
+  } finally {
+    for (const [name, descriptor] of originals) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
 });
 
 function fakeIndexedDB() {
