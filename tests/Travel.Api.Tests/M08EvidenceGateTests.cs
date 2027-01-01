@@ -77,6 +77,55 @@ public sealed class M08EvidenceGateTests
         StringAssert.Contains(Section(gates, "## Issue map", null), "does not authorize a live provider");
     }
 
+    [TestMethod]
+    public void TripIt_api_documents_keep_provider_owner_and_fallback_gates_distinct()
+    {
+        var root = RepositoryRoot();
+        var qualification = File.ReadAllText(Path.Combine(root, "docs", "m08-tripit-api-qualification.md"));
+        var runbook = File.ReadAllText(Path.Combine(root, "docs", "m08-tripit-live-verification.md"));
+        var checklist = Section(qualification, "### Owner evidence and decision checklist", "## OAuth 1.0 and permission boundaries");
+        var recheck = Section(qualification, "## 2027-01-01 anonymous recheck (UTC)", "## Handoff and verification gates");
+        var gates = Section(runbook, "## 1. Gates and owner decisions", "## 2. Protected setup and operator boundaries");
+        var cases = Section(runbook, "## 3. Verification sequence", "## 4. Sanitized evidence and release rules");
+
+        StringAssert.Contains(qualification, "https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api");
+        StringAssert.Contains(qualification, "https://www.tripit.com/developer/termsOfUse");
+        StringAssert.Contains(qualification, "https://github.com/Jamula/Travel/pull/209");
+        StringAssert.Contains(qualification, "https://github.com/Jamula/Travel/pull/222");
+        StringAssert.Contains(qualification, "https://github.com/Jamula/Travel/issues/83#issuecomment-7996591217");
+        StringAssert.Contains(qualification, "https://github.com/Jamula/Travel/issues/99");
+        StringAssert.Contains(qualification, "m08-tripit-calendar.md");
+        StringAssert.Contains(qualification, "m08-pdf-extraction.md");
+        StringAssert.Contains(Normalize(qualification), "this gate is not an owner decision");
+        StringAssert.Contains(Normalize(qualification), "existing connections continue");
+        StringAssert.Contains(Normalize(checklist), "not permission to register an application that tripit says it no longer offers");
+        StringAssert.Contains(Normalize(checklist), "without enforceable permission, keep live access blocked");
+        StringAssert.Contains(Normalize(checklist), "#99 still needs a separate owner decision");
+        StringAssert.Contains(Normalize(recheck), "modified on fri, sep 25, 2026 at 6:08 pm");
+        StringAssert.Contains(Normalize(recheck), "no registration, price, current api terms or read-only grant was available anonymously");
+        StringAssert.Contains(Normalize(recheck), "no sign-in, registration, credential, provider contact, real trip data or call to `api.tripit.com` was performed");
+        StringAssert.Contains(Normalize(gates), "this is not a live go path or an owner no-go");
+        StringAssert.Contains(Normalize(gates), "**owner-blocked; not approved**");
+        StringAssert.Contains(Normalize(gates), "keep live access blocked; continue synthetic work");
+        StringAssert.Contains(Normalize(gates), "2026-12-23 at 13:55:12 utc");
+        StringAssert.Contains(Normalize(gates), "14:37:45 utc");
+        StringAssert.Contains(Normalize(gates), "no owner `not planned` or closure decision for #99 is recorded");
+        StringAssert.Contains(Normalize(gates), "no #83 owner no-go is recorded either");
+        StringAssert.Contains(Normalize(gates), "it did not supersede #99's live block");
+        StringAssert.Contains(gates, "https://github.com/Jamula/Travel/issues/99#issuecomment-7995214337");
+        StringAssert.Contains(gates, "https://github.com/Jamula/Travel/issues/99#issuecomment-7996591225");
+        StringAssert.Contains(runbook, "https://github.com/Jamula/Travel/issues/99#issuecomment-7995214337");
+        StringAssert.Contains(runbook, "https://github.com/Jamula/Travel/issues/99#issuecomment-7996591225");
+        StringAssert.Contains(Normalize(runbook), "an additional explicit owner decision is required to record `not planned`");
+        StringAssert.Contains(gates, "https://github.com/Jamula/Travel/pull/143");
+        StringAssert.Contains(gates, "https://github.com/Jamula/Travel/pull/218");
+        StringAssert.Matches(gates, new Regex(@"pull/143\).*?merged at `[a-f0-9]{64}`"));
+        foreach (var id in new[] { "L01", "L02", "L03", "L04", "L05", "L06", "L07" })
+            StringAssert.Contains(cases, "| " + id + " - ", id);
+        StringAssert.Contains(runbook, "`NOT RUN` for L01-L07");
+        Assert.IsFalse(runbook.Contains("| PASS |", StringComparison.Ordinal));
+    }
+
     private static string Section(string document, string start, string? end)
     {
         var from = document.IndexOf(start, StringComparison.Ordinal);
@@ -86,6 +135,9 @@ public sealed class M08EvidenceGateTests
         Assert.IsTrue(to > after, end);
         return document[after..to];
     }
+
+    private static string Normalize(string document) =>
+        string.Join(" ", document.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
 
     private static string RepositoryRoot()
     {

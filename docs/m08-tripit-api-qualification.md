@@ -7,7 +7,9 @@ no provider contact, registration, sign-in, credentials, live API calls or real
 trip data were used. **Owner update:** 2026-12-23 Pacific: the owner explicitly
 authorized live qualification and registration at **$0 only**, including review
 of current terms, scopes and credential custody. This does not authorize paid
-resources, secrets in chat, or live API verification.
+resources, secrets in chat, or live API verification. **Latest anonymous
+recheck:** 2027-01-01 UTC; the official help article and public API documents
+were readable, but current API terms and account/registration controls were not.
 
 ## Decision
 
@@ -39,6 +41,17 @@ evidenced.
 | Trip list and trip object | The [get](https://tripit.github.io/api/doc/v1/index.html#method_get) and [list](https://tripit.github.io/api/doc/v1/index.html#method_list) methods document trip IDs, list filters, individual objects and an optional trip-with-associated-objects read. | Documented retrieval; selected-trip access, data shape and account visibility require fixture and, separately, owner-approved live verification. |
 | Limits, terms and account requirements | The [status](https://tripit.github.io/api/doc/v1/index.html#http_status_codes_section), [pagination](https://tripit.github.io/api/doc/v1/index.html#pagination) and [Pro](https://tripit.github.io/api/doc/v1/index.html#pro_data_section) sections document account confirmation, page defaults and Pro-only data. The [official API Terms of Use link](https://www.tripit.com/developer/termsOfUse), identified in a [2017 TripIt contributor reply](https://github.com/tripit/api/issues/196#issuecomment-311788960), displayed sign-in to an anonymous visitor. | No public API quota, cost/eligibility policy, approval SLA or complete current API terms were verified. Do not assume unlimited access or that the use is permitted. |
 
+The checklist in open [PR #209](https://github.com/Jamula/Travel/pull/209) is
+retained below. The official public blocker was separately merged in
+[PR #222](https://github.com/Jamula/Travel/pull/222); it is not an owner
+decision. Neither PR establishes access, registration, credentials or a live
+run. The latest [issue #83 evidence comment](https://github.com/Jamula/Travel/issues/83#issuecomment-8247867918)
+records the earlier recheck, not an owner decision. The
+[owner's $0 authorization](https://github.com/Jamula/Travel/issues/83#issuecomment-7996591217)
+is limited to qualification/registration; the
+[owner's #99 live-verification gate](https://github.com/Jamula/Travel/issues/99#issuecomment-7996591225)
+remains separate.
+
 ## Owner-authorized $0 qualification recheck
 
 The 2026-12-23 anonymous recheck confirmed the following without signing in,
@@ -59,6 +72,22 @@ record sanitized evidence in [#83](https://github.com/Jamula/Travel/issues/83):
 registration availability/price, current terms, key issuance, read-only
 permission enforcement and credential custody. Never share passwords, tokens,
 consumer secrets or real trip data in GitHub, logs or chat.
+
+### Owner evidence and decision checklist
+
+This is a qualification checklist, not permission to register an application
+that TripIt says it no longer offers or to perform a #99 live call.
+@cyrusjamula can record sanitized evidence in #83; if a detail requires a
+protected channel, share only its safe reference, never credential values,
+private account/trip identifiers, booking data or raw responses.
+
+| Evidence | Minimum safe record and disposition |
+| --- | --- |
+| New developer access and $0 eligibility | Official help currently says new integrations are unavailable. Record whether the owner accepts this public blocker and whether any Travel-owned existing connection is evidenced (non-secret alias only). For an existing connection, record access/eligibility and cost as `not confirmed` unless supported; never assume $0 or issue credentials. Stop if any paid option is required. |
+| Current API terms and limits | Record the official link and terms version/effective date if shown; whether the intended per-authorized-user, non-competing import is permitted; retention/deletion obligations; published quota, retry guidance and account/Pro requirements. Public API terms currently require sign-in; record `not confirmed` if unavailable, not an assumed unlimited quota or permission. |
+| Enforceable read-only permission | Record provider confirmation or sanitized consent-screen wording for an actual read-only grant and how writes are prohibited for that token. Travel's GET-only allowlist is not proof of provider-side scope; do not try a mutation to prove denial. Without enforceable permission, keep live access blocked. |
+| Revocation and credential custody | Record the official provider account route/current UI wording or documentation; whether an official remote programmatic endpoint exists (otherwise `unverified`); and the owner-approved protected custody and revocation plan. Local deletion is distinct from provider revocation; do not guess an endpoint. |
+| Owner decision and #99 scope | @cyrusjamula should explicitly record `go` or `no-go` in #83 with a UTC date, sanitized references and remaining blockers. If no acceptable existing $0 path or enforceable permission is evidenced, record `no-go` and preserve `.ics`/PDF. #99 still needs a separate owner decision to mark live verification `not planned` or explicitly approve the live run; #83 registration/qualification approval is not that approval. |
 
 ## OAuth 1.0 and permission boundaries
 
@@ -168,7 +197,11 @@ Preserve the no-key, owner-provided TripIt `.ics` fallback. The
 [official TripIt export help](https://help.tripit.com/en/support/solutions/articles/103000063293)
 describes a website-only, per-trip, **one-time** export; itinerary changes are
 not reflected in calendar events after export. Do not call this automatic API
-sync or assume all booking details are present. [#88](https://github.com/Jamula/Travel/issues/88)
+sync or assume all booking details are present. The [calendar adapter](m08-tripit-calendar.md)
+needs no TripIt account, API key, token or provider network call.
+The [PDF extraction path](m08-pdf-extraction.md) supports local, no-network
+synthetic fixture processing; Azure is separate, disabled by default and not
+guaranteed $0. [#88](https://github.com/Jamula/Travel/issues/88)
 owns parser/fixture implementation; [#89](https://github.com/Jamula/Travel/issues/89)
 owns real-export compatibility and its sanitized owner-sample gate. The
 normalized import contract is [#87](https://github.com/Jamula/Travel/issues/87).
@@ -184,9 +217,10 @@ recheck does not replace the owner's confirmation and does not authorize #99.
 The [TripIt Help Center article "TripIt Public API"](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api)
 states: "The TripIt public API is no longer available for new developer
 integrations. Existing API connections will continue to function normally."
-The page shows "Modified on Fri, Sep 25 at 6:08 PM" and does not display a
-year; do not infer one. The article does not publish a fee, a read-only scope,
-current API terms, a quota, or a revocation procedure.
+The 2026-12-31 recheck saw "Modified on Fri, Sep 25 at 6:08 PM" without a
+displayed year; that observation is retained separately from the 2027-01-01
+recheck below. The article does not publish a fee, a read-only scope, current
+API terms, a quota, or a revocation procedure.
 
 Same-day anonymous observations, with no credentials submitted:
 
@@ -213,6 +247,19 @@ and are not the decision source:
 Do not treat those comments, screenshots, or third-party summaries as provider
 confirmation. The help-center article is the official public statement.
 
+## 2027-01-01 anonymous recheck (UTC)
+
+Only public documentation was read; no sign-in, registration, credential,
+provider contact, real trip data or call to `api.tripit.com` was performed.
+
+| Official URL | Observed result |
+| --- | --- |
+| [TripIt Public API help](https://help.tripit.com/en/support/solutions/articles/103000391296-tripit-public-api) | HTTP 200. The public page and its HTML now display `Modified on Fri, Sep 25, 2026 at 6:08 PM`; the statement about new developer integrations and continuation of existing connections is unchanged. No timezone for that page timestamp is shown. |
+| [API landing page](https://tripit.github.io/api/) and [v1 documentation](https://tripit.github.io/api/doc/v1/index.html) | Publicly readable; v1 documents OAuth 1.0 and GET trip/object access. It does not override the help-center new-integration blocker or establish current key issuance, terms or read-only enforcement. |
+| [Developer portal](https://www.tripit.com/developer) and [API Terms of Use](https://www.tripit.com/developer/termsOfUse) | Both displayed the TripIt sign-in form. No registration, price, current API terms or read-only grant was available anonymously. |
+| [Account creation](https://www.tripit.com/account/create) and [account applications](https://www.tripit.com/account/edit/section/applications) | HTTP 403 to the anonymous tool. This does not establish owner access or availability; the latter is still only a historical revocation route in TripIt's public contributor reply. |
+| [Privacy statement](https://www.tripit.com/uhp/privacyPolicy) and [individual-trip calendar export](https://help.tripit.com/en/support/solutions/articles/103000063293) | Publicly readable; the privacy statement is effective 2025-09-12, and the export article describes a website-only per-trip, one-time `.ics` export without subsequent itinerary synchronization. Neither establishes API permission. |
+
 **Blocker:** a new $0 Travel application is not available on that published
 statement. Do not register, contact TripIt, or request an exception from this
 issue. If an existing Travel-owned connection is later evidenced, current
@@ -228,12 +275,18 @@ sync.
   does not evidence a registration, a key, or an owner no-go. Owner
   confirmation of the help-article reading is still required before anyone
   records an owner no-go or closes this issue. No credential or live call is
-  authorized.
-- **#84:** independent fixture implementation can proceed. It should cover
+  authorized. An explicit owner decision is required for closure; it has not
+  been recorded in the issue comments.
+- **#84:** the independent fixture adapter was merged in
+  [PR #143](https://github.com/Jamula/Travel/pull/143), revision
+  `10274a6d3bb40b10c0a85c9a5cd2db09cae467c3dd710248fdbccd98c2e2c94a`.
+  It covers
   OAuth 1.0 flow/denial, trip selection, object fields, missing data,
-  pagination and surfaced throttling/denial using synthetic data. It must
-  distinguish local token deletion from owner-side revocation; no remote
-  endpoint should be invented. The #87 normalized contract remains separate.
+  pagination and surfaced throttling/denial using synthetic data. Local token
+  deletion is distinct from owner-side revocation; no remote endpoint was
+  verified. [PR #218](https://github.com/Jamula/Travel/pull/218) remains open
+  for additional selected-trip isolation; it is not merged evidence. The #87
+  normalized contract remains separate.
 - **#99:** requires #83's owner-approved qualification **and** #84's
   implementation. Official help says a new integration is unavailable, and
   Travel has no evidenced existing connection, so do not start registration or
