@@ -279,13 +279,20 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     {
         var principal = Http.Principal(context);
         var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
-        var ownedTrips = new List<string>();
+        var owned = new List<string>();
         var cleanupPending = false;
-        try { ownedTrips.AddRange(await PdfDraftStore.OwnedTrips(data, principal.UserId, token)); }
+        try
+        {
+            foreach (var tripId in drafts.ActiveTrips())
+            {
+                var role = (await data.Query(Sql.Member, [tripId, principal.UserId], token)).First?.Text("role");
+                if (role == "owner") owned.Add(tripId);
+            }
+        }
         catch (DataUnavailableException) { cleanupPending = true; }
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
-        foreach (var trip in ownedTrips) drafts.DeleteTrip(trip);
+        foreach (var tripId in owned) drafts.DeleteTrip(tripId);
         drafts.InvalidatePending(principal.UserId);
         if (cleanupPending) drafts.QueueLogoutCleanup(principal.UserId);
         Http.ClearCookies(context);
