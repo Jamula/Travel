@@ -2960,6 +2960,44 @@ public sealed class PdfImportTests
         Assert.IsTrue(retained[0].Lines.Contains("Category: Flight"));
     }
 
+    [TestMethod]
+    public async Task Provider_page_order_and_overlapping_boundaries_are_fail_closed()
+    {
+        const string unordered = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+                {"pageNumber":2,"lines":[{"content":"Destination: JFK"}]},
+                {"pageNumber":1,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}
+            """;
+        var ordered = await ReadLayout(new FakeHandler { Layout = unordered });
+        CollectionAssert.AreEqual(new[] { 1, 2 }, ordered.Select(page => page.Page).ToArray());
+        Assert.AreEqual("JFK", PdfCandidates.Extract(ordered).Single().Fields.Single(field => field.Name == "destination").Value);
+
+        const string overlap = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]},{"pageNumber":2,"lines":[]}],
+              "tables":[
+                {"cells":[{"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":1,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":100,"length":3}]}]},
+                {"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":90,"length":8}]},
+                  {"rowIndex":0,"columnIndex":1,"content":"lodging","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":100,"length":7}]}]}
+              ]}}
+            """;
+        var crossed = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler { Layout = overlap }));
+        Assert.AreEqual("pdf_unsupported_layout", crossed.Code);
+
+        const string categoryOnly = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: flight"},{"content":"Origin: SIN","spans":[{"offset":40,"length":11}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"cruise","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var unplaced = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler { Layout = categoryOnly }));
+        Assert.AreEqual("pdf_unsupported_layout", unplaced.Code);
+    }
+
     private static AzurePdfLayoutProvider ApprovedProvider(FakeHandler handler) => new(new HttpClient(handler), Options.Create(new TravelOptions
     {
         PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
