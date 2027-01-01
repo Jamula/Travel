@@ -280,20 +280,16 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
         var ownedTrips = new List<string>();
+        var cleanupPending = false;
         if (drafts.Count > 0)
         {
-            QueryResult memberships;
-            try { memberships = await data.Query(Sql.Memberships, [principal.UserId], token); }
-            catch (DataUnavailableException)
-            {
-                // The membership snapshot can be unavailable during legacy backfill; trip reads do not require that index.
-                memberships = await data.Query(Sql.Trips, [principal.UserId], token);
-            }
-            ownedTrips.AddRange(memberships.Rows.Where(row => row.Text("role") == "owner").Select(row => row.Text("id")));
+            try { ownedTrips.AddRange(await PdfDraftStore.OwnedTrips(data, principal.UserId, token)); }
+            catch (DataUnavailableException) { cleanupPending = true; }
         }
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
         foreach (var trip in ownedTrips) drafts.DeleteTrip(trip);
+        if (cleanupPending) drafts.QueueLogoutCleanup(principal.UserId);
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }

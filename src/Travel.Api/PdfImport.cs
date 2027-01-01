@@ -1765,13 +1765,18 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     private static PdfImportException InvalidTable() => new("pdf_provider_unavailable", "The approved Azure layout service returned an invalid table.", 503);
 }
 
-public interface IPdfDraftSweep { int Sweep(); }
+public interface IPdfDraftSweep
+{
+    int Sweep();
+    Task RetryCleanup(CancellationToken token) => Task.CompletedTask;
+}
 
-public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
+public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = null) : IPdfDraftSweep
 {
     public const int Capacity = 1000;
     private readonly ConcurrentDictionary<string, PdfDraft> entries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> generations = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> logoutCleanup = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> pins = new(StringComparer.Ordinal);
     private readonly object gate = new();
     internal Action<string>? BeforeAdmit { get; set; }
@@ -1847,6 +1852,32 @@ public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
 
     public int Count => entries.Count;
 
+    internal static async Task<string[]> OwnedTrips(IWorkerGateway data, string user, CancellationToken token)
+    {
+        QueryResult memberships;
+        try { memberships = await data.Query(Sql.Memberships, [user], token); }
+        catch (DataUnavailableException) { memberships = await data.Query(Sql.Trips, [user], token); }
+        return memberships.Rows.Where(row => row.Text("role") == "owner").Select(row => row.Text("id")).ToArray();
+    }
+
+    internal void QueueLogoutCleanup(string user) => logoutCleanup.TryAdd(user, 0);
+
+    public async Task RetryCleanup(CancellationToken token)
+    {
+        if (entries.IsEmpty)
+        {
+            logoutCleanup.Clear();
+            return;
+        }
+        if (data is null) return;
+        foreach (var user in logoutCleanup.Keys)
+        {
+            var trips = await OwnedTrips(data, user, token);
+            foreach (var trip in trips) DeleteTrip(trip);
+            logoutCleanup.TryRemove(user, out _);
+        }
+    }
+
     public int DeleteTrip(string tripId)
     {
         lock (gate)
@@ -1898,7 +1929,11 @@ public sealed class PdfDraftSweeper(IPdfDraftSweep store, TimeProvider? clock = 
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                try { store.Sweep(); }
+                try
+                {
+                    store.Sweep();
+                    await store.RetryCleanup(stoppingToken);
+                }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
                 catch (Exception) { logger?.LogWarning("PDF draft cleanup {Operation} {Outcome}", "pdf_import.sweep", "failed"); }
             }
