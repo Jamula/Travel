@@ -652,9 +652,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             Action? dispatched = current is null ? null : () => ReconnectReady(trip, current);
             var result = operation switch
             {
-                "message" => await MessageAsync(trip, mutation.Payload.GetProperty("kind").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Key, dispatched) is { } message ? (message.Status, message.Error) : (0, null),
-                "trip.edit" => await EditTripAsync(trip, mutation.Payload.GetProperty("title").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key, dispatched) is { } edit ? (edit.Status, edit.Error) : (0, null),
-                _ => await EditMessageAsync(trip, mutation.Payload.GetProperty("message").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key, dispatched) is { } edit ? (edit.Status, edit.Error) : (0, null)
+                "message" => Outcome(await MessageAsync(trip, mutation.Payload.GetProperty("kind").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Key, dispatched)),
+                "trip.edit" => Outcome(await EditTripAsync(trip, mutation.Payload.GetProperty("title").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key, dispatched)),
+                _ => Outcome(await EditMessageAsync(trip, mutation.Payload.GetProperty("message").GetString()!, mutation.Payload.GetProperty("body").GetString()!, mutation.Payload.GetProperty("revision").GetInt64(), mutation.Key, dispatched))
             };
             if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
             if (result.Status is >= 200 and < 300)
@@ -693,6 +693,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         return done > 0 ? ReplayResult(200, start) : 0;
     }
+    private static (int Status, string? Error) Outcome<T>(ApiResult<T> result) => (result.Status, result.Error);
     private async Task<bool> ReplayAuthorized(string user, int authorization)
     {
         await authorizationGate.WaitAsync();

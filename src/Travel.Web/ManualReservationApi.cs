@@ -14,19 +14,25 @@ public sealed partial class TravelApi
         if (result.IsSuccess && (result.Value?.Reservations is null || result.Value.Conflicts is null))
             return new(result.Status, null, "The service returned an unreadable response.");
         if (result.Status == 403) NotifyTripAccessDenied(trip, 403, authorization);
-        if (result.Status is 403 or 404 && reconnect != ReconnectSequence(trip))
+        if (result.Status is 403 or 404)
         {
-            var current = await DelayedDenial(trip, result.Status, authorization: authorization) ?? await TripAsync(trip, false);
-            if (current.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, current.Status, clearDenied, delayed: true);
-            if (current.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
-            return new(current.Status, null, current.Error);
-        }
-        if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status, authorization: authorization) is { } direct)
-        {
-            if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status, authorization);
-            if (direct.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, direct.Status, clearDenied, delayed: true);
-            if (direct.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
-            return new(direct.Status, null, direct.Error);
+            if (authorization != AuthorizationGeneration) return result;
+            var changed = reconnect != ReconnectSequence(trip);
+            var access = await DelayedDenial(trip, result.Status, authorization: authorization);
+            var delayed = access is not null || changed;
+            if (access is null && (changed || result.Status == 404)) access = await TripAsync(trip, false);
+            if (access?.Status is 403 or 404 && !delayed && reconnect != ReconnectSequence(trip))
+            {
+                delayed = true;
+                access = await DelayedDenial(trip, access.Status, authorization: authorization) ?? access;
+            }
+            if (access is not null)
+            {
+                if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
+                if (access.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, access.Status, clearDenied, delayed);
+                if (access.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
+                return delayed ? new(access.Status, null, access.Error) : result with { AccessVerified = false };
+            }
         }
         if (authorization != AuthorizationGeneration) return result;
         if (result.Status == 401)
@@ -35,19 +41,7 @@ public sealed partial class TravelApi
             return result with { AccessStatus = 401 };
         }
         if (result.Status == 403) return result with { AccessStatus = 403 };
-        if (result.Status != 404) return result;
-        var access = await TripAsync(trip, false);
-        if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
-        if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, authorization: authorization) is { } refreshed)
-        {
-            access = refreshed;
-            if (access.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, access.Status, clearDenied, delayed: true);
-        }
-        if (authorization != AuthorizationGeneration) return result;
-        if (access.Status is not (401 or 403 or 404)) return result with { AccessVerified = access.IsSuccess };
-        if (access.Status == 401 && clearDenied) await ClearPrivateAsync(authorization);
-        else if (access.Status is 403 or 404 && clearDenied) await ForgetTripAsync(trip, authorization);
-        return result with { AccessStatus = access.Status };
+        return result;
     }
     private async Task<ApiResult<ManualReservationList>> ReservationDenial(ApiResult<ManualReservationList> result, string trip, int authorization, int access, bool clearDenied, bool delayed = false)
     {
