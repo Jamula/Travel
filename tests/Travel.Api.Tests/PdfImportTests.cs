@@ -3785,6 +3785,25 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Raw_split_hyphenated_and_fragment_private_values_are_not_supported_fields()
+    {
+        var split = PdfCandidates.Extract([new(1, ["Category: flight", "Booking reference", "XY123", "Flight number: XY123"])]);
+        Assert.IsFalse(split.Any(item => item.Fields.Any(field => field.Name == "flightNumber" && field.Value is not null)));
+        var fragment = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Synthetic Person", "Property: Synthetic"])]);
+        Assert.IsFalse(fragment.Any(item => item.Fields.Any(field => field.Name == "property" && field.Value is not null)));
+        var hyphen = PdfCandidates.Extract([new(1, ["Category: lodging", "Property: Guest-name Alice", "Property: Booking-reference 123456"])]);
+        Assert.IsFalse(JsonSerializer.Serialize(hyphen).Contains("Alice", StringComparison.Ordinal));
+        Assert.IsFalse(JsonSerializer.Serialize(hyphen).Contains("123456", StringComparison.Ordinal));
+        const string inline = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: lodging"},{"content":"Property: 123456"}]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Booking reference 123456","boundingRegions":[{"pageNumber":1}]}]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = inline });
+        Assert.IsFalse(JsonSerializer.Serialize(pages).Contains("123456", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task Table_and_single_field_boundaries_reject_crossings_and_inline_private_values()
     {
         const string table = """

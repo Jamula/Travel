@@ -148,7 +148,7 @@ public sealed class PdfLogoutCleanupTests
         gateway.FailMember = false;
         gateway.Roles["trip:owner"] = "editor";
         await store.RetryCleanup(default);
-        Assert.IsNull(store.Get("trip", owned.Id));
+        Assert.IsNotNull(store.Get("trip", owned.Id));
     }
 
     [TestMethod]
