@@ -149,14 +149,19 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         {
             if (direct.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, direct.Status);
             if (direct.IsSuccess) return result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true);
-            return new(result.Status, null, result.Error);
+            return new(direct.Status, null, direct.Error);
         }
         if (result.Status == 401) return await DocumentDenial(result, trip, generation, result.Status);
         if (result.Status is not (403 or 404)) return new(result.Status, result.Value?.Documents, result.Error);
         var access = await TripAsync(trip, false);
         if (await SessionReplaced(generation, false)) return SuppressedDocuments();
         if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, generation);
-        if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, authorization: generation) is { } refreshed) access = refreshed;
+        if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, authorization: generation) is { } refreshed)
+        {
+            if (refreshed.IsSuccess) return result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true);
+            if (refreshed.Status is not (401 or 403 or 404)) return new(refreshed.Status, null, refreshed.Error);
+            access = refreshed;
+        }
         if (access.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, access.Status);
         if (result.Status == 403) return await DocumentDenial(result, trip, generation, 403);
         return new(result.Status, result.Value?.Documents, result.Error, AccessVerified: access.IsSuccess);

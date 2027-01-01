@@ -2684,7 +2684,36 @@ public sealed class TravelApiTests
         await Task.Delay(100);
         api.EndReconnect("trip", reconnect);
         var result = await documents.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.AreEqual(initial == 403 && parent == 200 ? 0 : initial, result.Status);
+        Assert.AreEqual(parent == 200 ? initial == 403 ? 0 : initial : parent, result.Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 503)]
+    public async Task Documents_original_403_during_parent_probe_preserves_restored_or_inconclusive_access(int initial, int parent)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/documents")) return Task.FromResult(new HttpResponseMessage((HttpStatusCode)initial));
+            if (!started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)parent));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var documents = api.DocumentsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        await Task.Delay(100);
+        api.EndReconnect("trip", reconnect);
+        var result = await documents.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(parent == 200 ? 0 : parent, result.Status);
         Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
     }
 
