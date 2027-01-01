@@ -284,18 +284,24 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (result.Status is 403 or 404)
             {
                 NotifyTripAccessDenied(trip, result.Status, authorization);
-                if (await DelayedDenial(trip, result.Status, token, authorization) is { } stale)
+                sessionSequence = Interlocked.Read(ref latestSessionRequest);
+                if (await DelayedDenial(trip, result.Status, token, authorization, sessionSequence) is { } stale)
                 {
-                    if (stale.Status == 401) return await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest));
+                    if (token.IsCancellationRequested || generation != readinessGeneration || authorization != AuthorizationGeneration) return new(0, null, null);
+                    if (stale.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
                     if (stale.Status is 403 or 404)
                     {
+                        if (!CurrentSession(sessionSequence)) return new(0, null, null);
                         await ForgetTripAsync(trip, authorization);
                         return new(result.Status, null, result.Error, stale.Status);
                     }
                     return stale.IsSuccess ? await FreshReadiness(trip) : new(stale.Status, null, stale.Error);
                 }
-                var parent = await TripAsync(trip, false);
-                if (parent.Status == 401) return await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest));
+                if (token.IsCancellationRequested || generation != readinessGeneration || authorization != AuthorizationGeneration) return new(0, null, null);
+                sessionSequence = Interlocked.Read(ref latestSessionRequest);
+                var parent = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
+                if (token.IsCancellationRequested || generation != readinessGeneration || authorization != AuthorizationGeneration || !CurrentSession(sessionSequence)) return new(0, null, null);
+                if (parent.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
                 if (parent.Status is 403 or 404)
                 {
                     await ForgetTripAsync(trip, authorization);
@@ -353,7 +359,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     private Task<ApiResult<TripReadiness>> FreshReadiness(string trip)
     {
         if (readinessRequest is { IsCompleted: false }) readinessRequest = null;
-        return ReadinessRequest(trip);
+        return ReadinessAsync(trip);
     }
     private async Task<ApiResult<TripReadiness>> ReadinessRevoked(ApiResult<TripReadiness> result, int authorization, long sessionSequence)
     {

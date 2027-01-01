@@ -267,6 +267,38 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public async Task Reservation_inflight_401_waits_for_reconnect_then_rereads_without_a_session_probe()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var sessions = 0;
+        var runtime = new Runtime();
+        var api = new TravelApi(new HttpClient(new Handler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") { sessions++; return Task.FromResult(JsonResponse("""{"userId":"synthetic-user"}""")); }
+            if (Interlocked.Increment(ref reads) == 1)
+            {
+                started.TrySetResult(Task.CompletedTask);
+                return pending.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"reservations":[],"conflicts":[]}"""));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var list = api.ReservationsAsync("trip", false);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        await Task.Delay(100);
+        Assert.IsFalse(list.IsCompleted);
+        api.EndReconnect("trip", reconnect);
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(200, result.Status);
+        Assert.AreEqual(0, sessions);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Reservation_delayed_parent_denial_rechecks_newer_generation_before_cleanup()
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
