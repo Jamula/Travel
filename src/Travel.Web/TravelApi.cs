@@ -150,6 +150,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (result.Status is 403 or 404 && !CurrentSession(sessionSequence))
             return await RevalidatedDocuments(trip, result, generation, result.Status);
         if (result.Status == 403) NotifyTripAccessDenied(trip, 403, generation);
+        if (result.Status == 403 && ReconnectWaitAsync(trip) is null)
+            return await DocumentDenial(result, trip, generation, 403, sessionSequence);
         if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status, authorization: generation) is { } direct)
         {
             if (direct.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, direct.Status, Interlocked.Read(ref latestSessionRequest));
@@ -345,6 +347,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 if (await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } stale) access = stale;
                 else access = await RecheckTripAccess(trip, token);
             }
+            if (access.Code == "stale") return new(0, null, null);
             if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
             if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } refreshed)
             {

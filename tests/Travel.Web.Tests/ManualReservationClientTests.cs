@@ -299,6 +299,38 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public async Task Reservation_retry_401_follows_a_replacement_reconnect_before_session_cleanup()
+    {
+        var first = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstStarted = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retry = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retryStarted = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var runtime = new Runtime();
+        var api = new TravelApi(new HttpClient(new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session") return Task.FromResult(JsonResponse("""{"userId":"synthetic-user"}"""));
+            var read = Interlocked.Increment(ref reads);
+            if (read == 1) { firstStarted.TrySetResult(Task.CompletedTask); return first.Task; }
+            if (read == 2) { retryStarted.TrySetResult(Task.CompletedTask); return retry.Task; }
+            return Task.FromResult(JsonResponse("""{"reservations":[],"conflicts":[]}"""));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var list = api.ReservationsAsync("trip", false);
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var initial = api.BeginReconnect("trip");
+        first.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        api.EndReconnect("trip", initial);
+        await retryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var replacement = api.BeginReconnect("trip");
+        retry.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        await Task.Delay(100);
+        Assert.IsFalse(list.IsCompleted);
+        api.EndReconnect("trip", replacement);
+        Assert.AreEqual(200, (await list.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     [DataRow(401)]
     [DataRow(403)]
     [DataRow(404)]

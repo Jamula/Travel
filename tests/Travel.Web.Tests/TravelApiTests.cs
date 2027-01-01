@@ -974,6 +974,23 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Documents_current_403_is_immediate_without_waiting_for_parent_lookup()
+    {
+        var runtime = new PrivateRuntime();
+        var requests = new List<string>();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var result = await api.DocumentsAsync("trip").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(403, result.AccessStatus);
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/documents" }, requests);
+        Assert.IsTrue(runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     [DataRow(401)]
     [DataRow(403)]
     [DataRow(404)]
@@ -2696,10 +2713,16 @@ public sealed class TravelApiTests
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var document = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var documentStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var runtime = new PrivateRuntime();
         var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
         {
-            if (request.RequestUri!.AbsolutePath.EndsWith("/documents")) return Task.FromResult(new HttpResponseMessage((HttpStatusCode)initial));
+            if (request.RequestUri!.AbsolutePath.EndsWith("/documents"))
+            {
+                documentStarted.TrySetResult();
+                return document.Task;
+            }
             if (!started.Task.IsCompleted)
             {
                 started.TrySetResult();
@@ -2708,6 +2731,11 @@ public sealed class TravelApiTests
             return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)parent));
         })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
         var documents = api.DocumentsAsync("trip");
+        await documentStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var initialReconnect = api.BeginReconnect("trip");
+        document.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
+        await Task.Delay(100);
+        api.EndReconnect("trip", initialReconnect);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var reconnect = api.BeginReconnect("trip");
         pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
@@ -3096,7 +3124,7 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
-    public async Task Superseding_reconnect_removes_old_operation_entries()
+    public void Superseding_reconnect_removes_old_operation_entries()
     {
         var api = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK))) { BaseAddress = new Uri("https://travel.test/") });
         var operations = (System.Collections.Concurrent.ConcurrentDictionary<long, TaskCompletionSource>)typeof(TravelApi)
@@ -3114,7 +3142,7 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
-    public async Task Superseding_reconnect_releases_only_the_captured_trip_and_replay()
+    public void Superseding_reconnect_releases_only_the_captured_trip_and_replay()
     {
         var api = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK))) { BaseAddress = new Uri("https://travel.test/") });
         api.SupersedeReconnect("trip");

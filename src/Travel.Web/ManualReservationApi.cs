@@ -15,8 +15,7 @@ public sealed partial class TravelApi
         while (result.Status == 401 && (ReconnectWaitAsync(trip) is not null || reconnect != ReconnectSequence(trip)))
         {
             retried = true;
-            var gate = ReconnectWaitAsync(trip);
-            if (gate is not null) await gate;
+            await WaitForReconnect(trip);
             reconnect = ReconnectSequence(trip);
             result = await GetAsync<ManualReservationList>($"api/v1/trips/{Uri.EscapeDataString(trip)}/reservation-editor");
         }

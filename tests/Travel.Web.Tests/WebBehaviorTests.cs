@@ -1595,6 +1595,33 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_stale_itinerary_401_revalidates_session_after_a_newer_refresh()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("selectedItinerary", Entry());
+        host.Set<Trip>("itineraryTitle", "Synthetic edit");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/itinerary/entry", StringComparison.Ordinal) && method == HttpMethod.Patch && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.MutationStatus = 401;
+        host.SessionStatus = 401;
+        var pending = host.Invoke<Trip>("SaveItinerary");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        release.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Trip_refresh_releases_held_session_preflight_with_an_empty_queue()
     {
         await using var host = new Host();
