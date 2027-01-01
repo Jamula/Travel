@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Reflection;
 using System.Text;
@@ -706,6 +707,59 @@ public sealed class TravelApiTests
         release.SetResult(JsonResponse("""{"tripId":"trip","suitableOptions":[],"dietaryStatus":"unverified","transferBuffers":[]}"""));
         await expiring;
         await renderer.Dispatcher.InvokeAsync(() => Assert.IsTrue(renderer.HasText(page, "No transfer buffer evidence is available.")));
+    }
+
+    [TestMethod]
+    public async Task Dietary_transfer_refresh_revalidates_when_watched_deadline_elapsed_before_its_callback()
+    {
+        var refresh = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reload = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncStubHandler((_, _) =>
+        {
+            var count = Interlocked.Increment(ref requests);
+            if (count == 1) return Task.FromResult(JsonResponse(ConfirmedReadiness()));
+            if (count == 2) return refresh.Task;
+            return reload.Task;
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var page = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.Mount();
+            await renderer.Render(root, (_, _) => Task.CompletedTask);
+            return root;
+        });
+        var deadline = renderer.Deadline(page);
+        var refreshing = renderer.Invoke(page, "Refresh");
+        Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref requests) >= 2, TimeSpan.FromSeconds(5)));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsNotNull(deadline);
+            Assert.IsFalse(deadline.IsCancellationRequested);
+            Assert.IsFalse(renderer.DeadlineFired(page));
+            Assert.IsTrue(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            renderer.ElapseWatchedDeadline(page);
+        });
+        refresh.SetResult(JsonResponse(StaggeredReadiness(true)));
+        await refreshing;
+        Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref requests) >= 3, TimeSpan.FromSeconds(5)));
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.DeadlineFired(page));
+            Assert.IsTrue(renderer.HasText(page, "Loading dietary and transfer options…"));
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+            Assert.IsFalse(renderer.HasText(page, "Synthetic transfer"));
+        });
+        reload.SetResult(JsonResponse("""{"tripId":"trip","suitableOptions":[],"dietaryStatus":"unverified","transferBuffers":[]}"""));
+        var replaced = false;
+        for (var attempt = 0; attempt < 50 && !replaced; attempt++)
+        {
+            await Task.Delay(20);
+            replaced = await renderer.Dispatcher.InvokeAsync(() => renderer.HasText(page, "No transfer buffer evidence is available."));
+        }
+        Assert.IsTrue(replaced);
     }
 
     private static string StaggeredReadiness(bool dietaryExpired)
@@ -2735,6 +2789,11 @@ public sealed class TravelApiTests
             .Select(frame => frame.FrameType == RenderTreeFrameType.Text ? frame.TextContent : frame.MarkupContent));
         public CancellationTokenSource Deadline(int id) => (CancellationTokenSource)typeof(DietaryTransferReadiness)
             .GetField("deadline", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(components[id])!;
+        public bool DeadlineFired(int id) => (bool)typeof(DietaryTransferReadiness)
+            .GetField("deadlineFired", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(components[id])!;
+        public void ElapseWatchedDeadline(int id) => typeof(DietaryTransferReadiness)
+            .GetField("watchedDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(components[id], (Stopwatch.GetTimestamp() - Stopwatch.Frequency, TimeSpan.FromSeconds(1)));
         public Task Invoke(int id, string name, params object?[] args) => Dispatcher.InvokeAsync(async () =>
         {
             var method = typeof(DietaryTransferReadiness).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
