@@ -139,12 +139,16 @@ internal static class CosmosCommands
                     [CosmosRow.Map(("id", session.Text("id")), ("user_id", session.Text("user_id")), ("csrf_hash", session.Text("csrf_hash")),
                         ("expires_at", session.Text("expires_at")), ("is_owner", user.Number("is_owner")))] : [];
             case "session-member":
-                var memberSessions = await c.List("session");
-                var memberSession = memberSessions.FirstOrDefault(row => row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
-                    Active(row.Text("expires_at"), S(a[1])) && row.Text("user_id") == S(a[2]));
+                var memberSession = await ActiveMemberSession(c, a);
                 if (memberSession is null) return [];
-                var memberRole = await c.Member(S(a[3]), memberSession.Text("user_id"));
-                return memberRole is null ? [] : [CosmosRow.Map(("role", memberRole.Text("role")))];
+                var memberRole = await c.FreshMember(S(a[3]), memberSession.Text("user_id"));
+                if (memberRole is null) return [];
+                var confirmedSession = await ActiveMemberSession(c, a);
+                if (confirmedSession is null || confirmedSession.Key != memberSession.Key || confirmedSession.ETag != memberSession.ETag ||
+                    confirmedSession.Text("user_id") != memberSession.Text("user_id")) return [];
+                var confirmedRole = await c.FreshMember(S(a[3]), confirmedSession.Text("user_id"));
+                if (confirmedRole is null || confirmedRole.Text("role") != memberRole.Text("role") || confirmedRole.ETag != memberRole.ETag) return [];
+                return [CosmosRow.Map(("role", confirmedRole.Text("role")))];
             case "invite-target":
                 var invite = await c.Invite(S(a[0]));
                 return invite is not null && invite.Text("consumed_at") is null && Active(invite.Text("expires_at"), S(a[1])) &&
@@ -366,6 +370,13 @@ internal static class CosmosCommands
             ("created_at", now), ("revoked_at", null), ("revoked_by", null)));
     private static void Recovery(CosmosContext c, string hash, string user, string expiry, string now) =>
         c.New("recovery", [hash], CosmosRow.Map(("token_hash", hash), ("user_id", user), ("expires_at", expiry), ("created_at", now), ("used_at", null)));
+
+    private static async Task<CosmosRow?> ActiveMemberSession(CosmosContext c, object?[] a)
+    {
+        var sessions = await c.FreshList("session");
+        return sessions.FirstOrDefault(row => row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
+            Active(row.Text("expires_at"), S(a[1])) && row.Text("user_id") == S(a[2]));
+    }
 
     internal static string? S(object? value) => value as string;
     internal static long N(object? value) => CosmosRow.OptionalNumber(value) ?? 0;
