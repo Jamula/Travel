@@ -2837,6 +2837,90 @@ public sealed class PdfImportTests
         Assert.AreEqual("pdf_unsupported_layout", split.Code);
     }
 
+    [TestMethod]
+    public async Task New_pdf_review_boundaries_and_private_pairs_fail_closed()
+    {
+        const string page = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":26,"lines":[]}]}}
+            """;
+        var invalid = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler { Layout = page }));
+        Assert.AreEqual("pdf_provider_unavailable", invalid.Code);
+
+        const string samePage = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: flight","spans":[{"offset":0,"length":16}]},
+                {"content":"Category: lodging","spans":[{"offset":50,"length":17}]},
+                {"content":"JFK","spans":[{"offset":100,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":2,"kind":"columnHeader","content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":6}]},
+                {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":3}]},
+                {"rowIndex":1,"columnIndex":2,"content":"JFK","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":100,"length":3}]}
+              ]}]}}
+            """;
+        var crossed = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler { Layout = samePage }));
+        Assert.AreEqual("pdf_unsupported_layout", crossed.Code);
+
+        const string fragments = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: lodging"},{"content":"Property: Alice"},{"content":"Smith"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var wrapped = await ReadLayout(new FakeHandler { Layout = fragments });
+        Assert.IsFalse(JsonSerializer.Serialize(wrapped).Contains("Alice", StringComparison.Ordinal));
+
+        const string unpaged = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: lodging"},{"content":"Property: Alice Smith"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Guest"},
+                {"rowIndex":0,"columnIndex":1,"content":"Alice Smith"}
+              ]}]}}
+            """;
+        var unknown = await ReadLayout(new FakeHandler { Layout = unpaged });
+        Assert.IsFalse(JsonSerializer.Serialize(unknown).Contains("Alice", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Multi_pair_forms_and_known_multiword_headers_stay_distinct()
+    {
+        const string form = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Hilton","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Alice","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":0,"content":"Guest","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":1,"content":"Bob","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":2,"content":"Booking reference","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":3,"content":"ABC123","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var mapped = await ReadLayout(new FakeHandler { Layout = form });
+        Assert.IsFalse(JsonSerializer.Serialize(mapped).Contains("Guest", StringComparison.Ordinal));
+        Assert.IsFalse(JsonSerializer.Serialize(mapped).Contains("ABC123", StringComparison.Ordinal));
+
+        const string headers = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Booking reference","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Hilton","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"ABC123","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var titled = await ReadLayout(new FakeHandler { Layout = headers });
+        var stay = PdfCandidates.Extract([new(1, ["Category: lodging"]), .. titled]).Single();
+        Assert.AreEqual("Hilton", stay.Fields.Single(field => field.Name == "property").Value);
+        Assert.IsFalse(JsonSerializer.Serialize(stay).Contains("ABC123", StringComparison.Ordinal));
+    }
+
     private static AzurePdfLayoutProvider ApprovedProvider(FakeHandler handler) => new(new HttpClient(handler), Options.Create(new TravelOptions
     {
         PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
