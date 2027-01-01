@@ -368,6 +368,14 @@ public sealed class PdfLogoutCleanupTests
     [TestMethod]
     public async Task Timed_out_ownership_reads_back_off_and_rotate_to_the_next_user()
     {
+        var samples = new List<string>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Name == "travel.pdf_import.access.count") meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) => samples.Add(string.Join(" ", tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}"))));
+        listener.Start();
         var gateway = new Gateway();
         gateway.Roles["healthy:healthy"] = "owner";
         var clock = new TestClock();
@@ -385,6 +393,7 @@ public sealed class PdfLogoutCleanupTests
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cancellation.Cancel();
         await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => retry);
+        Assert.IsTrue(samples.Any(sample => sample.Contains("operation=pdf_import.sweep", StringComparison.Ordinal) && sample.Contains("outcome=cancelled", StringComparison.Ordinal)));
         await sweep.RetryCleanup(default);
         Assert.IsNull(store.Get("healthy", healthy.Id));
         Assert.IsNotNull(store.Get("slow", slow.Id));

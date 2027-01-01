@@ -4620,6 +4620,56 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Private_exclusions_respect_placement_fragments_and_wrapped_values()
+    {
+        var table = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"lodging","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":1,"content":"Alice","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var unplaced = await ReadLayout(new FakeHandler { Layout = table });
+        Assert.IsFalse(PdfCandidates.Extract(unplaced).Any(item => item.Fields.Any(field => field.Name == "property" && field.Value == "Alice")));
+        const string placed = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+              {"pageNumber":1,"lines":[{"content":"Property: Booking reference SIN","spans":[{"offset":0,"length":28}]}]},
+              {"pageNumber":2,"lines":[{"content":"Category: flight","spans":[{"offset":100,"length":16}]},
+                {"content":"Origin: SIN","spans":[{"offset":150,"length":11}]}]}],
+              "tables":[
+                {"cells":[{"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":8}]},
+                  {"rowIndex":0,"columnIndex":1,"content":"Booking reference SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":21}]}]},
+                {"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":150,"length":6}]},
+                  {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":158,"length":3}]}]}
+              ]}}
+            """;
+        var independent = await ReadLayout(new FakeHandler { Layout = placed });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(independent).Single(item => item.Type == "flight").Fields.Single(field => field.Name == "origin").Value);
+        var spaced = PdfCandidates.Extract([new(1, ["Category: lodging", "Guest - name: Alice Smith", "Property: Alice Smith"])]);
+        Assert.IsFalse(spaced.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var wrapped = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Alice", "Smith", "Property: Smith"])]);
+        Assert.IsFalse(wrapped.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var closed = PdfCandidates.Extract([new(1, ["Category: flight", "Origin: SIN", "Category:", "Guest: Alice Smith", "Destination: JFK"])]);
+        Assert.IsFalse(closed.Any(item => item.Fields.Any(field => field.Name == "destination" && field.Value == "JFK")));
+        var same = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: ABC123", "Booking reference: ABC123", "Property: HotelABC123"])]);
+        Assert.IsFalse(same.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var shortReference = PdfCandidates.Extract([new(1, ["Category: lodging", "Booking reference: 123", "Property: Ocean 123"])]);
+        Assert.IsFalse(shortReference.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var fragment = PdfCandidates.Extract([new(1, ["Category: flight", "PNR: AB1234", "Flight number: AB1"])]);
+        Assert.IsFalse(fragment.Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
+        var whitespace = PdfCandidates.Extract([new(1, ["Category: flight", "Booking reference: XY 123", "Flight number: XY123"])]);
+        Assert.IsFalse(whitespace.Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
+        var leading = PdfCandidates.Extract([new(1, ["Category: lodging", "Property: Guest House Lisbon"])]);
+        Assert.AreEqual("Guest House Lisbon", leading.Single().Fields.Single(field => field.Name == "property").Value);
+        var independentName = PdfCandidates.Extract([new(1, ["Category: lodging", "Guest: Lee", "Property: Sleep Inn"])]);
+        Assert.AreEqual("Sleep Inn", independentName.Single().Fields.Single(field => field.Name == "property").Value);
+    }
+
+    [TestMethod]
     public async Task A_purge_while_the_body_is_pinned_cannot_repopulate_the_draft()
     {
         await using var host = await Host.Start();
