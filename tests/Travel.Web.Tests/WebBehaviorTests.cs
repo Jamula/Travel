@@ -1346,6 +1346,66 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Trip_dietary_reload_coordinates_nonempty_preflight_before_parent_reload(bool queued)
+    {
+        await using var host = new Host();
+        if (queued) host.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/auth/session" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var reconnect = host.Invoke<Trip>("Reconnect");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reload = host.Invoke<Trip>("ReloadTrip");
+        if (queued)
+        {
+            await Task.Delay(100);
+            Assert.IsFalse(reload.IsCompleted);
+        }
+        else await reload.WaitAsync(TimeSpan.FromSeconds(5));
+        release.SetResult();
+        await reconnect.WaitAsync(TimeSpan.FromSeconds(5));
+        await reload.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(queued, host.Mutations.Any(item => item.Method == HttpMethod.Post && item.Path.EndsWith("/messages", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Trip_refresh_rechecks_reconnect_ownership_after_offline_queue_lookup()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var old = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", old));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.offlineState" && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var refresh = host.Result<Trip, ApiResult<ItineraryResult>>("Refresh");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var newer = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", newer));
+        release.SetResult();
+        Assert.AreEqual(0, (await refresh.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.IsNotNull(host.Api.ReconnectWaitAsync("trip"));
+        host.Api.EndReconnect("trip", newer);
+    }
+
+    [TestMethod]
     public async Task Trip_concurrent_manual_refreshes_get_distinct_versions_after_replay()
     {
         await using var host = new Host();

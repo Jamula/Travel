@@ -1079,8 +1079,8 @@ else if (trip is not null)
                         return await AccessDenied(tripId, 401, navigation, false, probeRefresh, Api.AuthorizationGeneration);
                     return await AccessDenied(tripId, 401, navigation, true, probeRefresh, cleanupAuthorization);
                 }
-                if (currentSession.Status == 401 && Current(tripId, navigation)) return await AccessDenied(tripId, 401, navigation, false, refreshVersion, Api.AuthorizationGeneration);
-                if (currentSession.Status == 401 && !Current(tripId, navigation)) return true;
+                if (currentSession.Status == 401)
+                    return Current(tripId, navigation) ? await AccessDenied(tripId, 401, navigation, false, refreshVersion, Api.AuthorizationGeneration) : true;
                 if (currentSession.Value?.UserId is { } currentUser && user != currentUser && CurrentRequest(tripId, navigation, probeRefresh, probeAuthorization))
                 {
                     user = currentUser;
