@@ -491,11 +491,11 @@ public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
     private static string Key(string tripId, string id) => $"pdf-draft:{tripId}:{id}";
 }
 
-public sealed class PdfDraftSweeper(IPdfDraftSweep store) : BackgroundService
+public sealed class PdfDraftSweeper(IPdfDraftSweep store, TimeProvider? clock = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1), clock ?? TimeProvider.System);
         while (await timer.WaitForNextTickAsync(stoppingToken)) store.Sweep();
     }
 }

@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -60,6 +61,28 @@ public sealed class TravelCollaborationIndexTests
         await host.StartAsync();
         await host.StopAsync();
     }
+
+    [TestMethod]
+    public async Task Collaboration_index_start_is_idempotent_and_stop_is_a_no_op_before_start()
+    {
+        var store = new IndexStore();
+        using var host = BuildHost(store, new(), "cosmos", "https://cosmos.test", null, "1");
+        var pipeline = host.Services.GetRequiredService<TravelApiPipeline>();
+        await Invoke(pipeline, "StopCollaborationIndexAsync");
+        await Invoke(pipeline, "StopBackgroundServicesAsync");
+        await host.StartAsync();
+        try
+        {
+            await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Invoke(pipeline, "StartCollaborationIndexAsync");
+            Assert.AreEqual(1, store.Calls);
+        }
+        finally { await host.StopAsync(); }
+    }
+
+    private static Task Invoke(TravelApiPipeline pipeline, string name) =>
+        (Task)typeof(TravelApiPipeline).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(pipeline, [CancellationToken.None])!;
 
     private static IHost BuildHost(IndexStore store, OtherService other, string provider, string? endpoint, string? enabled, string seconds, bool fail = false)
     {

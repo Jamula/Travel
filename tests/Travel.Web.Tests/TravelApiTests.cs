@@ -2346,6 +2346,126 @@ public sealed class TravelApiTests
         duplicates = state == "committed" && imported is false ? 1 : 0, duplicateKeys = new[] { "duplicate-key" }
     });
 
+    [TestMethod]
+    public async Task Replay_and_template_send_cover_missing_runtime_session_mismatch_and_error_envelopes()
+    {
+        var offline = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") })) { BaseAddress = new Uri("https://travel.test/") });
+        Assert.AreEqual(0, await offline.ReplayAsync("synthetic-user", "trip"));
+        Assert.IsFalse(await offline.QueueMessageAsync("synthetic-user", "trip", "message", "Synthetic", "key"));
+        Assert.IsNull(await offline.InvitationTokenAsync());
+        await offline.ForgetInvitationAsync();
+        Assert.AreEqual("synthetic-slug", new TripSummary("trip", "synthetic-slug", null, 1, "viewer").Name);
+        Assert.AreEqual("Conflicted", ReadinessEvidence.Label("conflicted"));
+        Assert.AreEqual("Stale", ReadinessEvidence.Label("stale"));
+        Assert.AreEqual("unverified", ReadinessEvidence.DocumentStatus(new TravelDocument("id", "key", "Synthetic document", null, "confirmed", null, null, "suggested", null)));
+        Assert.Contains("travel.jamula.net", new TravelApi(new HttpClient()).DocumentUrl("trip", "key"));
+        Assert.Contains("/api/mcp", new TravelApi(new HttpClient { BaseAddress = new Uri("https://example.azurestaticapps.net/") }).McpEndpoint);
+        Assert.Contains("/mcp", new TravelApi(new HttpClient { BaseAddress = new Uri("https://travel.test/") }).McpEndpoint);
+        Assert.Contains("travel.jamula.net", new TravelApi(new HttpClient()).FeedbackEndpoint);
+        Assert.EndsWith("/signin", new TravelApi(new HttpClient()).OidcSignInEndpoint);
+        var seen = false;
+        offline.SessionRevoked += () => seen = true;
+        offline.NotifySessionRevoked();
+        Assert.IsTrue(seen);
+
+        var js = new PrivateRuntime();
+        var sessionCalls = 0;
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session")
+            {
+                sessionCalls++;
+                var body = sessionCalls == 1 ? """{"csrfToken":"synthetic-csrf"}""" : """{"userId":"other","csrfToken":"synthetic-csrf"}""";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"itinerary":[{"id":"entry","key":"key","title":"Synthetic","kind":"activity","status":"unverified","dateOnly":true,"day":"2027-04-02","position":1,"revision":1}]}""", Encoding.UTF8, "application/json") };
+        })) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var session = await api.SessionAsync();
+        Assert.IsNull(session.Value!.UserId);
+        Assert.AreEqual("synthetic-csrf", session.Value.CsrfToken);
+        js.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        Assert.AreEqual(401, await api.ReplayAsync("synthetic-user", "trip"));
+
+        js.Queue = [new("key", "unknown", JsonSerializer.SerializeToElement(new { }), false)];
+        var authorized = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = path == "/api/v1/auth/session" ? """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""" : """{"id":"trip","title":"Synthetic","revision":1,"role":"editor"}""";
+            return new HttpResponseMessage(path.EndsWith("/messages/message") ? HttpStatusCode.NotFound : HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        })) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual(0, await authorized.ReplayAsync("synthetic-user", "trip"));
+        Assert.IsTrue(js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        js.Calls.Clear();
+        js.Queue = [new("edit", "message.edit", JsonSerializer.SerializeToElement(new { message = "message", body = "Synthetic", revision = 2 }), false)];
+        Assert.AreEqual(410, await authorized.ReplayAsync("synthetic-user", "trip"));
+        js.Calls.Clear();
+        js.Queue = [new("missing", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        var removed = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("""{"error":{"message":"Synthetic mutation failure"}}""", Encoding.UTF8, "application/json") };
+        })) { BaseAddress = new Uri("https://travel.test/") }, js);
+        Assert.AreEqual(404, await removed.ReplayAsync("synthetic-user", "trip", false));
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slow = new TravelApi(new HttpClient(new StubHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness")) { started.TrySetResult(); await release.Task; }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"tripId":"trip"}""", Encoding.UTF8, "application/json") };
+        })) { BaseAddress = new Uri("https://travel.test/") });
+        var first = slow.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = slow.ReadinessAsync("trip");
+        Assert.AreSame(first, second);
+        var other = slow.ReadinessAsync("other");
+        release.SetResult();
+        await Task.WhenAll(first, other);
+        Assert.AreEqual(200, (await other).Status);
+
+        var templates = new TemplateApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("""{"message":"Synthetic session failure"}""", Encoding.UTF8, "application/json") };
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        })) { BaseAddress = new Uri("https://travel.test/") });
+        var denied = await templates.CreateTripAsync(new { title = "Synthetic trip" });
+        Assert.AreEqual(401, denied.Status);
+        Assert.AreEqual("Synthetic session failure", denied.Error);
+
+        var envelope = 0;
+        var client = new TemplateApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(envelope == 0 ? """{"userId":"synthetic-user"}""" : """{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
+            if (request.RequestUri.AbsolutePath == "/api/v1/trips/dashboard") throw new TaskCanceledException("timeout");
+            envelope++;
+            var body = envelope switch
+            {
+                1 => """{"message":"Synthetic top-level failure"}""",
+                2 => """{"error":{"message":"Synthetic nested failure"}}""",
+                3 => """{"error":{}}""",
+                4 => "not-json",
+                _ => "{}"
+            };
+            var status = envelope == 5 ? HttpStatusCode.OK : HttpStatusCode.BadRequest;
+            if (envelope == 6) throw new HttpRequestException("offline");
+            return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, envelope == 4 ? "text/plain" : "application/json") };
+        })) { BaseAddress = new Uri("https://travel.test/") });
+        var missingCsrf = await client.CreateTripAsync(new { title = "Synthetic trip" });
+        Assert.AreEqual(400, missingCsrf.Status);
+        Assert.AreEqual("Synthetic top-level failure", missingCsrf.Error);
+        Assert.AreEqual("Synthetic nested failure", (await client.CreateTripAsync(new { title = "Synthetic trip" })).Error);
+        Assert.AreEqual("The request could not be completed.", (await client.CreateTripAsync(new { title = "Synthetic trip" })).Error);
+        Assert.AreEqual("The request could not be completed.", (await client.CreateTripAsync(new { title = "Synthetic trip" })).Error);
+        Assert.AreEqual(200, (await client.CreateTripAsync(new { title = "Synthetic trip" })).Status);
+        Assert.AreEqual(0, (await client.CreateTripAsync(new { title = "Synthetic trip" })).Status);
+        Assert.AreEqual(0, (await client.DashboardAsync()).Status);
+    }
+
     private sealed class ImportPageHost : IAsyncDisposable
     {
         private readonly ServiceProvider services;
