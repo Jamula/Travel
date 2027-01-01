@@ -1941,8 +1941,10 @@ public sealed class PdfImportTests
         Assert.AreEqual(HttpStatusCode.OK, stillOwner.StatusCode);
         var loggedOut = await host.Send("POST", "/api/v1/auth/logout", owner);
         Assert.AreEqual(HttpStatusCode.OK, loggedOut.StatusCode);
-        Assert.AreEqual(0, host.Store.Count);
+        Assert.AreEqual(1, host.Store.Count);
         host.Gateway.FailSql = null;
+        await host.Store.RetryCleanup(default);
+        Assert.AreEqual(0, host.Store.Count);
     }
 
     [TestMethod]
@@ -1979,8 +1981,12 @@ public sealed class PdfImportTests
         var user = (await host.Gateway.Query("SELECT user_id FROM sessions WHERE token_hash=?", [TokenService.Hash(owner.Token)], default)).First!.Value.Text("user_id");
         var generation = host.Store.Pin(owner.Trip, user);
         Assert.AreEqual(0, host.Store.Count);
+        host.Gateway.FailSql = Sql.Memberships;
         var logout = await host.Send("POST", "/api/v1/auth/logout", owner);
         Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode);
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(async () => await host.Store.RetryCleanup(default));
+        host.Gateway.FailSql = null;
+        await host.Store.RetryCleanup(default);
         var admission = host.Store.Admit(owner.Trip, [], [], host.Clock.GetUtcNow(), generation);
         Assert.IsTrue(admission.Superseded);
         host.Store.Unpin(owner.Trip, user);
