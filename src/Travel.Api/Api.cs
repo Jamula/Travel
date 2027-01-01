@@ -292,7 +292,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         {
             try
             {
-                var role = (await data.Query(Sql.Member, [tripId, principal.UserId], cleanup.Token)).First?.Text("role");
+                var role = (await data.Query(Sql.PdfMember, [tripId, principal.UserId], cleanup.Token)).First?.Text("role");
                 drafts.SetLogoutOwnership(scope, tripId, role);
                 if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
             }

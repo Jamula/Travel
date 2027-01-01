@@ -84,7 +84,7 @@ public sealed class ApiTests
         var drafts = factory.Services.GetRequiredService<PdfDraftStore>();
         var owned = drafts.Create(trip, [], [], factory.Clock.GetUtcNow())!;
         var unowned = drafts.Create(otherTrip, [], [], factory.Clock.GetUtcNow())!;
-        factory.Gateway.FailSql = Sql.Member;
+        factory.Gateway.FailSql = Sql.PdfMember;
         var editorLogout = await Send(factory, "POST", "/api/v1/auth/logout", editor, new { });
         Assert.AreEqual(HttpStatusCode.OK, editorLogout.StatusCode);
         Assert.IsNotNull(drafts.Get(trip, owned.Id));
@@ -114,6 +114,7 @@ public sealed class ApiTests
         var logout = await Send(factory, "POST", "/api/v1/auth/logout", ownerSession, new { });
         Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode);
         Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.Member));
+        Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.PdfMember));
         Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.Memberships));
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", "/api/v1/auth/session", ownerSession)).StatusCode);
     }

@@ -1220,7 +1220,7 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
             return result;
         }
         catch (Exception exception) when (exception is CosmosException or HttpRequestException or JsonException or InvalidOperationException ||
-            command.Name is "memberships" or "session-member" && exception is ArgumentException ||
+            command.Name is "memberships" or "session-member" or "pdf-member" && exception is ArgumentException ||
             exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             Observability.DataResult(activity, "query", "failure");
