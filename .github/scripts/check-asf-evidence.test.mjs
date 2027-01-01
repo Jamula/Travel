@@ -633,7 +633,7 @@ test("public reviewer identities cannot contradict independence or identify a kn
   value.review.author = "travel-author";
   value.review.policyReviewers = ["Travel-Author"];
   assert.deepEqual(checkEvidence(value, head), ["review.reviewer must differ from the PR author"]);
-  for (const bot of ["copilot", "copilot[bot]", "copilot-pull-request-reviewer[bot]", "copilot-pull-request-reviewer", "copilot-swe-agent", "github-actions", "github-advanced-security", "github-code-scanning", "dependabot[bot]", "another[bot]"]) {
+  for (const bot of ["copilot", "copilot[bot]", "copilot-pull-request-reviewer[bot]", "copilot-pull-request-reviewer", "copilot-swe-agent", "openai-code-agent", "openai-code-agent[bot]", "anthropic-code-agent", "anthropic-code-agent[bot]", "chatgpt-codex-connector", "chatgpt-codex-connector[bot]", "github-actions", "github-advanced-security", "github-code-scanning", "dependabot[bot]", "another[bot]"]) {
     value.review.reviewer = bot;
     value.review.policyReviewers = [bot];
     assert.deepEqual(checkEvidence(value, head), ["review.reviewer cannot be a bot"]);

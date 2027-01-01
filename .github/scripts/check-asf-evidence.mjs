@@ -7,7 +7,7 @@ const callerPin = /^(?=.*[1-9a-f])(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const githubEvidence = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?:#[A-Za-z0-9_-]+)?$/;
 const singleReview = /#(?:pullrequestreview-|discussion_r|r)\d+(?:$|[-_])/i;
 const githubLogin = /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?(?:\[bot\])?$/i;
-const botLogin = /^(?:copilot|copilot-pull-request-reviewer|copilot-swe-agent|github-(?:actions|advanced-security|code-scanning)|dependabot)(?:\[bot\])?$/i;
+const botLogin = /^(?:copilot|copilot-pull-request-reviewer|copilot-swe-agent|openai-code-agent|anthropic-code-agent|chatgpt-codex-connector|github-(?:actions|advanced-security|code-scanning)|dependabot)(?:\[bot\])?$/i;
 
 async function readEvidence(file) {
   const root = await realpath(process.cwd());
