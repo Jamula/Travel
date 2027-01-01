@@ -759,7 +759,16 @@ else if (trip is not null)
         var pendingReplay = Api.ReconnectReplayAsync(tripId);
         if (pendingReplay is null)
         {
-            if (!preserveReconnect && pageReconnect is not null) await SupersedePageReconnect(tripId);
+            if (!preserveReconnect && pageReconnect is { } reconnect && reconnect.Trip == tripId)
+            {
+                var queued = await Api.OfflineStateAsync(tripId);
+                if (queued.Pending > 0 && Api.ReconnectWaitAsync(tripId) is { } gate)
+                {
+                    await gate;
+                    return await RefreshCore(tripId, navigation, refreshVersion, authorization);
+                }
+                await SupersedePageReconnect(tripId);
+            }
             return await RefreshCore(tripId, navigation, preserveReconnect ? refreshVersion : ++refreshVersion, authorization);
         }
         if (pageReconnect is { } current && current.Trip == tripId)

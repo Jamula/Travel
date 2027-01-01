@@ -27,11 +27,17 @@ public sealed partial class TravelApi
             var changed = reconnect != ReconnectSequence(trip);
             var access = await DelayedDenial(trip, result.Status, authorization: authorization);
             var delayed = access is not null || changed;
-            if (access is null && (changed || result.Status == 404)) access = await TripAsync(trip, false);
-            if (access?.Status is 403 or 404 && !delayed && reconnect != ReconnectSequence(trip))
+            if (access is null && (changed || result.Status == 404))
             {
-                delayed = true;
-                access = await DelayedDenial(trip, access.Status, authorization: authorization) ?? access;
+                var parentReconnect = ReconnectSequence(trip);
+                var parentGate = ReconnectWaitAsync(trip);
+                access = await TripAsync(trip, false);
+                if (access.Status is 401 or 403 or 404 && (parentReconnect != ReconnectSequence(trip) || parentGate is not null || ReconnectWaitAsync(trip) is not null))
+                {
+                    delayed = true;
+                    if (ReconnectWaitAsync(trip) is { } currentGate) await currentGate;
+                    access = await TripAsync(trip, false);
+                }
             }
             if (access is not null)
             {
