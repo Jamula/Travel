@@ -48,7 +48,11 @@ async function fixture(page) {
         : denied(state.session);
     }
     if (path === prefix && method === "GET") return state.access === 200 ? json(trip()) : denied(state.access);
-    if (path === `${prefix}/itinerary` && method === "GET") return state.access === 200 ? json({ itinerary }) : denied(state.access);
+    if (path === `${prefix}/itinerary` && method === "GET") {
+      if (state.itineraryReadsLeft === 0) return json(failure("unavailable", "Synthetic itinerary outage."), 500);
+      if (state.itineraryReadsLeft) state.itineraryReadsLeft--;
+      return state.access === 200 ? json({ itinerary }) : denied(state.access);
+    }
     if (path === `${prefix}/reservation-editor` && method === "GET") {
       return state.access === 200 ? json({ reservations: [], conflicts: [] }) : denied(state.access);
     }
@@ -230,6 +234,16 @@ test("desktop offline opt-out restores keyboard focus to opt-in", async ({ page 
   await expectNotice(page, "Offline data and queued changes were removed.");
   await visibleFocus(page.getByRole("button", { name: "Save approved itinerary for offline use" }));
   await expect.poll(() => offlineState(page)).toEqual({ enabled: false, pending: 0, conflict: false });
+});
+
+test("desktop opt-in keeps keyboard focus when the follow-up itinerary read fails", async ({ page }) => {
+  const state = await fixture(page);
+  await openTrip(page);
+  state.itineraryReadsLeft = 1;
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).focus();
+  await page.keyboard.press("Enter");
+  await expectNotice(page, "Offline storage is unavailable or the itinerary could not be loaded.");
+  await visibleFocus(page.getByRole("button", { name: "Remove offline data and queued changes" }));
 });
 
 test("desktop messages and suggestions are named and submit from the keyboard", async ({ page }) => {

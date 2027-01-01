@@ -59,6 +59,54 @@ public sealed class InvitationUiTests
         Assert.IsNull(Field<ManagedTrip>(page, "selected"));
     }
 
+    [TestMethod]
+    public async Task Failed_retry_does_not_leave_the_previous_travelers_invitation_on_screen()
+    {
+        var handler = new Fixture();
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var page = Page(client);
+        await Call(page, "Load", true);
+        await Call(page, "Select", "trip");
+        Set(page, "memberId", "synthetic-target");
+        await Call(page, "Add");
+        handler.InviteStatus = 503;
+        Set(page, "memberId", "synthetic-other");
+        await Call(page, "Add");
+        Assert.IsNull(Field<string>(page, "memberInvite"));
+    }
+
+    [TestMethod]
+    public async Task Stale_dashboard_warning_survives_reselecting_the_trip()
+    {
+        var handler = new Fixture();
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var page = Page(client);
+        await Call(page, "Load", true);
+        await Call(page, "Select", "trip");
+        handler.DashboardStatus = 503;
+        await Call(page, "Load", true);
+        Assert.IsNull(Field<string>(page, "message"));
+        Assert.AreEqual("Synthetic refresh unavailable", Field<string>(page, "dashboardWarning"));
+        handler.DashboardStatus = 200;
+        await Call(page, "Load", true);
+        Assert.IsNull(Field<string>(page, "dashboardWarning"));
+    }
+
+    [TestMethod]
+    public async Task Confirmed_access_loss_discards_the_dashboard_even_when_revalidation_fails()
+    {
+        var handler = new Fixture();
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var page = Page(client);
+        await Call(page, "Load", true);
+        await Call(page, "Select", "trip");
+        handler.TripStatus = 404;
+        handler.DashboardStatus = 503;
+        await Call(page, "Select", "trip");
+        Assert.IsNull(Field<DashboardResult>(page, "dashboard"));
+        Assert.AreEqual(503, Field<int>(page, "status"));
+    }
+
     private static Trips Page(HttpClient client)
     {
         var page = new Trips();
@@ -81,6 +129,7 @@ public sealed class InvitationUiTests
         public int DashboardStatus { get; set; } = 200;
         public int TripStatus { get; set; } = 200;
         public int MembersStatus { get; set; } = 200;
+        public int InviteStatus { get; set; } = 202;
         public int Invitations { get; private set; }
         public string? Target { get; private set; }
         public string? Role { get; private set; }
@@ -99,7 +148,7 @@ public sealed class InvitationUiTests
                     using var body = System.Text.Json.JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
                     Target = body.RootElement.GetProperty("userId").GetString();
                     Role = body.RootElement.GetProperty("role").GetString();
-                    return Json(202, """{"token":"synthetic-invitation","tripId":"trip","role":"editor"}""");
+                    return Json(InviteStatus, """{"token":"synthetic-invitation","tripId":"trip","role":"editor"}""");
                 }
                 return Json(MembersStatus, """{"members":[]}""");
             }

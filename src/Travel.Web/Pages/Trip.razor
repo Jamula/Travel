@@ -525,7 +525,8 @@ else if (trip is not null)
             "edit" => messageInput,
             _ => null
         };
-        if (element is { } current)
+        // A button that has not been rendered yet has no context, and FocusAsync throws for it.
+        if (element is { Context: not null } current)
         {
             try { await current.FocusAsync(); } catch (JSException) { }
         }
@@ -1013,7 +1014,7 @@ else if (trip is not null)
             if (!CurrentRequest(tripId, navigation, version, authorization)) return;
             itinerary = current.Value;
             notice = current.IsSuccess ? "Itinerary saved for offline use." : "Offline storage is unavailable or the itinerary could not be loaded.";
-            if (current.IsSuccess) FocusAfterRender("opt-out");
+            if (offline?.Enabled == true) FocusAfterRender("opt-out");
         }
         else notice = "Offline storage is unavailable or the itinerary could not be loaded.";
         busy = false;
@@ -1038,6 +1039,7 @@ else if (trip is not null)
         itinerary = null;
         itineraryDetails = null;
         await Refresh();
+        if (!Current(tripId, navigation) || authorization != Api.AuthorizationGeneration) return;
         notice = "Offline data and queued changes were removed.";
         FocusAfterRender("opt-in");
     }

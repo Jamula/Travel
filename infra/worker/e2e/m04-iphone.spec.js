@@ -66,7 +66,7 @@ async function fixture(context) {
     });
     if (path === `/api/v1/trips/${tripId}/documents/synthetic-iphone-document`) {
       state.documents++;
-      return route.fulfill({ contentType: "text/plain", body: documentSentinel });
+      return route.fulfill({ headers, contentType: "text/plain", body: documentSentinel });
     }
     if (path === `/api/v1/trips/${tripId}/reservation-editor`) return json({ reservations: [], conflicts: [] });
     if (path === `/api/v1/trips/${tripId}/memories`) return json({ memories: [] });
@@ -75,7 +75,7 @@ async function fixture(context) {
     if (path === `/api/v1/trips/${tripId}/conflicts`) return json({ conflicts: [] });
     return json({ error: { code: "not_found", message: "Synthetic route unavailable." } }, 404);
   });
-  await context.route("**/documents/**", route => {
+  await context.route(url => url.pathname.startsWith("/documents/"), route => {
     state.documents++;
     return route.fulfill({ contentType: "text/plain", body: documentSentinel });
   });

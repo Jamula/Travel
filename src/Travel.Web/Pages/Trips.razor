@@ -33,6 +33,7 @@ else
 {
     <p class="page-action"><a href="/trips/templates">Manage independent trip templates</a></p>
     @if (message is not null) { <p role="alert" class="notice">@message</p> }
+    @if (dashboardWarning is not null && dashboardWarning != message) { <p role="alert" class="notice">@dashboardWarning</p> }
     @if (dashboard is not null)
     {
         @if (dashboard.Trips.Length == 0) { <p>No trips are shared with you yet.</p> }
@@ -113,10 +114,10 @@ else
     private DashboardResult? dashboard;
     private ManagedTrip? selected;
     private ManagedMember[]? members;
-    private bool loading = true, busy;
+    private bool loading = true, busy, accessLost;
     private int status;
     private long selectionVersion;
-    private string? message, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, memberInvite, templateName;
+    private string? message, dashboardWarning, title, slug, editTitle, currency, zone, preferences, preferenceError, memberId, memberInvite, templateName;
     private string memberRole = "viewer";
     private DateOnly? start, end, editStart, editEnd;
     private decimal? budget;
@@ -127,16 +128,17 @@ else
     private async Task Load(bool refreshSelection = true)
     {
         loading = true;
+        var keepStale = !accessLost;
+        accessLost = false;
         var generation = selectionVersion;
         var result = await Client.DashboardAsync();
         if (generation != selectionVersion && !refreshSelection) { loading = false; return; }
-        if (dashboard is not null && (result.Status == 0 || result.Status >= 500))
-            status = 200;
-        else
-            status = result.Status;
+        var stale = keepStale && dashboard is not null && (result.Status == 0 || result.Status >= 500);
+        status = stale ? 200 : result.Status;
         if (result.IsSuccess) dashboard = result.Value;
-        else if (status is 401 or 403 or 404) dashboard = null;
+        else if (!keepStale || status is 401 or 403 or 404) dashboard = null;
         message = result.Error;
+        dashboardWarning = stale ? result.Error : null;
         if (!result.IsSuccess && status is 401 or 403 or 404) { selected = null; members = null; memberInvite = null; }
         loading = false;
         if (refreshSelection && generation == selectionVersion && selected is not null) await Select(selected.Id);
@@ -195,6 +197,7 @@ else
         if (code == 403) { memberInvite = null; return false; }
         if (code != 404) return false;
         selected = null; members = null; memberInvite = null;
+        accessLost = true;
         await Load(false);
         if (generation == selectionVersion && status is >= 200 and <= 299) message = "This trip is unavailable or is no longer shared with you.";
         return true;
@@ -263,6 +266,7 @@ else
         var id = selected.Id;
         var generation = selectionVersion;
         busy = true;
+        memberInvite = null;
         var result = await Client.AddMemberAsync(id, memberId, memberRole);
         if (generation != selectionVersion || selected?.Id != id) { busy = false; return; }
         message = result.Error;
