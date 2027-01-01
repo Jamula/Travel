@@ -180,7 +180,7 @@ public static class PdfImport
                     throw;
                 }
                 var user = Http.Principal(context).UserId;
-                var generation = drafts.Pin(tripId, user);
+                var generation = drafts.Pin(tripId, user, Http.Principal(context).SessionId);
                 string? currentAccess;
                 try
                 {
@@ -733,6 +733,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 }
                 var labelValues = IsLabelValueSection(cells, headerActive ? headers : []);
                 var mapped = headerActive && !labelValues;
+                RejectOverlongCategory(LabeledCells(mapped ? visible : cells, headers, mapped));
                 var fields = LabeledCells(mapped ? visible : cells, headers, mapped)
                     .Where(field => field.Label.Length != 0 && field.Cell.Text.Length is > 0 and <= 180).ToArray();
                 var categories = fields.Where(field => field.Label == "category").Select(field => field.Cell).ToArray();
@@ -757,8 +758,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                                 var valueAnchor = ValueAnchor(value, samePage);
                                 var start = Math.Min(categoryAnchor, valueAnchor);
                                 var end = Math.Max(categoryAnchor, valueAnchor);
-                                if (valueAnchor >= 0 && CategoryLines(samePage).Any(line => line.Index > start && line.Index < end &&
-                                    (samePage[line.Index].Spans.Length != 0 || samePage[line.Index].Box is not null)))
+                                if (valueAnchor >= 0 && CategoryLines(samePage).Any(line => line.Index > start && line.Index < end))
                                     throw UnsupportedLayout();
                             }
                         foreach (var (otherTable, boundary) in boundaries.Where(item => (item.Table != tableIndex || !ReferenceEquals(item.Cell, category)) && item.Cell.Page == category.Page))
@@ -1035,6 +1035,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             }
             var labelValues = IsLabelValueSection(cells, headerActive ? headers : []);
             var headerMapped = headerActive && !labelValues;
+            RejectOverlongCategory(LabeledCells(headerMapped ? visible : cells, headers, headerMapped));
             RejectReversedCategory(LabeledCells(headerMapped ? visible : cells, headers, headerMapped));
             var fields = headerMapped ? HeaderFields(own, visible, headers, pageNumber) :
                 labelValues ? PairFields(cells, pageNumber) : AdjacentFields(cells, pageNumber);
@@ -1253,6 +1254,11 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             if (field.Label == "category") continue;
             if (categories.Any(category => Before(field.Cell, category.Cell))) throw UnsupportedLayout();
         }
+    }
+
+    private static void RejectOverlongCategory(IEnumerable<(string Label, AzureCell Cell)> fields)
+    {
+        if (fields.Any(field => field.Label == "category" && field.Cell.Text.Length > 180)) throw UnsupportedLayout();
     }
 
     private static bool Before(AzureCell value, AzureCell category)
@@ -1694,7 +1700,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     private static string? KnownLabelPrefix(string line)
     {
         var normalized = NormalizeSpace(line);
-        foreach (var label in new[] { "Booking reference", "Confirmation number", "Passport number", "Passenger name", "Guest name", "Passenger", "Guest" })
+        foreach (var label in new[] { "Booking reference", "Confirmation number", "Passport number", "Passenger name", "Guest name", "Passenger", "Guest", "PNR" })
             if (normalized.StartsWith(label + " ", StringComparison.OrdinalIgnoreCase)) return label;
         return null;
     }
@@ -1907,7 +1913,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             value.Equals("Guest name", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("Booking reference", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("Confirmation number", StringComparison.OrdinalIgnoreCase) ||
-            value.Equals("Passport number", StringComparison.OrdinalIgnoreCase);
+            value.Equals("Passport number", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("PNR", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsUnsupportedPairRow(AzureCell[] cells)
@@ -2014,7 +2021,9 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     private static bool IsUnsupportedPairLabel(string text)
     {
         var value = text.Trim().TrimEnd(':');
-        if (PdfCandidates.TableLabel(value).Length != 0 || value.Length is < 4 or > 40 || IsCategoryValue(value)) return false;
+        if (PdfCandidates.TableLabel(value).Length != 0 || IsCategoryValue(value)) return false;
+        if (IsKnownFormLabel(value)) return true;
+        if (value.Length is < 4 or > 40) return false;
         return IsKnownFormLabel(value) || Regex.IsMatch(value, @"^[A-Za-z][A-Za-z /-]{3,39}$");
     }
 
@@ -2113,13 +2122,13 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     internal Action<string>? BeforeAdmit { get; set; }
     internal int TrackedTrips { get { lock (gate) return generations.Count; } }
 
-    internal int Pin(string tripId, string user)
+    internal int Pin(string tripId, string user, string? session = null)
     {
         lock (gate)
         {
             var token = ++nextPin;
             if (!pins.TryGetValue(tripId, out var tripPins)) pins[tripId] = tripPins = [];
-            tripPins[token] = new(user, ++sequence);
+            tripPins[token] = new(user, ++sequence, session);
             if (!generations.ContainsKey(tripId)) generations[tripId] = 0;
             return token;
         }
@@ -2251,9 +2260,18 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         lock (gate) return new(sequence);
     }
 
-    internal void MarkLogout(LogoutScope scope)
+    internal void MarkLogout(LogoutScope scope, string user)
     {
-        lock (gate) scope.Cutoff = sequence;
+        lock (gate)
+        {
+            scope.Cutoff = sequence;
+            InvalidatePendingUnlocked(user, scope.Cutoff);
+        }
+    }
+
+    internal string[] LogoutTrips(LogoutScope scope)
+    {
+        lock (gate) return scope.Trips.Keys.ToArray();
     }
 
     internal void ExtendLogout(LogoutScope scope, string user)
@@ -2271,9 +2289,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             .Concat(pins.Keys).Distinct(StringComparer.Ordinal);
         foreach (var trip in trips)
         {
-            var known = ownership.TryGetValue(trip, out var users) && users.TryGetValue(user, out var owner) ? owner : (bool?)null;
-            if (!scope.Trips.ContainsKey(trip)) scope.Trips.Add(trip, known);
-            else if (scope.Trips[trip] is null && known is not null) scope.Trips[trip] = known;
+            if (!scope.Trips.ContainsKey(trip)) scope.Trips.Add(trip, null);
         }
     }
 
@@ -2316,10 +2332,22 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
 
     internal void InvalidatePending(string user, long cutoff)
     {
+        lock (gate) InvalidatePendingUnlocked(user, cutoff);
+    }
+
+    private void InvalidatePendingUnlocked(string user, long cutoff)
+    {
+        foreach (var trip in pins.Values)
+            foreach (var pin in trip.Values)
+                if (pin.User == user && pin.Sequence <= cutoff) pin.Invalidated = true;
+    }
+
+    internal void InvalidateSession(string session)
+    {
         lock (gate)
             foreach (var trip in pins.Values)
                 foreach (var pin in trip.Values)
-                    if (pin.User == user && pin.Sequence <= cutoff) pin.Invalidated = true;
+                    if (pin.Session == session) pin.Invalidated = true;
     }
 
     internal void PurgeLogout(string trip, long cutoff)
@@ -2468,10 +2496,11 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     private static string Key(string tripId, string id) => $"pdf-draft:{tripId}:{id}";
 
     private sealed record DraftEntry(PdfDraft Draft, long Sequence);
-    private sealed class UploadPin(string user, long sequence)
+    private sealed class UploadPin(string user, long sequence, string? session)
     {
         public string User { get; } = user;
         public long Sequence { get; } = sequence;
+        public string? Session { get; } = session;
         public bool Invalidated { get; set; }
     }
     internal sealed class LogoutScope(long cutoff)
@@ -2501,7 +2530,11 @@ public sealed class PdfDraftSweeper(IPdfDraftSweep store, TimeProvider? clock = 
                 try
                 {
                     store.Sweep();
-                    await store.RetryCleanup(stoppingToken);
+                    using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    cleanup.CancelAfter(TimeSpan.FromSeconds(2));
+                    try { await store.RetryCleanup(cleanup.Token); }
+                    catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested && cleanup.IsCancellationRequested)
+                    { logger?.LogWarning("PDF draft cleanup {Operation} {Outcome}", "pdf_import.sweep", "failed"); }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
                 catch (Exception) { logger?.LogWarning("PDF draft cleanup {Operation} {Outcome}", "pdf_import.sweep", "failed"); }

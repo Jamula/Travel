@@ -282,12 +282,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var scope = drafts.StartLogout();
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
-        drafts.MarkLogout(scope);
-        drafts.InvalidatePending(principal.UserId, scope.Cutoff);
+        drafts.MarkLogout(scope, principal.UserId);
         drafts.ExtendLogout(scope, principal.UserId);
         drafts.QueueLogoutCleanup(principal.UserId, scope);
-        var trips = scope.Trips.Keys.Take(PdfDraftStore.LogoutCheckLimit).ToArray();
-        var failed = false;
+        var trips = drafts.LogoutTrips(scope).Take(PdfDraftStore.LogoutCheckLimit).ToArray();
         using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
         cleanup.CancelAfter(TimeSpan.FromSeconds(2));
         foreach (var tripId in trips)
@@ -298,18 +296,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                 drafts.SetLogoutOwnership(scope, tripId, role);
                 if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
             }
-            catch (DataUnavailableException) { failed = true; }
-            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested) { break; }
-        }
-        if (failed && !cleanup.IsCancellationRequested)
-        {
-            try
-            {
-                var memberships = await data.Query(Sql.Memberships, [principal.UserId], cleanup.Token);
-                drafts.SetLogoutMemberships(scope, memberships.Rows.Select(row => (row.Text("id"), row.Text("role"))));
-            }
             catch (DataUnavailableException) { }
-            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested) { break; }
         }
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
@@ -325,6 +313,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.RevokeMemberSession, [Now, principal.UserId, sessionId, tripId, principal.UserId, tripId], token);
         if (result.First is null) return Http.Error(Http.NotFound);
         context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
+        context.RequestServices.GetRequiredService<PdfDraftStore>().InvalidateSession(sessionId);
         return Http.Json(new { revoked = true });
     }
 
