@@ -943,7 +943,7 @@ public sealed class CoverageGapSurfaceTests
     }
 
     private static AzurePdfLayoutProvider Azure(string failure) => new(new HttpClient(new ScriptHandler(request => AzureResponse(request, failure))),
-        Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }), new FakeCredential(), TimeSpan.FromMilliseconds(400));
+        Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureRetentionApproved = true, AzureEndpoint = "https://pdf.test" } }), new FakeCredential(), TimeSpan.FromMilliseconds(400));
 
     private static HttpResponseMessage AzureResponse(HttpRequestMessage request, string failure)
     {
@@ -1073,6 +1073,7 @@ public sealed class CoverageGapSurfaceTests
     private static DefaultHttpContext Context(string user, string session, string csrf)
     {
         var context = new DefaultHttpContext();
+        context.RequestServices = new ServiceCollection().AddSingleton(new PdfDraftStore(TimeProvider.System)).BuildServiceProvider();
         context.Items[typeof(Principal)] = new Principal(user, session, TokenService.Hash(csrf), true);
         context.Request.Headers.Cookie = $"{Http.SessionCookie}={TokenService.NewToken()}; {Http.CsrfCookie}={csrf}";
         context.Request.Headers[Http.CsrfHeader] = csrf;
