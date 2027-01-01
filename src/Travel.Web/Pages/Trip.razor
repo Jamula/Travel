@@ -575,7 +575,12 @@ else if (trip is not null)
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;
         var parent = await Api.TripAsync(tripId, false);
-        if (!CurrentRequest(tripId, navigation, version, authorization)) return;
+        if (disposed) return;
+        if (!CurrentRequest(tripId, navigation, version, authorization))
+        {
+            if (parent.Status is 401 or 404) await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+            return;
+        }
         if (parent.Status is 401 or 403 or 404)
         {
             if (parent.Status == 403) await ReadinessAccessDenied(tripId, parent.Status);
@@ -856,7 +861,7 @@ else if (trip is not null)
     {
         if (result is not (401 or 404)) return false;
         var gate = OfflineGate(tripId);
-        if (result == 404 && !cleaned && await Api.DelayedDenial(tripId, result) is { } refreshed)
+        if (result == 404 && !cleaned && Current(tripId, navigation) && await Api.DelayedDenial(tripId, result) is { } refreshed)
         {
             if (refreshed.IsSuccess || refreshed.Status is not (401 or 403 or 404)) return true;
             if (refreshed.Status == 403) { await ReadinessAccessDenied(tripId, 403); return true; }
@@ -876,7 +881,11 @@ else if (trip is not null)
         {
             if (Id != tripId || navigation != navigationVersion || disposed)
             {
-                if (!cleaned) await Api.ForgetTripAsync(tripId, authorization);
+                if (!cleaned)
+                {
+                    if (await Api.DelayedDenial(tripId, result) is { } obsolete && (obsolete.IsSuccess || obsolete.Status is not (401 or 403 or 404))) return true;
+                    await Api.ForgetTripAsync(tripId, authorization);
+                }
                 return true;
             }
             var probeVersion = refreshVersion;
@@ -1026,7 +1035,16 @@ else if (trip is not null)
             await gate.WaitAsync();
             try
             {
-                if (CurrentRequest(tripId, navigation, refresh, authorization) || !Current(tripId, navigation)) await Api.ForgetTripAsync(tripId, authorization);
+                if (CurrentRequest(tripId, navigation, refresh, authorization) || !Current(tripId, navigation))
+                {
+                    if (await Api.DelayedDenial(tripId, result) is { } cleanup)
+                    {
+                        if (cleanup.IsSuccess || cleanup.Status is not (401 or 403 or 404)) return true;
+                        if (cleanup.Status == 401 && Current(tripId, navigation))
+                            return await AccessDenied(tripId, 401, navigation, false, refresh, authorization);
+                    }
+                    await Api.ForgetTripAsync(tripId, authorization);
+                }
             }
             finally { gate.Release(); }
         }
