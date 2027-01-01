@@ -989,6 +989,93 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(401)]
+    [DataRow(404)]
+    public async Task Trip_stale_404_rechecks_current_parent_after_authorization_changes(int parent)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        var authorization = host.Api.AuthorizationGeneration;
+        await host.Api.ClearPrivateAsync();
+        host.ParentStatus = parent;
+        host.SessionStatus = parent == 401 ? 200 : 503;
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 404, navigation, false, version, authorization).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(host.Requests.Any(path => path == "/api/v1/trips/trip"));
+        Assert.AreEqual(parent == 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+        if (parent == 401) Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
+    [DataRow(200)]
+    [DataRow(401)]
+    public async Task Trip_current_401_revalidates_when_a_newer_refresh_starts_during_the_session_probe(int sessionStatus)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        var authorization = host.Api.AuthorizationGeneration;
+        var moved = false;
+        host.SessionStatus = sessionStatus;
+        host.BeforeRespond = (request, _) =>
+        {
+            if (!moved && request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+            {
+                moved = true;
+                host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+            }
+            return Task.CompletedTask;
+        };
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 401, navigation, false, version, authorization).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(sessionStatus == 401, host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        if (sessionStatus == 200) Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
+    [DataRow(401)]
+    [DataRow(403)]
+    [DataRow(404)]
+    public async Task Trip_itinerary_missing_entry_rechecks_denied_parent_before_clearing(int parent)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("selectedItinerary", Entry());
+        host.Set<Trip>("itineraryTitle", "Synthetic edit");
+        host.MutationStatus = 404;
+        host.ParentStatus = parent;
+        host.SessionStatus = parent == 401 ? 401 : 200;
+        await host.Invoke<Trip>("SaveItinerary").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Requests.Any(path => path == "/api/v1/trips/trip"));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == (parent == 401 ? "Travel.clearPrivate" : "Travel.forgetTrip")));
+        Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
+    }
+
+    [TestMethod]
+    [DataRow(200)]
+    [DataRow(403)]
+    [DataRow(503)]
+    public async Task Trip_obsolete_404_rechecks_reconnect_without_clearing_restored_access(int parent)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.ParentStatus = parent;
+        host.Parameter<Trip>("Id", "other");
+        host.Set<Trip>("navigationVersion", navigation + 1);
+        var pending = host.Result<Trip, bool>("AccessDenied", "trip", 404, navigation, false, version, host.Api.AuthorizationGeneration);
+        await Task.Delay(100);
+        Assert.IsFalse(pending.IsCompleted);
+        host.Api.EndReconnect("trip", reconnect);
+        Assert.IsTrue(await pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(parent == 403, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+        Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
     public async Task Trip_refresh_releases_held_session_preflight_with_an_empty_queue()
     {
         await using var host = new Host();
