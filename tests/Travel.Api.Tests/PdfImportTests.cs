@@ -2362,6 +2362,28 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Owner_recovery_invalidates_uploads_between_access_and_admission()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        Assert.IsNotNull(owner.Recovery);
+        var existing = host.Store.Create(owner.Trip, [], [], host.Clock.GetUtcNow())!;
+        var other = host.Store.Pin(owner.Trip, "other");
+        host.Store.BeforeAdmit = _ =>
+        {
+            host.Store.BeforeAdmit = null;
+            var recovery = Task.Run(() => host.Send("POST", "/api/v1/auth/recovery", null,
+                JsonContent.Create(new { token = owner.Recovery }))).GetAwaiter().GetResult();
+            Assert.AreEqual(HttpStatusCode.OK, recovery.StatusCode);
+        };
+        var rejected = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.Conflict, rejected.StatusCode, await rejected.Content.ReadAsStringAsync());
+        Assert.IsNotNull(host.Store.Get(owner.Trip, existing.Id));
+        Assert.IsTrue(host.Store.IsCurrent(owner.Trip, "other", other));
+    }
+
+    [TestMethod]
     public async Task Successful_provider_read_purges_when_the_following_ownership_query_fails()
     {
         var handler = new FakeHandler();
@@ -3281,6 +3303,56 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Ambiguous_private_label_rows_reject_but_confirmed_headers_stay_valid()
+    {
+        const string ambiguous = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: lodging"},{"content":"Property: Alice Smith"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":2,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var rejected = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = ambiguous }));
+        Assert.AreEqual("pdf_unsupported_layout", rejected.Code);
+        const string confirmed = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Hilton","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Alice","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var stay = PdfCandidates.Extract([new(1, ["Category: lodging"]), .. await ReadLayout(new FakeHandler { Layout = confirmed })]).Single();
+        Assert.AreEqual("Hilton", stay.Fields.Single(field => field.Name == "property").Value);
+        Assert.IsFalse(JsonSerializer.Serialize(stay).Contains("Alice", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Cross_page_unsupported_source_labels_only_suppress_their_own_page()
+    {
+        const string layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+              {"pageNumber":1,"lines":[{"content":"Category: lodging","polygon":[0,10,2,10,2,11,0,11]},
+                {"content":"Guest","polygon":[0,0,2,0,2,1,0,1]}]},
+              {"pageNumber":2,"lines":[{"content":"Category: flight","polygon":[0,10,2,10,2,11,0,11]},
+                {"content":"Origin: SIN","polygon":[0,0,2,0,2,1,0,1]},
+                {"content":"Alice","polygon":[0,20,2,20,2,21,0,21]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Guest","boundingRegions":[{"pageNumber":1,"polygon":[0,0,2,0,2,1,0,1]}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Alice","boundingRegions":[{"pageNumber":2,"polygon":[0,20,2,20,2,21,0,21]}]}
+              ]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = layout });
+        Assert.IsFalse(pages[0].Lines.Contains("Guest"));
+        Assert.IsTrue(pages[1].Lines.Contains("Origin: SIN"));
+        Assert.IsFalse(pages[1].Lines.Contains("Alice"));
+        Assert.AreEqual("SIN", PdfCandidates.Extract(pages).Single(item => item.Type == "flight").Fields.Single(field => field.Name == "origin").Value);
+    }
+
+    [TestMethod]
     public async Task Positioned_split_fields_and_embedded_private_copies_keep_independent_values()
     {
         const string split = """
@@ -3521,7 +3593,7 @@ public sealed class PdfImportTests
 
     private static async Task<JsonElement> Body(HttpResponseMessage response) => await response.Content.ReadFromJsonAsync<JsonElement>();
 
-    private sealed record Session(string Trip, string Token, string Csrf);
+    private sealed record Session(string Trip, string Token, string Csrf, string? Recovery = null);
 
     private sealed class Host(WebApplication app, TestGateway gateway, TestClock clock, HttpClient client) : IAsyncDisposable
     {
@@ -3594,7 +3666,8 @@ public sealed class PdfImportTests
         {
             var body = await Body(response);
             var cookie = response.Headers.GetValues("Set-Cookie").Single(value => value.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
-            return new(body.GetProperty("tripId").GetString()!, cookie.Split(';')[0].Split('=', 2)[1], body.GetProperty("csrfToken").GetString()!);
+            return new(body.GetProperty("tripId").GetString()!, cookie.Split(';')[0].Split('=', 2)[1], body.GetProperty("csrfToken").GetString()!,
+                body.TryGetProperty("recoveryToken", out var recovery) ? recovery.GetString() : null);
         }
 
         public async ValueTask DisposeAsync() { client.Dispose(); await app.DisposeAsync(); Gateway.Dispose(); }

@@ -246,6 +246,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             TokenService.Hash(csrf), TokenService.Hash(recovery), Http.Stamp(now), Http.Stamp(expires), Http.Stamp(recoveryExpires),
             TokenService.Hash(body.Token), Http.Stamp(now)], token);
         if (result.First is not { } row) return Http.Error(Http.Forbidden);
+        context.RequestServices.GetRequiredService<PdfDraftStore>().InvalidatePending(row.Text("user_id"));
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, null, recovery, recoveryExpires);
     }
 

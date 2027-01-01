@@ -162,7 +162,11 @@ including across blank cells, without consuming a following private label.
 Merged unsupported headers also exclude cells without an exact column match.
 Category-free rows validate their entire reconstructed interval, and region
 placement remains available when raw lines have no spans. A table cell with
-spans but no page must overlap exactly one page's lines or be rejected.
+spans but no page must overlap exactly one page's lines or be rejected. An
+ambiguous non-header row that could consume a private label is rejected;
+unsupported source labels suppress only their own page. Successful owner
+recovery invalidates that user's pending uploads across trips without deleting
+existing drafts.
 Duplicate column
 indexes fail as invalid provider data. Logout also invalidates pinned uploads
 when no draft has yet been inserted.
