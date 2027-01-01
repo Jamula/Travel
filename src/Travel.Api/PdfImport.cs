@@ -690,8 +690,9 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                         work.Charge(1);
                         if (SeparateCells(cell, field)) continue;
                         var privateTokens = PdfCandidates.PrivateTokens(cell.Text);
-                        if (privateTokens.Length != 0 && (label == "property" && tokens.Any(token => token.Length >= 2 &&
-                            privateTokens.Any(privateToken => privateToken.Equals(token, StringComparison.OrdinalIgnoreCase))) ||
+                        if (privateTokens.Length != 0 && (label == "property" && (tokens.Length == 1 && privateTokens.Any(token =>
+                            token.Equals(tokens[0], StringComparison.OrdinalIgnoreCase)) || tokens.Length > 1 && tokens.Any(token => token.Length >= 2 &&
+                            privateTokens.Skip(privateTokens.Length > 1 ? 1 : 0).Any(privateToken => privateToken.Equals(token, StringComparison.OrdinalIgnoreCase)))) ||
                             privateTokens.Any(token => token.Equals(tokens[0], StringComparison.OrdinalIgnoreCase)) &&
                             (tokens.Length == 1 || privateTokens.Length >= tokens.Length && privateTokens.Where((token, index) =>
                                 index < privateTokens.Length - tokens.Length + 1 && tokens.Where((part, offset) =>
@@ -3518,6 +3519,7 @@ public static class PdfCandidates
         private readonly HashSet<string> referenceValues = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> nameValues = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> fragments = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> suffixFragments = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, HashSet<string>> names = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, HashSet<string>> references = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, HashSet<AzurePdfLayoutProvider.PdfPrivateValue>> embeddedReferences = new(StringComparer.OrdinalIgnoreCase);
@@ -3549,6 +3551,8 @@ public static class PdfCandidates
                     work.Charge(1);
                     if (token.Length >= 2) fragments.Add(token);
                 }
+                foreach (var token in tokens.Skip(tokens.Length > 1 ? 1 : 0))
+                    if (token.Length >= 2) suffixFragments.Add(token);
             }
         }
         public void AddEmbedded(AzurePdfLayoutProvider.PdfPrivateValue value)
@@ -3579,7 +3583,8 @@ public static class PdfCandidates
             var placement = page.Placements.GetValueOrDefault(raw) ?? page.Placements.GetValueOrDefault(value) ?? new(page.Page, [], null);
             if (EmbeddedExcludes(field, value, placement)) return true;
             var tokens = Tokens(value);
-            if (field == "property" && tokens.Any(token => token.Length >= 2 && fragments.Contains(token))) return true;
+            if (field == "property" && (tokens.Length == 1 && fragments.Contains(tokens[0]) ||
+                tokens.Length > 1 && tokens.Any(token => token.Length >= 2 && suffixFragments.Contains(token)))) return true;
             for (var index = 0; index < tokens.Length; index++)
             {
                 if (names.TryGetValue(tokens[index], out var matching))
@@ -3640,7 +3645,9 @@ public static class PdfCandidates
                     work.Charge(1);
                     if (AzurePdfLayoutProvider.SeparatePlacements(privateValue.Placement, placement)) continue;
                     var privateTokens = Tokens(privateValue.Value);
-                    if (field == "property" && tokens.Any(token => token.Length >= 2 && privateTokens.Any(privateToken => privateToken.Equals(token, StringComparison.OrdinalIgnoreCase))) ||
+                    if (field == "property" && (tokens.Length == 1 && privateTokens.Any(token => token.Equals(tokens[0], StringComparison.OrdinalIgnoreCase)) ||
+                        tokens.Length > 1 && tokens.Any(token => token.Length >= 2 && privateTokens.Skip(privateTokens.Length > 1 ? 1 : 0)
+                            .Any(privateToken => privateToken.Equals(token, StringComparison.OrdinalIgnoreCase)))) ||
                         index + privateTokens.Length <= tokens.Length && privateTokens.Where((token, offset) =>
                             !token.Equals(tokens[index + offset], StringComparison.OrdinalIgnoreCase)).Any() == false)
                         return true;
