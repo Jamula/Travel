@@ -1324,7 +1324,8 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
     {
         for (var attempt = 0; attempt < 10; attempt++)
         {
-            var context = new CosmosContext(store, token, command.Name is "grant-bound" or "mcp-bind" or "mcp-unbind" or "mcp-revoke");
+            var context = new CosmosContext(store, token, command.Name is "grant-bound" or "mcp-bind" or "mcp-unbind" or "mcp-revoke" or
+                "tripit-save-draft" or "tripit-delete-draft");
             var coordinator = await context.Read("coordinator", "global");
             if (coordinator is null)
             {
@@ -1427,9 +1428,13 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token,
     }
 
     // Select candidates from the Strong query, not grant rows cached by a Session list earlier in the command.
-    public async Task<IReadOnlyList<CosmosRow>> SubjectGrants() =>
-        (await store.SubjectGrants(token))
-            .Select(item => new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag)).ToArray();
+    public async Task<IReadOnlyList<CosmosRow>> SubjectGrants()
+    {
+        IReadOnlyList<CosmosItem> candidates;
+        try { candidates = await store.SubjectGrants(token); }
+        catch (ArgumentException) { throw new DataUnavailableException(); }
+        return candidates.Select(item => new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag)).ToArray();
+    }
 
     public async Task<IReadOnlyList<CosmosRow>> TripItOlder(string type, string trip, string owner, long generation, int limit)
     {

@@ -124,16 +124,27 @@ public sealed class CosmosGatewayTests
             await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0], default);
         }
         await gateway.Query(TripItStatement("SaveState"), ["access", trip, owner, "access", "token", "secret", future, now, 0, null, null, trip, owner, trip, owner, 0], default);
+        var oldOwner = store.Snapshot().Single(item => item.Type == "member" && item.Data.Text("user_id") == owner);
+        var staleCaller = new CosmosGateway(store);
         var demoted = await gateway.Query(Sql.ChangeMember, [TokenService.NewId(), next, trip, owner, "viewer", now, trip, next, trip, owner, "viewer", trip, owner, trip], default);
         Assert.AreEqual(1, demoted.Rows.Count);
         Assert.AreEqual(1L, (await gateway.Query(TripItStatement("Generation"), [trip, owner], default)).First!.Value.Number("generation"));
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("State"), ["access"], default)).Rows.Count);
         Assert.IsTrue(store.BatchSizes.All(size => size <= 100));
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("Revoke"), ["generation", "access", trip, owner, now, trip, owner], default)).Rows.Count);
-        Assert.AreEqual(0, (await gateway.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0], default)).Rows.Count);
+        var generation = store.Snapshot().Single(item => item.Type == "tripit-generation");
+        var oldGeneration = generation with { Data = JsonSerializer.SerializeToElement(new { generation = 0 }) };
+        store.StalePointReads = new Dictionary<string, CosmosItem> { [oldOwner.Id] = oldOwner, [generation.Id] = oldGeneration };
+        Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0], default)).Rows.Count);
+        store.StalePointReads = null;
         var restored = await gateway.Query(Sql.ChangeMember, [TokenService.NewId(), next, trip, owner, "owner", now, trip, next, trip, owner, "owner", trip, owner, trip], default);
         Assert.AreEqual(1, restored.Rows.Count);
-        Assert.AreEqual(0, (await gateway.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0], default)).Rows.Count);
+        var retainedDraft = store.Snapshot().First(item => item.Type == "tripit-draft");
+        store.StalePointReads = new Dictionary<string, CosmosItem> { [generation.Id] = oldGeneration };
+        Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0], default)).Rows.Count);
+        Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("DeleteDraft"), [trip, owner, retainedDraft.Data.Text("provider_trip_id"), 0, trip, owner, trip, owner, 0], default)).Rows.Count);
+        Assert.IsTrue(store.Snapshot().Any(item => item.Id == retainedDraft.Id));
+        store.StalePointReads = null;
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("Draft"), [trip, owner, "stale"], default)).Rows.Count);
         await gateway.Query(TripItStatement("SaveDraft"), ["fresh", trip, owner, "fresh", "{}", now, now, 1, trip, owner, trip, owner, 1], default);
         Assert.AreEqual(1, (await gateway.Query(TripItStatement("PendingCleanup"), [], default)).Rows.Count);
@@ -1053,6 +1064,10 @@ public sealed class CosmosGatewayTests
         object?[] BoundReplacement() =>
             [replacement, owner, trip, session, TokenService.Hash("replacement"), "read", now, expiry, owner, trip, session, owner, now,
                 issuer, subject, issuer, subject, now, now];
+        store.FailSubjectConsistency = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(external, [issuer, subject, now, now], default));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(SqlText("McpSql", "GrantBound"), BoundReplacement(), default));
+        store.FailSubjectConsistency = false;
         store.StaleGrantList = [beforeBinding];
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "GrantBound"), BoundReplacement(), default)).Rows.Count);
         Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
@@ -1454,6 +1469,7 @@ public sealed class CosmosGatewayTests
         public bool HideGrantList { get; set; }
         public IReadOnlyList<CosmosItem>? StaleGrantList { get; set; }
         public IReadOnlyList<CosmosItem>? SubjectGrantSnapshot { get; set; }
+        public bool FailSubjectConsistency { get; set; }
         public IReadOnlyDictionary<string, CosmosItem>? StalePointReads { get; set; }
         public bool FailMemberships { get; set; }
         public bool FailMembershipArgument { get; set; }
@@ -1527,6 +1543,7 @@ public sealed class CosmosGatewayTests
         public Task<IReadOnlyList<CosmosItem>> SubjectGrants(CancellationToken token)
         {
             if (!Available) throw new DataUnavailableException();
+            if (FailSubjectConsistency) throw new ArgumentException("Strong consistency is unavailable.");
             ListReads.Add(("grant", null));
             GrantListReads++;
             return Task.FromResult(SubjectGrantSnapshot ?? items.Values.Where(item => item.Type == "grant").ToArray());
