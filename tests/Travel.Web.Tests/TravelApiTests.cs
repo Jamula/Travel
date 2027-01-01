@@ -2865,6 +2865,23 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Superseding_reconnect_releases_only_the_captured_trip_and_replay()
+    {
+        var api = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK))) { BaseAddress = new Uri("https://travel.test/") });
+        api.SupersedeReconnect("trip");
+        var reconnect = api.BeginReconnect("trip");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        api.TrackReconnectReplay("trip", reconnect, release.Task);
+        api.SupersedeReconnect("other");
+        Assert.IsNotNull(api.ReconnectOperationAsync("trip"));
+        Assert.AreSame(release.Task, api.ReconnectReplayAsync("trip"));
+        api.SupersedeReconnect("trip");
+        Assert.IsNull(api.ReconnectOperationAsync("trip"));
+        Assert.IsNull(api.ReconnectReplayAsync("trip"));
+        release.SetResult();
+    }
+
+    [TestMethod]
     public async Task Replay_authorization_and_generation_changes_stop_each_pending_mutation_phase()
     {
         var runtime = new PrivateRuntime();
@@ -2885,6 +2902,49 @@ public sealed class TravelApiTests
         runtime.Queue = [new("unknown", "unknown", JsonSerializer.SerializeToElement(new { }), false)];
         Assert.AreEqual(0, await api.ReplayAsync("synthetic-user", "trip", false, () => true));
         Assert.IsTrue(runtime.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+    }
+
+    [TestMethod]
+    [DataRow(200, false)]
+    [DataRow(200, true)]
+    [DataRow(403, false)]
+    [DataRow(403, true)]
+    [DataRow(404, false)]
+    [DataRow(404, true)]
+    public async Task Replay_missing_message_edit_rechecks_parent_before_dequeue_or_cleanup(int parent, bool clearDenied)
+    {
+        var runtime = new PrivateRuntime { Queue = [new("edit", "message.edit", JsonSerializer.SerializeToElement(new { message = "message", body = "Synthetic", revision = 2 }), false)] };
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""");
+            if (path.EndsWith("/messages/message", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)parent);
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var result = await api.ReplayAsync("synthetic-user", "trip", clearDenied);
+        Assert.AreEqual(parent == 200 ? 410 : parent, result);
+        Assert.AreEqual(parent == 200, runtime.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        Assert.AreEqual(parent == 404 && clearDenied, runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.clearQueue"));
+    }
+
+    [TestMethod]
+    public async Task Replay_stops_when_session_is_revoked_during_a_successful_mutation()
+    {
+        var runtime = new PrivateRuntime { Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)] };
+        TravelApi? api = null;
+        api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""");
+            if (path.EndsWith("/messages", StringComparison.Ordinal)) api!.ClearPrivateAsync().GetAwaiter().GetResult();
+            return JsonResponse("{}");
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        Assert.AreEqual(401, await api.ReplayAsync("synthetic-user", "trip"));
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        Assert.IsTrue(runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
     }
 
     [TestMethod]

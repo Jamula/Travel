@@ -944,7 +944,12 @@ else if (trip is not null)
         if (result == 404 && !cleaned && Current(tripId, navigation) && await Api.DelayedDenial(tripId, result) is { } refreshed)
         {
             if (refreshed.IsSuccess || refreshed.Status is not (401 or 403 or 404)) return true;
-            if (refreshed.Status == 403) { await ReadinessAccessDenied(tripId, 403); return true; }
+            if (refreshed.Status == 403)
+            {
+                if (Current(tripId, navigation)) await ReadinessAccessDenied(tripId, 403);
+                else await Api.ForgetTripAsync(tripId, authorization);
+                return true;
+            }
             result = refreshed.Status;
         }
         if (result == 404 && authorization is null && user is not null) authorization = Api.AuthorizationGeneration;
