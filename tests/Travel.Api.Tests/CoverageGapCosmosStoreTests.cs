@@ -433,6 +433,12 @@ public sealed class CoverageGapCosmosStoreTests
         await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.GetStrong("missing", default));
         container.FailRead("missing", new CosmosException("Owner resource does not exist", HttpStatusCode.NotFound, 0, "synthetic", 1));
         await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.GetStrong("missing", default));
+        container.FailRead("missing", new CosmosException("synthetic", HttpStatusCode.NotFound, 1002, "synthetic", 1));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.GetStrong("missing", default));
+        container.FailRead("missing", new CosmosException("synthetic", HttpStatusCode.NotFound, 1004, "synthetic", 1));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.GetStrong("missing", default));
+        container.FailRead("missing", new CosmosException("synthetic", HttpStatusCode.NotFound, 42, "synthetic", 1));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.GetStrong("missing", default));
         Assert.AreEqual(0, container.ContainerReads);
     }
 
