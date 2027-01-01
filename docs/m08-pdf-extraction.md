@@ -101,7 +101,7 @@ observed before that check, so a concurrent purge cannot be followed by a new
 draft from the earlier check. That generation is released once the trip has
 no drafts and no in-flight admission. A failed ownership check before the
 provider call also purges and is counted. Each ownership check reads the caller's session and trip role in one query, so a revocation cannot authorize the upload between those facts. The Cosmos read confirms both facts from the store again and fails closed if either changed. A data-store failure, including the initial ownership query, is recorded as
-`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A successful role change, removal, owner demotion, targeted redemption, or trip-scoped session revocation on this instance purges that trip's drafts. Logout reads memberships before revoking the session and purges drafts only for trips that caller owns; a failed membership read leaves the session active so logout can be retried. An allowlisted mode is recorded before the initial ownership query. Drafts remain process-local, so another instance cannot return them. A cell
+`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A successful role change, removal, owner demotion, targeted redemption, or trip-scoped session revocation on this instance purges that trip's drafts. Logout uses a membership snapshot when available and falls back to the trip list when needed; if neither read succeeds, the session stays active for retry. Successful logout revokes the session and purges drafts only for trips that caller owns. An allowlisted mode is recorded before the initial ownership query. Drafts remain process-local, so another instance cannot return them. A cell
 whose regions span more than one page is rejected as non-retryable
 `pdf_unsupported_layout` (422) rather than attributed to the first page. A
 page above 25, malformed provider JSON, and transport failures remain
@@ -140,3 +140,11 @@ and no live service call or real document processing is claimed. The adapter
 has fake-provider tests only; it never falls back to local processing after
 an Azure failure. No generative model/LLM normalization is wired; any future
 normalization remains bounded to supported fields and must never invent facts.
+
+Split table rows are checked across pages: a later raw or table booking
+boundary, including a second occurrence of the same category, rejects an
+ambiguous continuation. An unpositioned boundary at the end of positioned raw
+lines is not silently crossed. A single same-row category is emitted before
+its fields; multiple category pairs in a row retain their individual order.
+Wrapped fragments of an unsupported passenger value are suppressed together,
+and an unpositioned copy of a booking reference cannot become a flight number.
