@@ -18,7 +18,7 @@ public sealed partial class TravelApi
             if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status, authorization);
             if (direct.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, direct.Status, clearDenied, delayed: true);
             if (direct.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
-            return result;
+            return new(direct.Status, null, direct.Error);
         }
         if (authorization != AuthorizationGeneration) return result;
         if (result.Status == 401)
@@ -33,7 +33,7 @@ public sealed partial class TravelApi
         if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, authorization: authorization) is { } refreshed)
         {
             access = refreshed;
-            if (access.Status is 403 or 404) return await ReservationDenial(result, trip, authorization, access.Status, clearDenied, delayed: true);
+            if (access.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, access.Status, clearDenied, delayed: true);
         }
         if (authorization != AuthorizationGeneration) return result;
         if (access.Status is not (401 or 403 or 404)) return result with { AccessVerified = access.IsSuccess };
@@ -44,7 +44,11 @@ public sealed partial class TravelApi
     private async Task<ApiResult<ManualReservationList>> ReservationDenial(ApiResult<ManualReservationList> result, string trip, int authorization, int access, bool clearDenied, bool delayed = false)
     {
         if (authorization != AuthorizationGeneration) return result;
-        if (access == 401 && clearDenied) await ClearPrivateAsync(authorization);
+        if (access == 401 && (clearDenied || delayed))
+        {
+            if (delayed && !await ConfirmedSessionDenial(authorization)) return result;
+            if (!delayed && !await ClearPrivateAsync(authorization)) return result;
+        }
         else if (access is 403 or 404 && (clearDenied || delayed)) await ForgetTripAsync(trip, authorization);
         return result with { AccessStatus = access };
     }

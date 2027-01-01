@@ -204,9 +204,39 @@ public sealed class ManualReservationClientTests
         api.EndReconnect("trip", reconnect);
         var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
         if (parent == 200) Assert.AreEqual(initial == 403 ? 0 : 404, result.Status);
-        else if (parent == 503) Assert.AreEqual(initial, result.Status);
+        else if (parent == 503) Assert.AreEqual(503, result.Status);
         else Assert.AreEqual(parent, result.AccessStatus);
         if (parent == 200 || parent == 503) Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    [DataRow(200, false)]
+    [DataRow(401, true)]
+    public async Task Reservation_delayed_401_confirms_session_and_cleans_without_an_editor(int sessionStatus, bool cleaned)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new Runtime();
+        var api = new TravelApi(new HttpClient(new Handler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return Task.FromResult(new HttpResponseMessage((HttpStatusCode)sessionStatus) { Content = new StringContent("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") });
+            if (path.EndsWith("/reservation-editor", StringComparison.Ordinal))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var list = api.ReservationsAsync("trip", false);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        await Task.Delay(100);
+        api.EndReconnect("trip", reconnect);
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(cleaned, runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual(cleaned ? 401 : null, result.AccessStatus);
     }
 
     [TestMethod]
