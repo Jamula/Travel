@@ -4498,8 +4498,12 @@ public sealed class PdfImportTests
         Assert.IsFalse(phrase.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
         var hyphen = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger - name Alice Smith", "Property: Smith"])]);
         Assert.IsFalse(hyphen.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var bareHyphen = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger - name", "Alice Smith", "Property: Smith"])]);
+        Assert.IsFalse(bareHyphen.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
         var reference = PdfCandidates.Extract([new(1, ["Category: flight", "Passport-number ABCD1234", "Flight number: ABCD1234"])]);
         Assert.IsFalse(reference.Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
+        var spacedReference = PdfCandidates.Extract([new(1, ["Category: flight", "Passport - number ABCD1234", "Flight number: ABCD1234"])]);
+        Assert.IsFalse(spacedReference.Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
         var airport = PdfCandidates.Extract([new(1, ["Category: flight", "Passenger: SIN", "Origin: SIN"])]);
         Assert.IsFalse(airport.Single().Fields.Any(field => field.Name == "origin" && field.Value is not null));
         const string structured = """
@@ -4562,6 +4566,28 @@ public sealed class PdfImportTests
             """;
         var ambiguity = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = overlaps }));
         Assert.AreEqual("pdf_unsupported_layout", ambiguity.Code);
+    }
+
+    [TestMethod]
+    public async Task Continued_rows_accept_later_categories_and_reject_overlapping_crossings()
+    {
+        const string split = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+              {"pageNumber":1,"lines":[{"content":"Category: flight","spans":[{"offset":0,"length":16}]}]},
+              {"pageNumber":2,"lines":[{"content":"JFK","spans":[{"offset":50,"length":3}]},
+                {"content":"Category: ground","spans":[{"offset":100,"length":16}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":6}]},
+                {"rowIndex":1,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":50,"length":3}]}
+              ]}]}}
+            """;
+        var valid = await ReadLayout(new FakeHandler { Layout = split });
+        Assert.AreEqual("JFK", PdfCandidates.Extract(valid).Single(item => item.Type == "flight").Fields.Single(field => field.Name == "destination").Value);
+        var invalid = split.Replace("\"content\":\"JFK\",\"spans\":[{\"offset\":50,\"length\":3}]", "\"content\":\"Category: lodging\",\"spans\":[{\"offset\":50,\"length\":17}]", StringComparison.Ordinal);
+        var crossing = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = invalid }));
+        Assert.AreEqual("pdf_unsupported_layout", crossing.Code);
     }
 
     [TestMethod]
