@@ -284,6 +284,60 @@ public sealed class PdfLogoutCleanupTests
         finally { await sweeper.StopAsync(default); }
     }
 
+    [TestMethod]
+    public async Task Timed_out_ownership_reads_back_off_and_rotate_to_the_next_user()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["healthy:healthy"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var slow = store.Create("slow", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("slow");
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("healthy");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, release);
+        using var cancellation = new CancellationTokenSource();
+        var sweep = (IPdfDraftSweep)store;
+        var retry = sweep.RetryCleanup(cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => retry);
+        await sweep.RetryCleanup(default);
+        Assert.IsNull(store.Get("healthy", healthy.Id));
+        Assert.IsNotNull(store.Get("slow", slow.Id));
+        Assert.AreEqual(1, gateway.CallsFor("slow"));
+        Assert.IsTrue(gateway.CallsFor("healthy") >= 1);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        gateway.Roles["slow:slow"] = "owner";
+        await sweep.RetryCleanup(default);
+        Assert.IsNull(store.Get("slow", slow.Id));
+        Assert.AreEqual(2, gateway.CallsFor("slow"));
+    }
+
+    [TestMethod]
+    public async Task Internal_retry_deadline_backs_off_a_slow_user_and_leaves_other_users_queued()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["healthy:healthy"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var slow = store.Create("slow", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("slow");
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("healthy");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (new(TaskCreationOptions.RunContinuationsAsynchronously), release);
+        var sweep = (IPdfDraftSweep)store;
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => sweep.RetryCleanup(default));
+        Assert.IsNotNull(store.Get("slow", slow.Id));
+        await sweep.RetryCleanup(default);
+        Assert.IsNull(store.Get("healthy", healthy.Id));
+        Assert.AreEqual(1, gateway.CallsFor("slow"));
+        Assert.IsTrue(gateway.CallsFor("healthy") >= 1);
+    }
+
     private sealed class BlockingSweep : IPdfDraftSweep
     {
         private int sweeps;

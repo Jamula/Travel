@@ -111,7 +111,8 @@ page above 25, malformed provider JSON, and transport failures remain
 failures are logged as `pdf_import.sweep` with a fixed outcome, and that
 operation remains after log redaction. They are retried without reviving
 expired drafts. Each retry batch is limited to eight point reads and two
-seconds; expiration sweeping continues independently while cleanup is running.
+seconds; a timed-out user's next retry is backed off and other users can
+continue. Expiration sweeping continues independently while cleanup is running.
 Structured table cells keep their row, column, and page. Headers, including a
 column the field allowlist does not recognize, are distinguished from data by
 provider header metadata, the active columns, and a following data row. They
@@ -154,6 +155,11 @@ The exclusion set includes full bounded cell values and confirmed unsupported
 headers; independently positioned supported fields on another page are
 preserved, including split label/value lines. Embedded booking references in
 property text are excluded; inline category cells and raw same-page boundaries
-are checked even when the source category has no raw anchor. Duplicate column
+are checked even when the source category has no raw anchor. Sparse rows
+cannot leak confirmed headers; unsupported pairs consume their own values,
+including across blank cells, without consuming a following private label.
+Merged unsupported headers also exclude cells without an exact column match.
+Category-free rows validate their entire reconstructed interval, and region
+placement remains available when raw lines have no spans. Duplicate column
 indexes fail as invalid provider data. Logout also invalidates pinned uploads
 when no draft has yet been inserted.
