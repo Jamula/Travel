@@ -297,8 +297,17 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                 drafts.SetLogoutOwnership(scope, tripId, role);
                 if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
             }
-            catch (DataUnavailableException) { }
-            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested) { break; }
+            catch (DataUnavailableException)
+            {
+                drafts.NoteLogoutReadFailed(scope, tripId);
+                PdfImport.CountCleanup("failed");
+            }
+            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                drafts.NoteLogoutReadFailed(scope, tripId);
+                PdfImport.CountCleanup("timeout");
+                break;
+            }
         }
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
