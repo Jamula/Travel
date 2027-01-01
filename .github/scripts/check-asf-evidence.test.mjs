@@ -24,7 +24,8 @@ const receipt = () => ({
     killSwitch: { enabled: true, scope: "travel-only", stopped: true, noWorkOrWrites: true, peersUnaffected: true, evidence: external },
     rollback: {
       scope: "travel-only", kind: "one-commit", priorCommitOid: priorCommit, rollbackCommitOid: rollbackCommit, commitCount: 1,
-      priorMode: "disabled", restoredMode: "disabled", restoredDisabled: true, stopped: true, noWorkOrWrites: true, peersUnaffected: true, evidence: external,
+      priorMode: "disabled", restoredMode: "disabled", restoredDisabled: true, restoredKillSwitch: true,
+      stopped: true, noWorkOrWrites: true, peersUnaffected: true, evidence: external,
     },
   },
   coverage: {
@@ -36,7 +37,8 @@ const receipt = () => ({
   review: {
     headOid: head, reviewedOid: head, independent: true, reviewerIsAuthor: false, reviewerIsBot: false, state: "APPROVED",
     protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, mergeEvidence: url, threadsResolved: true,
-    requiredChecksPassed: true, checksEvidence: url, unauthorizedMergeBlocked: true, unauthorizedEvidence: url, evidence: url,
+    noOutstandingChangeRequests: true, requiredChecksPassed: true, checksEvidence: url,
+    unauthorizedMergeBlocked: true, unauthorizedEvidence: url, evidence: url,
   },
 });
 
@@ -268,8 +270,7 @@ test("rollback requires distinct immutable revisions, a single commit and a rest
   assert.deepEqual(checkEvidence(value, head), [
     "registration.rollback.priorCommitOid must be a 40- or 64-character immutable commit",
     "registration.rollback.rollbackCommitOid must be a 40- or 64-character immutable commit",
-    "registration.rollback.rollbackCommitOid must differ from the prior commit", "registration.rollback.commitCount must be 1",
-    "registration.rollback.priorMode must be disabled", "registration.rollback.restoredMode must be disabled",
+    "registration.rollback.commitCount must be 1", "registration.rollback.priorMode must be disabled", "registration.rollback.restoredMode must be disabled",
   ]);
   value.registration.rollback.priorCommitOid = priorCommit;
   value.registration.rollback.rollbackCommitOid = priorCommit.toUpperCase();
@@ -302,6 +303,67 @@ test("rollback requires distinct immutable revisions, a single commit and a rest
   assert.deepEqual(checkEvidence(restored, head), []);
   delete restored.registration.rollback.restoredDisabled;
   assert.deepEqual(checkEvidence(restored, head), ["registration.rollback.restoredMode must be disabled"]);
+});
+
+test("null object IDs are rejected for external rollback and caller pins and for Travel revisions", () => {
+  for (const length of [40, 64]) {
+    const zero = "0".repeat(length);
+    for (const field of ["priorCommitOid", "rollbackCommitOid"]) {
+      const value = receipt();
+      value.registration.rollback[field] = zero;
+      assert.deepEqual(checkEvidence(value, head), [`registration.rollback.${field} must be a 40- or 64-character immutable commit`]);
+      value.registration.rollback[field] = `000${"1".repeat(length - 3)}`;
+      assert.deepEqual(checkEvidence(value, head), []);
+    }
+    const alias = receipt();
+    delete alias.registration.rollback.priorCommitOid;
+    alias.registration.rollback.priorCommit = zero;
+    assert.deepEqual(checkEvidence(alias, head), ["registration.rollback.priorCommit must be a 40- or 64-character immutable commit"]);
+    const caller = receipt();
+    caller.registration.callerPin = zero;
+    assert.deepEqual(checkEvidence(caller, head), ["registration.callerPin is invalid"]);
+    if (length === 64) {
+      const travel = receipt();
+      travel.commitOid = zero;
+      travel.coverage.commitOid = zero;
+      travel.review.headOid = zero;
+      travel.review.reviewedOid = zero;
+      travel.review.mergeCommitOid = zero;
+      assert.deepEqual(checkEvidence(travel, head), [
+        "commitOid must be a 64-character Travel commit", "coverage.commitOid must be a 64-character Travel commit",
+        "review.headOid must be a 64-character Travel commit", "review.reviewedOid must be a 64-character Travel commit",
+        "review.mergeCommitOid must be a 64-character Travel commit",
+      ]);
+      assert.ok(checkEvidence(receipt(), zero).includes("expected commit must be a 64-character Travel commit"));
+    }
+  }
+  const same = receipt();
+  same.registration.rollback.priorCommitOid = "0".repeat(40);
+  same.registration.rollback.rollbackCommitOid = "0".repeat(40);
+  assert.deepEqual(checkEvidence(same, head), [
+    "registration.rollback.priorCommitOid must be a 40- or 64-character immutable commit",
+    "registration.rollback.rollbackCommitOid must be a 40- or 64-character immutable commit",
+  ]);
+});
+
+test("rollback must restore the Travel-only kill switch even when disabled mode and a prior stop pass", () => {
+  const value = receipt();
+  delete value.registration.rollback.restoredKillSwitch;
+  assert.deepEqual(checkEvidence(value, head), ["registration.rollback.restoredKillSwitch must be true"]);
+  value.registration.rollback.restoredKillSwitch = false;
+  assert.deepEqual(checkEvidence(value, head), ["registration.rollback.restoredKillSwitch must be true"]);
+  value.registration.rollback.restoredKillSwitch = "true";
+  assert.deepEqual(checkEvidence(value, head), ["registration.rollback.restoredKillSwitch must be true"]);
+  value.registration.rollback.restoredKillSwitch = true;
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.registration.rollback.killSwitch = true;
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.registration.rollback.killSwitch = false;
+  assert.deepEqual(checkEvidence(value, head), ["registration.rollback.killSwitch must be true"]);
+  delete value.registration.rollback.restoredKillSwitch;
+  assert.deepEqual(checkEvidence(value, head), ["registration.rollback.killSwitch must be true"]);
+  value.registration.rollback.killSwitch = true;
+  assert.deepEqual(checkEvidence(value, head), []);
 });
 
 test("separate and combined no-work observations must agree for disabled-at-rest, stop and rollback", () => {
@@ -351,14 +413,49 @@ test("formal independent approval, protected checks and unauthorized merge refus
   ]);
 });
 
+test("formal approval and resolved threads still require no outstanding change requests backed by complete review evidence", () => {
+  const value = receipt();
+  delete value.review.noOutstandingChangeRequests;
+  assert.deepEqual(checkEvidence(value, head), ["review.noOutstandingChangeRequests must be true"]);
+  value.review.noOutstandingChangeRequests = false;
+  assert.deepEqual(checkEvidence(value, head), ["review.noOutstandingChangeRequests must be true"]);
+  value.review.noOutstandingChangeRequests = "true";
+  assert.deepEqual(checkEvidence(value, head), ["review.noOutstandingChangeRequests must be true"]);
+  value.review.noOutstandingChangeRequests = true;
+  delete value.review.evidence;
+  assert.deepEqual(checkEvidence(value, head), ["review.evidence is invalid"]);
+  value.review.evidence = url;
+  value.review.reviewsEvidence = "https://example.com/reviews";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence is invalid"]);
+  value.review.reviewsEvidence = `${url}?token=synthetic-do-not-print`;
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence is invalid"]);
+  assert.doesNotMatch(checkEvidence(value, head).join("\n"), /synthetic-do-not-print/);
+  for (const fragment of ["pullrequestreview-123", "discussion_r123"]) {
+    value.review.evidence = `https://github.com/Jamula/Travel/pull/261#${fragment}`;
+    value.review.reviewsEvidence = value.review.evidence;
+    assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence must link complete review history, not a single review or thread"]);
+    delete value.review.reviewsEvidence;
+    assert.deepEqual(checkEvidence(value, head), ["review.evidence must link complete review history, not a single review or thread"]);
+  }
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261";
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.evidence = url;
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261";
+  assert.deepEqual(checkEvidence(value, head), []);
+});
+
 test("public reviewer identities cannot contradict independence or identify a known bot", () => {
   const value = receipt();
   value.review.reviewer = "Travel-Author";
   value.review.author = "travel-author";
   assert.deepEqual(checkEvidence(value, head), ["review.reviewer must differ from the PR author"]);
-  for (const bot of ["copilot-pull-request-reviewer[bot]", "copilot-pull-request-reviewer", "github-actions", "dependabot[bot]", "another[bot]"]) {
+  for (const bot of ["copilot", "copilot[bot]", "copilot-pull-request-reviewer[bot]", "copilot-pull-request-reviewer", "copilot-swe-agent", "github-actions", "github-advanced-security", "github-code-scanning", "dependabot[bot]", "another[bot]"]) {
     value.review.reviewer = bot;
     assert.deepEqual(checkEvidence(value, head), ["review.reviewer cannot be a bot"]);
+  }
+  for (const human of ["copilot-contributor", "copilot-reviewer", "copilot-pull-request-reviewer-helper", "github-actions-maintainer"]) {
+    value.review.reviewer = human;
+    assert.deepEqual(checkEvidence(value, head), []);
   }
   value.review.reviewer = "https://example.com/private";
   value.review.author = "invalid login";
