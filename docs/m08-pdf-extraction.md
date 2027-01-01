@@ -148,3 +148,8 @@ lines is not silently crossed. A single same-row category is emitted before
 its fields; multiple category pairs in a row retain their individual order.
 Wrapped fragments of an unsupported passenger value are suppressed together,
 and an unpositioned copy of a booking reference cannot become a flight number.
+The exclusion set includes full bounded cell values and confirmed unsupported
+headers; independently positioned supported fields on another page are
+preserved. Table boundaries are checked document-wide, and duplicate column
+indexes fail as invalid provider data. Logout also invalidates pinned uploads
+when no draft has yet been inserted.
