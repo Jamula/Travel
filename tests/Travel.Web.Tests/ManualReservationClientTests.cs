@@ -132,12 +132,42 @@ public sealed class ManualReservationClientTests
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var reconnect = api.BeginReconnect("trip");
         pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        await Task.Delay(150);
         Assert.IsFalse(list.IsCompleted);
-        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
         api.EndReconnect("trip", reconnect);
         var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(404, result.AccessStatus);
         Assert.AreEqual("trip", runtime.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
+    }
+
+    [TestMethod]
+    public async Task Reservation_delayed_denial_rechecks_restored_parent_without_purging()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new Runtime();
+        var handler = new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/reservation-editor"))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"id":"trip","title":"Synthetic"}""", Encoding.UTF8, "application/json") });
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var list = api.ReservationsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        await Task.Delay(150);
+        Assert.IsFalse(list.IsCompleted);
+        api.EndReconnect("trip", reconnect);
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(404, result.Status);
+        Assert.IsTrue(result.AccessVerified);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
     [TestMethod]

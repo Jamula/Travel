@@ -997,7 +997,7 @@ public sealed class TravelApiTests
                 });
             }
             if (path.EndsWith("/documents", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
             if (path == "/api/v1/trips/trip")
             {
                 parentStarted.TrySetResult();
@@ -2526,7 +2526,8 @@ public sealed class TravelApiTests
         api.EndReconnect("trip", old);
         var readiness = api.ReadinessAsync("trip");
         Assert.IsFalse(readiness.IsCompleted);
-        Assert.AreEqual(0, await api.ReplayAsync("synthetic-user", "trip", false, () => false));
+        var checks = 0;
+        Assert.AreEqual(409, await api.ReplayAsync("synthetic-user", "trip", false, () => ++checks <= 4));
         Assert.IsFalse(readiness.IsCompleted);
         Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.reconnectReadinessReady"));
         Assert.AreEqual(409, await api.ReplayAsync("synthetic-user", "trip", false, () => true));
@@ -2556,6 +2557,35 @@ public sealed class TravelApiTests
         Assert.IsEmpty(requests);
         await api.ReadinessAsync("trip");
         CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/readiness" }, requests);
+    }
+
+    [TestMethod]
+    public async Task Document_denial_hides_access_immediately_without_clearing_a_held_reconnect_queue()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var notified = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/documents"))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        api.TripAccessDenied += (trip, status) => { if (trip == "trip") notified.TrySetResult(status); };
+        var documents = api.DocumentsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        Assert.AreEqual(403, await notified.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsFalse(documents.IsCompleted);
+        api.EndReconnect("trip", reconnect);
+        var result = await documents.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(403, result.AccessStatus);
+        Assert.AreEqual("trip", runtime.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
     }
 
     [TestMethod]

@@ -386,6 +386,30 @@ else if (trip is not null)
     {
         Api.SessionRevoked += OnSessionRevoked;
         Api.SessionUserChanged += OnSessionUserChanged;
+        Api.TripAccessDenied += OnTripAccessDenied;
+    }
+    private void OnTripAccessDenied(string id, int access)
+    {
+        if (disposed || id != Id) return;
+        _ = InvokeAsync(() =>
+        {
+            if (disposed || id != Id || trip is null && itinerary is null) return;
+            status = access;
+            trip = null;
+            itinerary = null;
+            itineraryDetails = null;
+            messages = null;
+            history = null;
+            conflicts = null;
+            archiveMemories = null;
+            archiveLessons = null;
+            archiveError = null;
+            title = null;
+            body = null;
+            message = access == 403 ? "You do not have permission to view this trip." : null;
+            loading = false;
+            StateHasChanged();
+        });
     }
     private void OnSessionUserChanged(string currentUser)
     {
@@ -523,6 +547,13 @@ else if (trip is not null)
     {
         try { await JS.InvokeVoidAsync("Travel.setReconnectTrip", trip); } catch (JSException) { }
     }
+    private void SupersedePageReconnect(string trip)
+    {
+        if (pageReconnect is not { } current || current.Trip != trip) return;
+        Api.EndReconnect(trip, current.Sequence);
+        pageReconnect = null;
+        try { _ = JS.InvokeVoidAsync("Travel.supersedeReconnect", trip); } catch (JSException) { }
+    }
     [JSInvokable] public async Task Reconnect()
     {
         if (Id.Length == 0 || disposed) return;
@@ -534,6 +565,21 @@ else if (trip is not null)
         {
             Api.EndReconnect(tripId, reconnect);
             if (pageReconnect is { } current && current.Trip == tripId && current.Sequence == reconnect) pageReconnect = null;
+        }
+    }
+    [JSInvokable] public async Task CheckReconnectAccess()
+    {
+        var tripId = Id;
+        var navigation = navigationVersion;
+        var version = refreshVersion;
+        var authorization = Api.AuthorizationGeneration;
+        var parent = await Api.TripAsync(tripId, false);
+        if (!CurrentRequest(tripId, navigation, version, authorization)) return;
+        if (parent.Status is 401 or 403 or 404)
+        {
+            if (parent.Status == 403) await ReadinessAccessDenied(tripId, parent.Status);
+            else await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+            if (Current(tripId, navigation)) StateHasChanged();
         }
     }
     private async Task ReconnectCore(string tripId)
@@ -591,6 +637,12 @@ else if (trip is not null)
     private async Task ReadinessAccessDenied(string id, int access)
     {
         if (id != Id) return;
+        if (access is 403 or 404 && await Api.DelayedDenial(id, access) is { } refreshed)
+        {
+            if (refreshed.IsSuccess) return;
+            if (refreshed.Status is not (401 or 403 or 404)) return;
+            access = refreshed.Status;
+        }
         ResetImport();
         pageGeneration++;
         ClearTrip(access);
@@ -627,6 +679,7 @@ else if (trip is not null)
     {
         var tripId = Id;
         var version = ++refreshVersion;
+        SupersedePageReconnect(tripId);
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
         var currentOffline = await Api.OfflineStateAsync(tripId);
@@ -802,6 +855,12 @@ else if (trip is not null)
     {
         if (result is not (401 or 404)) return false;
         var gate = OfflineGate(tripId);
+        if (result == 404 && !cleaned && await Api.DelayedDenial(tripId, result) is { } refreshed)
+        {
+            if (refreshed.IsSuccess || refreshed.Status is not (401 or 403 or 404)) return true;
+            if (refreshed.Status == 403) { await ReadinessAccessDenied(tripId, 403); return true; }
+            result = refreshed.Status;
+        }
         if (result == 404 && authorization is null && user is not null) authorization = Api.AuthorizationGeneration;
         if (result == 404 && authorization is not null && authorization != Api.AuthorizationGeneration)
         {
@@ -1595,6 +1654,7 @@ else if (trip is not null)
         pageReconnect = null;
         Api.SessionRevoked -= OnSessionRevoked;
         Api.SessionUserChanged -= OnSessionUserChanged;
+        Api.TripAccessDenied -= OnTripAccessDenied;
         if (reference is not null) { try { await JS.InvokeVoidAsync("Travel.stopReconnect"); } catch (JSException) { } reference.Dispose(); }
     }
 }

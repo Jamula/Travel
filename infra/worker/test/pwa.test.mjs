@@ -90,6 +90,7 @@ test("private offline data is opt-in, isolated across users, and purged with rev
   assert.deepEqual(plain(await api.queue("guest", "trip")), []);
 });
 
+let reconnectHarness;
 test("readiness gates all triggers for the latest reconnect and releases at dispatch", async () => {
   const handlers = new Map(), documentHandlers = new Map(), timers = new Map();
   const calls = [];
@@ -109,8 +110,10 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     replace("setTimeout", (callback, delay) => { timers.set(delay, callback); return delay; });
     replace("clearTimeout", delay => timers.delete(delay));
     await import("../../../src/Travel.Web/wwwroot/app.js");
+    reconnectHarness = { api: globalThis.Travel, handlers };
     const pending = [];
     const reconnect = { invokeMethodAsync(method) {
+      if (method === "CheckReconnectAccess") { calls.push("access"); return Promise.resolve(); }
       assert.equal(method, "Reconnect");
       calls.push("reconnect");
       return new Promise(resolve => pending.push(resolve));
@@ -133,9 +136,9 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     triggers();
     assert.deepEqual(calls, ["reconnect", "expiry", "reconnect"]);
     globalThis.Travel.reconnectReadinessReady("A");
-    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "readiness"]);
+    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "access", "readiness"]);
     triggers();
-    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "readiness", "readiness", "readiness"]);
+    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "access", "readiness", "readiness", "readiness"]);
     handlers.get("online")();
     triggers();
     const duringLatest = calls.length;
@@ -144,8 +147,8 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     assert.equal(calls.length, duringLatest);
     pending[2]();
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(calls.length, duringLatest + 1);
-    assert.equal(calls.at(-1), "readiness");
+    assert.equal(calls.length, duringLatest + 2);
+    assert.deepEqual(calls.slice(-2), ["access", "readiness"]);
     handlers.get("online")();
     globalThis.Travel.setReconnectTrip("B");
     triggers();
@@ -155,6 +158,73 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     pending[3]();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls.length, afterNavigation);
+  } finally {
+    for (const [name, descriptor] of originals) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+});
+
+test("reconnect dispatch checks access independently of an older pending checklist refresh", async () => {
+  const { api, handlers } = reconnectHarness;
+  const calls = [];
+  const document = { hidden: false, addEventListener() {} };
+  const originals = new Map();
+  const replace = (name, value) => {
+    originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+  try {
+    replace("document", document);
+    replace("setTimeout", () => 1);
+    replace("clearTimeout", () => {});
+    let reconnectDone, accessDone, finishOlderRefresh;
+    let refreshPending = true, initialRevalidation = true;
+    const olderRefresh = new Promise(resolve => { finishOlderRefresh = resolve; });
+    const reconnect = { invokeMethodAsync(method) {
+      calls.push(method);
+      if (method === "Reconnect") return new Promise(resolve => { reconnectDone = resolve; });
+      assert.equal(method, "CheckReconnectAccess");
+      return new Promise(resolve => { accessDone = resolve; });
+    } };
+    const readiness = { invokeMethodAsync(method) {
+      assert.equal(method, "Revalidate");
+      if (initialRevalidation) {
+        initialRevalidation = false;
+        calls.push("refresh-start");
+        return olderRefresh;
+      }
+      calls.push(refreshPending ? "normalize" : "refresh");
+      return Promise.resolve();
+    } };
+    api.stopReconnect();
+    api.setReconnectTrip("A");
+    api.listenReconnect(reconnect);
+    api.watchReadiness(readiness, 100);
+    api.reconnectReadinessReady("A");
+    assert.deepEqual(calls, []);
+    handlers.get("focus")();
+    assert.deepEqual(calls, ["refresh-start"]);
+    handlers.get("online")();
+    handlers.get("focus")();
+    api.reconnectReadinessReady("B");
+    assert.deepEqual(calls, ["refresh-start", "Reconnect"]);
+    api.reconnectReadinessReady("A");
+    api.reconnectReadinessReady("A");
+    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize"]);
+    assert.equal(typeof accessDone, "function");
+    finishOlderRefresh();
+    await olderRefresh;
+    refreshPending = false;
+    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize"]);
+    reconnectDone();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize"]);
+    handlers.get("focus")();
+    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize", "refresh"]);
+    accessDone();
+    api.stopReadiness(readiness);
   } finally {
     for (const [name, descriptor] of originals) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);

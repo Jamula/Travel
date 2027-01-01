@@ -1196,6 +1196,8 @@ test("an outstanding document denial waits for reconnect replay before purging t
     await expect.poll(() => state.sessionStarted).toBe(true);
     state.releaseRead();
     await expect.poll(() => state.readReleased).toBe(true);
+    await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+    await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
     expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId })).toHaveLength(1);
     expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);
     state.releaseSession();
@@ -1208,6 +1210,32 @@ test("an outstanding document denial waits for reconnect replay before purging t
     state.releaseRead?.();
     state.releaseSession?.();
   }
+});
+
+test("an offline-reopened removed trip purges while its replay POST remains held without a checklist", async ({ page, context }) => {
+  const state = await collaboration(page);
+  await openTrip(page);
+  await optIn(page);
+  state.tripUnavailable = true;
+  await page.reload();
+  await expect(page.getByText("You are offline. Only your opted-in itinerary is shown; shared messages and protected documents are not cached.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Travel readiness checklist" })).toHaveCount(0);
+  state.tripUnavailable = false;
+  state.network = false;
+  await context.setOffline(true);
+  await page.evaluate(({ user, trip }) => window.Travel.enqueue(user, trip, "synthetic-offline-reopened", "message", { kind: "message", body: "Synthetic offline reopened" }), { user, trip: tripId });
+  state.holdReplay = "synthetic-offline-reopened";
+  state.replayStatus = 404;
+  state.network = true;
+  state.access = 404;
+  await context.setOffline(false);
+  try {
+    await expect.poll(() => state.replayStarted).toBe(true);
+    await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+    expect(state.committed).toHaveLength(0);
+    expect(state.attempts.filter(item => item.body.body === "Synthetic offline reopened").map(item => item.body.idempotencyKey)).toEqual(["synthetic-offline-reopened"]);
+  } finally { state.releaseReplay?.(); }
 });
 
 test("an outstanding reservation denial waits for reconnect replay before purging the queue", async ({ page }) => {
@@ -1265,7 +1293,10 @@ test("checklist retry buttons cannot bypass a held reconnect session probe", asy
     await expect.poll(() => state.sessionStarted).toBe(true);
     await checklist.getByRole("button", { name: "Retry travel readiness" }).click();
     await checklist.getByRole("button", { name: "Retry travel documents" }).click();
+    await expect(checklist.getByText("Loading travel readiness and documents…", { exact: true })).toBeVisible();
+    await page.waitForTimeout(400);
     expect([state.readinessReads, state.documentReads]).toEqual(baseline);
+    expect(state.sessionReleased).toBe(false);
     expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId })).toHaveLength(1);
     state.readinessStatus = 200;
     state.documentStatus = 200;
@@ -1273,6 +1304,8 @@ test("checklist retry buttons cannot bypass a held reconnect session probe", asy
     await expect.poll(() => state.committed.length).toBe(1);
     await expect.poll(() => state.readinessReads).toBeGreaterThan(baseline[0]);
     await expect.poll(() => state.documentReads).toBeGreaterThan(baseline[1]);
+    await expect(checklist.getByText("Unverified", { exact: true })).toBeVisible();
+    await expect(checklist.getByText("No travel document evidence has been recorded; unverified.", { exact: true })).toBeVisible();
   } finally { state.releaseSession?.(); }
 });
 

@@ -42,7 +42,12 @@ function revalidateReadiness() {
 function releaseReconnectReadiness(sequence) {
   if (!reconnectPending || sequence !== reconnectPending) return;
   reconnectPending = 0;
-  if (readinessRequested) { readinessRequested = false; revalidateReadiness(); }
+  // An older checklist refresh can still be pending; check parent access independently.
+  if (reconnectReference) reconnectReference.invokeMethodAsync("CheckReconnectAccess").catch(() => {});
+  if (readinessRequested) {
+    readinessRequested = false;
+    revalidateReadiness();
+  }
 }
 function pollReadiness() {
   if (readinessReference) readinessReference.invokeMethodAsync("Expire").catch(() => {});
@@ -135,6 +140,7 @@ globalThis.Travel = {
     reconnectPending = 0;
     readinessRequested = false;
   },
+  supersedeReconnect(trip) { if (trip === reconnectTrip) releaseReconnectReadiness(reconnectPending); },
   reconnectReadinessReady(trip) { if (trip === undefined || trip === reconnectTrip) releaseReconnectReadiness(reconnectPending); },
   watchReadiness(reference, delay) {
     readinessReference = reference;

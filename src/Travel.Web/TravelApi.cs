@@ -39,7 +39,12 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     public event Action? SessionRevoked;
     public event Action<string>? SessionUserChanged;
+    public event Action<string, int>? TripAccessDenied;
     public void NotifySessionRevoked() => SessionRevoked?.Invoke();
+    private void NotifyTripAccessDenied(string trip, int status)
+    {
+        if (ReconnectWait(trip) is not null) TripAccessDenied?.Invoke(trip, status);
+    }
     public string McpEndpoint
     {
         get
@@ -136,13 +141,21 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         var generation = AuthorizationGeneration;
         var result = await GetAsync<TravelDocuments>($"api/v1/trips/{Uri.EscapeDataString(trip)}/documents");
         if (await SessionReplaced(generation, false)) return SuppressedDocuments();
-        if (result.Status is 403 or 404) await WaitForReconnect(trip);
-        if (result.Status is 401 or 403) return await DocumentDenial(result, trip, generation, result.Status);
-        if (result.Status != 404) return new(result.Status, result.Value?.Documents, result.Error);
+        if (result.Status == 403) NotifyTripAccessDenied(trip, 403);
+        if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status) is { } direct)
+        {
+            if (direct.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, direct.Status);
+            if (direct.IsSuccess) return result.Status == 403 ? SuppressedDocuments() : new(result.Status, null, result.Error, AccessVerified: true);
+            return new(result.Status, null, result.Error);
+        }
+        if (result.Status == 401) return await DocumentDenial(result, trip, generation, result.Status);
+        if (result.Status is not (403 or 404)) return new(result.Status, result.Value?.Documents, result.Error);
         var access = await TripAsync(trip, false);
         if (await SessionReplaced(generation, false)) return SuppressedDocuments();
-        if (access.Status is 403 or 404) await WaitForReconnect(trip);
+        if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status);
+        if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status) is { } refreshed) access = refreshed;
         if (access.Status is 401 or 403 or 404) return await DocumentDenial(result, trip, generation, access.Status);
+        if (result.Status == 403) return await DocumentDenial(result, trip, generation, 403);
         return new(result.Status, result.Value?.Documents, result.Error, AccessVerified: access.IsSuccess);
     }
 
@@ -221,25 +234,40 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         var result = await SendAsync<TripReadiness>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness", token: token);
         if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
-        if (result.Status is 403 or 404) await WaitForReconnect(trip);
+        if (result.Status == 403) NotifyTripAccessDenied(trip, 403);
+        if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status) is { } direct)
+        {
+            if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
+            if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status);
+            if (direct.Status == 401) return await ReadinessRevoked(result);
+            if (direct.Status == 404) await ClearDeniedAsync(trip, direct.Status);
+            if (direct.Status is 403 or 404) return new(result.Status, null, result.Error, direct.Status);
+            if (direct.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
+            return result;
+        }
         if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
         if (result.Status == 401)
         {
-            await ClearPrivateAsync();
-            return new(result.Status, result.Value, result.Error, 401);
+            return await ReadinessRevoked(result);
         }
         if (result.Status == 403) return new(result.Status, result.Value, result.Error, 403);
         if (result.Status == 404)
         {
             var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
             if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
-            if (access.Status is 403 or 404) await WaitForReconnect(trip);
+            if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status);
+            if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status) is { } refreshed) access = refreshed;
             if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
             await ClearDeniedAsync(trip, access.Status);
             if (access.Status is 401 or 404) return new(result.Status, result.Value, result.Error, access.Status);
             return result with { AccessVerified = access.IsSuccess };
         }
         return result;
+    }
+    private async Task<ApiResult<TripReadiness>> ReadinessRevoked(ApiResult<TripReadiness> result)
+    {
+        await ClearPrivateAsync();
+        return new(result.Status, result.Value, result.Error, 401);
     }
     public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) => MessageAsync(trip, kind, body, key, null);
     private Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key, Action? dispatched) =>
@@ -435,9 +463,30 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (reconnect is { } current && current.Trip == trip) current.Ready.TrySetResult();
         }
     }
-    private async Task WaitForReconnect(string trip)
+    private async Task<bool> WaitForReconnect(string trip)
     {
-        while (ReconnectWait(trip) is { } pending) await pending;
+        var waited = false;
+        while (ReconnectWait(trip) is { } pending) { waited = true; await pending; }
+        return waited;
+    }
+    public async Task<ApiResult<TripSummary>?> DelayedDenial(string trip, int status)
+    {
+        if (status is not (403 or 404)) return null;
+        var pending = ReconnectWait(trip);
+        if (pending is null) return null;
+        if (status == 404)
+        {
+            var probe = TripAsync(trip, false);
+            _ = probe.ContinueWith(task =>
+            {
+                if (task.IsCompletedSuccessfully && task.Result.Status is 403 or 404 && ReconnectWait(trip) == pending)
+                    NotifyTripAccessDenied(trip, task.Result.Status);
+            }, TaskContinuationOptions.ExecuteSynchronously);
+        }
+        await WaitForReconnect(trip);
+        var access = await TripAsync(trip, false);
+        if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status);
+        return access;
     }
     private Task? ReconnectWait(string trip)
     {
