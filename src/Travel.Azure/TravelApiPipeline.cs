@@ -113,15 +113,21 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         }
         finally
         {
-            if (cleanupStarted)
+            try
             {
-                await Cleanup.StopAsync(token);
-                cleanupStarted = false;
+                if (cleanupStarted)
+                {
+                    await Cleanup.StopAsync(token);
+                    cleanupStarted = false;
+                }
             }
-            if (pdfSweepStarted)
+            finally
             {
-                await PdfSweep.StopAsync(token);
-                pdfSweepStarted = false;
+                if (pdfSweepStarted)
+                {
+                    await PdfSweep.StopAsync(token);
+                    pdfSweepStarted = false;
+                }
             }
         }
     }

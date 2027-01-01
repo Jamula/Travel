@@ -279,22 +279,37 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     {
         var principal = Http.Principal(context);
         var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
-        var owned = new List<string>();
-        var cleanupPending = false;
-        try
-        {
-            foreach (var tripId in drafts.ActiveTrips())
-            {
-                var role = (await data.Query(Sql.Member, [tripId, principal.UserId], token)).First?.Text("role");
-                if (role == "owner") owned.Add(tripId);
-            }
-        }
-        catch (DataUnavailableException) { cleanupPending = true; }
+        var scope = drafts.BeginLogout(principal.UserId);
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
-        foreach (var tripId in owned) drafts.DeleteTrip(tripId);
-        drafts.InvalidatePending(principal.UserId);
-        if (cleanupPending) drafts.QueueLogoutCleanup(principal.UserId);
+        drafts.ExtendLogout(scope, principal.UserId);
+        drafts.QueueLogoutCleanup(principal.UserId, scope);
+        drafts.InvalidatePending(principal.UserId, scope.Cutoff);
+        var trips = scope.Trips.Keys.Take(PdfDraftStore.LogoutCheckLimit).ToArray();
+        var failed = false;
+        using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
+        cleanup.CancelAfter(TimeSpan.FromSeconds(2));
+        foreach (var tripId in trips)
+        {
+            try
+            {
+                var role = (await data.Query(Sql.Member, [tripId, principal.UserId], cleanup.Token)).First?.Text("role");
+                drafts.SetLogoutOwnership(scope, tripId, role);
+                if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
+            }
+            catch (DataUnavailableException) { failed = true; }
+            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested) { break; }
+        }
+        if (failed && !cleanup.IsCancellationRequested)
+        {
+            try
+            {
+                var memberships = await data.Query(Sql.Memberships, [principal.UserId], cleanup.Token);
+                drafts.SetLogoutMemberships(scope, memberships.Rows.Select(row => (row.Text("id"), row.Text("role"))));
+            }
+            catch (DataUnavailableException) { }
+            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested) { }
+        }
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }
