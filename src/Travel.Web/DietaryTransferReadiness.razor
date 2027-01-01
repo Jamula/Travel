@@ -209,14 +209,9 @@
             {
                 loading = true;
                 _ = ReloadDue();
+                return;
             }
-            else
-            {
-                loading = false;
-                poll = new CancellationTokenSource();
-                _ = Poll(TimeSpan.FromMinutes(1), poll.Token);
-            }
-            return;
+            loading = false;
         }
         AbandonDeadline();
         var remaining = PositiveRemaining();
