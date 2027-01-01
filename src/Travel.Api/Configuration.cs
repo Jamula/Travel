@@ -48,6 +48,7 @@ public sealed class PdfImportOptions
 {
     public bool AzureEnabled { get; set; }
     public bool AllowOwnerApprovedRealDocuments { get; set; }
+    public bool AzureRetentionApproved { get; set; }
     public string? AzureEndpoint { get; set; }
 }
 
@@ -295,6 +296,8 @@ public sealed class TravelOptionsValidator(IHostEnvironment environment, IConfig
             errors.Add("Travel:PdfImport:AzureEndpoint must be an explicit HTTPS origin without credentials, query or fragment.");
         if (options.PdfImport.AllowOwnerApprovedRealDocuments && !options.PdfImport.AzureEnabled)
             errors.Add("Travel:PdfImport:AllowOwnerApprovedRealDocuments requires Azure to be explicitly enabled.");
+        if (options.PdfImport.AzureRetentionApproved && !options.PdfImport.AzureEnabled)
+            errors.Add("Travel:PdfImport:AzureRetentionApproved requires Azure to be explicitly enabled.");
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
     }
 

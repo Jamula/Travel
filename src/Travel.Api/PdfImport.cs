@@ -129,6 +129,8 @@ public static class PdfImport
                 !options.AzureEnabled || !string.IsNullOrEmpty(classification) && classification is not ("synthetic" or "owner-approved") ||
                 string.IsNullOrEmpty(classification) || !options.AllowOwnerApprovedRealDocuments))
                 return Invalid("pdf_provider_disabled", "Azure processing is disabled or requires explicit owner approval and data classification.");
+            if (mode == "azure" && !options.AzureRetentionApproved)
+                return Invalid("pdf_provider_retention_unapproved", "Azure processing is disabled until provider retention is explicitly approved.");
             if (mode == "local" && (approved.Length != 0 || classification.Length != 0))
                 return Invalid("invalid_pdf_mode", "Approval and data classification are only accepted in Azure mode.");
             if (context.Request.ContentLength is > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
@@ -152,6 +154,12 @@ public static class PdfImport
             {
                 var localPages = await local.Read(content, token);
                 var pages = mode == "azure" ? await azure.Read(content, token) : localPages;
+                var currentAccess = await Access(tripId, context, data, token);
+                if (currentAccess is null || !PdfImportPolicy.CanRead(currentAccess))
+                {
+                    drafts.DeleteTrip(tripId);
+                    return currentAccess is null ? NotFound() : Denied();
+                }
                 if (pages.Length == 0) return Invalid("pdf_no_pages", "The PDF contains no supported pages.");
                 if (pages.Length > PdfImportPolicy.MaxPages) return Invalid("pdf_too_many_pages", "The PDF exceeds 25 pages.");
                 var candidates = PdfCandidates.Extract(pages);
@@ -361,6 +369,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         var endpoint = options.Value.PdfImport.AzureEndpoint;
         if (!options.Value.PdfImport.AzureEnabled || endpoint is null)
             throw new PdfImportException("pdf_provider_disabled", "Azure PDF processing is disabled.");
+        if (!options.Value.PdfImport.AzureRetentionApproved)
+            throw new PdfImportException("pdf_provider_retention_unapproved", "Azure PDF processing requires explicit provider retention approval.");
         var uri = new Uri(new Uri(endpoint), "/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
@@ -731,6 +741,17 @@ public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
         return new(draft.Id, draft.Id, "deleted", clock.GetUtcNow());
     }
 
+    public int Count => entries.Count;
+
+    public int DeleteTrip(string tripId)
+    {
+        var prefix = $"pdf-draft:{tripId}:";
+        var removed = 0;
+        foreach (var key in entries.Keys)
+            if (key.StartsWith(prefix, StringComparison.Ordinal) && entries.TryRemove(key, out _)) removed++;
+        return removed;
+    }
+
     public int Sweep()
     {
         var now = clock.GetUtcNow();
@@ -743,12 +764,23 @@ public sealed class PdfDraftStore(TimeProvider clock) : IPdfDraftSweep
     private static string Key(string tripId, string id) => $"pdf-draft:{tripId}:{id}";
 }
 
-public sealed class PdfDraftSweeper(IPdfDraftSweep store, TimeProvider? clock = null) : BackgroundService
+public sealed class PdfDraftSweeper(IPdfDraftSweep store, TimeProvider? clock = null, ILogger<PdfDraftSweeper>? logger = null) : BackgroundService
 {
+    public PdfDraftSweeper(IPdfDraftSweep store, ILogger<PdfDraftSweeper> logger) : this(store, null, logger) { }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1), clock ?? TimeProvider.System);
-        while (await timer.WaitForNextTickAsync(stoppingToken)) store.Sweep();
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                try { store.Sweep(); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                catch (Exception) { logger?.LogWarning("PDF draft cleanup {Operation} {Outcome}", "pdf_import.sweep", "failed"); }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 }
 
@@ -778,15 +810,12 @@ public static class PdfCandidates
                 if (raw.Length > 512) throw new PdfImportException("pdf_too_complex", "The PDF text exceeds the safe extraction limit.");
                 var match = Separator.Match(raw);
                 var rawLabel = match.Success ? Normalize(match.Groups["key"].Value) : Normalize(raw);
-                if (pending.Length != 0 && (rawLabel == "" || rawLabel == "flightNumber" && pending != "category" ||
-                    pending == "category" && raw.Trim().ToLowerInvariant() is "flight" or "lodging" or "hotel" or "ground" or "ground transport"))
+                var categoryValue = pending == "category" && raw.Trim().ToLowerInvariant() is "flight" or "lodging" or "hotel" or "ground" or "ground transport";
+                if (pending.Length != 0 && raw.Length <= 180 && (rawLabel.Length == 0 || categoryValue))
                 {
-                    if (raw.Length <= 180)
-                    {
-                        Add(pending, raw.Trim(), page.Page, $"{pending}: {raw.Trim()}");
-                        pending = "";
-                        continue;
-                    }
+                    Add(pending, raw.Trim(), page.Page, $"{pending}: {raw.Trim()}");
+                    pending = "";
+                    continue;
                 }
                 if (!match.Success)
                 {
