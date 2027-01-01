@@ -257,7 +257,7 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
-    public async Task A_targeted_session_revocation_invalidates_its_pins_across_trips()
+    public void A_targeted_session_revocation_invalidates_its_pins_across_trips()
     {
         var store = new PdfDraftStore(new TestClock());
         var first = store.Pin("first", "owner", "session");
@@ -338,6 +338,45 @@ public sealed class PdfLogoutCleanupTests
         Assert.IsTrue(gateway.CallsFor("healthy") >= 1);
     }
 
+    [TestMethod]
+    public void Conditional_purge_preserves_newer_drafts_and_pins()
+    {
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock);
+        var old = store.Pin("trip", "owner");
+        store.DeleteTrip("trip");
+        var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
+        var newerPin = store.Pin("trip", "coowner");
+        store.PurgeIfCurrent("trip", "owner", old);
+        Assert.IsNotNull(store.Get("trip", newer.Id));
+        Assert.IsNotNull(store.Admit("trip", [], [], clock.GetUtcNow(), newerPin).Draft);
+        store.PurgeIfCurrent("trip", "coowner", newerPin);
+        Assert.AreEqual(0, store.Count);
+        Assert.IsTrue(store.Admit("trip", [], [], clock.GetUtcNow(), newerPin).Superseded);
+    }
+
+    [TestMethod]
+    public async Task Failed_trips_rotate_so_later_healthy_trips_are_checked()
+    {
+        var gateway = new Gateway();
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        for (var index = 0; index < PdfDraftStore.RetryCheckLimit; index++)
+        {
+            var trip = $"failure-{index}";
+            store.Create(trip, [], [], clock.GetUtcNow());
+            gateway.FailTrips.Add(trip);
+        }
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        gateway.Roles["healthy:owner"] = "owner";
+        store.QueueLogoutCleanup("owner");
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.RetryCleanup(default));
+        Assert.IsNotNull(store.Get("healthy", healthy.Id));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.RetryCleanup(default));
+        Assert.IsNull(store.Get("healthy", healthy.Id));
+        Assert.AreEqual(1, gateway.CallsFor("owner", "healthy"));
+    }
+
     private sealed class BlockingSweep : IPdfDraftSweep
     {
         private int sweeps;
@@ -360,8 +399,10 @@ public sealed class PdfLogoutCleanupTests
     private sealed class Gateway : IWorkerGateway
     {
         private readonly Dictionary<string, int> calls = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> tripCalls = new(StringComparer.Ordinal);
         public Dictionary<string, string> Roles { get; } = new(StringComparer.Ordinal);
         public HashSet<string> FailUsers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> FailTrips { get; } = new(StringComparer.Ordinal);
         public bool FailMember { get; set; }
         public bool Revoked { get; private set; }
         public int MemberCalls { get; private set; }
@@ -370,6 +411,7 @@ public sealed class PdfLogoutCleanupTests
         public (TaskCompletionSource Entered, TaskCompletionSource Release)? Block { get; set; }
 
         public int CallsFor(string user) => calls.GetValueOrDefault(user);
+        public int CallsFor(string user, string trip) => tripCalls.GetValueOrDefault($"{trip}:{user}");
 
         public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token)
         {
@@ -380,13 +422,15 @@ public sealed class PdfLogoutCleanupTests
                 var trip = (string)parameters[0]!;
                 var user = (string)parameters[1]!;
                 calls[user] = calls.GetValueOrDefault(user) + 1;
+                var key = $"{trip}:{user}";
+                tripCalls[key] = tripCalls.GetValueOrDefault(key) + 1;
                 if (Block is { } block)
                 {
                     Block = null;
                     block.Entered.SetResult();
                     await block.Release.Task.WaitAsync(token);
                 }
-                if (FailMember || FailUsers.Contains(user)) throw new DataUnavailableException();
+                if (FailMember || FailUsers.Contains(user) || FailTrips.Contains(trip)) throw new DataUnavailableException();
                 return Roles.TryGetValue($"{trip}:{user}", out var role) ? new([JsonSerializer.SerializeToElement(new { role })]) : new([]);
             }
             if (sql == Sql.Memberships)
