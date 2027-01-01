@@ -472,6 +472,7 @@ else if (trip is not null)
         archiveLessons = null;
         archiveError = null;
         ClearTrip(0);
+        SupersedePageReconnect(tripId);
         _ = SetReconnectTrip(tripId);
         var version = refreshVersion;
         var navigation = navigationVersion;

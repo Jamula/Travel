@@ -2550,13 +2550,44 @@ public sealed class TravelApiTests
         var readiness = api.ReadinessAsync("trip");
         Assert.IsFalse(readiness.IsCompleted);
         api.InvalidateReadiness();
-        api.EndReconnect("trip", reconnect);
         var result = await readiness.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(0, result.Status);
         Assert.IsNull(result.Value);
         Assert.IsEmpty(requests);
+        api.EndReconnect("trip", reconnect);
         await api.ReadinessAsync("trip");
         CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/readiness" }, requests);
+    }
+
+    [TestMethod]
+    public async Task Readiness_denial_waiting_for_reconnect_is_cancelled_by_invalidation()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new List<string>();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            calls.Add(path);
+            if (path.EndsWith("/readiness"))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        })) { BaseAddress = new Uri("https://travel.test/") });
+        var readiness = api.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        await Task.Delay(150);
+        Assert.IsFalse(readiness.IsCompleted);
+        api.InvalidateReadiness();
+        var result = await readiness.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, result.Status);
+        Assert.IsNull(result.Value);
+        Assert.IsFalse(calls.Any(path => path == "/api/v1/trips/trip"));
+        api.EndReconnect("trip", reconnect);
     }
 
     [TestMethod]

@@ -1329,6 +1329,29 @@ test("a preconflicted reconnect releases readiness before a held parent reload",
   } finally { state.releaseRead?.(); }
 });
 
+test("same-trip itinerary refresh supersedes a held reconnect for readiness and reservation reads", async ({ page }) => {
+  const state = await collaboration(page);
+  await openTrip(page);
+  await optIn(page);
+  const baseline = [state.readinessReads, state.documentReads];
+  state.holdSession = true;
+  state.holdSessionStatus = 200;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  try {
+    await expect.poll(() => state.sessionStarted).toBe(true);
+    await page.getByRole("button", { name: "Refresh itinerary" }).click();
+    await expect(page.getByText("Itinerary refreshed. Select an entry to edit its latest revision.")).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => state.readinessReads).toBeGreaterThan(baseline[0]);
+    await expect.poll(() => state.documentReads).toBeGreaterThan(baseline[1]);
+    await page.getByRole("button", { name: "Refresh reservations" }).click();
+    await expect(page.getByText("No reservations are recorded. Owners and editors can add safe planning metadata.")).toBeVisible();
+    expect(state.sessionReleased).toBe(false);
+    state.releaseSession();
+    await expect.poll(() => state.sessionReleased).toBe(true);
+  } finally { state.releaseSession?.(); }
+});
+
 test("navigation to B releases A's held reconnect gate for B readiness", async ({ page }) => {
   const state = await collaboration(page);
   await openArchive(page, state);

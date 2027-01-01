@@ -14,6 +14,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     private string? readinessTrip;
     private Task<ApiResult<TripReadiness>>? readinessRequest;
     private CancellationTokenSource? readinessCancellation;
+    private CancellationTokenSource readinessInvalidation = new();
     private int readinessGeneration;
     private string? activeUser;
     private string? observedUser;
@@ -201,12 +202,13 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         return result;
     }
     public Task<ApiResult<TripReadiness>> ReadinessAsync(string trip) =>
-        ReconnectWait(trip) is { } gate ? ReadinessAfterReconnect(trip, gate, readinessGeneration) : ReadinessRequest(trip);
-    private async Task<ApiResult<TripReadiness>> ReadinessAfterReconnect(string trip, Task gate, int generation)
+        ReconnectWait(trip) is { } gate ? ReadinessAfterReconnect(trip, gate, readinessGeneration, readinessInvalidation.Token) : ReadinessRequest(trip);
+    private async Task<ApiResult<TripReadiness>> ReadinessAfterReconnect(string trip, Task gate, int generation, CancellationToken token)
     {
-        await gate;
-        await WaitForReconnect(trip);
-        if (generation != readinessGeneration) return new(0, null, null);
+        try { await gate.WaitAsync(token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return new(0, null, null); }
+        await WaitForReconnect(trip, token);
+        if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
         return await ReadinessRequest(trip);
     }
     private Task<ApiResult<TripReadiness>> ReadinessRequest(string trip)
@@ -224,6 +226,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     public void InvalidateReadiness()
     {
         readinessGeneration++;
+        readinessInvalidation.Cancel();
+        readinessInvalidation.Dispose();
+        readinessInvalidation = new();
         readinessCancellation?.Cancel();
         readinessCancellation?.Dispose();
         readinessCancellation = null;
@@ -235,7 +240,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         var result = await SendAsync<TripReadiness>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}/readiness", token: token);
         if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
         if (result.Status == 403) NotifyTripAccessDenied(trip, 403);
-        if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status) is { } direct)
+        if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status, token) is { } direct)
         {
             if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
             if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status);
@@ -256,7 +261,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
             if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
             if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status);
-            if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status) is { } refreshed) access = refreshed;
+            if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, token) is { } refreshed) access = refreshed;
             if (token.IsCancellationRequested || generation != readinessGeneration) return new(0, null, null);
             await ClearDeniedAsync(trip, access.Status);
             if (access.Status is 401 or 404) return new(result.Status, result.Value, result.Error, access.Status);
@@ -463,15 +468,20 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (reconnect is { } current && current.Trip == trip) current.Ready.TrySetResult();
         }
     }
-    private async Task<bool> WaitForReconnect(string trip)
+    private async Task<bool> WaitForReconnect(string trip, CancellationToken token = default)
     {
         var waited = false;
-        while (ReconnectWait(trip) is { } pending) { waited = true; await pending; }
+        while (!token.IsCancellationRequested && ReconnectWait(trip) is { } pending)
+        {
+            waited = true;
+            try { await pending.WaitAsync(token); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return waited; }
+        }
         return waited;
     }
-    public async Task<ApiResult<TripSummary>?> DelayedDenial(string trip, int status)
+    public async Task<ApiResult<TripSummary>?> DelayedDenial(string trip, int status, CancellationToken token = default)
     {
-        if (status is not (403 or 404)) return null;
+        if (status is not (403 or 404) || token.IsCancellationRequested) return null;
         var pending = ReconnectWait(trip);
         if (pending is null) return null;
         if (status == 404)
@@ -483,7 +493,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                     NotifyTripAccessDenied(trip, task.Result.Status);
             }, TaskContinuationOptions.ExecuteSynchronously);
         }
-        await WaitForReconnect(trip);
+        await WaitForReconnect(trip, token);
+        if (token.IsCancellationRequested) return null;
         var access = await TripAsync(trip, false);
         if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status);
         return access;
