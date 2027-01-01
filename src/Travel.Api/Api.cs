@@ -301,7 +301,8 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             catch (DataUnavailableException)
             {
                 drafts.NoteLogoutReadFailed(scope, tripId);
-                PdfImport.CountCleanup("failed");
+                PdfImport.CountCleanup(cleanup.IsCancellationRequested && !token.IsCancellationRequested ? "timeout" : "failed");
+                if (cleanup.IsCancellationRequested && !token.IsCancellationRequested) break;
             }
             catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested)
             {
