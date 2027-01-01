@@ -7,7 +7,7 @@ internal static class CosmosCommands
     private static readonly (string Sql, CosmosCommand Command)[] Commands =
     [
         (Sql.Health, new("health", true, 0)), (Sql.Session, new("session", true, 2)),
-        (Sql.SessionMember, new("session-member", true, 4)),
+        (Sql.SessionMember, new("session-member", true, 5)),
         (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 21)),
         (Sql.InviteNonmember, new("invite-nonmember", false, 23)),
         (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.CancelInvite, new("cancel-invite", false, 8)), (Sql.Redeem, new("redeem", false, 11)),
@@ -373,9 +373,9 @@ internal static class CosmosCommands
 
     private static async Task<CosmosRow?> ActiveMemberSession(CosmosContext c, object?[] a)
     {
-        var sessions = await c.FreshList("session");
-        return sessions.FirstOrDefault(row => row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
-            Active(row.Text("expires_at"), S(a[1])) && row.Text("user_id") == S(a[2]));
+        var row = await c.FreshSession(S(a[4]));
+        return row is not null && row.Text("id") == S(a[4]) && row.Text("token_hash") == S(a[0]) && row.Text("revoked_at") is null &&
+            Active(row.Text("expires_at"), S(a[1])) && row.Text("user_id") == S(a[2]) ? row : null;
     }
 
     internal static string? S(object? value) => value as string;
