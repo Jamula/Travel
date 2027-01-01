@@ -20,10 +20,10 @@ const receipt = () => ({
   schemaVersion: 1, repository: "Jamula/Travel", commitOid: head,
   registration: {
     mode: "disabled", callerPin: pin, configuration: external, evidence: external, ownership: "travel",
-    disabledAtRest: { noWork: true, noWrites: true, evidence: external },
+    disabledAtRest: { killSwitch: true, noWork: true, noWrites: true, evidence: external },
     killSwitch: { enabled: true, scope: "travel-only", stopped: true, noWorkOrWrites: true, peersUnaffected: true, evidence: external },
     rollback: {
-      scope: "travel-only", kind: "one-commit", priorCommitOid: priorCommit, rollbackCommitOid: rollbackCommit, commitCount: 1,
+      scope: "travel-only", kind: "one-commit", configurationOnly: true, priorCommitOid: priorCommit, rollbackCommitOid: rollbackCommit, commitCount: 1,
       priorMode: "disabled", restoredMode: "disabled", restoredDisabled: true, restoredKillSwitch: true,
       stopped: true, noWorkOrWrites: true, peersUnaffected: true, evidence: external,
     },
@@ -38,7 +38,8 @@ const receipt = () => ({
     headOid: head, reviewedOid: head, independent: true, reviewerIsAuthor: false, reviewerIsBot: false,
     reviewerInPolicy: true, reviewerIsAgent: false, reviewer: "travel-reviewer", policyReviewers: ["travel-reviewer"], implementationAgent: "travel-agent", state: "APPROVED",
     protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, mergeEvidence: url, threadsResolved: true,
-    noOutstandingChangeRequests: true, noBlockingDismissedReview: true, requiredChecksPassed: true, checkedCommitOid: head, checksEvidence: url,
+    noOutstandingChangeRequests: true, noBlockingDismissedReview: true, noPendingReviews: true, noBlockingSummary: true,
+    requiredChecksPassed: true, checkedCommitOid: head, checksEvidence: url,
     independentApprovalEnforced: true, requiredChecksEnforced: true, writerHasWritePermission: true,
     writerWithoutApprovalBlocked: true, writerWithFailedChecksBlocked: true, writerWithMissingChecksBlocked: true,
     unauthorizedMergeBlocked: true, unauthorizedEvidence: url, evidence: url,
@@ -228,6 +229,30 @@ test("registration, ownership, stop and independent protected review cannot sile
   ]);
 });
 
+test("disabled-at-rest requires an explicit switch state and evidence independent of stop and rollback", () => {
+  const value = receipt();
+  assert.deepEqual(checkEvidence(value, head), []);
+  for (const invalid of [undefined, false, "true", 1, null]) {
+    value.registration.disabledAtRest.killSwitch = invalid;
+    assert.deepEqual(checkEvidence(value, head), ["registration.disabledAtRest.killSwitch must be true"]);
+  }
+  delete value.registration.disabledAtRest.killSwitch;
+  assert.deepEqual(checkEvidence(value, head), ["registration.disabledAtRest.killSwitch must be true"]);
+  value.registration.disabledAtRest.killSwitch = true;
+  for (const invalid of [undefined, "https://example.com/disabled"]) {
+    value.registration.disabledAtRest.evidence = invalid;
+    assert.deepEqual(checkEvidence(value, head), ["registration.disabledAtRest.evidence is invalid"]);
+  }
+  delete value.registration.disabledAtRest.evidence;
+  assert.deepEqual(checkEvidence(value, head), ["registration.disabledAtRest.evidence is invalid"]);
+  value.registration.disabledAtRest.evidence = external;
+  value.registration.killSwitch.enabled = false;
+  value.registration.rollback.restoredKillSwitch = false;
+  assert.deepEqual(checkEvidence(value, head), [
+    "registration.killSwitch.enabled must be true", "registration.rollback.restoredKillSwitch must be true",
+  ]);
+});
+
 test("disabled-at-rest, stop and rollback require separate evidence and Travel-only no-work outcomes", () => {
   const missing = receipt();
   delete missing.registration.disabledAtRest;
@@ -262,6 +287,28 @@ test("disabled-at-rest, stop and rollback require separate evidence and Travel-o
   delete value.registration.rollback.noWorkOrWrites;
   assert.ok(checkEvidence(value, head).includes("registration.killSwitch.noWorkOrWrites must be true"));
   assert.ok(checkEvidence(value, head).includes("registration.rollback.noWorkOrWrites must be true"));
+});
+
+test("rollback requires an explicit configuration-only claim backed by its own evidence", () => {
+  const value = receipt();
+  assert.deepEqual(checkEvidence(value, head), []);
+  const rollback = value.registration.rollback;
+  delete rollback.configurationOnly;
+  assert.deepEqual(checkEvidence(value, head), ["registration.rollback.configurationOnly must be true"]);
+  for (const claim of [false, "true"]) {
+    rollback.configurationOnly = claim;
+    assert.deepEqual(checkEvidence(value, head), ["registration.rollback.configurationOnly must be true"]);
+  }
+  rollback.configurationOnly = true;
+  for (const evidence of [undefined, "https://example.com/rollback"]) {
+    if (evidence === undefined) delete rollback.evidence;
+    else rollback.evidence = evidence;
+    assert.deepEqual(checkEvidence(value, head), ["registration.rollback.evidence is invalid"]);
+  }
+  rollback.configurationOnly = false;
+  assert.deepEqual(checkEvidence(value, head), [
+    "registration.rollback.configurationOnly must be true", "registration.rollback.evidence is invalid",
+  ]);
 });
 
 test("rollback requires distinct immutable revisions, a single commit and a restored disabled mode", () => {
@@ -541,6 +588,34 @@ test("no blocking dismissed review is independently required and backed by compl
   assert.deepEqual(checkEvidence(value, head), []);
   value.review.noBlockingDismissedReview = false;
   assert.deepEqual(checkEvidence(value, head), ["review.noBlockingDismissedReview must be true"]);
+});
+
+test("approval and resolved threads require no pending reviews or blocking summaries backed by complete history", () => {
+  const value = receipt();
+  delete value.review.noPendingReviews;
+  delete value.review.noBlockingSummary;
+  assert.deepEqual(checkEvidence(value, head), ["review.noPendingReviews must be true", "review.noBlockingSummary must be true"]);
+  value.review.noPendingReviews = false;
+  value.review.noBlockingSummary = "true";
+  assert.deepEqual(checkEvidence(value, head), ["review.noPendingReviews must be true", "review.noBlockingSummary must be true"]);
+  value.review.noPendingReviews = true;
+  value.review.noBlockingSummary = false;
+  assert.deepEqual(checkEvidence(value, head), ["review.noBlockingSummary must be true"]);
+  value.review.noBlockingSummary = true;
+  value.review.noPendingReviews = "true";
+  assert.deepEqual(checkEvidence(value, head), ["review.noPendingReviews must be true"]);
+  value.review.noPendingReviews = true;
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261/files#r123";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence must link complete review history, not a single review or thread"]);
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261";
+  assert.deepEqual(checkEvidence(value, head), []);
+  delete value.review.reviewsEvidence;
+  delete value.review.evidence;
+  assert.deepEqual(checkEvidence(value, head), ["review.evidence is invalid"]);
+  value.review.evidence = "https://github.com/Jamula/Travel/pull/261#discussion_r123";
+  assert.deepEqual(checkEvidence(value, head), ["review.evidence must link complete review history, not a single review or thread"]);
+  value.review.evidence = "https://github.com/Jamula/Travel/pull/261";
+  assert.deepEqual(checkEvidence(value, head), []);
 });
 
 test("approving reviewer must be in the policy and distinct from the implementation agent", () => {

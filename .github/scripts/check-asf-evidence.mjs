@@ -129,7 +129,8 @@ export function checkEvidence(value, expectedCommit) {
     evidence(registration.configuration, "registration.configuration");
     evidence(registration.evidence, "registration.evidence");
     equals(registration.ownership, "travel", "registration.ownership");
-    if (fields(registration.disabledAtRest, ["noWork", "noWrites", "noWorkOrWrites", "evidence"], "registration.disabledAtRest")) {
+    if (fields(registration.disabledAtRest, ["killSwitch", "noWork", "noWrites", "noWorkOrWrites", "evidence"], "registration.disabledAtRest")) {
+      equals(registration.disabledAtRest.killSwitch, true, "registration.disabledAtRest.killSwitch");
       work(registration.disabledAtRest, "registration.disabledAtRest");
       evidence(registration.disabledAtRest.evidence, "registration.disabledAtRest.evidence");
     }
@@ -141,9 +142,10 @@ export function checkEvidence(value, expectedCommit) {
       equals(registration.killSwitch.peersUnaffected, true, "registration.killSwitch.peersUnaffected");
       evidence(registration.killSwitch.evidence, "registration.killSwitch.evidence");
     }
-    if (fields(registration.rollback, ["scope", "kind", "priorCommit", "rollbackCommit", "priorCommitOid", "rollbackCommitOid", "commitCount", "priorMode", "restoredMode", "restoredDisabled", "restoredKillSwitch", "killSwitch", "stopped", "noWork", "noWrites", "noWorkOrWrites", "peersUnaffected", "evidence"], "registration.rollback")) {
+    if (fields(registration.rollback, ["scope", "kind", "configurationOnly", "priorCommit", "rollbackCommit", "priorCommitOid", "rollbackCommitOid", "commitCount", "priorMode", "restoredMode", "restoredDisabled", "restoredKillSwitch", "killSwitch", "stopped", "noWork", "noWrites", "noWorkOrWrites", "peersUnaffected", "evidence"], "registration.rollback")) {
       equals(registration.rollback.scope, "travel-only", "registration.rollback.scope");
       equals(registration.rollback.kind, "one-commit", "registration.rollback.kind");
+      equals(registration.rollback.configurationOnly, true, "registration.rollback.configurationOnly");
       const prior = alias(registration.rollback, "priorCommitOid", "priorCommit");
       const rollback = alias(registration.rollback, "rollbackCommitOid", "rollbackCommit");
       const validPrior = immutable(registration.rollback[prior], `registration.rollback.${prior}`);
@@ -194,7 +196,7 @@ export function checkEvidence(value, expectedCommit) {
       evidence(coverage.negativeEvidence.evidence, "coverage.negativeEvidence.evidence");
     }
   }
-  if (fields(value.review, ["headOid", "reviewedOid", "independent", "reviewerIsAuthor", "reviewerIsBot", "reviewerInPolicy", "reviewerInPolicyReviewers", "reviewerIsPolicyReviewer", "reviewerIsAgent", "reviewerIsImplementationAgent", "reviewer", "author", "policyReviewers", "reviewers", "implementationAgent", "agent", "state", "protectedMerge", "mergeMethod", "mergeCommitOid", "mergeEvidence", "threadsResolved", "noOutstandingChangeRequests", "noBlockingDismissedReview", "noBlockingDismissedReviews", "reviewsEvidence", "requiredChecksPassed", "checkedCommitOid", "checksCommitOid", "checksHeadOid", "checkedOid", "checksEvidence", "independentApprovalEnforced", "independentApprovalRequired", "approvalEnforced", "approvalRequired", "requiredChecksEnforced", "statusChecksRequired", "writerHasWritePermission", "permittedWriterHasWritePermission", "writerWithoutApprovalBlocked", "permittedWriterWithoutApprovalBlocked", "writerWithFailedChecksBlocked", "permittedWriterWithFailedChecksBlocked", "writerWithMissingChecksBlocked", "permittedWriterWithMissingChecksBlocked", "approvalEnforcementEvidence", "checksEnforcementEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence", "evidence"], "review")) {
+  if (fields(value.review, ["headOid", "reviewedOid", "independent", "reviewerIsAuthor", "reviewerIsBot", "reviewerInPolicy", "reviewerInPolicyReviewers", "reviewerIsPolicyReviewer", "reviewerIsAgent", "reviewerIsImplementationAgent", "reviewer", "author", "policyReviewers", "reviewers", "implementationAgent", "agent", "state", "protectedMerge", "mergeMethod", "mergeCommitOid", "mergeEvidence", "threadsResolved", "noOutstandingChangeRequests", "noBlockingDismissedReview", "noBlockingDismissedReviews", "noPendingReviews", "noBlockingSummary", "reviewsEvidence", "requiredChecksPassed", "checkedCommitOid", "checksCommitOid", "checksHeadOid", "checkedOid", "checksEvidence", "independentApprovalEnforced", "independentApprovalRequired", "approvalEnforced", "approvalRequired", "requiredChecksEnforced", "statusChecksRequired", "writerHasWritePermission", "permittedWriterHasWritePermission", "writerWithoutApprovalBlocked", "permittedWriterWithoutApprovalBlocked", "writerWithFailedChecksBlocked", "permittedWriterWithFailedChecksBlocked", "writerWithMissingChecksBlocked", "permittedWriterWithMissingChecksBlocked", "approvalEnforcementEvidence", "checksEnforcementEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence", "evidence"], "review")) {
     const review = value.review;
     head(review.headOid, "review.headOid");
     head(review.reviewedOid, "review.reviewedOid");
@@ -239,6 +241,8 @@ export function checkEvidence(value, expectedCommit) {
     equals(review.threadsResolved, true, "review.threadsResolved");
     equals(review.noOutstandingChangeRequests, true, "review.noOutstandingChangeRequests");
     claim(review, ["noBlockingDismissedReview", "noBlockingDismissedReviews"], true, "review");
+    equals(review.noPendingReviews, true, "review.noPendingReviews");
+    equals(review.noBlockingSummary, true, "review.noBlockingSummary");
     if (Object.hasOwn(review, "reviewsEvidence")) completeReviewEvidence(review.reviewsEvidence, "review.reviewsEvidence");
     equals(review.requiredChecksPassed, true, "review.requiredChecksPassed");
     const checkedCommit = ["checkedCommitOid", "checksCommitOid", "checksHeadOid", "checkedOid"].filter(name => Object.hasOwn(review, name));
