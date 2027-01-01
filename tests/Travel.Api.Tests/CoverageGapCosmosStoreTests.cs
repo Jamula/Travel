@@ -420,6 +420,18 @@ public sealed class CoverageGapCosmosStoreTests
     }
 
     [TestMethod]
+    public async Task Strong_missing_membership_distinguishes_item_from_container_availability()
+    {
+        var container = new MemoryContainer();
+        var store = new CosmosStore(container);
+        Assert.IsNull(await store.GetStrong("missing", default));
+        Assert.AreEqual(1, container.ContainerReads);
+        container.HealthException = Status(HttpStatusCode.NotFound);
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.GetStrong("missing", default));
+        Assert.AreEqual(2, container.ContainerReads);
+    }
+
+    [TestMethod]
     public async Task TripItOlder_BackfillNotFoundOrExhausted_HandlesBothOutcomes()
     {
         var (missing, missingStore) = Create();

@@ -161,7 +161,11 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             var result = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, StrongPointOptions(), token);
             return Decode(result.Resource, result.ETag);
         }
-        catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+        catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound)
+        {
+            if (!await Health(token)) throw new DataUnavailableException();
+            return null;
+        }
         catch (Exception exception) when (exception is CosmosException or HttpRequestException or ArgumentException or JsonException ||
             (exception is TaskCanceledException && !token.IsCancellationRequested))
         { throw new DataUnavailableException(); }
