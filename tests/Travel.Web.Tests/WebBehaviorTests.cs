@@ -788,6 +788,49 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 401)]
+    [DataRow(404, 200)]
+    [DataRow(404, 401)]
+    [DataRow(404, 403)]
+    [DataRow(404, 503)]
+    public async Task Trip_itinerary_delayed_denial_rechecks_access_and_keeps_write_errors(int initial, int parent)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("selectedItinerary", Entry());
+        host.Set<Trip>("itineraryTitle", "Synthetic edit");
+        host.MutationStatus = initial;
+        host.ParentStatus = parent;
+        var reconnect = host.Api.BeginReconnect("trip");
+        var pending = host.Invoke<Trip>("SaveItinerary");
+        await Task.Delay(100);
+        host.Api.EndReconnect("trip", reconnect);
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        if (parent == 200 || parent == 503)
+        {
+            Assert.AreEqual("Synthetic mutation failure", host.Field<Trip, string>("itineraryError"));
+            if (parent == 200) Assert.IsNull(host.Field<Trip, string>("pendingItineraryKey"));
+            else Assert.IsNotNull(host.Field<Trip, string>("pendingItineraryKey"));
+        }
+        else Assert.AreEqual(parent, host.Field<Trip, int>("status"));
+    }
+
+    [TestMethod]
+    public async Task Trip_current_reconnect_denial_revalidates_same_trip_without_clearing_newer_authorization()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.ParentStatus = 404;
+        var pending = host.Invoke<Trip>("AccessDenied", "trip", 404, host.Field<Trip, int>("navigationVersion"), false, host.Field<Trip, int>("refreshVersion"), host.Api.AuthorizationGeneration);
+        await Task.Delay(100);
+        host.Api.EndReconnect("trip", reconnect);
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Trip_stale_reconnect_401_revalidates_the_current_session_without_clearing()
     {
         await using var host = new Host();

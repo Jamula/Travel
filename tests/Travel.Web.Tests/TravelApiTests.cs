@@ -2659,6 +2659,65 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 503)]
+    [DataRow(404, 200)]
+    [DataRow(404, 503)]
+    public async Task Documents_delayed_denial_preserves_restored_or_inconclusive_access(int initial, int parent)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/documents"))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)parent));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var documents = api.DocumentsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
+        await Task.Delay(100);
+        api.EndReconnect("trip", reconnect);
+        var result = await documents.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(initial == 403 && parent == 200 ? 0 : initial, result.Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Delayed_denial_rechecks_a_newer_reconnect_started_during_parent_probe()
+    {
+        var first = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            if (Interlocked.Increment(ref requests) == 1)
+            {
+                started.TrySetResult();
+                return first.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}"""));
+        })) { BaseAddress = new Uri("https://travel.test/") });
+        var reconnect = api.BeginReconnect("trip");
+        var denied = api.DelayedDenial("trip", 403);
+        api.EndReconnect("trip", reconnect);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var newer = api.BeginReconnect("trip");
+        first.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        await Task.Delay(100);
+        Assert.IsFalse(denied.IsCompleted);
+        api.EndReconnect("trip", newer);
+        var result = await denied.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(result!.IsSuccess);
+        Assert.AreEqual(2, requests);
+    }
+
+    [TestMethod]
     public async Task Replay_and_template_send_cover_missing_runtime_session_mismatch_and_error_envelopes()
     {
         var offline = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") })) { BaseAddress = new Uri("https://travel.test/") });
