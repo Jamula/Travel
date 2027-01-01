@@ -73,6 +73,9 @@ over-limit PDFs return explicit safe errors. No fallback to Azure occurs.
 The synthetic fixture generator `PdfFixtures.Document` produces real
 in-memory PDF objects and cross-reference tables for flight, lodging and
 ambiguous fields; tests exercise parsing, page evidence and role boundaries.
+A recognized label is never used as the previous field's value, so a following
+flight number cannot be invented from the label itself. A category value on
+the next line, such as `flight` or `lodging`, is still accepted.
 
 Azure is optional and disabled by default. The adapter calls the
 [Document Intelligence prebuilt layout API](https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/prebuilt/layout?view=doc-intel-4.0.0)
@@ -80,7 +83,15 @@ Azure is optional and disabled by default. The adapter calls the
 owner must explicitly request Azure mode and approve the specific transfer;
 synthetic data is the only enabled classification by default. Arbitrary uploads
 require the explicit runtime real-document gate even when labeled synthetic;
-client classification alone is not trusted. Structured table cells keep
+client classification alone is not trusted. Every Azure request additionally
+requires `Travel:PdfImport:AzureRetentionApproved=true`, disabled by default.
+The provider can retain submitted data, and this adapter does not delete
+provider-side data. Set the flag only after separate owner approval of that
+retention exception; it is not a substitute for owner approval of the transfer.
+If the owner role is lost while a file is being read, the draft is not stored
+and any draft for that trip is purged. Cleanup failures are logged with fixed
+operation and outcome fields only, then retried without reviving expired drafts.
+Structured table cells keep
 their row, column, and page. Headers carry to later pages of the same table,
 and each value's evidence stays on the page where that cell was read. A row
 of alternating labels and values is data, not a header. Placement and overlap

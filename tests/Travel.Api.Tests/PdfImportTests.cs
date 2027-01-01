@@ -388,7 +388,7 @@ public sealed class PdfImportTests
     [TestMethod]
     public async Task Azure_layout_contract_uses_provider_page_evidence_and_rejects_external_operation()
     {
-        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } });
+        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } });
         var handler = new FakeHandler();
         var provider = new AzurePdfLayoutProvider(new HttpClient(handler), options, new FakeCredential());
         var pages = await provider.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default);
@@ -545,9 +545,92 @@ public sealed class PdfImportTests
         Assert.AreEqual("pdf_provider_unavailable", failure.Code);
     }
 
+    [TestMethod]
+    public void Recognized_labels_are_not_invented_as_field_values()
+    {
+        var candidates = PdfCandidates.Extract([new(1, ["Category: flight", "Origin:", "Flight number: XY123", "Destination:", "Flight number", "XY123",
+            "Category:", "lodging", "Property:", "Synthetic Hotel"])]);
+        var flight = candidates[0];
+        Assert.AreEqual("XY123", flight.Fields.Single(field => field.Name == "flightNumber").Value);
+        Assert.IsFalse(flight.Fields.Any(field => field.Name == "origin" && field.Value is not null));
+        Assert.IsFalse(flight.Fields.Any(field => field.Name == "destination" && field.Value is not null));
+        Assert.AreEqual("lodging", candidates[1].Type);
+        Assert.AreEqual("Synthetic Hotel", candidates[1].Fields.Single(field => field.Name == "property").Value);
+        Assert.IsFalse(JsonSerializer.Serialize(candidates).Contains("Flight number: XY123", StringComparison.Ordinal) &&
+            candidates[0].Fields.Any(field => field.Name == "origin" && field.Value is not null));
+    }
+
+    [TestMethod]
+    public async Task Azure_retention_approval_blocks_provider_calls()
+    {
+        var handler = new FakeHandler();
+        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } });
+        var provider = new AzurePdfLayoutProvider(new HttpClient(handler), options, new FakeCredential());
+        var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await provider.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default));
+        Assert.AreEqual("pdf_provider_retention_unapproved", failure.Code);
+        Assert.AreEqual(0, handler.Calls);
+        Assert.IsFalse(failure.Message.Contains("fixture-token", StringComparison.Ordinal));
+        await using var host = await Host.Start(azure: true, real: true, retention: false, provider: provider);
+        var owner = await host.Bootstrap();
+        var denied = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.BadRequest, denied.StatusCode);
+        StringAssert.Contains(await denied.Content.ReadAsStringAsync(), "pdf_provider_retention_unapproved");
+        Assert.AreEqual(0, handler.Calls);
+    }
+
+    [TestMethod]
+    public async Task Owner_loss_during_extraction_does_not_store_a_draft()
+    {
+        var handler = new FakeHandler();
+        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } });
+        var provider = new AzurePdfLayoutProvider(new HttpClient(handler), options, new FakeCredential());
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: provider);
+        var owner = await host.Bootstrap();
+        handler.OnResponse = async () => await host.Gateway.Query("UPDATE trip_members SET role='viewer' WHERE role='owner'", [], default);
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN", "Destination: JFK", "Flight number: XY123"]]);
+        var denied = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner, pdf);
+        Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.AreEqual(0, host.Store.Count);
+        Assert.IsFalse((await denied.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Upload_logs_omit_private_document_text()
+    {
+        var logs = new CaptureLoggerProvider();
+        await using var host = await Host.Start(logger: logs);
+        var owner = await host.Bootstrap();
+        var bad = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf", owner, Encoding.UTF8.GetBytes("PRIVATE-SENTINEL"), "text/plain");
+        Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode);
+        Assert.IsTrue(logs.Messages.Any(message => message.Contains("trip.pdf_import", StringComparison.Ordinal)), string.Join(" | ", logs.Messages));
+        Assert.IsFalse(string.Join("\n", logs.Messages).Contains("PRIVATE-SENTINEL", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Failed_sweep_logs_only_fixed_fields_and_retries_without_reviving_expired_drafts()
+    {
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        clock.Advance(TimeSpan.FromMinutes(PdfImportPolicy.RetentionMinutes));
+        var failing = new FailingThenRealSweep(store);
+        var logs = new CaptureLoggerProvider();
+        var sweeper = new PdfDraftSweeper(failing, logs.CreateLogger<PdfDraftSweeper>());
+        await sweeper.StartAsync(CancellationToken.None);
+        try
+        {
+            Assert.IsTrue(await failing.Retried.Task.WaitAsync(TimeSpan.FromSeconds(4)));
+            Assert.IsNull(store.Get("trip", draft.Id));
+            Assert.IsTrue(logs.Messages.Any(message => message.Contains("pdf_import.sweep", StringComparison.Ordinal) && message.Contains("failed", StringComparison.Ordinal)));
+            Assert.IsFalse(string.Join("\n", logs.Messages).Contains("PRIVATE-SENTINEL", StringComparison.Ordinal));
+        }
+        finally { await sweeper.StopAsync(CancellationToken.None); }
+    }
+
     private static async Task<PdfPage[]> ReadLayout(FakeHandler handler)
     {
-        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } });
+        var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } });
         var provider = new AzurePdfLayoutProvider(new HttpClient(handler), options, new FakeCredential());
         return await provider.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default);
     }
@@ -630,7 +713,7 @@ public sealed class PdfImportTests
     public async Task Azure_endpoint_requires_server_gate_and_maps_provider_failures()
     {
         var handler = new FakeHandler();
-        var fake = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }), new FakeCredential());
+        var fake = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } }), new FakeCredential());
         await using var host = await Host.Start(azure: true, real: false, provider: fake);
         var owner = await host.Bootstrap();
         var path = $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic";
@@ -638,7 +721,7 @@ public sealed class PdfImportTests
         var denied = await host.Send("POST", path, owner, pdf);
         Assert.AreEqual(HttpStatusCode.BadRequest, denied.StatusCode);
         Assert.AreEqual(0, handler.Calls);
-        await using var approved = await Host.Start(azure: true, real: true, provider: fake);
+        await using var approved = await Host.Start(azure: true, real: true, retention: true, provider: fake);
         owner = await approved.Bootstrap();
         path = $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic";
         Assert.AreEqual(HttpStatusCode.Created, (await approved.Send("POST", path, owner, pdf)).StatusCode);
@@ -662,7 +745,7 @@ public sealed class PdfImportTests
         var redirect = await approved.Send("POST", path, owner, pdf);
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, redirect.StatusCode);
         handler.Failure = "timeout";
-        fake = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }), new FakeCredential(), TimeSpan.FromMilliseconds(100));
+        fake = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } }), new FakeCredential(), TimeSpan.FromMilliseconds(100));
         var timeout = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await fake.Read(pdf, default));
         Assert.AreEqual(503, timeout.Status);
     }
@@ -674,6 +757,7 @@ public sealed class PdfImportTests
         foreach (var endpoint in new string?[] { null, "http://pdf.test", "https://user@pdf.test", "https://pdf.test/path", "https://pdf.test?query=1", "https://pdf.test/#fragment" })
             Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = Secret, PdfImport = new() { AzureEnabled = true, AzureEndpoint = endpoint } }).Failed);
         Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = Secret, PdfImport = new() { AllowOwnerApprovedRealDocuments = true } }).Failed);
+        Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = Secret, PdfImport = new() { AzureRetentionApproved = true } }).Failed);
         Assert.IsTrue(validator.Validate(null, new TravelOptions { BootstrapSecret = Secret, PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }).Succeeded);
     }
 
@@ -687,7 +771,7 @@ public sealed class PdfImportTests
         public TestClock Clock { get; } = clock;
         public PdfDraftStore Store => app.Services.GetRequiredService<PdfDraftStore>();
 
-        public static async Task<Host> Start(bool azure = false, bool real = false, AzurePdfLayoutProvider? provider = null, List<string>? logs = null)
+        public static async Task<Host> Start(bool azure = false, bool real = false, bool retention = false, AzurePdfLayoutProvider? provider = null, List<string>? logs = null, ILoggerProvider? logger = null)
         {
             var gateway = new TestGateway();
             var clock = new TestClock();
@@ -698,11 +782,13 @@ public sealed class PdfImportTests
                 builder.Logging.ClearProviders();
                 builder.Logging.AddProvider(new CapturingLogger(logs));
             }
+            if (logger is not null) builder.Logging.AddProvider(logger);
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Travel:BootstrapSecret"] = Secret, ["Travel:AllowedOrigins:0"] = Origin });
             if (azure) builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Travel:PdfImport:AzureEnabled"] = "true", ["Travel:PdfImport:AzureEndpoint"] = "https://pdf.test",
-                ["Travel:PdfImport:AllowOwnerApprovedRealDocuments"] = real ? "true" : "false"
+                ["Travel:PdfImport:AllowOwnerApprovedRealDocuments"] = real ? "true" : "false",
+                ["Travel:PdfImport:AzureRetentionApproved"] = retention ? "true" : "false"
             });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             if (provider is not null) { builder.Services.RemoveAll<AzurePdfLayoutProvider>(); builder.Services.AddSingleton(provider); }
@@ -869,31 +955,78 @@ public sealed class PdfImportTests
         public bool Unsafe { get; set; }
         public string? Failure { get; set; }
         public string? Layout { get; set; }
+        public Func<Task>? OnResponse { get; set; }
         public int Calls { get; private set; }
         public Uri? Request { get; private set; }
         public System.Net.Http.Headers.AuthenticationHeaderValue? Authorization { get; private set; }
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls++;
             Authorization = request.Headers.Authorization;
             if (request.Method == HttpMethod.Post)
             {
                 Request = request.RequestUri;
-                if (Failure == "rejected") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
-                if (Failure == "redirect") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TemporaryRedirect) { Headers = { Location = new("https://external.test") } });
+                if (Failure == "rejected") return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                if (Failure == "redirect") return new HttpResponseMessage(HttpStatusCode.TemporaryRedirect) { Headers = { Location = new("https://external.test") } };
                 var response = new HttpResponseMessage(HttpStatusCode.Accepted);
                 response.Headers.Add("Operation-Location", Unsafe ? "https://external.test/result" : Failure == "malformed" ? "not a uri" : "https://pdf.test/result");
-                return Task.FromResult(response);
+                return response;
             }
-            if (Failure == "timeout") return Task.Delay(Timeout.Infinite, cancellationToken).ContinueWith(_ => new HttpResponseMessage(HttpStatusCode.OK), cancellationToken);
-            if (Failure == "oversized") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(new string('x', 2_097_153)) });
-            if (Failure == "status") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":42}""") });
-            if (Failure == "failed") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"failed"}""") });
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            if (Failure == "timeout") return await Task.Delay(Timeout.Infinite, cancellationToken).ContinueWith(_ => new HttpResponseMessage(HttpStatusCode.OK), cancellationToken);
+            if (Failure == "oversized") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(new string('x', 2_097_153)) };
+            if (Failure == "status") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":42}""") };
+            if (Failure == "failed") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"failed"}""") };
+            if (OnResponse is not null) await OnResponse();
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(Layout ?? """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""")
-            });
+            };
         }
+    }
+}
+
+file sealed class CaptureLoggerProvider : ILoggerProvider
+{
+    public List<string> Messages { get; } = [];
+    public ILogger CreateLogger(string categoryName) => new CaptureLogger(Messages);
+    public ILogger<T> CreateLogger<T>() => new CaptureLogger<T>(Messages);
+    public void Dispose() { }
+
+    private sealed class CaptureLogger(List<string> messages) : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            var message = formatter(state, exception);
+            if (exception is not null) message += " " + exception.Message;
+            lock (messages) messages.Add(message);
+        }
+    }
+
+    private sealed class CaptureLogger<T>(List<string> messages) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            var message = formatter(state, exception);
+            if (exception is not null) message += " " + exception.Message;
+            lock (messages) messages.Add(message);
+        }
+    }
+}
+
+file sealed class FailingThenRealSweep(PdfDraftStore store) : IPdfDraftSweep
+{
+    private int calls;
+    public TaskCompletionSource<bool> Retried { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public int Sweep()
+    {
+        if (++calls == 1) throw new InvalidOperationException("PRIVATE-SENTINEL");
+        var removed = store.Sweep();
+        Retried.TrySetResult(true);
+        return removed;
     }
 }
 
