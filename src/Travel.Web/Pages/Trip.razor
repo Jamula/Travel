@@ -1074,7 +1074,7 @@ else if (trip is not null)
                         ? await AccessDenied(tripId, 401, navigation, false, refreshVersion, Api.AuthorizationGeneration) : true;
                 if (probeAuthorization != Api.AuthorizationGeneration)
                     return await AccessDenied(tripId, 401, navigation, false, probeRefresh, Api.AuthorizationGeneration);
-                if (currentSession.Status == 401 && CurrentRequest(tripId, navigation, probeRefresh, probeAuthorization))
+                if (currentSession.Status == 401 && Current(tripId, navigation))
                 {
                     if (!await Api.ClearPrivateAsync(probeAuthorization))
                         return await AccessDenied(tripId, 401, navigation, false, probeRefresh, Api.AuthorizationGeneration);
@@ -1111,8 +1111,8 @@ else if (trip is not null)
             }
             if (!CurrentRequest(tripId, navigation, refresh, authorization))
             {
-                if (Current(tripId, navigation) && refresh is not null && authorization is not null &&
-                    refresh == refreshVersion && authorization != Api.AuthorizationGeneration)
+                if (Current(tripId, navigation) && refresh == refreshVersion && authorization is not null &&
+                    authorization != Api.AuthorizationGeneration)
                 {
                     var probeAuthorization = Api.AuthorizationGeneration;
                     var session = await ConfirmedSessionAsync();
