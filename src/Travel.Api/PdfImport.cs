@@ -1726,20 +1726,26 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     {
         foreach (var (source, value) in AdjacentPairs(cells))
         {
-            if (value.Page != pageNumber) continue;
             var label = PdfCandidates.TableLabel(source.Text);
             if (label.Length == 0)
             {
                 if (IsUnsupportedPairLabel(source.Text))
                 {
-                    SuppressCell(source, layout, suppressed);
-                    SuppressUnsupportedText("", source, layout, suppressed);
-                    SuppressCell(value, layout, suppressed);
-                    SuppressUnsupportedText(source.Text, value, layout, suppressed);
-                    SuppressWrapped(value, layout, suppressed);
+                    if (source.Page == pageNumber || source.Page == 0)
+                    {
+                        SuppressCell(source, layout, suppressed);
+                        SuppressUnsupportedText("", source, layout, suppressed);
+                    }
+                    if (value.Page == pageNumber)
+                    {
+                        SuppressCell(value, layout, suppressed);
+                        SuppressUnsupportedText(source.Text, value, layout, suppressed);
+                        SuppressWrapped(value, layout, suppressed);
+                    }
                 }
                 continue;
             }
+            if (value.Page != pageNumber) continue;
             if (value.Text.Length is > 0 and <= 180 && AllowedValue(label, source.Text, value.Text)) continue;
             SuppressCell(value, layout, suppressed);
         }
@@ -2120,6 +2126,10 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             if (!byColumn.TryGetValue(source.Column + source.ColumnSpan, out var value) || value.Column == source.Column) continue;
             if (PdfCandidates.TableLabel(source.Text).Length == 0 && !IsKnownFormLabel(source.Text) &&
                 (IsKnownFormLabel(value.Text) || PdfCandidates.TableLabel(value.Text).Length != 0)) continue;
+            if (PdfCandidates.TableLabel(source.Text).Length != 0 && IsKnownFormLabel(value.Text) &&
+                byColumn.TryGetValue(value.Column + value.ColumnSpan, out var following) && following.Text.Length != 0 &&
+                !(cells.Any(cell => IsColumnHeader(cell.Kind)) && cells.All(cell => string.IsNullOrEmpty(cell.Kind) || IsColumnHeader(cell.Kind))))
+                throw UnsupportedLayout();
             while (value.Text.Length == 0 && byColumn.TryGetValue(value.Column + value.ColumnSpan, out var next))
             {
                 if (IsKnownFormLabel(next.Text) || PdfCandidates.TableLabel(next.Text).Length != 0 && !IsKnownFormLabel(source.Text)) break;
