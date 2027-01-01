@@ -1038,6 +1038,7 @@ public sealed class CosmosGatewayTests
         var grant = TokenService.NewId();
         await gateway.Query(SqlText("McpSql", "Grant"), [grant, owner, trip, session, TokenService.Hash("static"), "read", now, expiry,
             owner, trip, session, owner, now], default);
+        var beforeBinding = store.Snapshot().Single(item => item.Type == "grant");
         Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, grant, owner, session, now, now,
             issuer, subject, now, now], default)).First!.Value.Text("id"));
         var index = store.Snapshot().Single(item => item.Type == "grant-subject");
@@ -1048,6 +1049,14 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(owner, (await gateway.Query(external, [issuer, subject, now, now], default)).First!.Value.Text("actor_id"));
         Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
         Assert.AreEqual(lists + 2, store.GrantListReads);
+        var replacement = TokenService.NewId();
+        object?[] BoundReplacement() =>
+            [replacement, owner, trip, session, TokenService.Hash("replacement"), "read", now, expiry, owner, trip, session, owner, now,
+                issuer, subject, issuer, subject, now, now];
+        store.StaleGrantList = [beforeBinding];
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "GrantBound"), BoundReplacement(), default)).Rows.Count);
+        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
+        store.StaleGrantList = null;
         Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Unbind"), [grant, owner, session, now, now], default)).First!.Value.Text("id"));
         var tombstone = store.Snapshot().Single(item => item.Id == index.Id);
         Assert.IsNull(tombstone.Data.OptionalText("grant_id"));
@@ -1056,14 +1065,11 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).Rows.Count);
         Assert.AreEqual(lists, store.GrantListReads);
         Assert.IsTrue(await store.Commit([new(tombstone, true)], default));
-        store.StaleGrantList = [staleGrant];
+        store.SubjectGrantSnapshot = [staleGrant];
         store.StalePointReads = new Dictionary<string, CosmosItem> { [staleGrant.Id] = staleGrant };
         Assert.AreEqual(0, (await gateway.Query(external, [issuer, subject, now, now], default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).Rows.Count);
-        var replacement = TokenService.NewId();
-        Assert.AreEqual(replacement, (await gateway.Query(SqlText("McpSql", "GrantBound"),
-            [replacement, owner, trip, session, TokenService.Hash("replacement"), "read", now, expiry, owner, trip, session, owner, now,
-            issuer, subject, issuer, subject, now, now], default)).First!.Value.Text("id"));
+        Assert.AreEqual(replacement, (await gateway.Query(SqlText("McpSql", "GrantBound"), BoundReplacement(), default)).First!.Value.Text("id"));
         Assert.AreEqual(owner, (await gateway.Query(external, [issuer, subject, now, now], default)).First!.Value.Text("actor_id"));
         Assert.AreEqual(replacement, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
     }
@@ -1447,6 +1453,7 @@ public sealed class CosmosGatewayTests
         public bool FailTemplateCopy { get; set; }
         public bool HideGrantList { get; set; }
         public IReadOnlyList<CosmosItem>? StaleGrantList { get; set; }
+        public IReadOnlyList<CosmosItem>? SubjectGrantSnapshot { get; set; }
         public IReadOnlyDictionary<string, CosmosItem>? StalePointReads { get; set; }
         public bool FailMemberships { get; set; }
         public bool FailMembershipArgument { get; set; }
@@ -1516,6 +1523,13 @@ public sealed class CosmosGatewayTests
             if (type == "grant" && StaleGrantList is { } stale) return Task.FromResult(stale);
             if (type == "grant" && HideGrantList) return Task.FromResult<IReadOnlyList<CosmosItem>>([]);
             return Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());
+        }
+        public Task<IReadOnlyList<CosmosItem>> SubjectGrants(CancellationToken token)
+        {
+            if (!Available) throw new DataUnavailableException();
+            ListReads.Add(("grant", null));
+            GrantListReads++;
+            return Task.FromResult(SubjectGrantSnapshot ?? items.Values.Where(item => item.Type == "grant").ToArray());
         }
         public Task<IReadOnlyList<CosmosItem>> TripItOlder(string type, string trip, string owner, long generation, int limit, CancellationToken token)
         {

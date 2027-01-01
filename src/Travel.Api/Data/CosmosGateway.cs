@@ -1426,13 +1426,10 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token,
         return result.Where(row => !writes.TryGetValue(row.Key, out var change) || !change.Delete).ToArray();
     }
 
-    public async Task<IReadOnlyList<CosmosRow>> SubjectGrants()
-    {
-        var result = new List<CosmosRow>();
-        foreach (var item in await store.SubjectGrants(token))
-            if (Cache(item) is { } row) result.Add(row);
-        return result;
-    }
+    // Select candidates from the Strong query, not grant rows cached by a Session list earlier in the command.
+    public async Task<IReadOnlyList<CosmosRow>> SubjectGrants() =>
+        (await store.SubjectGrants(token))
+            .Select(item => new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag)).ToArray();
 
     public async Task<IReadOnlyList<CosmosRow>> TripItOlder(string type, string trip, string owner, long generation, int limit)
     {
