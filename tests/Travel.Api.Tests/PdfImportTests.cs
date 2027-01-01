@@ -3645,6 +3645,29 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Numeric_inline_private_references_are_excluded_but_passenger_occurrences_keep_names()
+    {
+        const string layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: lodging"},{"content":"Property: 123456"},{"content":"Property: 654321"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Booking reference 123456","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Passport number 654321","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = layout });
+        Assert.IsFalse(JsonSerializer.Serialize(pages).Contains("123456", StringComparison.Ordinal));
+        Assert.IsFalse(JsonSerializer.Serialize(pages).Contains("654321", StringComparison.Ordinal));
+        const string passenger = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: lodging"},{"content":"Property: Alice Smith"}]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Passenger 1 Alice Smith","boundingRegions":[{"pageNumber":1}]}]}]}}
+            """;
+        var privatePages = await ReadLayout(new FakeHandler { Layout = passenger });
+        Assert.IsFalse(JsonSerializer.Serialize(privatePages).Contains("Alice Smith", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task Table_and_single_field_boundaries_reject_crossings_and_inline_private_values()
     {
         const string table = """
