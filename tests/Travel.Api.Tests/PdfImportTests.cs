@@ -2921,6 +2921,45 @@ public sealed class PdfImportTests
         Assert.IsFalse(JsonSerializer.Serialize(stay).Contains("ABC123", StringComparison.Ordinal));
     }
 
+    [TestMethod]
+    public async Task Suppressed_fragments_do_not_invent_following_fields_or_reuse_status_values()
+    {
+        const string dangling = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: lodging"},{"content":"Property:"},{"content":"Alice"},{"content":"Smith"},{"content":"Notes"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var clean = await ReadLayout(new FakeHandler { Layout = dangling });
+        Assert.IsFalse(PdfCandidates.Extract(clean).Any(item => item.Fields.Any(field => field.Name == "property" && field.Value is not null)));
+
+        const string incomplete = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+                {"content":"Category: lodging"},{"content":"Property:"},{"content":"Alice Mary"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Passenger name","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Alice Mary Smith","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var rejected = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler { Layout = incomplete }));
+        Assert.AreEqual("pdf_unsupported_layout", rejected.Code);
+
+        const string status = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: Flight"},{"content":"Notes"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Status","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Confirmed","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":2,"content":"Flight","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":3,"content":"SQ 31","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var retained = await ReadLayout(new FakeHandler { Layout = status });
+        Assert.IsTrue(PdfCandidates.Extract(retained).Any(item => item.Type == "flight"));
+        Assert.IsTrue(retained[0].Lines.Contains("Category: Flight"));
+    }
+
     private static AzurePdfLayoutProvider ApprovedProvider(FakeHandler handler) => new(new HttpClient(handler), Options.Create(new TravelOptions
     {
         PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }

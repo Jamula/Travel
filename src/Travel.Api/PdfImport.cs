@@ -609,10 +609,18 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             foreach (var row in inserted.Where(item => item.Anchor == index).OrderBy(item => item.Span).ThenByDescending(item => item.Top).ThenBy(item => item.Order))
                 AddLimited(values, row.Text);
             if (!suppressed[index]) AddLimited(values, placed[index].Text);
+            else if (values.Count != 0 && DanglingField(values[^1])) AddLimited(values, "");
         }
         foreach (var row in inserted.Where(item => item.Anchor < 0 || item.Anchor >= placed.Length).OrderBy(item => item.Span).ThenByDescending(item => item.Top).ThenBy(item => item.Order))
             AddLimited(values, row.Text);
         return values.ToArray();
+    }
+
+    private static bool DanglingField(string raw)
+    {
+        var separator = raw.IndexOfAny([':', '|', '\t']);
+        return separator >= 0 ? PdfCandidates.TableLabel(raw[..separator]).Length != 0 && raw[(separator + 1)..].Trim().Length == 0 :
+            PdfCandidates.TableLabel(raw).Length != 0;
     }
 
     private static Dictionary<string, List<AzureCell>> UnsupportedValues(List<AzureTable> tables)
@@ -640,7 +648,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 }
                 if (!headerActive || IsLabelValueSection(cells, headers) || IsKnownFormPair(cells) || IsFormSection(cells))
                     foreach (var (source, value) in AdjacentPairs(cells))
-                        if (IsUnsupportedPairLabel(source.Text) || IsKnownFormLabel(source.Text)) Add(value);
+                        if (PdfCandidates.TableLabel(source.Text).Length == 0 && (IsUnsupportedPairLabel(source.Text) || IsKnownFormLabel(source.Text))) Add(value);
                 if (headerActive)
                     foreach (var cell in cells)
                         if (headers.TryGetValue(cell.Column, out var header) && PdfCandidates.TableLabel(header).Length == 0) Add(cell);
@@ -1679,8 +1687,12 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         for (var index = 0; index < layout.Length; index++)
         {
             if (suppressed[index] || layout[index].Spans.Length != 0 || layout[index].Box is not null) continue;
-            var line = NormalizeSpace(layout[index].Text);
-            if (words.Any(word => line.Equals(word, StringComparison.OrdinalIgnoreCase))) throw UnsupportedLayout();
+            var line = NormalizeSpace(LineValue(layout[index].Text) ?? layout[index].Text);
+            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) continue;
+            for (var start = 0; start + parts.Length <= words.Length; start++)
+                if (parts.Where((part, offset) => !part.Equals(words[start + offset], StringComparison.OrdinalIgnoreCase)).Any() == false)
+                    throw UnsupportedLayout();
         }
     }
 
