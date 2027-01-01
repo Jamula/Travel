@@ -63,6 +63,17 @@ public sealed class TravelCollaborationIndexTests
     }
 
     [TestMethod]
+    public async Task Collaboration_index_start_propagates_cancellation_during_service_resolution()
+    {
+        using var host = BuildHost(new(), new(), "cosmos", "https://cosmos.test", null, "1", true, true);
+        var pipeline = host.Services.GetRequiredService<TravelApiPipeline>();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => Invoke(pipeline, "StartCollaborationIndexAsync", cancellation.Token));
+    }
+
+    [TestMethod]
     public async Task Collaboration_index_start_is_idempotent_and_stop_is_a_no_op_before_start()
     {
         var store = new IndexStore();
@@ -80,11 +91,11 @@ public sealed class TravelCollaborationIndexTests
         finally { await host.StopAsync(); }
     }
 
-    private static Task Invoke(TravelApiPipeline pipeline, string name) =>
+    private static Task Invoke(TravelApiPipeline pipeline, string name, CancellationToken token = default) =>
         (Task)typeof(TravelApiPipeline).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(pipeline, [CancellationToken.None])!;
+            .Invoke(pipeline, [token])!;
 
-    private static IHost BuildHost(IndexStore store, OtherService other, string provider, string? endpoint, string? enabled, string seconds, bool fail = false)
+    private static IHost BuildHost(IndexStore store, OtherService other, string provider, string? endpoint, string? enabled, string seconds, bool fail = false, bool cancellationFailure = false)
     {
         var builder = Host.CreateApplicationBuilder();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -101,7 +112,11 @@ public sealed class TravelCollaborationIndexTests
                 services.RemoveAll<ICosmosStore>();
                 services.AddSingleton<ICosmosStore>(store);
                 services.AddSingleton<IHostedService>(other);
-                if (fail) services.AddSingleton<IHostedService>(_ => throw new InvalidOperationException("private maintenance sentinel"));
+                if (fail) services.AddSingleton<IHostedService>(_ =>
+                {
+                    if (cancellationFailure) throw new OperationCanceledException("synthetic cancellation sentinel");
+                    throw new InvalidOperationException("private maintenance sentinel");
+                });
             }));
         builder.Services.AddTravelApiPipeline();
         return builder.Build();

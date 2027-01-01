@@ -103,6 +103,88 @@ public sealed class TripItCleanupBatchTests
     }
 
     [TestMethod]
+    public async Task Drain_contains_unavailable_pending_cleanup_query_failure()
+    {
+        var gateway = new CleanupGateway { PendingException = new DataUnavailableException() };
+
+        await TripItCleanupService.Drain(gateway, NullLogger.Instance, default);
+
+        Assert.AreEqual(1, gateway.PendingQueryCount);
+        Assert.AreEqual(0, gateway.Calls.Count);
+    }
+
+    [TestMethod]
+    public async Task Drain_contains_unexpected_pending_cleanup_query_failure()
+    {
+        var gateway = new CleanupGateway { PendingException = new InvalidOperationException("synthetic query failure") };
+
+        await TripItCleanupService.Drain(gateway, NullLogger.Instance, default);
+
+        Assert.AreEqual(1, gateway.PendingQueryCount);
+        Assert.AreEqual(0, gateway.Calls.Count);
+    }
+
+    [TestMethod]
+    public async Task Drain_rethrows_cancellation_from_pending_cleanup_query()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var gateway = new CleanupGateway { CancelPendingQuery = true };
+
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() =>
+            TripItCleanupService.Drain(gateway, NullLogger.Instance, cancellation.Token));
+
+        Assert.AreEqual(1, gateway.PendingQueryCount);
+        Assert.AreEqual(0, gateway.Calls.Count);
+    }
+
+    [TestMethod]
+    public async Task Drain_stops_only_the_failing_owner_after_an_unexpected_cleanup_error()
+    {
+        var failed = TokenService.NewId();
+        var succeeds = TokenService.NewId();
+        var gateway = new CleanupGateway
+        {
+            Pending = [failed, succeeds],
+            CleanupErrorOwner = failed,
+            CleanupError = new InvalidOperationException("synthetic cleanup failure")
+        };
+        gateway.Remaining[succeeds] = 0;
+
+        await TripItCleanupService.Drain(gateway, NullLogger.Instance, default);
+
+        Assert.AreEqual(1, gateway.Calls[failed]);
+        Assert.AreEqual(1, gateway.Calls[succeeds]);
+        CollectionAssert.AreEqual(new[] { failed, succeeds }, gateway.Parameters.Select(value => value.Owner).ToArray());
+    }
+
+    [TestMethod]
+    public async Task Cleanup_worker_without_scoped_services_drains_on_timer_tick()
+    {
+        var owner = TokenService.NewId();
+        var gateway = new CleanupGateway { Pending = [owner] };
+        gateway.Remaining[owner] = 0;
+        var clock = new ManualClock();
+        var options = Options.Create(new TravelOptions());
+        using var service = new TripItCleanupService(gateway, options, NullLogger<TripItCleanupService>.Instance, clock);
+        await service.StartAsync(default);
+
+        try
+        {
+            await clock.Created.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            clock.Tick();
+            await gateway.CleanupFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.AreEqual(1, gateway.PendingQueryCount);
+            Assert.AreEqual(1, gateway.Calls[owner]);
+        }
+        finally
+        {
+            await service.StopAsync(default);
+        }
+    }
+
+    [TestMethod]
     public async Task Revocation_drains_older_drafts_in_bounded_batches_and_preserves_the_marker()
     {
         await using var factory = await Factory.Start();
@@ -276,10 +358,16 @@ public sealed class TripItCleanupBatchTests
     {
         public string[] Pending { get; set; } = [];
         public string? Failing { get; set; }
+        public Exception? PendingException { get; set; }
+        public bool CancelPendingQuery { get; set; }
+        public int PendingQueryCount { get; private set; }
+        public string? CleanupErrorOwner { get; set; }
+        public Exception? CleanupError { get; set; }
         public Dictionary<string, int> Calls { get; } = [];
         public Dictionary<string, int> Remaining { get; } = [];
         public List<(string Trip, string Owner, long Generation)> Parameters { get; } = [];
         public JsonElement? Revocation { get; set; }
+        public TaskCompletionSource CleanupFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? FinishedId { get; private set; }
         public bool CleanupQueried { get; private set; }
@@ -287,6 +375,9 @@ public sealed class TripItCleanupBatchTests
         {
             if (sql == Statement("PendingCleanup"))
             {
+                PendingQueryCount++;
+                if (PendingException is not null) return Task.FromException<QueryResult>(PendingException);
+                if (CancelPendingQuery) return Task.FromCanceled<QueryResult>(token);
                 CleanupQueried = true;
                 return Task.FromResult(new QueryResult(Pending.Select(owner => JsonSerializer.SerializeToElement(new { trip_id = "trip", owner_id = owner, generation = 7 })).ToArray()));
             }
@@ -302,9 +393,11 @@ public sealed class TripItCleanupBatchTests
             var target = (string)parameters[1]!;
             Calls[target] = Calls.GetValueOrDefault(target) + 1;
             Parameters.Add(((string)parameters[0]!, target, (long)parameters[2]!));
+            if (target == CleanupErrorOwner && CleanupError is not null) throw CleanupError;
             if (target == Failing) throw new DataUnavailableException();
             var remaining = Remaining.GetValueOrDefault(target, 50);
             Remaining[target] = Math.Max(0, remaining - 1);
+            CleanupFinished.TrySetResult();
             return Task.FromResult(new QueryResult(remaining == 0 ? [] : [JsonSerializer.SerializeToElement(new { id = "synthetic" })]));
         }
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
