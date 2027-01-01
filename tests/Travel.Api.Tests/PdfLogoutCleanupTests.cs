@@ -94,6 +94,38 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public void Cutoff_ownership_is_captured_at_mark_and_not_overwritten_by_extension()
+    {
+        var store = new PdfDraftStore(new TestClock());
+        store.RecordAccess("trip", "owner", "owner");
+        var scope = store.StartLogout();
+        store.MarkLogout(scope, "owner");
+        store.RecordAccess("trip", "owner", "editor");
+        store.Create("trip", [], [], TimeProvider.System.GetUtcNow());
+        store.ExtendLogout(scope, "owner");
+        store.CompleteLogout(scope, "owner");
+        Assert.IsTrue(scope.CutoffOwners["trip"]);
+        Assert.IsTrue(scope.Trips["trip"]);
+    }
+
+    [TestMethod]
+    public async Task Skipped_foreground_trips_use_cutoff_owner_fallback_without_overriding_strong_editor()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var scope = store.StartLogout();
+        store.MarkLogout(scope, "owner");
+        store.ExtendLogout(scope, "owner");
+        store.CompleteLogout(scope, "owner");
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", draft.Id));
+    }
+
+    [TestMethod]
     public async Task Logout_queues_failed_point_reads_without_deleting_unowned_trips()
     {
         var gateway = new Gateway();
@@ -148,7 +180,7 @@ public sealed class PdfLogoutCleanupTests
         gateway.FailMember = false;
         gateway.Roles["trip:owner"] = "editor";
         await store.RetryCleanup(default);
-        Assert.IsNotNull(store.Get("trip", owned.Id));
+        Assert.IsNull(store.Get("trip", owned.Id));
     }
 
     [TestMethod]

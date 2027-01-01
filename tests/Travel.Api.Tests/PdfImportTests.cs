@@ -3509,6 +3509,26 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Dense_provider_span_resolution_stays_within_work_budget()
+    {
+        var lines = Enumerable.Range(0, 400).Select(index => new { content = $"Synthetic {index}", spans = new[] { new { offset = index * 10, length = 5 } } }).ToArray();
+        var cells = Enumerable.Range(0, 1000).Select(index => new
+        {
+            rowIndex = index,
+            columnIndex = 0,
+            content = "Synthetic",
+            spans = new[] { new { offset = index % 400 * 10, length = 5 } }
+        }).ToArray();
+        var layout = JsonSerializer.Serialize(new
+        {
+            status = "succeeded",
+            analyzeResult = new { pages = new[] { new { pageNumber = 1, lines } }, tables = new[] { new { cells } } }
+        });
+        var failure = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = layout }));
+        Assert.AreEqual("pdf_too_complex", failure.Code);
+    }
+
+    [TestMethod]
     public async Task Continued_values_reject_overlaps_and_preserve_source_page_categories()
     {
         const string overlap = """

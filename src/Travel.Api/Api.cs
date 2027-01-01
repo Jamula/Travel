@@ -286,7 +286,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         drafts.MarkLogout(scope, principal.UserId);
         drafts.ExtendLogout(scope, principal.UserId);
         var trips = drafts.LogoutTrips(scope).Take(PdfDraftStore.LogoutCheckLimit).ToArray();
-        if (trips.Length == 0) { drafts.QueueLogoutCleanup(principal.UserId, scope); Http.ClearCookies(context); return Http.Json(new { revoked = true }); }
+        if (trips.Length == 0) { drafts.CompleteLogout(scope, principal.UserId); Http.ClearCookies(context); return Http.Json(new { revoked = true }); }
         using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
         cleanup.CancelAfter(TimeSpan.FromSeconds(2));
         try
@@ -313,7 +313,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                 }
             }
         }
-        finally { drafts.QueueLogoutCleanup(principal.UserId, scope); }
+        finally { drafts.CompleteLogout(scope, principal.UserId); }
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }
