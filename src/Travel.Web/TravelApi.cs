@@ -27,6 +27,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     private (string Trip, long Sequence, TaskCompletionSource Ready)? reconnect;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, Task> reconnectReplays = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TaskCompletionSource> reconnectOperations = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> reconnectTrips = new(StringComparer.Ordinal);
     private long reconnectSequence;
     private long sessionRequestSequence;
     private long latestSessionRequest;
@@ -321,7 +322,14 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         {
             sessionSequence = Interlocked.Read(ref latestSessionRequest);
             var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
-            if (token.IsCancellationRequested || generation != readinessGeneration || authorization != AuthorizationGeneration || !CurrentSession(sessionSequence)) return new(0, null, null);
+            if (token.IsCancellationRequested || generation != readinessGeneration || authorization != AuthorizationGeneration) return new(0, null, null);
+            if (access.Status is 403 or 404 && !CurrentSession(sessionSequence))
+            {
+                NotifyTripAccessDenied(trip, access.Status, authorization);
+                sessionSequence = Interlocked.Read(ref latestSessionRequest);
+                if (await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } stale) access = stale;
+                else access = await TripAsync(trip, false);
+            }
             if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
             if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } refreshed)
             {
@@ -330,8 +338,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             }
             if (token.IsCancellationRequested || generation != readinessGeneration || authorization != AuthorizationGeneration) return new(0, null, null);
             if (access.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
-            else if (access.Status == 404) await ForgetTripAsync(trip, authorization);
-            if (access.Status is 401 or 404) return new(result.Status, result.Value, result.Error, access.Status);
+            else if (access.Status is 403 or 404) await ForgetTripAsync(trip, authorization);
+            if (access.Status is 401 or 403 or 404) return new(result.Status, result.Value, result.Error, access.Status);
             return result with { AccessVerified = access.IsSuccess };
         }
         return result;
@@ -512,6 +520,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (reconnect is { } previous) { previous.Ready.TrySetResult(); reconnectReplays.TryRemove(previous.Sequence, out _); if (reconnectOperations.TryRemove(previous.Sequence, out var prior)) prior.TrySetResult(); }
             var id = sequence ?? ++reconnectSequence;
             reconnectSequence = Math.Max(reconnectSequence, id);
+            reconnectTrips[trip] = id;
             reconnect = (trip, id, new(TaskCreationOptions.RunContinuationsAsynchronously));
             reconnectOperations[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
             return id;
@@ -539,6 +548,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             return reconnect is { } current && current.Trip == trip && reconnectReplays.TryGetValue(current.Sequence, out var task) ? task : null;
     }
     public Task? ReconnectWaitAsync(string trip) => ReconnectWait(trip);
+    public long ReconnectSequence(string trip) => reconnectTrips.GetValueOrDefault(trip);
     public void TrackReconnectReplay(string trip, long sequence, Task replay) => reconnectReplays[sequence] = replay;
     public void SupersedeReconnect(string trip)
     {

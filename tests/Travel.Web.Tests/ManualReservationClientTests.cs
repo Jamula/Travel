@@ -240,6 +240,33 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public async Task Reservation_old_403_rechecks_membership_after_reconnect_gate_has_already_opened()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new Runtime();
+        var api = new TravelApi(new HttpClient(new Handler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/reservation-editor", StringComparison.Ordinal))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}"""));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var list = api.ReservationsAsync("trip", false);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        api.EndReconnect("trip", reconnect);
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, result.Status);
+        Assert.IsNull(result.AccessStatus);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Reservation_delayed_parent_denial_rechecks_newer_generation_before_cleanup()
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);

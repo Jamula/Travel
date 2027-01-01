@@ -9,10 +9,18 @@ public sealed partial class TravelApi
     {
         await WaitForReconnect(trip);
         var authorization = AuthorizationGeneration;
+        var reconnect = ReconnectSequence(trip);
         var result = await GetAsync<ManualReservationList>($"api/v1/trips/{Uri.EscapeDataString(trip)}/reservation-editor");
         if (result.IsSuccess && (result.Value?.Reservations is null || result.Value.Conflicts is null))
             return new(result.Status, null, "The service returned an unreadable response.");
         if (result.Status == 403) NotifyTripAccessDenied(trip, 403, authorization);
+        if (result.Status is 403 or 404 && reconnect != ReconnectSequence(trip))
+        {
+            var current = await DelayedDenial(trip, result.Status, authorization: authorization) ?? await TripAsync(trip, false);
+            if (current.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, current.Status, clearDenied, delayed: true);
+            if (current.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
+            return new(current.Status, null, current.Error);
+        }
         if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status, authorization: authorization) is { } direct)
         {
             if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status, authorization);
