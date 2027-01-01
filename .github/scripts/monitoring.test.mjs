@@ -863,6 +863,22 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   await rm(evidence);
   assert.equal(cli("notify").status, 1);
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+  await t.test("ordinary recovery waits for the final artifact", async () => {
+    const healthy = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+    healthy.checks.report = { status: "passed", reason: "report finalized" };
+    await writeFile(evidence, JSON.stringify({ ...healthy, finalized: true }));
+    const prefinal = cli("notify", { ARTIFACT_OUTCOME: "success", FINALIZE_RECOVERY: "false" });
+    assert.equal(prefinal.status, 0, prefinal.stderr);
+    assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+    assert.deepEqual(JSON.parse(await readFile(state, "utf8")).events, []);
+    const artifactFailure = cli("notify", { ARTIFACT_OUTCOME: "failure" });
+    assert.equal(artifactFailure.status, 1, artifactFailure.stderr);
+    assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+    assert.equal(JSON.parse(await readFile(json, "utf8")).alert.number, 333);
+    const final = cli("notify", { ARTIFACT_OUTCOME: "success" });
+    assert.equal(final.status, 0, final.stderr);
+    assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "closed");
+  });
   const prior = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
   const recovered = { ...await collectEvidence({ ...options, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
   await writeFile(state, JSON.stringify({ issue: { number: 333, state: "open", title: "Travel operational monitoring alert", body: `<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic.\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run:123 -->\n<!-- travel-monitoring-tracking:123 -->`, user: bot }, comments: [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }], events: [] }));
@@ -962,7 +978,7 @@ test("native owner alert is created, retained for repeated failures and closed o
   assert.match(mutations.filter(item => item.path.endsWith("/comments")).at(-1).body.body, /@cyrusjamula/);
 });
 
-test("stale alert lookup reuses the recorded issue and closes only trusted duplicates", async () => {
+test("alert retries reuse the recorded primary and never reopen retired duplicates", async () => {
   const marker = "<!-- travel-monitoring-alert:v1 -->";
   const issues = [
     { number: 1, title: "Travel operational monitoring alert", state: "open", body: marker, user: untrusted },
@@ -1013,6 +1029,17 @@ test("stale alert lookup reuses the recorded issue and closes only trusted dupli
   assert.deepEqual(await notify(visible, { ...recovered, trackingDeliveredRuns: [recovered.runId] }, { owner: "cyrusjamula" }), { action: "closed", number: 219 });
   assert.equal(issues.filter(item => item.user === bot).every(item => item.state === "closed"), true);
   assert.equal(issues.find(item => item.number === 1).state, "open");
+
+  issues.unshift({ number: 222, title: "Travel operational monitoring alert", state: "closed", body: marker, user: bot });
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 219 }), { action: "reopened", number: 219 });
+  assert.equal(issues.find(item => item.number === 222).state, "closed");
+
+  issues[0].state_reason = "duplicate";
+  issues.find(item => item.number === 219).state = "closed";
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 220 }), { action: "reopened", number: 219 });
+  assert.equal(issues.find(item => item.number === 220).state, "closed");
+  assert.equal(issues.find(item => item.number === 221).state, "closed");
+  assert.equal(issues[0].state, "closed");
 });
 
 test("duplicate alerts keep every requirement and synthetic run on the retained incident", async () => {
@@ -1109,7 +1136,7 @@ test("workflow keeps native Actions, evidence and alerts scoped to main live run
   assert.doesNotMatch(workflow, /azure\/login|OTEL_EXPORTER|monitoring\.azure|application-insights/);
 });
 
-test("repeated notify reuses the recorded alert when the issue list is stale", async t => {
+test("notification retry reuses the alert when the report is missing and the issue list is stale", async t => {
   const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-cli-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const evidencePath = join(directory, "monitoring-evidence.json");
@@ -1136,9 +1163,6 @@ test("repeated notify reuses the recorded alert when the issue list is stale", a
     };
   `;
   const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
-  const evidence = { ...await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
-  await writeFile(evidencePath, JSON.stringify(evidence));
-  await writeFile(reportPath, "{}\n");
   await writeFile(statePath, JSON.stringify({ issue: null, created: 0 }));
   const cli = () => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "notify"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
@@ -1146,9 +1170,11 @@ test("repeated notify reuses the recorded alert when the issue list is stale", a
       REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath }, encoding: "utf8",
   });
   const first = cli();
-  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.status, 1, first.stderr);
+  assert.match(first.stdout, /Monitoring owner alert: created #333/);
   const second = cli();
-  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.status, 1, second.stderr);
+  assert.match(second.stdout, /Monitoring owner alert: updated #333/);
   assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
   assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
 });
