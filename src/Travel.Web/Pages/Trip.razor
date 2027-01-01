@@ -649,7 +649,7 @@ else if (trip is not null)
         await replay;
         if (!CurrentRequest(tripId, navigation, version, authorization)) return;
         var outcome = notice;
-        await OnParametersSetAsync();
+        await LoadParameters(preserveReconnect: true);
         if (outcome is not null && Current(tripId, navigation)) notice = outcome;
         if (Current(tripId, navigation)) StateHasChanged();
     }
@@ -742,8 +742,8 @@ else if (trip is not null)
         var tripId = Id;
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
-        var pendingReplay = Api.ReconnectOperationAsync(tripId);
-        if (pendingReplay is null)
+        var pendingReplay = Api.ReconnectReplayAsync(tripId);
+        if (pendingReplay is null || pendingReplay.IsCompleted)
         {
             if (!preserveReconnect && pageReconnect is not null) SupersedePageReconnect(tripId);
             return await RefreshCore(tripId, navigation, preserveReconnect ? refreshVersion : ++refreshVersion, authorization);
@@ -757,7 +757,7 @@ else if (trip is not null)
     }
     private async Task<ApiResult<ItineraryResult>> RefreshAfterReconnect(string tripId, int navigation, int version, int authorization, bool preserveReconnect = false)
     {
-        var replay = Api.ReconnectOperationAsync(tripId);
+        var replay = Api.ReconnectReplayAsync(tripId);
         if (replay is not null && !replay.IsCompleted && !preserveReconnect)
         {
             await replay;
@@ -1620,14 +1620,37 @@ else if (trip is not null)
             else importNotice = null;
             if (draft.State is "committed" or "rolled_back")
             {
+                var navigation = navigationVersion;
+                var version = refreshVersion;
+                var authorization = Api.AuthorizationGeneration;
                 var itineraryTask = Api.ItineraryDetailsAsync(tripId, false);
                 var historyTask = Api.HistoryAsync(tripId, false);
                 await Task.WhenAll(itineraryTask, historyTask);
-                if (!CurrentImport(tripId, owner, generation)) return;
                 var itineraryResult = itineraryTask.Result;
                 var historyResult = historyTask.Result;
                 var itineraryStatus = itineraryResult.Status;
                 var historyStatus = historyResult.Status;
+                if (itineraryStatus == 404 || historyStatus == 404)
+                {
+                    var parent = await Api.TripAsync(tripId, false);
+                    if (parent.Status is 401 or 404)
+                    {
+                        await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+                        if (!CurrentImport(tripId, owner, generation)) return;
+                    }
+                    else if (parent.Status == 403)
+                    {
+                        if (Current(tripId, navigation)) await ReadinessAccessDenied(tripId, 403);
+                        else if (await Api.DelayedDenial(tripId, 403, authorization: authorization) is { } delayed)
+                        {
+                            if (delayed.Status is 403 or 404) await Api.ForgetTripAsync(tripId, authorization);
+                            else if (delayed.Status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
+                        }
+                        else await Api.ForgetTripAsync(tripId, authorization);
+                        if (!CurrentImport(tripId, owner, generation)) return;
+                    }
+                }
+                if (!CurrentImport(tripId, owner, generation)) return;
                 if (itineraryStatus == 401 || historyStatus == 401)
                 {
                     await HandleImportAuthorization(401, tripId);

@@ -1468,7 +1468,7 @@ test("revoked session clears queued and cached private data and offers sign-in r
         const listen = travel.listenReconnect;
         travel.listenReconnect = reference => listen({
           invokeMethodAsync(...args) {
-            if (args[0] !== "Reconnect") return reference.invokeMethodAsync(...args);
+            if (args[0] !== "ReconnectWithSequence") return reference.invokeMethodAsync(...args);
             window.syntheticReconnects.started++;
             return reference.invokeMethodAsync(...args).finally(() => window.syntheticReconnects.completed++);
           },

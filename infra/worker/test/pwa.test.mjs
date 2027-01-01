@@ -122,10 +122,12 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
   const { api, handlers, documentHandlers, timers, document, restore } = await reconnectHarness();
   const calls = [];
   try {
-    const pending = [];
-    const reconnect = { invokeMethodAsync(method) {
+    const pending = [], sequences = [];
+    const reconnect = { invokeMethodAsync(method, sequence) {
       if (method === "CheckReconnectAccess") { calls.push("access"); return Promise.resolve(); }
       assert.equal(method, "ReconnectWithSequence");
+      assert.equal(typeof sequence, "number");
+      sequences.push(sequence);
       calls.push("reconnect");
       return new Promise(resolve => pending.push(resolve));
     } };
@@ -160,6 +162,8 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls.length, duringLatest + 2);
     assert.deepEqual(calls.slice(-2), ["access", "readiness"]);
+    assert.ok(sequences[0] > 0);
+    assert.deepEqual(sequences, [sequences[0], sequences[0] + 1, sequences[0] + 2]);
     handlers.get("online")();
     api.setReconnectTrip("B");
     triggers();
@@ -178,12 +182,12 @@ test("reconnect dispatch checks access independently of an older pending checkli
   const { api, handlers, document, restore } = await reconnectHarness();
   const calls = [];
   try {
-    let reconnectDone, accessDone, finishOlderRefresh;
+    let reconnectDone, accessDone, finishOlderRefresh, sequence;
     let refreshPending = true, initialRevalidation = true;
     const olderRefresh = new Promise(resolve => { finishOlderRefresh = resolve; });
-    const reconnect = { invokeMethodAsync(method) {
+    const reconnect = { invokeMethodAsync(method, currentSequence) {
       calls.push(method);
-      if (method === "ReconnectWithSequence") return new Promise(resolve => { reconnectDone = resolve; });
+      if (method === "ReconnectWithSequence") { assert.ok(currentSequence > 0); sequence = currentSequence; return new Promise(resolve => { reconnectDone = resolve; }); }
       assert.equal(method, "CheckReconnectAccess");
       return new Promise(resolve => { accessDone = resolve; });
     } };
@@ -210,8 +214,10 @@ test("reconnect dispatch checks access independently of an older pending checkli
     handlers.get("focus")();
     api.reconnectReadinessReady("B");
     assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence"]);
-    api.reconnectReadinessReady("A");
-    api.reconnectReadinessReady("A");
+    api.reconnectReadinessReady("A", 0);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence"]);
+    api.reconnectReadinessReady("A", sequence);
+    api.reconnectReadinessReady("A", sequence);
     assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize"]);
     assert.equal(typeof accessDone, "function");
     finishOlderRefresh();
