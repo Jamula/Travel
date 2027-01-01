@@ -1448,11 +1448,42 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             var value = ValueAnchor(field.Cell, layout);
             if (value >= 0) anchors.Add(value);
         }
-        if (anchors.Count < 2) return;
-        var start = anchors.Min();
-        var end = anchors.Max();
-        for (var index = start + 1; index < end && index < layout.Length; index++)
-            if (IsCategoryBoundary(layout[index].Text)) throw UnsupportedLayout();
+        if (anchors.Count >= 2)
+        {
+            var start = anchors.Min();
+            var end = anchors.Max();
+            for (var index = start + 1; index < end && index < layout.Length; index++)
+                if (IsCategoryBoundary(layout[index].Text)) throw UnsupportedLayout();
+        }
+        var placed = fields.Where(field => field.Cell.Page == page && field.Label != "category").Select(field => field.Cell).ToList();
+        foreach (var cell in cells)
+            if (cell.Page == page && placed.Any(field => cell.Column + cell.ColumnSpan == field.Column))
+                placed.Add(cell);
+        if (placed.Count < 2) return;
+        foreach (var line in layout)
+        {
+            if (!IsCategoryBoundary(line.Text)) continue;
+            for (var left = 0; left < placed.Count; left++)
+                for (var right = left + 1; right < placed.Count; right++)
+                    if (Separates(placed[left], placed[right], line)) throw UnsupportedLayout();
+        }
+    }
+
+    private static bool Separates(AzureCell left, AzureCell right, PlacedLine line)
+    {
+        if (left.Spans.Length != 0 && right.Spans.Length != 0 && line.Spans.Length != 0)
+        {
+            var first = Math.Min(left.Spans[0].Start, right.Spans[0].Start);
+            var last = Math.Max(left.Spans[0].Start, right.Spans[0].Start);
+            return line.Spans[0].Start > first && line.Spans[0].Start < last;
+        }
+        if (left.Box is { } leftBox && right.Box is { } rightBox && line.Box is { } lineBox)
+        {
+            var high = Math.Max(leftBox.Top, rightBox.Top);
+            var low = Math.Min(leftBox.Top, rightBox.Top);
+            return lineBox.Top < high && lineBox.Top > low;
+        }
+        return false;
     }
 
     private static void RejectPairBoundary(AzureCell[] cells, PlacedLine[] layout, int page)
@@ -2130,13 +2161,18 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 byColumn.TryGetValue(value.Column + value.ColumnSpan, out var following) && following.Text.Length != 0 &&
                 !(cells.Any(cell => IsColumnHeader(cell.Kind)) && cells.All(cell => string.IsNullOrEmpty(cell.Kind) || IsColumnHeader(cell.Kind))))
                 throw UnsupportedLayout();
+            var skippedBlank = false;
             while (value.Text.Length == 0 && byColumn.TryGetValue(value.Column + value.ColumnSpan, out var next))
             {
                 if (IsKnownFormLabel(next.Text) || PdfCandidates.TableLabel(next.Text).Length != 0 && !IsKnownFormLabel(source.Text)) break;
+                skippedBlank = true;
                 consumed.Add(value.Column);
                 value = next;
             }
             if (value.Text.Length == 0) continue;
+            if (skippedBlank && PdfCandidates.TableLabel(source.Text).Length == 0 &&
+                byColumn.TryGetValue(value.Column + value.ColumnSpan, out var extra) && extra.Text.Length != 0)
+                throw UnsupportedLayout();
             consumed.Add(value.Column);
             yield return (source, value);
         }
