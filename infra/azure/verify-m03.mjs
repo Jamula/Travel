@@ -12,6 +12,7 @@ const privateValues = ["M03-BOOKING-SENTINEL", "M03-DOCUMENT-SENTINEL", "M03-PII
 const privateKeys = new Set(privateFields.map(field => field.toLowerCase()));
 const tripSettings = ["budget", "currency", "timeZone", "preferences", "travelerPreferences"];
 const archiveFields = ["tripId", "slug", "title", "startDate", "endDate", "archivedAt", "memories", "lessons", "itinerary", "reservations", "sources"];
+const archiveEntryFields = ["id", "kind", "title", "body", "createdAt", "updatedAt"];
 const archiveItineraryFields = ["id", "key", "title", "kind", "status", "sourceReference", "localDate", "startsAtUtc", "endsAtUtc", "timeZone", "dateOnly", "position"];
 const reservationFields = ["id", "key", "title", "category", "status", "sourceReference", "startsAtUtc", "endsAtUtc", "timeZone"];
 const sourceFields = ["id", "key", "reference", "type", "status", "freshness", "confirmed", "stale", "lastVerifiedAt", "checkedAt"];
@@ -234,6 +235,10 @@ export async function verifyM03({
     fields(data, requireCollections ? expected : expected.filter(field =>
       !["itinerary", "reservations", "sources"].includes(field) || Object.hasOwn(data ?? {}, field)), label);
     if (Object.hasOwn(data, "id")) sameId(data.id, data.tripId, label);
+    for (const key of ["memories", "lessons"]) {
+      check(Array.isArray(data[key]), `${label}: missing ${key}`);
+      for (const row of data[key]) fields(row, archiveEntryFields, `${label} ${key}`);
+    }
     for (const [key, allowed] of [["itinerary", archiveItineraryFields], ["reservations", reservationFields], ["sources", archiveSourceFields]]) {
       if (!Object.hasOwn(data, key)) continue;
       check(Array.isArray(data[key]), `${label}: missing ${key}`);
@@ -295,7 +300,7 @@ export async function verifyM03({
     noPrivateFields(data, label);
     return data;
   };
-  const crossDashboard = async (actor, own, target, foreign, otherTarget, label) => {
+  const crossDashboard = async (actor, own, target, foreign, otherTarget, memberships, label) => {
     check(dashboardGroups.includes(own?.state), `${label}: invalid or missing authorized trip state`);
     const trusted = new Map([[target.toLowerCase(), own]]);
     for (const path of dashboardPaths) {
@@ -338,6 +343,8 @@ export async function verifyM03({
       }
       for (const group of dashboardGroups) for (const row of data[group])
         check(canonical.has(row.id.toLowerCase()), `${routeLabel}: dashboard trip missing from trips`);
+      check(canonical.size === memberships.length && memberships.every(row => canonical.get(row.id.toLowerCase())?.role === row.role),
+        `${routeLabel}: dashboard trips do not match session memberships`);
     }
   };
   const unique = (values, label) => {
@@ -372,7 +379,8 @@ export async function verifyM03({
     // Configured trips have dedicated role checks; any other advertised membership must be authorized here.
     for (const row of rows.filter(row => ![tripA, tripB].some(target => target.toLowerCase() === row.id.toLowerCase()))) {
       const result = await call(actor, tripPath(row.id));
-      check(result.status === 200 && result.data?.id?.toLowerCase() === row.id.toLowerCase() && result.data.role === row.role,
+      check(result.status === 200 && validId(result.data?.id) && result.data.id.toLowerCase() === row.id.toLowerCase() &&
+        result.data.role === row.role,
         `${label}: advertised membership is not authorized`);
     }
     return rows;
@@ -455,8 +463,8 @@ export async function verifyM03({
     crossTrip(details, foreign, otherTarget, source, `Synthetic trip ${label} details`);
     sameSummary(details, source, `Synthetic trip ${label} details`);
   }
-  await crossDashboard(accountA, sourceA, tripA, sourceB, tripB, "A dashboard");
-  await crossDashboard(accountB, sourceB, tripB, sourceA, tripA, "B dashboard");
+  await crossDashboard(accountA, sourceA, tripA, sourceB, tripB, initialMembershipsA, "A dashboard");
+  await crossDashboard(accountB, sourceB, tripB, sourceA, tripA, initialMembershipsB, "B dashboard");
   let unknownId;
   do { unknownId = randomUUID(); } while ([tripA, tripB].some(target => target.toLowerCase() === unknownId));
   const denials = [];

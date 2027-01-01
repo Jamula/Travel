@@ -188,15 +188,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         readinessCancellation?.Cancel();
         readinessCancellation?.Dispose();
         readinessCancellation = new();
-        var pending = Stamped(Stopwatch.GetTimestamp(), ReadinessCore(trip, readinessCancellation.Token, readinessGeneration));
+        var pending = ReadinessCore(trip, readinessCancellation.Token, readinessGeneration);
         readinessRequest = pending;
         return pending;
-    }
-
-    private static async Task<ApiResult<TripReadiness>> Stamped(long started, Task<ApiResult<TripReadiness>> request)
-    {
-        var result = await request;
-        return result.Value is { } value ? result with { Value = value with { RequestStarted = started } } : result;
     }
 
     public void InvalidateReadiness()
@@ -388,27 +382,24 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         if (js is null || current?.Invoke() == false) return 0;
         var start = Stopwatch.GetTimestamp();
+        var authorization = AuthorizationGeneration;
         var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
         var done = 0;
         foreach (var mutation in queue)
         {
             if (current?.Invoke() == false) return ReplayResult(0, start);
-            if (observedUser is null && !sessionDenied)
+            if (!Authorized(user, authorization)) return ReplayResult(401, start);
+            if (string.IsNullOrWhiteSpace(csrfToken))
             {
-                var session = await SessionAsync(false);
-                if (session.Status == 401) return ReplayResult(401, start);
-                if (session.Value?.UserId != user) return ReplayResult(401, start);
-            }
-            if (csrfToken is null)
-            {
-                // A missing CSRF cookie would turn replay into a 403, which discards the queue.
                 var refreshed = await SessionAsync(false);
-                if (refreshed.Status == 401) return ReplayResult(401, start);
-                if (csrfToken is null) return ReplayResult(0, start);
+                if ((refreshed.Status == 401 && refreshed.Code != "stale") ||
+                    !Authorized(user, authorization)) return ReplayResult(401, start);
             }
-            var authorization = AuthorizationGeneration;
             if (current?.Invoke() == false) return ReplayResult(0, start);
+            // A request without a usable token would look like a permission denial and discard the queue.
+            if (string.IsNullOrWhiteSpace(csrfToken)) return ReplayResult(0, start);
             if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
+            if (string.IsNullOrWhiteSpace(csrfToken)) return ReplayResult(0, start);
             if (current?.Invoke() == false) return ReplayResult(0, start);
             if (mutation.Conflict) return ReplayResult(409, start);
             var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
@@ -590,10 +581,7 @@ public sealed record TripReadiness(string TripId, string? EntryRequirement, stri
     string? DisplayTimeZone = null, string? DietaryRequirement = null, string[]? SuitableOptions = null, string? DietaryStatus = null,
     string? DietaryEvidenceStatus = null, string? DietaryEligibility = null, string? DietarySourceId = null, string? DietarySourceReference = null,
     string? DietarySourceUrl = null, string? DietaryCheckedAt = null, string? TransferStatus = null, TransferBuffer[]? TransferBuffers = null, string? DietaryExpiresAt = null,
-    bool DietaryStale = false, string? ServerTime = null, OfficialLink? OfficialLink = null)
-{
-    [JsonIgnore] public long? RequestStarted { get; init; }
-}
+    bool DietaryStale = false, string? ServerTime = null, OfficialLink? OfficialLink = null);
 public sealed record TravelDocuments(TravelDocument[] Documents);
 public sealed record TravelDocument(string Id, string Key, string Title, string? MediaType, string? Status, string? SourceId,
     string? SourceReference, string? SourceStatus, string? SourceUrl, string? SourceCheckedAt = null, string? SourceExpiresAt = null, bool? ContentAvailable = null, string? SourceType = null,

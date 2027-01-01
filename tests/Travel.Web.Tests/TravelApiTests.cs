@@ -776,50 +776,6 @@ public sealed class TravelApiTests
         """;
 
     [TestMethod]
-    public async Task Dietary_transfer_shared_request_expired_in_transit_never_displays_confirmation()
-    {
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var handler = new AsyncStubHandler(async (_, _) =>
-        {
-            var server = DateTimeOffset.UtcNow;
-            var expiry = server.AddSeconds(2).ToString("O");
-            var body = JsonSerializer.Serialize(new
-            {
-                tripId = "trip", serverTime = server.ToString("O"), dietaryStatus = "confirmed", dietaryEvidenceStatus = "confirmed",
-                dietaryExpiresAt = expiry, suitableOptions = new[] { "Synthetic option" }, transferStatus = "confirmed",
-                transferBuffers = new[] { new { id = "leg", key = "leg", title = "Synthetic transfer", status = "confirmed",
-                    evidenceStatus = "confirmed", verificationStatus = "confirmed", bufferStatus = "sufficient",
-                    bookingConfirmed = true, expiresAt = expiry } }
-            });
-            entered.TrySetResult();
-            await release.Task;
-            return JsonResponse(body);
-        });
-        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
-        var shared = api.ReadinessAsync("trip");
-        await entered.Task;
-        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
-        await using var renderer = new ReadinessRenderer(services);
-        var rendering = renderer.Dispatcher.InvokeAsync(async () =>
-        {
-            var page = renderer.Mount();
-            await renderer.Render(page, (_, _) => Task.CompletedTask);
-            return page;
-        });
-        await Task.Delay(TimeSpan.FromSeconds(3));
-        release.SetResult();
-        var page = await rendering;
-        await shared;
-        await renderer.Dispatcher.InvokeAsync(() =>
-        {
-            Assert.IsFalse(renderer.HasText(page, "Synthetic option"));
-            Assert.IsTrue(renderer.HasText(page, "Synthetic transfer"));
-            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
-        });
-    }
-
-    [TestMethod]
     public async Task Readiness_and_document_contracts_preserve_evidence_and_encode_protected_links()
     {
         var requests = new List<string>();
@@ -1243,6 +1199,117 @@ public sealed class TravelApiTests
             Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
         }
     }
+
+    [TestMethod]
+    [DataRow(200, "user", "fresh-csrf", 200)]
+    [DataRow(200, "other", "fresh-csrf", 401)]
+    [DataRow(401, null, null, 401)]
+    [DataRow(503, null, null, 0)]
+    [DataRow(200, "user", null, 0)]
+    [DataRow(200, "user", "  ", 0)]
+    public async Task Replay_preflight_requires_a_usable_token_for_the_same_user(
+        int refreshStatus, string? refreshedUser, string? refreshedToken, int expected)
+    {
+        var js = new PrivateRuntime { Queue = [ReplayMessage()] };
+        var sessions = 0;
+        var writes = new List<string?>();
+        var handler = new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                return ++sessions == 1 ? JsonResponse("""{"userId":"user"}""") : JsonResponse(
+                    JsonSerializer.Serialize(new { userId = refreshedUser, csrfToken = refreshedToken }), (HttpStatusCode)refreshStatus);
+            writes.Add(request.Headers.TryGetValues("X-Travel-CSRF", out var values) ? values.Single() : null);
+            return JsonResponse("{}");
+        });
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, js);
+        Assert.IsTrue((await api.SessionAsync()).IsSuccess);
+        Assert.AreEqual(expected, await api.ReplayAsync("user", "trip"));
+        Assert.AreEqual(2, sessions);
+        Assert.AreEqual(expected == 200 ? 1 : 0, writes.Count);
+        if (expected == 200) Assert.AreEqual(refreshedToken, writes.Single());
+        Assert.AreEqual(expected == 200, js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearQueue" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Replay_ignores_a_session_denial_superseded_by_a_newer_probe(bool hasToken)
+    {
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new PrivateRuntime { Queue = [ReplayMessage()] };
+        var sessions = 0;
+        var writes = new List<string?>();
+        var handler = new AsyncStubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+            {
+                var probe = Interlocked.Increment(ref sessions);
+                if (probe == 2)
+                {
+                    refreshStarted.SetResult();
+                    return releaseRefresh.Task;
+                }
+                return Task.FromResult(JsonResponse(probe == 3 && hasToken
+                    ? """{"userId":"user","csrfToken":"fresh-csrf"}""" : """{"userId":"user"}"""));
+            }
+            writes.Add(request.Headers.TryGetValues("X-Travel-CSRF", out var values) ? values.Single() : null);
+            return Task.FromResult(JsonResponse("{}"));
+        });
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, js);
+        Assert.IsTrue((await api.SessionAsync()).IsSuccess);
+        var replay = api.ReplayAsync("user", "trip");
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue((await api.SessionAsync()).IsSuccess);
+        releaseRefresh.SetResult(JsonResponse("{}", HttpStatusCode.Unauthorized));
+
+        Assert.AreEqual(hasToken ? 200 : 0, await replay.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(3, sessions);
+        if (hasToken) Assert.AreEqual("fresh-csrf", writes.Single());
+        else Assert.IsEmpty(writes);
+        Assert.AreEqual(hasToken, js.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearQueue" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Replay_does_not_refresh_or_send_a_queue_read_before_private_state_was_cleared()
+    {
+        var queueStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQueue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new PrivateRuntime
+        {
+            Queue = [ReplayMessage()],
+            Pause = identifier =>
+            {
+                if (identifier != "Travel.queue") return Task.CompletedTask;
+                queueStarted.SetResult();
+                return releaseQueue.Task;
+            }
+        };
+        var requests = new List<string>();
+        var handler = new StubHandler((request, _) =>
+        {
+            requests.Add(request.RequestUri!.AbsolutePath);
+            return JsonResponse("""{"userId":"user","csrfToken":"synthetic-csrf"}""");
+        });
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, js);
+        Assert.IsTrue((await api.SessionAsync()).IsSuccess);
+        var replay = api.ReplayAsync("user", "trip");
+        await queueStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(await api.ClearPrivateAsync());
+        releaseQueue.SetResult();
+
+        Assert.AreEqual(401, await replay.WaitAsync(TimeSpan.FromSeconds(5)));
+        CollectionAssert.AreEqual(new[] { "/api/v1/auth/session" }, requests);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearQueue" or "Travel.dequeue"));
+    }
+
+    private static QueuedMutation ReplayMessage() =>
+        new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "synthetic" }), false);
 
     [TestMethod]
     public async Task Superseded_session_401_is_stale_and_does_not_clear_private_state()

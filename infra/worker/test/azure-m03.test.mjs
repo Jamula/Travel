@@ -237,6 +237,10 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
         if (fault === "multi-consistency-group-duplicate") dashboard.active.push(view(c, user));
         if (fault === "multi-consistency-group-missing") dashboard.upcoming = dashboard.upcoming.filter(item => item.id !== tripC);
         if (fault === "multi-consistency-canonical-missing") dashboard.trips = dashboard.trips.filter(item => item.id !== tripC);
+        if (fault === "multi-membership-omitted" && path === "/api/v1/dashboard") {
+          dashboard.trips = dashboard.trips.filter(item => item.id !== tripC);
+          dashboard.upcoming = dashboard.upcoming.filter(item => item.id !== tripC);
+        }
       }
       result = ok(dashboard);
     } else if (path === "/api/v1/templates" && method === "GET") {
@@ -402,6 +406,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
           else {
             const row = { id: randomUUID(), kind: key === "memories" ? "memory" : "lesson", title: data.title, body: data.body,
               createdAt: "2099-06-10T00:00:00Z", updatedAt: "2099-06-10T00:00:00Z" };
+            if (fault === `entry-extra-${key}`) row.recoveryToken = "synthetic-extra-field";
             target[key].push(row); result = ok(row, 201);
           }
         } else result = ok({ [key]: target[key] });
@@ -1110,6 +1115,7 @@ test("M03 authorizes and applies per-trip summary exemptions without hiding leak
     ["multi-key", "A dashboard: inaccessible trip disclosed"],
     ["multi-foreign-title", "A dashboard: inaccessible trip disclosed"],
     ["multi-denied", "A dashboard: dashboard trip is not authorized"],
+    ["multi-membership-omitted", "A dashboard /api/v1/dashboard: dashboard trips do not match session memberships"],
   ]) {
     const fixture = mock(fault);
     await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), error => {
@@ -1414,6 +1420,12 @@ test("M03 rejects changed memory and lesson content in viewer and owner archive 
       new RegExp(`${label} ${key === "memory" ? "memories" : "lessons"}: records changed`));
     assert.equal(fixture.templates.size, 0);
   }
+});
+
+test("M03 rejects unknown memory and lesson fields even when creation and snapshots agree", async () => {
+  for (const key of ["memories", "lessons"])
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: mock(`entry-extra-${key}`).fetchImpl }),
+      new RegExp(`Viewer reads archive ${key}: unexpected fields`));
 });
 
 test("M03 enforces archive allowlists and selected-trip metadata in viewer and owner snapshots", async () => {

@@ -84,10 +84,10 @@ For [#74](https://github.com/Jamula/Travel/issues/74), the mutation probe checks
 
 | Child | Verifier coverage and remaining evidence |
 | --- | --- |
-| [#56](https://github.com/Jamula/Travel/issues/56) | Read-only: distinct owner dashboards and trip/detail summaries; inaccessible and unknown trips return identical `404` responses. |
+| [#56](https://github.com/Jamula/Travel/issues/56) | Read-only: each dashboard route must list exactly the session's authorized trip IDs and roles, and summaries must match the protected trip/detail responses. Inaccessible and unknown trips return identical `404` responses. |
 | [#57](https://github.com/Jamula/Travel/issues/57) | Mutation: targeted invitation/acceptance, viewer/editor/owner changes, last-owner protection, and next-request revocation without affecting B's own trip. |
 | [#73](https://github.com/Jamula/Travel/issues/73) | Mutation: independent template, clone, entry, itinerary and source IDs; edits do not affect the sibling or template; private sentinels and booking references are excluded. |
-| [#74](https://github.com/Jamula/Travel/issues/74) | Mutation: archive/restore revisions and retained records; owner-only selected-trip export, viewer access, cross-trip denial and secret exclusion. |
+| [#74](https://github.com/Jamula/Travel/issues/74) | Mutation: archive/restore revisions and retained records; owner-only selected-trip export, viewer access and cross-trip denial. Snapshots and exports reject unrecognized fields in memories and lessons even when the creation response included the same fields. |
 | [#75](https://github.com/Jamula/Travel/issues/75) | The API probe checks dashboard list/group isolation and archived state; it does not exercise the deployed PWA, dashboard creation, restore filtering, or an empty dashboard. The local browser fixture covers empty/unscheduled states, creation and archive/restore revision handling; an authorized live browser run still needs sanitized evidence for those UI states. A synthetic account with no trips is needed for the empty state without exposing another traveler's dashboard. |
 | [#91](https://github.com/Jamula/Travel/issues/91) | Closed separately; the mutation probe checks editor budget/timezone/preference edits, invalid states and sibling/account isolation. Its closure is not live verification or evidence that the umbrella is complete. |
 
