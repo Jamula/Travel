@@ -278,12 +278,22 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     public async Task<IResult> Logout(HttpContext context, CancellationToken token)
     {
         var principal = Http.Principal(context);
-        var memberships = await data.Query(Sql.Memberships, [principal.UserId], token);
+        var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
+        var ownedTrips = new List<string>();
+        if (drafts.Count > 0)
+        {
+            QueryResult memberships;
+            try { memberships = await data.Query(Sql.Memberships, [principal.UserId], token); }
+            catch (DataUnavailableException)
+            {
+                // The membership snapshot can be unavailable during legacy backfill; trip reads do not require that index.
+                memberships = await data.Query(Sql.Trips, [principal.UserId], token);
+            }
+            ownedTrips.AddRange(memberships.Rows.Where(row => row.Text("role") == "owner").Select(row => row.Text("id")));
+        }
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
-        var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
-        foreach (var row in memberships.Rows)
-            if (row.Text("role") == "owner") drafts.DeleteTrip(row.Text("id"));
+        foreach (var trip in ownedTrips) drafts.DeleteTrip(trip);
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }
