@@ -4673,6 +4673,8 @@ public sealed class PdfImportTests
         Assert.IsFalse(suffix.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
         var property = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Alice Mary Smith", "Property: Smith Hotel"])]);
         Assert.IsFalse(property.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var sharedPrefix = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Synthetic Person", "Property: Synthetic Hotel"])]);
+        Assert.AreEqual("Synthetic Hotel", sharedPrefix.Single().Fields.Single(field => field.Name == "property").Value);
     }
 
     [TestMethod]
