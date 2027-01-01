@@ -326,6 +326,43 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(401)]
+    [DataRow(404)]
+    public async Task Late_readiness_access_probe_does_not_clear_current_private_state(int accessStatus)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probe = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new PrivateRuntime();
+        var reads = 0;
+        var handler = new AsyncStubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal))
+                return Task.FromResult(Interlocked.Increment(ref reads) == 1
+                    ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                    : JsonResponse(ConfirmedReadiness()));
+            entered.SetResult();
+            return probe.Task;
+        });
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, js);
+        var previous = api.ReadinessAsync("trip");
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            api.InvalidateReadiness();
+            Assert.IsTrue((await api.ReadinessAsync("trip").WaitAsync(TimeSpan.FromSeconds(5))).IsSuccess);
+        }
+        finally
+        {
+            probe.SetResult(new HttpResponseMessage((HttpStatusCode)accessStatus));
+        }
+        var stale = await previous.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, stale.Status);
+        Assert.IsNull(stale.AccessStatus);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Dietary_transfer_refresh_keeps_deadline_and_clears_confirmation_while_pending()
     {
         var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -860,6 +897,9 @@ public sealed class TravelApiTests
         Assert.IsFalse(ReadinessEvidence.Official(official, "https://www.ica.gov.sg.example.test/path"));
         Assert.IsFalse(ReadinessEvidence.Official(new(url, "unverified", false, "unverified"), url));
         Assert.IsFalse(ReadinessEvidence.Official(null, url));
+        Assert.AreEqual("Official link: Unverified (provenance: official domain).",
+            ReadinessEvidence.LinkLabel(official with { Status = "confirmed" }));
+        Assert.AreEqual("Official link: Unverified (provenance: unverified).", ReadinessEvidence.LinkLabel(null));
     }
 
     [TestMethod]

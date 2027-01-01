@@ -479,6 +479,19 @@ public sealed class PdfImportTests
     [TestMethod]
     public async Task Calendar_and_pdf_defaults_and_unapproved_opt_in_make_no_provider_calls()
     {
+        const string calendar = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//Synthetic Travel Import Gate//EN
+            BEGIN:VEVENT
+            UID:synthetic-import-gate
+            DTSTAMP:20270401T120000Z
+            DTSTART:20270402T093000Z
+            SUMMARY:Synthetic arrival
+            X-TRIPIT-TYPE:activity
+            END:VEVENT
+            END:VCALENDAR
+            """;
         var pdfHandler = new FakeHandler();
         var tripItHandler = new FakeHandler();
         using var pdfClient = new HttpClient(pdfHandler);
@@ -489,10 +502,9 @@ public sealed class PdfImportTests
         await using var host = await Host.Start(provider: provider, tripItHandler: tripItHandler);
         var owner = await host.Bootstrap();
         var path = $"/api/v1/trips/{owner.Trip}";
-        var calendar = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "TripIt", "tripit-style-mixed.ics"));
         var preview = await host.Send("POST", $"{path}/imports/icalendar/preview", owner, new StringContent(calendar, Encoding.UTF8, "text/calendar"));
         Assert.AreEqual(HttpStatusCode.OK, preview.StatusCode);
-        Assert.AreEqual(4, (await Body(preview)).GetProperty("items").GetArrayLength());
+        Assert.AreEqual(1, (await Body(preview)).GetProperty("items").GetArrayLength());
         var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
         var extracted = await host.Send("POST", $"{path}/imports/pdf", owner, pdf);
         Assert.AreEqual(HttpStatusCode.Created, extracted.StatusCode);

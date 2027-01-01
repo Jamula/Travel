@@ -1054,11 +1054,12 @@ public sealed class CosmosGatewayTests
         store.StalePointReads = new Dictionary<string, CosmosItem> { [staleGrant.Id] = staleGrant };
         Assert.AreEqual(0, (await gateway.Query(external, [issuer, subject, now, now], default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).Rows.Count);
-        store.StalePointReads = null;
-        store.StaleGrantList = null;
-        Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Bind"), [issuer, subject, now, grant, owner, session, now, now,
-            issuer, subject, now, now], default)).First!.Value.Text("id"));
+        var replacement = TokenService.NewId();
+        Assert.AreEqual(replacement, (await gateway.Query(SqlText("McpSql", "GrantBound"),
+            [replacement, owner, trip, session, TokenService.Hash("replacement"), "read", now, expiry, owner, trip, session, owner, now,
+            issuer, subject, issuer, subject, now, now], default)).First!.Value.Text("id"));
         Assert.AreEqual(owner, (await gateway.Query(external, [issuer, subject, now, now], default)).First!.Value.Text("actor_id"));
+        Assert.AreEqual(replacement, (await gateway.Query(SqlText("McpSql", "BoundGrant"), [issuer, subject, owner, now, now], default)).First!.Value.Text("id"));
     }
 
     [TestMethod]

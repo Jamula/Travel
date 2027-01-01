@@ -45,11 +45,11 @@ public sealed class TripItDraftApiBatchTests
     [DataRow(true)]
     public async Task Nonselected_trip_stops_before_object_listing_and_is_never_saved(bool select)
     {
-        foreach (var trip in new[] { """{"id":"200","display_name":"private-provider-sentinel"}""",
-                     """[{"id":"200","display_name":"private-provider-sentinel"},{"id":"300"}]""", "[]", "null" })
+        foreach (var response in new[] { """{"Trip":{"id":"200","display_name":"private-provider-sentinel"}}""",
+                     """{"Trip":[{"id":"200","display_name":"private-provider-sentinel"},{"id":"300"}]}""",
+                     """{"Trip":[]}""", """{"Trip":null}""", """{"NoteObject":{"id":"110","trip_id":"100"}}""" })
         {
-            using var fixture = new Fixture(_ => """{"NoteObject":{"id":"110","trip_id":"200"}}""",
-                """{"Trip":""" + trip + "}");
+            using var fixture = new Fixture(_ => """{"NoteObject":{"id":"110","trip_id":"200"}}""", response);
             var result = await fixture.Invoke(service => select ? service.Select(Trip, User, "100", default) : service.Preview(Trip, User, "100", default));
             Assert.AreEqual(404, result.Status, result.Raw);
             Assert.AreEqual("tripit_not_found", result.Body.GetProperty("error").Get("code"));

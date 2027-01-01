@@ -114,11 +114,11 @@ synthetic compatibility and E2E evidence for [#89](https://github.com/Jamula/Tra
 [#111](https://github.com/Jamula/Travel/issues/111), not actual TripIt export
 verification or evidence of live provider access.
 
-`Default_calendar_and_pdf_fixtures_make_zero_provider_calls_and_reject_metered_opt_in`
+`Calendar_and_pdf_defaults_and_unapproved_opt_in_make_no_provider_calls`
 in `PdfImportTests` separately spies on the Azure PDF and TripIt HTTP handlers
 during synthetic calendar/PDF requests and explicit disabled-provider attempts.
 Run it with `dotnet test tests/Travel.Api.Tests/Travel.Api.Tests.csproj --filter
-"FullyQualifiedName~Default_calendar_and_pdf_fixtures"`. A zero-call fixture
+"FullyQualifiedName=Travel.Api.Tests.PdfImportTests.Calendar_and_pdf_defaults_and_unapproved_opt_in_make_no_provider_calls"`. A zero-call fixture
 does not certify configured-resource $0 eligibility; that is the separate
 owner/configuration gate in [#111](https://github.com/Jamula/Travel/issues/111)
 and [PR #158](https://github.com/Jamula/Travel/pull/158).
