@@ -1163,6 +1163,15 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     private static void ResolveTablePages(List<AzureTable> tables, Dictionary<int, PlacedLine[]> layouts, PdfLayoutWork work)
     {
         var onPage = new Dictionary<int, int>();
+        var spanIndex = new Dictionary<int, List<(int Start, int End, int Page)>>();
+        foreach (var layout in layouts)
+        {
+            var spans = new List<(int Start, int End, int Page)>();
+            foreach (var line in layout.Value)
+                foreach (var span in line.Spans) spans.Add((span.Start, span.End, layout.Key));
+            work.Charge(spans.Count);
+            spanIndex[layout.Key] = spans.OrderBy(span => span.Start).ToList();
+        }
         foreach (var table in tables)
         {
             for (var index = 0; index < table.Cells.Count; index++)
@@ -1173,10 +1182,25 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 if (cell.Spans.Length != 0)
                 {
                     var matches = new List<int>();
-                    foreach (var layout in layouts)
+                    foreach (var layout in spanIndex)
                     {
-                        work.Charge(layout.Value.Length);
-                        if (layout.Value.Any(line => line.Spans.Length != 0 && RangesOverlap(cell.Spans, line.Spans))) matches.Add(layout.Key);
+                        work.Charge(1);
+                        var spans = layout.Value;
+                        var match = false;
+                        foreach (var cellSpan in cell.Spans)
+                        {
+                            var low = 0;
+                            var high = spans.Count;
+                            while (low < high)
+                            {
+                                var middle = (low + high) / 2;
+                                if (spans[middle].Start < cellSpan.Start) low = middle + 1;
+                                else high = middle;
+                            }
+                            if (low > 0 && spans[low - 1].End > cellSpan.Start) { match = true; break; }
+                            if (low < spans.Count && spans[low].Start < cellSpan.End) { match = true; break; }
+                        }
+                        if (match) matches.Add(layout.Key);
                     }
                     if (matches.Count != 0 && (matches.Count != 1 || cell.Page != 0 && matches[0] != cell.Page)) throw UnsupportedLayout();
                     if (cell.Page == 0)
@@ -2716,6 +2740,8 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         lock (gate)
         {
             scope.Cutoff = sequence;
+            foreach (var trip in ownership)
+                if (trip.Value.TryGetValue(user, out var owner)) scope.CutoffOwners[trip.Key] = owner;
             InvalidatePendingUnlocked(user, scope.Cutoff);
         }
     }
@@ -2750,8 +2776,6 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                 scope.Trips.Add(trip, null);
                 scope.TripOrder.Add(trip);
             }
-            if (ownership.TryGetValue(trip, out var users) && users.TryGetValue(user, out var owner))
-                scope.CutoffOwners[trip] = owner;
         }
     }
 
@@ -2761,6 +2785,17 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         {
             scope.FailedReads.Add(trip);
             if (scope.Trips.ContainsKey(trip)) scope.Trips[trip] = null;
+        }
+    }
+
+    internal void CompleteLogout(LogoutScope scope, string user)
+    {
+        lock (gate)
+        {
+            foreach (var trip in scope.Trips.Keys.ToArray())
+                if (scope.Trips[trip] is null && scope.CutoffOwners.TryGetValue(trip, out var owner) && owner)
+                    scope.Trips[trip] = true;
+            QueueLogoutCleanup(user, scope);
         }
     }
 
