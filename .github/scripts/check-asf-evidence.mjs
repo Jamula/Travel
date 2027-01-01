@@ -6,7 +6,8 @@ const travelCommit = /^(?=.*[1-9a-f])[0-9a-f]{64}$/i;
 const callerPin = /^(?=.*[1-9a-f])(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const githubEvidence = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?:#[A-Za-z0-9_-]+)?$/;
 const singleReview = /#(?:pullrequestreview-|discussion_r|r)\d+(?:$|[-_])/i;
-const githubLogin = /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?(?:\[bot\])?$/i;
+const travelReviewHistory = /^https:\/\/github\.com\/Jamula\/Travel\/pull\/[1-9]\d*\/?$/i;
+const githubLogin = /^(?!.*--)[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?(?:\[bot\])?$/i;
 const botLogin = /^(?:copilot|copilot-pull-request-reviewer|copilot-swe-agent|openai-code-agent|anthropic-code-agent|chatgpt-codex-connector|github-(?:actions|advanced-security|code-scanning)|dependabot)(?:\[bot\])?$/i;
 
 async function readEvidence(file) {
@@ -97,8 +98,10 @@ export function checkEvidence(value, expectedCommit) {
   const evidence = (actual, label) => match(actual, githubEvidence, label);
   const completeReviewEvidence = (actual, label) => {
     evidence(actual, label);
-    if (typeof actual === "string" && singleReview.test(actual))
-      add(`${label} must link complete review history, not a single review or thread`);
+    if (typeof actual === "string" && githubEvidence.test(actual) && !travelReviewHistory.test(actual)) {
+      if (singleReview.test(actual)) add(`${label} must link complete review history, not a single review or thread`);
+      else add(`${label} must link the Travel PR conversation, not a single comment or another PR view`);
+    }
   };
   const metric = (counts, label, floor = false) => {
     if (!fields(counts, ["covered", "total"], label)) return null;
@@ -142,7 +145,7 @@ export function checkEvidence(value, expectedCommit) {
       equals(registration.killSwitch.peersUnaffected, true, "registration.killSwitch.peersUnaffected");
       evidence(registration.killSwitch.evidence, "registration.killSwitch.evidence");
     }
-    if (fields(registration.rollback, ["scope", "kind", "configurationOnly", "priorCommit", "rollbackCommit", "priorCommitOid", "rollbackCommitOid", "commitCount", "priorMode", "restoredMode", "restoredDisabled", "restoredKillSwitch", "killSwitch", "stopped", "noWork", "noWrites", "noWorkOrWrites", "peersUnaffected", "evidence"], "registration.rollback")) {
+    if (fields(registration.rollback, ["scope", "kind", "configurationOnly", "priorCommit", "rollbackCommit", "priorCommitOid", "rollbackCommitOid", "commitCount", "priorMode", "restoredMode", "restoredDisabled", "restoredKillSwitch", "killSwitch", "credentialRevoked", "queuedLiveMutations", "noQueuedLiveMutations", "pinRevertedViaReviewedPr", "otherPolicyFieldsPreserved", "policyFieldsPreserved", "stopped", "noWork", "noWrites", "noWorkOrWrites", "peersUnaffected", "evidence"], "registration.rollback")) {
       equals(registration.rollback.scope, "travel-only", "registration.rollback.scope");
       equals(registration.rollback.kind, "one-commit", "registration.rollback.kind");
       equals(registration.rollback.configurationOnly, true, "registration.rollback.configurationOnly");
@@ -168,6 +171,13 @@ export function checkEvidence(value, expectedCommit) {
       equals(registration.rollback[restoredSwitch], true, `registration.rollback.${restoredSwitch}`);
       if (Object.hasOwn(registration.rollback, "restoredKillSwitch") && Object.hasOwn(registration.rollback, "killSwitch"))
         equals(registration.rollback.killSwitch, true, "registration.rollback.killSwitch");
+      equals(registration.rollback.credentialRevoked, true, "registration.rollback.credentialRevoked");
+      if (Object.hasOwn(registration.rollback, "queuedLiveMutations") || !Object.hasOwn(registration.rollback, "noQueuedLiveMutations"))
+        equals(registration.rollback.queuedLiveMutations, 0, "registration.rollback.queuedLiveMutations");
+      if (Object.hasOwn(registration.rollback, "noQueuedLiveMutations"))
+        equals(registration.rollback.noQueuedLiveMutations, true, "registration.rollback.noQueuedLiveMutations");
+      equals(registration.rollback.pinRevertedViaReviewedPr, true, "registration.rollback.pinRevertedViaReviewedPr");
+      claim(registration.rollback, ["otherPolicyFieldsPreserved", "policyFieldsPreserved"], true, "registration.rollback");
       equals(registration.rollback.stopped, true, "registration.rollback.stopped");
       work(registration.rollback, "registration.rollback");
       equals(registration.rollback.peersUnaffected, true, "registration.rollback.peersUnaffected");
