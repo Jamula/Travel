@@ -657,7 +657,8 @@ globalThis.fetch = async (url, options = {}) => {
   }
   assert.equal(result.status, 0, result.stderr);
   assert.match(readFileSync(log, "utf8"), new RegExp(`/api/mcp Bearer ${mcpToken}`));
-  assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(mcpToken));
+  // The synthetic token is a substring of the revision in the evidence line, so remove the revision first.
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`.replaceAll(sha, ""), new RegExp(mcpToken));
 });
 
 test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {
