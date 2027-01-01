@@ -44,8 +44,7 @@ owner-only; delete returns a receipt (`id`, `draftId`, `state: deleted`,
 expire 15 minutes after creation, not after each read. The process-local
 cache is not durable or shared between instances. The source reference is an
 opaque draft ID, not a filename or a booking reference. No raw PDF or raw
-text is persisted, and no trip record is changed. Request buffers are cleared
-on rejection, failure and cancellation as well as successful processing.
+text is persisted, and no trip record is changed.
 
 Types are `flight`, `lodging` and `ground`. `category`, `origin`,
 `destination`, `flightNumber`, `startsAtUtc`, `endsAtUtc`, `timeZone`,
@@ -71,7 +70,6 @@ over-limit PDFs return explicit safe errors. No fallback to Azure occurs.
 The synthetic fixture generator `PdfFixtures.Document` produces real
 in-memory PDF objects and cross-reference tables for flight, lodging and
 ambiguous fields; tests exercise parsing, page evidence and role boundaries.
-Recognized labels on separate lines do not consume each other as field values.
 
 Azure is optional and disabled by default. The adapter calls the
 [Document Intelligence prebuilt layout API](https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/prebuilt/layout?view=doc-intel-4.0.0)
@@ -79,16 +77,7 @@ Azure is optional and disabled by default. The adapter calls the
 owner must explicitly request Azure mode and approve the specific transfer;
 synthetic data is the only enabled classification by default. Arbitrary uploads
 require the explicit runtime real-document gate even when labeled synthetic;
-client classification alone is not trusted. Every Azure request additionally
-requires `Travel:PdfImport:AzureRetentionApproved=true`, disabled by default:
-the provider can retain submitted data and results for 24 hours, and this
-adapter does not delete provider-side data. Set the flag only after separate
-owner approval of that retention exception and verification of provider
-configuration; do not treat it as a substitute for owner approval. Azure's
-structured table cells are mapped into field/value rows using their row/column
-and page associations; table text in unrelated fields is not copied into
-candidates. Column-ordered page lines cannot replace explicit table associations.
-Azure processing is **not guaranteed $0**: see
+client classification alone is not trusted. Azure processing is **not guaranteed $0**: see
 [current Azure pricing](https://azure.microsoft.com/en-us/pricing/details/document-intelligence/).
 No Azure resource is provisioned by this work, no paid usage is authorized,
 and no live service call or real document processing is claimed. The adapter

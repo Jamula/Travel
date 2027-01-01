@@ -199,6 +199,7 @@ public sealed class ApiTests
         var response = await client.GetAsync("/healthz");
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         Assert.AreEqual("no-store", response.Headers.CacheControl!.ToString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await client.GetAsync("/api/healthz")).StatusCode);
         factory.Gateway.Available = false;
         response = await client.GetAsync("/healthz");
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, response.StatusCode);

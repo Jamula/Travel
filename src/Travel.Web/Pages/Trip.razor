@@ -50,7 +50,7 @@ else if (trip is not null)
                 <button type="button" @onclick="RetryImportCapability" disabled="@importCapabilityBusy">Check import availability again</button>
             }
             else if (importCapabilityBusy) { <p role="status">Checking import availability…</p> }
-            @if (importCapability == true && (importDraft is null || importDraft.State == "committed" || !importDraft.CanCommit || importErrorStatus is 404 or 409))
+            @if (importCapability == true && (importDraft is null || importDraft.State is "committed" or "rolled_back" || !importDraft.CanCommit || importErrorStatus is 404 or 409))
             {
                 <label for="import-source">Import source</label>
                 <select id="import-source" @bind="importInputSource"><option value="synthetic">Synthetic SG-TEST fixture</option><option value="icalendar">TripIt calendar (.ics)</option></select>
@@ -104,6 +104,9 @@ else if (trip is not null)
                                 @if (change.Key is not null && change.Title is not null) { <span> · Key: @change.Key</span> }
                                 @if (change.Action is not null) { <span> · Action: @change.Action</span> }
                                 @if (change.SourceReference is not null || change.SourceId is not null) { <span> · Source: @(change.SourceReference ?? change.SourceId)</span> }
+                                @if (change.Reference is not null) { <div>Proposed reference: @change.Reference</div> }
+                                @if (change.Location is not null) { <div>Proposed location: @change.Location</div> }
+                                @if (change.Description is not null) { <div>Proposed description: @change.Description</div> }
                                 @if (ImportValue(change.Unknowns, "") is { Length: > 0 } unknowns) { <div>Unknowns: @unknowns</div> }
                                 @if (TemporalFields(change) is { Count: > 0 } temporal)
                                 {
@@ -158,6 +161,8 @@ else if (trip is not null)
                                     @if (conflict.SourceId is not null) { <span> · Source: @conflict.SourceId</span> }
                                     @if (conflict.OtherSourceId is not null) { <span> · Other source: @conflict.OtherSourceId</span> }
                                     @if (conflict.Candidates.Length == 1) { <span> · Candidate: @CandidateLabel(conflict.Candidates[0])</span> }
+                                    @if (ConflictSource(conflict.SourceId) is { } provenance) { <span> · Conflict source: @provenance</span> }
+                                    @if (ConflictSource(conflict.OtherSourceId) is { } other) { <span> · Other source provenance: @other</span> }
                                     @if (!conflict.CanKeepExisting) { <span> · There is no existing record to keep; choose an imported candidate.</span> }
                                     @if (!conflict.CanAcceptImport) { <span> · This conflict cannot accept an import; keep the existing record.</span> }
                                 </p>
@@ -200,6 +205,10 @@ else if (trip is not null)
                     @if (importDraft.ImportId is not null) { <p>Import ID: @importDraft.ImportId</p> }
                     @if (importDraft.Imported is true) { <p>Import committed.</p> }
                     else if (importDraft.Imported is false) { <p>This import was already committed; no changes were applied again.</p> }
+                }
+                else if (importDraft.State == "rolled_back")
+                {
+                    <p>This import was rolled back. No imported changes remain from this draft. Start a new preview to review another import.</p>
                 }
             }
         </section>
@@ -502,20 +511,40 @@ else if (trip is not null)
     }
     [JSInvokable] public async Task Reconnect()
     {
-        if (Id.Length == 0) return;
+        if (Id.Length == 0 || disposed) return;
         readinessUnavailable = false;
         readinessGeneration++;
-        var priorUser = user;
-        if (priorUser is not null) await Replay();
-        var session = await Api.SessionAsync();
-        user = session.Value?.UserId;
+        refreshVersion++;
         var tripId = Id;
         var navigation = navigationVersion;
-        if (user is not null) await Replay();
-        if (!Current(tripId, navigation)) return;
+        var version = refreshVersion;
+        var authorization = Api.AuthorizationGeneration;
+        var session = await Api.SessionAsync(false);
+        if (session.Status == 401)
+        {
+            if (session.Code != "stale" && CurrentRequest(tripId, navigation, version, authorization) && await Api.ClearPrivateAsync(authorization))
+                await AccessDenied(tripId, 401, navigation, true, version, authorization + 1);
+            else
+                await AccessDenied(tripId, 401, navigation, false, version, authorization);
+            if (Current(tripId, navigation)) StateHasChanged();
+            return;
+        }
+        if (!CurrentRequest(tripId, navigation, version, authorization) || !session.IsSuccess)
+        {
+            if (Current(tripId, navigation)) StateHasChanged();
+            return;
+        }
+        user = session.Value?.UserId;
+        if (user is null)
+        {
+            if (Current(tripId, navigation)) StateHasChanged();
+            return;
+        }
+        await ReplayQueued(() => CurrentRequest(tripId, navigation, version, authorization));
+        if (!CurrentRequest(tripId, navigation, version, authorization)) return;
         var outcome = notice;
         await OnParametersSetAsync();
-        if (outcome is not null) notice = outcome;
+        if (outcome is not null && Current(tripId, navigation)) notice = outcome;
         if (Current(tripId, navigation)) StateHasChanged();
     }
     [JSInvokable] public void Disconnected()
@@ -558,10 +587,16 @@ else if (trip is not null)
     private async Task ReservationAccessDenied(string id, int access)
     {
         if (id != Id) return;
+        if (access == 401)
+        {
+            var navigation = navigationVersion;
+            await AccessDenied(id, 401, navigation, false, refreshVersion, Api.AuthorizationGeneration);
+            if (Current(id, navigation)) StateHasChanged();
+            return;
+        }
         var authorization = Api.AuthorizationGeneration;
         await ReadinessAccessDenied(id, access);
-        if (access == 401) await Api.ClearPrivateAsync(authorization);
-        else if (access == 404) await Api.ForgetTripAsync(id, authorization);
+        if (access == 404) await Api.ForgetTripAsync(id, authorization);
     }
     private async Task<ApiResult<ItineraryResult>> Refresh()
     {
@@ -576,14 +611,37 @@ else if (trip is not null)
         if (itineraryResult.Status == 0)
         {
             var cached = await Api.ItineraryAsync(tripId, false);
-            if (cached.Status is 401 or 404 && await AccessDenied(tripId, cached.Status, navigation, false, version, authorization)) return new(cached.Status, null, cached.Error);
+            if (cached.Status == 401)
+            {
+                await AccessDenied(tripId, cached.Status, navigation, false, version, authorization);
+                return new(cached.Status, null, cached.Error);
+            }
             if (!CurrentRequest(tripId, navigation, version, authorization)) return itineraryResult;
-            if (cached.Status is 401 or 404) itineraryResult = new(cached.Status, null, cached.Error);
-            else if (itineraryDetails is null) itinerary = cached.Value;
+            if (cached.Status == 404) itineraryResult = new(cached.Status, null, cached.Error);
+            else if (cached.Status != 401 && itineraryDetails is null) itinerary = cached.Value;
         }
-        if (itineraryResult.Status is 401 or 404 && await AccessDenied(tripId, itineraryResult.Status, navigation, false, version, authorization)) return itineraryResult;
+        if (itineraryResult.Status == 404)
+        {
+            var parent = await Api.TripAsync(tripId, false);
+            var parentVersion = version;
+            var parentAuthorization = authorization;
+            if (parent.Status == 403 && !CurrentRequest(tripId, navigation, version, authorization) && Current(tripId, navigation))
+            {
+                parentVersion = refreshVersion;
+                parentAuthorization = Api.AuthorizationGeneration;
+                parent = await Api.TripAsync(tripId, false);
+            }
+            if (parent.Status is 401 or 404 && await AccessDenied(tripId, parent.Status, navigation, false, parentVersion, parentAuthorization)) return itineraryResult;
+            if (parent.Status == 403 && CurrentRequest(tripId, navigation, parentVersion, parentAuthorization))
+            {
+                await ReadinessAccessDenied(tripId, 403);
+                return itineraryResult;
+            }
+            if (!CurrentRequest(tripId, navigation, parentVersion, parentAuthorization) || !parent.IsSuccess) return itineraryResult;
+        }
+        else if (itineraryResult.Status == 401 && await AccessDenied(tripId, itineraryResult.Status, navigation, false, version, authorization)) return itineraryResult;
         if (!CurrentRequest(tripId, navigation, version, authorization)) return itineraryResult;
-        if (itineraryResult.Status is 401 or 404)
+        if (itineraryResult.Status == 401)
         {
             status = itineraryResult.Status;
             trip = null;
@@ -708,6 +766,13 @@ else if (trip is not null)
     private SemaphoreSlim OfflineGate(string tripId) => offlineGates.GetOrAdd(tripId, _ => new SemaphoreSlim(1, 1));
     private bool CurrentRequest(string tripId, int navigation, int? refresh, int? authorization = null) =>
         Current(tripId, navigation) && (refresh is null || refresh == refreshVersion) && (authorization is null || authorization == Api.AuthorizationGeneration);
+    private async Task<ApiResult<SessionInfo>> ConfirmedSessionAsync()
+    {
+        var session = await Api.SessionAsync(false);
+        if (session.Code != "stale") return session;
+        session = await Api.SessionAsync(false);
+        return session.Code == "stale" ? new(0, null, null) : session;
+    }
     private async Task<bool> AccessDenied(string tripId, int result, int navigation, bool cleaned = false, int? refresh = null, int? authorization = null)
     {
         if (result is not (401 or 404)) return false;
@@ -741,7 +806,7 @@ else if (trip is not null)
             {
                 var probeRefresh = refreshVersion;
                 var probeAuthorization = Api.AuthorizationGeneration;
-                var currentSession = await Api.SessionAsync(false);
+                var currentSession = await ConfirmedSessionAsync();
                 if (probeRefresh != refreshVersion)
                     return currentSession.Status == 401 && Current(tripId, navigation)
                         ? await AccessDenied(tripId, 401, navigation, false, refreshVersion, Api.AuthorizationGeneration) : true;
@@ -773,7 +838,7 @@ else if (trip is not null)
             if (disposed)
             {
                 var probeAuthorization = Api.AuthorizationGeneration;
-                var session = await Api.SessionAsync(false);
+                var session = await ConfirmedSessionAsync();
                 if (probeAuthorization != Api.AuthorizationGeneration) return await AccessDenied(tripId, 401, navigation);
                 if (session.Status == 401 && probeAuthorization == Api.AuthorizationGeneration)
                 {
@@ -788,7 +853,7 @@ else if (trip is not null)
                     refresh == refreshVersion && authorization != Api.AuthorizationGeneration)
                 {
                     var probeAuthorization = Api.AuthorizationGeneration;
-                    var session = await Api.SessionAsync(false);
+                    var session = await ConfirmedSessionAsync();
                     if (refresh != refreshVersion) return true;
                     if (probeAuthorization != Api.AuthorizationGeneration) return await AccessDenied(tripId, 401, navigation, false, refresh, Api.AuthorizationGeneration);
                     if (session.Status == 401)
@@ -814,7 +879,7 @@ else if (trip is not null)
                     {
                         if (disposed) return await AccessDenied(tripId, 401, navigation);
                         if (!Current(currentTrip, currentNavigation)) continue;
-                        var session = await Api.SessionAsync(false);
+                        var session = await ConfirmedSessionAsync();
                         if (disposed) return await AccessDenied(tripId, 401, navigation);
                         if (!Current(currentTrip, currentNavigation)) continue;
                         if (currentRefresh != refreshVersion || currentAuthorization != Api.AuthorizationGeneration)
@@ -1147,14 +1212,24 @@ else if (trip is not null)
         offline = offlineState;
         busy = false;
     }
-    private async Task Replay()
+    private Task Replay() => ReplayQueued(null);
+    private async Task ReplayQueued(Func<bool>? stillCurrent)
     {
-        if (user is null) return;
+        if (user is null || stillCurrent?.Invoke() == false) return;
         var tripId = Id;
         var navigation = navigationVersion;
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;
-        var result = await Api.ReplayAsync(user, tripId, false);
+        var result = await Api.ReplayAsync(user, tripId, false, stillCurrent);
+        if (stillCurrent?.Invoke() == false)
+        {
+            if (result == 401)
+            {
+                await AccessDenied(tripId, 401, navigation, false, version, authorization);
+                if (Current(tripId, navigation)) { busy = false; StateHasChanged(); }
+            }
+            return;
+        }
         if (result == 404)
         {
             var parentVersion = refreshVersion;
@@ -1177,7 +1252,7 @@ else if (trip is not null)
         var current = await Api.OfflineStateAsync(tripId);
         if (!Current(tripId, navigation)) return;
         offline = current;
-        if (result == 200) await Refresh();
+        if (result == 200 && stillCurrent is null) await Refresh();
     }
     private async Task DiscardConflicts()
     {
@@ -1335,14 +1410,12 @@ else if (trip is not null)
             importDraft = draft;
             if (ImportValue(draft.Calendar, "") is { Length: > 0 } calendar) importCalendar = calendar;
             if (ImportValue(draft.Source, "") is { Length: > 0 } source) importSource = source;
-            importNotice = draft.State switch
-            {
-                "draft" => "Preview ready for owner review.",
-                "confirmed" => "Import confirmed. Commit is a separate action.",
-                "committed" => "Import commit completed.",
-                _ => null
-            };
-            if (draft.State == "committed")
+            if (draft.State == "draft") importNotice = "Preview ready for owner review.";
+            else if (draft.State == "confirmed") importNotice = "Import confirmed. Commit is a separate action.";
+            else if (draft.State == "committed") importNotice = "Import commit completed.";
+            else if (draft.State == "rolled_back") importNotice = "Import rolled back. Start a new preview to review another import.";
+            else importNotice = null;
+            if (draft.State is "committed" or "rolled_back")
             {
                 var itineraryTask = Api.ItineraryDetailsAsync(tripId);
                 var historyTask = Api.HistoryAsync(tripId);
@@ -1364,7 +1437,9 @@ else if (trip is not null)
                 }
                 if (!itineraryResult.IsSuccess || itineraryResult.Value is null || !historyResult.IsSuccess || historyResult.Value is null)
                 {
-                    importError = "Import commit completed. The itinerary or history refresh failed. Reload the page to see the latest trip data; do not commit again.";
+                    importError = draft.State == "rolled_back"
+                        ? "The import was rolled back. The itinerary or history refresh failed. Reload the page to see the latest trip data."
+                        : "Import commit completed. The itinerary or history refresh failed. Reload the page to see the latest trip data; do not commit again.";
                     importNotice = null;
                 }
                 if (itineraryResult.IsSuccess && itineraryResult.Value is not null)
@@ -1421,12 +1496,20 @@ else if (trip is not null)
         message = result.Error;
         title = trip?.Title;
     }
+    private string? ConflictSource(string? id)
+    {
+        if (id is null || importDraft?.Sources.FirstOrDefault(source => source.Id == id) is not { } source) return null;
+        return $"{source.Reference ?? source.Key ?? source.Id}: checked {(string.IsNullOrWhiteSpace(source.CheckedAt) ? "not available" : source.CheckedAt)}, confidence {ImportValue(source.Confidence, "not available")}, unknowns {ImportValue(source.Unknowns, "none reported")}";
+    }
+    private static bool ReservationChange(ImportChange change) =>
+        change.Kind is not null && (change.Kind.Equals("reservation", StringComparison.OrdinalIgnoreCase) || change.Kind.Equals("reservations", StringComparison.OrdinalIgnoreCase));
     private static string ChangeLabel(ImportChange change)
     {
-        if (string.Equals(change.Kind, "reservation", StringComparison.OrdinalIgnoreCase) || string.Equals(change.Kind, "reservations", StringComparison.OrdinalIgnoreCase))
+        if (ReservationChange(change))
             return string.Equals(change.Status, "confirmed", StringComparison.OrdinalIgnoreCase) ? "Confirmed reservation" :
                 change.Status is null ? "Reservation suggestion — not confirmed" : $"Reservation suggestion — not confirmed ({change.Status})";
-        return string.Join(" · ", new[] { change.Kind, change.Status }.Where(value => !string.IsNullOrWhiteSpace(value)));
+        var detail = string.Join(" · ", new[] { change.Kind, change.Status }.Where(value => !string.IsNullOrWhiteSpace(value)));
+        return string.IsNullOrWhiteSpace(detail) ? "Proposed change — not a confirmed reservation" : $"{detail} — not a confirmed reservation";
     }
     private static string CandidateLabel(ImportCandidate candidate) => string.Join(" · ", new[] { candidate.Title ?? candidate.Id,
         candidate.LocalDate, candidate.StartsAtUtc, candidate.EndsAtUtc, candidate.TimeZone }.Where(value => !string.IsNullOrWhiteSpace(value)));

@@ -204,6 +204,7 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
     private static async Task<LifecycleRequest?> ReadLifecycle(HttpContext context, CancellationToken token)
     {
         if (context.Request.ContentLength is null or 0 && !context.Request.Headers.ContainsKey("Transfer-Encoding")) return null;
+        if (!context.Request.HasJsonContentType()) throw new BadHttpRequestException("A lifecycle request must be JSON.");
         try
         {
             return await context.Request.ReadFromJsonAsync<LifecycleRequest>(token) ?? throw new BadHttpRequestException("A lifecycle request must be an object.");

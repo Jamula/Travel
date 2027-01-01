@@ -138,6 +138,8 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 
 ### M08: Existing-trip import
 
+Local cases can pass with synthetic fixtures. Live gates cannot. The [M08 evidence gates](m08-evidence-gates.md) name the local tests and the separate owner actions. A local pass does not prove live provider access.
+
 | ID | Priority / layer | Setup and action | Pass condition | Design |
 | --- | --- | --- | --- | --- |
 | M08-C01 | P00 / contract | Parse synthetic TripIt iCalendar with timed, all-day, recurring and cancelled events; include malformed input and a duplicate UID. | Correct timezone and event state; unknowns remain explicit; malformed input fails visibly and duplicates are identified. | M08-01, M08-02 |
@@ -146,7 +148,8 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M08-S01 | P00 / security | Editor, viewer and another trip's owner request uploads, drafts, commit and deletion; send synthetic private/token sentinels. | Owner-only access; cross-trip and role denials; no private data or tokens in logs, output or telemetry. | M08-04 |
 | M08-E01 | P01 / E2E | Run end-to-end import for at least one no-credential path (`.ics` or synthetic PDF), then replay. | Owner sees source/confidence/unknowns and confirms; one trip/record set persists without duplication. | M08-01, M08-03 |
 | M08-L01 | P01 / live gate | Owner provides a sanitized real TripIt calendar export or explicitly approves a protected path. | Actual export shape, event types and timezone limitations are recorded without private data; fixture success does not replace this gate. | M08-01, M08-05 |
-| M08-L02 | P01 / live gate | Owner approves real PDF processing or separately qualifies TripIt OAuth API access and credentials. | Verify the approved source with sanitized evidence; if API access is unavailable, record an explicit owner fallback decision and do not claim live sync. | M08-02, M08-05 |
+| M08-L02 | P01 / live gate | Owner separately qualifies optional TripIt OAuth API access and credentials. | Verify only the approved API source with sanitized evidence; if access is unavailable, record an explicit owner fallback and do not claim live sync. Fixture adapter success does not satisfy this gate. | M08-02, M08-05 |
+| M08-L03 | P01 / live gate | Owner explicitly approves real PDF processing, processor allowance, retention and $0 eligibility before any real document is sent. | Record sanitized approval and cost evidence; synthetic PDF fixtures do not satisfy this gate, and no paid Azure service is provisioned. | M08-02, M08-05 |
 | M08-P01 | P00 / cost and configuration | Inspect default import configuration and exercise the synthetic calendar/PDF paths with a spy for paid Azure/provider calls; attempt to enable a metered processor without verified $0 eligibility. | The fixture makes zero paid provider/resource calls; metered processing stays disabled and fails visibly unless $0 eligibility is verified. The spy cannot certify configured Azure cost; owner approval alone is not cost evidence. | M08-01, M08-02, M08-05 |
 | M08-P02 | P01 / live cost gate | Inspect configured Azure/provider resources and their free-tier eligibility, applicable quotas/limits and storage-cost controls before real import; use synthetic or owner-approved configuration evidence only. | Record the actual $0 eligibility and limits for the selected resource; Cosmos storage has no hard cap and a budget alert is not a hard stop. Do not authorize real processing without this evidence. | M08-01, M08-02, M08-05 |
 
@@ -156,7 +159,7 @@ The owner of each issue is `@cyrusjamula` for acceptance and evidence decisions;
 
 | GitHub issue | Required local evidence | Live/owner gate |
 | --- | --- | --- |
-| [#80](https://github.com/Jamula/Travel/issues/80) PDF extraction | M08-C02 and M08-P01: field confidence, source-page evidence, ambiguity and unsafe-input rejection; default extraction makes no paid calls. | M08-L02 only when real PDF processing is approved and $0 eligibility is verified; no real data is required for fixture completion. |
+| [#80](https://github.com/Jamula/Travel/issues/80) PDF extraction | M08-C02 and M08-P01: field confidence, source-page evidence, ambiguity and unsafe-input rejection; default extraction makes no paid calls. | M08-L03 only when real PDF processing is approved and $0 eligibility is verified; no real data is required for fixture completion. |
 | [#81](https://github.com/Jamula/Travel/issues/81) Preview and confirmation | M08-I01 and M08-S01: source/unknowns and owner confirmation before any write; role denials. | None beyond protected owner access if tested live. |
 | [#82](https://github.com/Jamula/Travel/issues/82) Commit and rollback | M08-I01: replay, conflicts and synthetic partial failure with atomic rollback. | None beyond owner approval for real import. |
 | [#83](https://github.com/Jamula/Travel/issues/83) API qualification | M08-L02 and M08-P01: record official API access, consent, read-only permission, revocation and cost evidence; use public docs when no owner credentials exist. | Owner decides go/no-go and records any fallback; do not claim live access or $0 eligibility from documentation alone unless it explicitly verifies the cost. |
@@ -168,7 +171,8 @@ The owner of each issue is `@cyrusjamula` for acceptance and evidence decisions;
 | [#89](https://github.com/Jamula/Travel/issues/89) Calendar compatibility | M08-C01: sanitized compatibility fixtures and field limitations. | M08-L01: owner provides a sanitized TripIt `.ics` or approves a protected path; record the gate if unavailable. |
 | [#95](https://github.com/Jamula/Travel/issues/95) Public roadmap | Roadmap updater tests: M08 native milestone/title/label mapping, numeric issue links and generated Gantt status. | Verify live GitHub-generated status is mapped and linked; no trip data is used. |
 | [#99](https://github.com/Jamula/Travel/issues/99) Live TripIt API | M08-L02 and M08-P01: fixture-backed adapter and read-only request/denial contract from #84; verify $0 eligibility. | Owner-approved API access; verify selected-trip import, revocation and sanitized evidence, or explicitly record owner fallback. |
-| [#111](https://github.com/Jamula/Travel/issues/111) Test/evidence tracking | This mapping and M08-C01/C02, M08-I01/S01/E01/P01: the cases, evidence owners and $0 boundary are explicit. | M08-L01/L02 distinguish owner-provided calendar/PDF and optional API; M08-P02 separately verifies configured cost eligibility. No live or cost claim comes from fixture passes alone. |
+| [#111](https://github.com/Jamula/Travel/issues/111) Test/evidence tracking | This mapping, [evidence gates](m08-evidence-gates.md) and M08-C01/C02, M08-I01/S01/E01/P01: the cases, evidence owners and $0 boundary are explicit. | M08-L01, M08-L02 and M08-L03 are separate owner gates for a sanitized calendar export, optional TripIt API access and real PDF processing. M08-P02 separately verifies configured cost eligibility. No live or cost claim comes from fixture passes alone. |
+| [#197](https://github.com/Jamula/Travel/issues/197) Migration version defect | Not an import source, confirmation, rollback or privacy case. Local evidence is the existing migration repeatability assertion once the TripIt migration version is unique. | None for import. Renumbering a migration does not authorize a live provider or real trip data. |
 
 ## 4. Release gates and traceability
 
@@ -182,6 +186,6 @@ The owner of each issue is `@cyrusjamula` for acceptance and evidence decisions;
 | M05 MCP | Authentication, scope, replay and exact consequential-approval P00 tests pass. Local ChatGPT-shaped discovery/read tests cover the synthetic bound trip, including Entra-style `scp` and distinct token audience; the owner-operated ChatGPT receipt is separately tracked in [#67 and its evidence guide](m05-chatgpt-connection.md) and is not established by local tests. |
 | M06 integrations | Default tests use synthetic adapters; each live provider needs owner-approved scope/credentials and separate opt-in verification. |
 | M07 reliability/archive | Reminder failure, restoration and authorization P00 tests pass; Travel's notification delivery contract is verified and no provider or access secrets appear in exports. |
-| M08 existing-trip import | M08 P00 local cases pass, E2E replay is verified, and each approved live source has its own evidence or explicit owner scope decision. |
+| M08 existing-trip import | M08-C01, M08-C02, M08-I01 and M08-S01 pass locally and E2E replay is verified. The combined M08-P01 spy covers zero provider calls and denial without server-side approval; it does not verify configured cost. Each approved live source has its own evidence or explicit owner scope decision. [Evidence gates](m08-evidence-gates.md) keep sanitized export, TripIt API, real PDF and configured cost as separate NOT RUN owner gates. |
 
 Coverage is a proposal: later milestones are not marked complete merely because earlier gates pass. Add/renumber cases when the owner changes requirements; use the linked GitHub issue/milestone inventory and do not invent GitHub IDs.

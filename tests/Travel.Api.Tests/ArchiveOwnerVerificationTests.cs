@@ -268,6 +268,8 @@ public sealed class ArchiveOwnerVerificationTests
             await Error(host, HttpStatusCode.NotFound, "not_found", "POST", path + suffix, otherOwner, malformed);
             await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, malformed);
             await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, "null");
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, new StringContent(malformed));
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, new ByteArrayContent(Encoding.UTF8.GetBytes(malformed)));
             await Error(host, HttpStatusCode.Forbidden, "forbidden", "POST", path + suffix, viewer, untrusted);
             await Error(host, HttpStatusCode.NotFound, "not_found", "POST", path + suffix, otherOwner, untrusted);
             await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, untrusted);
@@ -401,7 +403,8 @@ public sealed class ArchiveOwnerVerificationTests
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
-            if (body is string json) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            if (body is HttpContent content) request.Content = content;
+            else if (body is string json) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
             else if (body is not null) request.Content = JsonContent.Create(body);
             if (session is not null)
             {

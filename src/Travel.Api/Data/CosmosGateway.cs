@@ -24,6 +24,7 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
+    Task<CosmosItem?> GetStrong(string id, CancellationToken token) => throw new DataUnavailableException();
     async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
     {
         var items = new List<CosmosItem>();
@@ -115,6 +116,10 @@ public sealed class CosmosCollaborationIndexService(ICosmosStore store, ILogger<
 
 public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logger = null) : ICosmosStore
 {
+    private readonly Func<QueryDefinition, QueryRequestOptions, CancellationToken, Task<MembershipPage>>? membershipPages;
+
+    internal CosmosStore(Func<QueryDefinition, QueryRequestOptions, CancellationToken, Task<MembershipPage>> membershipPages)
+        : this(null!, null) => this.membershipPages = membershipPages;
     public const string Partition = "travel";
     private const int LegacyPageSize = 10;
     private const int LegacyPageLimit = 4;
@@ -130,6 +135,7 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
     private readonly SemaphoreSlim reminderIndexLock = new(1, 1);
     private bool reminderIndexReady;
     private const int LegacyMembershipLimit = 100;
+    internal const int MembershipSnapshotPageSize = 1000;
 
     public async Task<bool> Health(CancellationToken token)
     {
@@ -139,14 +145,20 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         catch (TaskCanceledException) when (!token.IsCancellationRequested) { return false; }
     }
 
-    public async Task<CosmosItem?> Get(string id, CancellationToken token)
+    public Task<CosmosItem?> Get(string id, CancellationToken token) => Get(id, null, token);
+
+    public Task<CosmosItem?> GetStrong(string id, CancellationToken token) =>
+        Get(id, new ItemRequestOptions { ConsistencyLevel = ConsistencyLevel.Strong }, token);
+
+    private async Task<CosmosItem?> Get(string id, ItemRequestOptions? options, CancellationToken token)
     {
         try
         {
-            var result = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, cancellationToken: token);
+            var result = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, options, token);
             return Decode(result.Resource, result.ETag);
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+        catch (ArgumentException) when (options?.ConsistencyLevel == ConsistencyLevel.Strong) { throw new DataUnavailableException(); }
     }
 
     public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token) => Etags(ids, null, token);
@@ -264,12 +276,16 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         }
     }
 
-    public async Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token)
+    public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) =>
+        ReadMembershipSnapshot(user, membershipPages ?? ReadMembershipPage, token);
+
+    private async Task<MembershipPage> ReadMembershipPage(QueryDefinition query, QueryRequestOptions options, CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(user)) throw new DataUnavailableException();
-        var indexed = await ReadMemberships(MembershipQuery(user), token);
-        var legacy = await ReadMemberships(LegacyMembershipQuery(LegacyMembershipLimit + 1), token);
-        return MergeMemberships(user, indexed, legacy, LegacyMembershipLimit);
+        if (container is null) throw new DataUnavailableException();
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query, requestOptions: options);
+        if (!iterator.HasMoreResults) return new MembershipPage([], false);
+        var page = await iterator.ReadNextAsync(token);
+        return new MembershipPage(page.Resource.ToArray(), page.ContinuationToken is not null);
     }
 
     public async Task<IReadOnlyList<CosmosItem>> TripItOlder(string type, string trip, string owner, long generation, int limit, CancellationToken token)
@@ -356,38 +372,62 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
 
     private static string TripItGeneration(long value) => value.ToString("D20", System.Globalization.CultureInfo.InvariantCulture);
 
-    internal static QueryDefinition MembershipQuery(string user) =>
-        new QueryDefinition("SELECT c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND c.memberUserId = @user")
-            .WithParameter("@type", "member").WithParameter("@user", user);
+    internal readonly record struct MembershipPage(IReadOnlyList<Dictionary<string, string>> Rows, bool Incomplete);
 
-    internal static QueryDefinition LegacyMembershipQuery(int limit) =>
-        new QueryDefinition("SELECT TOP @limit c.id,c.type,c.tripId,c.data,c._etag FROM c WHERE c.type = @type AND NOT IS_DEFINED(c.memberUserId)")
-            .WithParameter("@limit", limit).WithParameter("@type", "member");
+    internal static QueryRequestOptions MembershipReadOptions() =>
+        new() { PartitionKey = Key, MaxItemCount = MembershipSnapshotPageSize, ConsistencyLevel = ConsistencyLevel.Strong };
 
-    internal static IReadOnlyList<CosmosItem> MergeMemberships(string user, IReadOnlyList<CosmosItem> indexed, IReadOnlyList<CosmosItem> legacy, int limit = 100)
+    internal static QueryDefinition MembershipSnapshotQuery(string user) =>
+        new QueryDefinition("SELECT " +
+            "((IS_DEFINED(c.memberUserId) OR STRINGTOOBJECT(c.data).user_id = @user) ? c.id : @blank) AS id," +
+            "((IS_DEFINED(c.memberUserId) OR STRINGTOOBJECT(c.data).user_id = @user) ? c.tripId : @blank) AS tripId," +
+            "((IS_DEFINED(c.memberUserId) OR STRINGTOOBJECT(c.data).user_id = @user) ? c.data : @blank) AS data," +
+            "((IS_DEFINED(c.memberUserId) OR STRINGTOOBJECT(c.data).user_id = @user) ? c._etag : @blank) AS _etag," +
+            "(IS_DEFINED(c.memberUserId) ? @indexed : @legacy) AS source," +
+            "((IS_DEFINED(c.memberUserId) OR (IS_STRING(STRINGTOOBJECT(c.data).user_id) AND LENGTH(TRIM(STRINGTOOBJECT(c.data).user_id)) > 0)) ? @valid : @invalid) AS validUser " +
+            "FROM c WHERE c.type = @type AND (c.memberUserId = @user OR NOT IS_DEFINED(c.memberUserId))")
+            .WithParameter("@user", user).WithParameter("@type", "member").WithParameter("@blank", "")
+            .WithParameter("@indexed", "indexed").WithParameter("@legacy", "legacy")
+            .WithParameter("@valid", "true").WithParameter("@invalid", "false");
+
+    // One Strong page is the snapshot. A second read can miss a membership that loses or gains memberUserId between the two requests.
+    internal static async Task<IReadOnlyList<CosmosItem>> ReadMembershipSnapshot(string user,
+        Func<QueryDefinition, QueryRequestOptions, CancellationToken, Task<MembershipPage>> read, CancellationToken token)
     {
-        if (legacy.Count > limit) throw new DataUnavailableException();
-        var result = indexed.ToDictionary(item => item.Id, StringComparer.Ordinal);
-        foreach (var item in legacy)
-        {
-            if (item.Type != "member" || !item.Data.TryGetProperty("user_id", out var owner) || owner.ValueKind != JsonValueKind.String ||
-                string.IsNullOrWhiteSpace(owner.GetString())) throw new DataUnavailableException();
-            if (owner.GetString() == user) result.TryAdd(item.Id, item);
-        }
-        return result.Values.ToArray();
+        if (string.IsNullOrWhiteSpace(user)) throw new DataUnavailableException();
+        var options = MembershipReadOptions();
+        if (options.ConsistencyLevel != ConsistencyLevel.Strong) throw new DataUnavailableException();
+        MembershipPage page;
+        try { page = await read(MembershipSnapshotQuery(user), options, token); }
+        catch (Exception exception) when (exception is CosmosException or ArgumentException or HttpRequestException ||
+            exception is TaskCanceledException && !token.IsCancellationRequested)
+        { throw new DataUnavailableException(); }
+        if (page.Incomplete) throw new DataUnavailableException();
+        return ParseMembershipSnapshot(user, page.Rows, LegacyMembershipLimit);
     }
 
-    private async Task<IReadOnlyList<CosmosItem>> ReadMemberships(QueryDefinition query, CancellationToken token)
+    internal static IReadOnlyList<CosmosItem> ParseMembershipSnapshot(string user, IReadOnlyList<Dictionary<string, string>> rows, int legacyLimit)
     {
-        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(query,
-            requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 100, ConsistencyLevel = ConsistencyLevel.Strong });
-        var result = new List<CosmosItem>();
-        while (iterator.HasMoreResults)
+        if (legacyLimit is < 1 or > LegacyMembershipLimit) throw new ArgumentOutOfRangeException(nameof(legacyLimit));
+        var legacy = 0;
+        var result = new Dictionary<string, CosmosItem>(StringComparer.Ordinal);
+        foreach (var item in rows)
         {
-            var page = await iterator.ReadNextAsync(token);
-            foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
+            var source = item.GetValueOrDefault("source");
+            if (source is not ("indexed" or "legacy") || item.GetValueOrDefault("validUser") != "true")
+                throw new DataUnavailableException();
+            if (source == "legacy" && ++legacy > legacyLimit) throw new DataUnavailableException();
+            if (item.GetValueOrDefault("id") is not { Length: > 0 } id) continue;
+            var data = item.GetValueOrDefault("data");
+            if (string.IsNullOrEmpty(data)) throw new DataUnavailableException();
+            var row = new Dictionary<string, string> { ["id"] = id, ["type"] = "member", ["data"] = data };
+            if (item.GetValueOrDefault("tripId") is { Length: > 0 } trip) row["tripId"] = trip;
+            var etag = item.GetValueOrDefault("_etag");
+            var decoded = Decode(row, string.IsNullOrEmpty(etag) ? null : etag);
+            if (decoded.Type != "member" || decoded.Data.OptionalText("user_id") != user) throw new DataUnavailableException();
+            if (!result.TryAdd(id, decoded)) throw new DataUnavailableException();
         }
-        return result;
+        return result.Values.ToArray();
     }
 
     public async Task<int> MigrateMembershipIndex(int limit, CancellationToken token)
@@ -416,6 +456,7 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
                 var current = await container.ReadItemAsync<Dictionary<string, string>>(id, Key,
                     new ItemRequestOptions { ConsistencyLevel = ConsistencyLevel.Strong }, token);
                 if (!BackfillMembershipIndex(current.Resource)) return false;
+                RequireMembershipIndex(current.Resource);
                 await container.ReplaceItemAsync(current.Resource, id, Key,
                     new ItemRequestOptions { IfMatchEtag = current.ETag, ConsistencyLevel = ConsistencyLevel.Strong }, token);
                 return true;
@@ -436,6 +477,12 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         if (item.TryGetValue("memberUserId", out var existing) && existing == id) return false;
         item["memberUserId"] = id;
         return true;
+    }
+
+    internal static void RequireMembershipIndex(Dictionary<string, string> item)
+    {
+        if (item.GetValueOrDefault("type") != "member") return;
+        if (!item.TryGetValue("memberUserId", out var id) || string.IsNullOrWhiteSpace(id)) throw new DataUnavailableException();
     }
 
     public async Task<IReadOnlyList<CosmosItem>> ExpiredOidcContinuations(string user, string provider, string now, int limit, CancellationToken token)
@@ -670,6 +717,8 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         throw new DataUnavailableException();
     }
 
+    internal static Dictionary<string, string> EncodeDocument(CosmosItem item) => Encode(item);
+
     private static Dictionary<string, string> Encode(CosmosItem item)
     {
         var value = new Dictionary<string, string> { ["id"] = item.Id, ["partitionKey"] = Partition, ["type"] = item.Type, ["data"] = item.Data.GetRawText() };
@@ -681,6 +730,7 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
                 string.IsNullOrWhiteSpace(user.GetString())) throw new DataUnavailableException();
             value["memberUserId"] = user.GetString()!;
         }
+        RequireMembershipIndex(value);
         if (item.Type == "reminder")
             foreach (var field in ReminderIndex.Fields)
                 if (item.Data.TryGetProperty(field.Value, out var indexed) && indexed.ValueKind == JsonValueKind.String)
@@ -1265,7 +1315,7 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
     private async Task<QueryResult> Read(CosmosCommand command, object?[] args, CancellationToken token)
     {
         if (command.Name == "health") return await store.Health(token) ? CosmosRow.Result(CosmosRow.Map(("ok", 1))) : new([]);
-        var context = new CosmosContext(store, token);
+        var context = new CosmosContext(store, token, command.Name is "mcp-external-authenticate" or "mcp-bound-grant");
         return CosmosRow.Result(await CosmosCommands.Read(command, args, context));
     }
 
@@ -1273,7 +1323,7 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
     {
         for (var attempt = 0; attempt < 10; attempt++)
         {
-            var context = new CosmosContext(store, token);
+            var context = new CosmosContext(store, token, command.Name is "grant-bound" or "mcp-bind" or "mcp-unbind" or "mcp-revoke");
             var coordinator = await context.Read("coordinator", "global");
             if (coordinator is null)
             {
@@ -1335,7 +1385,7 @@ internal sealed class CosmosRow(string id, string type, string? tripId, Dictiona
     public static string[] Keys(params string?[] keys) => keys.Select(key => key ?? "").ToArray();
 }
 
-internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
+internal sealed class CosmosContext(ICosmosStore store, CancellationToken token, bool strong = false)
 {
     private readonly Dictionary<string, CosmosRow?> items = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CosmosWrite> writes = new(StringComparer.Ordinal);
@@ -1346,18 +1396,19 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     {
         var id = CosmosRow.Id(type, keys);
         if (items.TryGetValue(id, out var cached)) return cached;
-        var item = await store.Get(id, token);
-        var row = item is null ? null : new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
-        items[id] = row;
-        return row;
+        return await PointRead(id);
     }
 
     public async Task<CosmosRow?> Fresh(string type, params string[] keys)
     {
         var id = CosmosRow.Id(type, keys);
         if (writes.TryGetValue(id, out var change)) return change.Delete ? null : items[id];
-        // A legacy list can be stale; point-read again rather than trusting the cached list item.
-        var item = await store.Get(id, token);
+        return await PointRead(id);
+    }
+
+    private async Task<CosmosRow?> PointRead(string id)
+    {
+        var item = strong ? await store.GetStrong(id, token) : await store.Get(id, token);
         var row = item is null ? null : new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
         items[id] = row;
         return row;

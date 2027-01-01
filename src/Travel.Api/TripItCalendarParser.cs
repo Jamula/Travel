@@ -248,8 +248,9 @@ public static class TripItCalendarParser
                     if (DateTime.IsMatch(period[1]))
                     {
                         var end = ParseTime(new(property.Name, property.Parameters.Where(p => p.Key != "VALUE").ToDictionary(p => p.Key, p => p.Value), period[1]), zones, [], true);
-                        if (start.Utc is not null && end.Utc is not null && end.Utc <= start.Utc || start.Utc is null && end.Utc is null &&
-                            start.Local is not null && end.Local is not null && end.Local <= start.Local) throw Invalid("invalid_recurrence_date");
+                        if (start.Utc is not null && end.Utc is not null && end.Utc <= start.Utc ||
+                            (start.Utc is null || end.Utc is null) && start.Local is not null && end.Local is not null && end.Local <= start.Local)
+                            throw Invalid("invalid_recurrence_date");
                     }
                     else if (!Duration.IsMatch(period[1]) || period[1].StartsWith('-') || !DurationParts(period[1], false, out _))
                         throw Invalid("invalid_recurrence_date");

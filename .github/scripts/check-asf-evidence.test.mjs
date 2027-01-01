@@ -8,6 +8,7 @@ import { checkEvidence } from "./check-asf-evidence.mjs";
 
 const head = "abcdef01".repeat(8);
 const otherHead = "12345678".repeat(8);
+const mergeCommit = "fedcba98".repeat(8);
 const pin = "12345678".repeat(5);
 const url = "https://github.com/Jamula/Travel/actions/runs/123";
 const baselineUrl = "https://github.com/Jamula/Travel/actions/runs/122";
@@ -26,7 +27,7 @@ const receipt = () => ({
     baseline: { lines: { covered: 98, total: 100 }, branches: { covered: 98, total: 100 }, evidence: baselineUrl },
     negativeEvidence: { lineBelowFloor: true, branchBelowFloor: true, missingFailsClosed: true, staleFailsClosed: true, evidence: url },
   },
-  review: { headOid: head, independent: true, protectedMerge: true, mergeMethod: "squash", threadsResolved: true, evidence: url },
+  review: { headOid: head, independent: true, protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, threadsResolved: true, evidence: url },
 });
 
 async function fixture(t, name) {
@@ -158,6 +159,24 @@ test("baseline counts and sanitized evidence are mandatory and cannot bypass zer
   assert.ok(checkEvidence(fields, head).includes("coverage.baseline.evidence is invalid"));
 });
 
+test("protected squash merge commit cannot be the reviewed head", () => {
+  const same = receipt();
+  same.review.mergeCommitOid = head;
+  assert.deepEqual(checkEvidence(same, head), ["review.mergeCommitOid must differ from the reviewed head"]);
+  same.review.mergeCommitOid = head.toUpperCase();
+  assert.deepEqual(checkEvidence(same, head), ["review.mergeCommitOid must differ from the reviewed head"]);
+  const missing = receipt();
+  delete missing.review.mergeCommitOid;
+  assert.deepEqual(checkEvidence(missing, head), ["review.mergeCommitOid must be a 64-character Travel commit"]);
+  const invalid = receipt();
+  invalid.review.mergeCommitOid = "main";
+  assert.deepEqual(checkEvidence(invalid, head), ["review.mergeCommitOid must be a 64-character Travel commit"]);
+  const distinct = receipt();
+  distinct.review.headOid = head.toUpperCase();
+  distinct.review.mergeCommitOid = mergeCommit.toUpperCase();
+  assert.deepEqual(checkEvidence(distinct, head), []);
+});
+
 test("registration, ownership, stop and independent protected review cannot silently weaken", () => {
   const value = receipt();
   value.registration.mode = "enabled";
@@ -200,6 +219,14 @@ test("CLI reports failed gates and does not leak the supplied invalid JSON input
   const pass = cli(relative(root, path));
   assert.equal(pass.status, 0);
   assert.match(pass.stdout, /registration remains disabled/);
+  const substituted = receipt();
+  substituted.review.mergeCommitOid = head.toUpperCase();
+  await writeFile(path, JSON.stringify(substituted));
+  const substitutedFail = cli(path);
+  assert.equal(substitutedFail.status, 1);
+  assert.match(substitutedFail.stderr, /review\.mergeCommitOid must differ from the reviewed head/);
+  assert.doesNotMatch(substitutedFail.stderr, new RegExp(head, "i"));
+  await writeFile(path, JSON.stringify(receipt()));
   const absolute = cli(path);
   assert.equal(absolute.status, 0);
   const below = receipt();

@@ -46,7 +46,6 @@ public sealed class TravelApiPipeline : IAsyncDisposable
     private bool schedulerStarted;
     private bool collaborationIndexStarted;
     private bool cleanupStarted;
-    private bool pdfSweepStarted;
 
     public TravelApiPipeline(IConfiguration configuration, IHostEnvironment environment) : this(configuration, environment, null) { }
 
@@ -72,7 +71,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         app = builder.Build();
         _ = app.Services.GetRequiredService<TracerProvider>();
         _ = app.Services.GetRequiredService<MeterProvider>();
-        app.UseTravelApi();
+        app.UseTravelApi(azureFunctions: true);
         app.MapMcp();
         app.UseEndpoints(_ => { });
         pipeline = ((IApplicationBuilder)app).Build();
@@ -89,11 +88,6 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         {
             await Cleanup.StartAsync(token);
             cleanupStarted = true;
-        }
-        if (!pdfSweepStarted)
-        {
-            await PdfSweep.StartAsync(token);
-            pdfSweepStarted = true;
         }
         if (options.UnattendedRemindersEnabled != true) return;
         if (options.ReminderSchedulingSeconds == 0 || schedulerStarted) return;
@@ -112,27 +106,15 @@ public sealed class TravelApiPipeline : IAsyncDisposable
         }
         finally
         {
-            try
+            if (cleanupStarted)
             {
-                if (pdfSweepStarted)
-                {
-                    await PdfSweep.StopAsync(token);
-                    pdfSweepStarted = false;
-                }
-            }
-            finally
-            {
-                if (cleanupStarted)
-                {
-                    await Cleanup.StopAsync(token);
-                    cleanupStarted = false;
-                }
+                await Cleanup.StopAsync(token);
+                cleanupStarted = false;
             }
         }
     }
-    private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
+    private ReminderScheduler Scheduler => app.Services.GetRequiredService<ReminderScheduler>();
     private TripItCleanupService Cleanup => app.Services.GetRequiredService<TripItCleanupService>();
-    private PdfDraftSweeper PdfSweep => app.Services.GetServices<IHostedService>().OfType<PdfDraftSweeper>().Single();
 
     internal async Task StartCollaborationIndexAsync(CancellationToken token)
     {

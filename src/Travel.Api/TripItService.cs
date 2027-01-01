@@ -421,6 +421,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
 
     private async Task<TripItDraft> ReadDraft(string trip, string user, long generation, string providerTripId, TripItToken access, CancellationToken token)
     {
+        await ValidateDraftAccess(trip, user, generation, access, token);
         var root = await client.GetTrip(providerTripId, access, token);
         var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
         var indexes = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
@@ -571,7 +572,8 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     {
         var id = AccessId(trip, user);
         var row = (await data.Query(TripItSql.State, [id], token)).First;
-        return row is { } current && current.Text("kind") == "access" && current.Number("generation") == (expectedGeneration ?? await Generation(trip, user, token)) ?
+        return row is { } current && current.Text("kind") == "access" && current.Number("generation") == await Generation(trip, user, token) &&
+            (expectedGeneration is null || current.Number("generation") == expectedGeneration) ?
             Unprotect(current, id) : null;
     }
 

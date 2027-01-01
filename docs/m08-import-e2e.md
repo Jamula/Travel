@@ -28,7 +28,6 @@ inline, synthetic no-credential `.ics` source; it exercises the actual
 
 ## Revision and limits
 
-- Baseline checked: `a3452face7cef3c3d6eb8d251c1ee64d0ee4b8d5359f08e205b774111f3279c6` (`main` at checkout).
 - The prior E2E implementation was published in [PR #141](https://github.com/Jamula/Travel/pull/141), merged as `b5b9a58f51b884e23ee8ba30e3d94dd63d0d91b06ee6a4c18972de9ecb5ed8c0`. Its review threads are resolved. The baseline's [PR #134](https://github.com/Jamula/Travel/pull/134) contains the adapter and E2E path integrated on `main`.
-- The E2E class itself passed on the baseline (4 passed, 0 failed, 0 skipped). On this checkout, with the E2E assertions in this change still uncommitted, the combined command above passed 29 tests (0 failed, 0 skipped); `git diff --check` also passed. These are local results, not CI, deployed or live evidence.
+- [PR #218](https://github.com/Jamula/Travel/pull/218) adds checked-in mixed-calendar E2E evidence and verifies that draft reads do not recount preview telemetry. These are local fixtures, not deployed or live evidence.
 - Real-trip import remains a separate owner-approved gate; do not use private bookings or passenger data as evidence. Real TripIt export compatibility is separately tracked in [#89](https://github.com/Jamula/Travel/issues/89); [#85](https://github.com/Jamula/Travel/issues/85) tracks broader privacy/retention/deletion. No real data, credentials or external calls are used here.

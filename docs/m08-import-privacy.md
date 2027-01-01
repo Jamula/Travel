@@ -39,20 +39,11 @@ approval is not inherited from trip ownership, a local import, or the presence
 of a credential. Without approval or a configured, owner-approved provider,
 Azure requests are denied or explicitly unavailable; no upload or extracted
 text is sent and no automatic local retry occurs for an Azure request.
-Membership is rechecked after extraction before creating or returning a draft;
-ownership lost during processing discards the result.
 
 Azure AI is **not** a guaranteed $0 service. No paid Azure service may be
 provisioned and no cost-bearing request may be sent under this contract: the
 owner must first explicitly approve the service and allowance, and the
 provider's pricing, limits and processing/retention settings must be verified.
-Azure Document Intelligence can [retain submitted input and analysis results
-for 24 hours without provider-side deletion](https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/document-intelligence/data-privacy-security); this adapter does not call Delete
-Analyze Result. Azure requests remain disabled without the separate server-side
-`Travel:PdfImport:AzureRetentionApproved=true` exception, which must only be
-set after owner approval of that retention and sanitized configuration
-verification. The flag is not an approval in itself and is not set by this
-work. The local 15-minute draft policy does not shorten provider retention.
 The local fallback uses existing application resources and has no external
 provider charge; it is not equivalent to Azure OCR or AI quality. No provider
 credentials belong in a PDF, client input, Git, URL, response, log or telemetry.
@@ -74,7 +65,7 @@ The MIME declaration and header checks do not authorize outbound access.
 
 | Data | Retention and deletion boundary |
 | --- | --- |
-| Uploaded file bytes | No durable storage by default. Keep only in bounded memory for an active request; clear buffered bytes at completion, failure, cancellation, rejection or explicit deletion. Do not write raw bytes to a disk temp file, database, logs, cache, or an external service in local mode. |
+| Uploaded file bytes | No durable storage by default. After access and size checks, keep the upload in one fixed-capacity memory buffer that does not grow. At most two uploads hold that buffer at once; further uploads wait and do not allocate until a slot is free. Clear that buffer, the read chunk, and the parse copy before releasing the slot, including on completion, failure, cancellation, rejection or explicit deletion. Do not write raw bytes to a disk temp file, database, logs, cache, or an external service in local mode. |
 | Extracted text and page evidence | Treat as private draft data, not a durable source. Retain at most 15 minutes from draft creation for owner-only review, if retained at all; never beyond its draft. Delete on explicit draft deletion, expiry, commit or discard. Do not send to Azure unless separately approved. |
 | Draft and candidates | Ephemeral, trip-scoped and owner-only; expire 15 minutes after creation, not 15 minutes after each read. Explicit deletion removes the draft and its candidates, upload, extracted text and associated receipt. Expiry must make them unreadable and purge their data; a failed cleanup must surface safely and retry without reviving content. |
 | Import receipt | Owner-only metadata for that import, with at most the same 15-minute lifetime as its draft; no PDF bytes, extracted text, candidate text, booking reference, filename or token. A receipt is not an independent durable archive. Explicit deletion and expiry remove it with the draft; do not leave a content-bearing copy after purge. |
@@ -114,15 +105,22 @@ provider payloads for diagnostics. No raw content in Git, chat, CI artifacts
 or issue comments; sanitized operational evidence is sufficient.
 
 `PdfImportPrivacyTests` covers public policy constants, media type and header
-rejection, mode allowlist, Azure owner/approval gating, and owner-only
-read/delete decisions. `PdfImportTests` adds synthetic HTTP owner/editor/viewer
-and known cross-trip denial, membership removal, explicit deletion, fixed-clock
-expiry, retry after a failed hosted purge, raw storage non-persistence, redacted
-failures, a fake Azure provider, loss of ownership during processing and
-allowlisted OTel metrics. `TravelPdfImportTests` covers expiry through the
-Azure Functions host without an HTTP request. Local results do not establish
-live provider deletion/retention or owner-approved Azure configuration
-evidence; those gates remain open.
+rejection, the mode allowlist, Azure owner and approval gating, owner-only
+read and delete decisions, and the fixed-capacity upload buffer.
+
+`Import_privacy_denies_non_owners_and_drops_private_text` checks owner-only
+uploads, drafts, absent generated documents, and deletion receipts. It includes
+editor, viewer, and cross-trip denial. It also checks that uploaded bytes are
+not stored, that extracted private text is removed on deletion and expiry, and
+that booking references, passenger sentinels, and provider tokens stay out of
+responses, SQL, structured log state, exception text, and telemetry. It does not verify live Azure processing
+or retention settings.
+
+`PdfImportTests` covers explicit deletion, fixed-clock expiry, raw storage
+non-persistence, handler-owned buffer clearing, the two-upload admission slot,
+redacted failures, a fake Azure provider, and allowlisted OpenTelemetry metrics.
+Local results do not establish live provider deletion, retention, or
+owner-approved Azure configuration evidence. Those gates remain open.
 
 The implemented routes are `POST /api/v1/trips/{tripId}/imports/pdf`,
 `GET /api/v1/trips/{tripId}/imports/pdf/{draftId}` and
@@ -130,9 +128,7 @@ The implemented routes are `POST /api/v1/trips/{tripId}/imports/pdf`,
 and require origin/CSRF for mutations. `POST` takes an `application/pdf` body;
 it defaults to local mode. Azure mode requires `?mode=azure&ownerApproved=true&dataClassification=synthetic`
 or `dataClassification=owner-approved`, plus runtime `Travel:PdfImport:AzureEnabled=true`
-and an explicit HTTPS origin. `Travel:PdfImport:AzureRetentionApproved=true`
-is also required for every Azure request, including synthetic classifications;
-it defaults to false. Because arbitrary uploads cannot be trusted as
+and an explicit HTTPS origin. Because arbitrary uploads cannot be trusted as
 synthetic based on client metadata, both classifications require runtime
 `Travel:PdfImport:AllowOwnerApprovedRealDocuments=true`, disabled by default.
 This is the server-side approval gate; the service/allowance and document
@@ -141,9 +137,7 @@ The Azure SDK uses `DefaultAzureCredential`; no key is configured here.
 
 Drafts live in an instance-local bounded in-memory store (maximum 1,000 entries)
 with a periodic purge independent of cache activity; they are not persisted
-across restarts or available across other instances. A failed sweep emits only
-the fixed operation and failure outcome and retries on the next tick; it does
-not revive expired drafts or stop the hosted sweep.
+across restarts or available across other instances.
 Only supported fields and bounded page evidence are kept; the raw upload and
 full text are not stored. `DELETE` returns only a receipt with opaque IDs,
 state and time. It does not delete committed trip records. The application does

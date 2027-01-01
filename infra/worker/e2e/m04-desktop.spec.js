@@ -49,6 +49,15 @@ async function fixture(page) {
     }
     if (path === prefix && method === "GET") return state.access === 200 ? json(trip()) : denied(state.access);
     if (path === `${prefix}/itinerary` && method === "GET") return state.access === 200 ? json({ itinerary }) : denied(state.access);
+    if (path === `${prefix}/reservation-editor` && method === "GET") {
+      return state.access === 200 ? json({ reservations: [], conflicts: [] }) : denied(state.access);
+    }
+    if (path === `${prefix}/memories` && method === "GET") {
+      return state.access === 200 ? json({ memories: [] }) : denied(state.access);
+    }
+    if (path === `${prefix}/lessons` && method === "GET") {
+      return state.access === 200 ? json({ lessons: [] }) : denied(state.access);
+    }
     if (path === `${prefix}/readiness` && method === "GET") {
       return !state.network ? offline() : state.access === 200
         ? json({ tripId, entryStatus: "unverified", entryEligibility: "unverified" }) : denied(state.access);
@@ -165,6 +174,10 @@ test("desktop keyboard follows landmarks and exposes focus and live status", asy
   await page.keyboard.press("Enter");
   await expect(page.getByRole("main")).toBeFocused();
   await expect(page).toHaveURL(new URL(`/trips/${tripId}`, test.info().project.use.baseURL).href);
+  await page.keyboard.press("Tab");
+  await visibleFocus(page.locator("summary", { hasText: "Add a reservation" }));
+  await page.keyboard.press("Tab");
+  await visibleFocus(page.getByRole("button", { name: "Refresh reservations" }));
   await page.keyboard.press("Tab");
   const opt = page.getByRole("button", { name: "Save approved itinerary for offline use" });
   await visibleFocus(opt);
