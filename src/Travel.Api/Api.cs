@@ -285,32 +285,35 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (result.First is null) return Http.Error(Http.Unauthorized);
         drafts.MarkLogout(scope, principal.UserId);
         drafts.ExtendLogout(scope, principal.UserId);
-        drafts.QueueLogoutCleanup(principal.UserId, scope);
         var trips = drafts.LogoutTrips(scope).Take(PdfDraftStore.LogoutCheckLimit).ToArray();
-        if (trips.Length == 0) { Http.ClearCookies(context); return Http.Json(new { revoked = true }); }
+        if (trips.Length == 0) { drafts.QueueLogoutCleanup(principal.UserId, scope); Http.ClearCookies(context); return Http.Json(new { revoked = true }); }
         using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
         cleanup.CancelAfter(TimeSpan.FromSeconds(2));
-        foreach (var tripId in trips)
+        try
         {
-            try
+            foreach (var tripId in trips)
             {
-                var role = (await data.Query(Sql.PdfMember, [tripId, principal.UserId], cleanup.Token)).First?.Text("role");
-                drafts.SetLogoutOwnership(scope, tripId, role);
-                if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
-            }
-            catch (DataUnavailableException)
-            {
-                drafts.NoteLogoutReadFailed(scope, tripId);
-                PdfImport.CountCleanup(cleanup.IsCancellationRequested && !token.IsCancellationRequested ? "timeout" : "failed");
-                if (cleanup.IsCancellationRequested && !token.IsCancellationRequested) break;
-            }
-            catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested)
-            {
-                drafts.NoteLogoutReadFailed(scope, tripId);
-                PdfImport.CountCleanup("timeout");
-                break;
+                try
+                {
+                    var role = (await data.Query(Sql.PdfMember, [tripId, principal.UserId], cleanup.Token)).First?.Text("role");
+                    drafts.SetLogoutOwnership(scope, tripId, role);
+                    if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
+                }
+                catch (DataUnavailableException)
+                {
+                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    PdfImport.CountCleanup(cleanup.IsCancellationRequested && !token.IsCancellationRequested ? "timeout" : "failed");
+                    if (cleanup.IsCancellationRequested && !token.IsCancellationRequested) break;
+                }
+                catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    PdfImport.CountCleanup("timeout");
+                    break;
+                }
             }
         }
+        finally { drafts.QueueLogoutCleanup(principal.UserId, scope); }
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }
