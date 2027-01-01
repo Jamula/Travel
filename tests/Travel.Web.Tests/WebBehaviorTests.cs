@@ -1399,6 +1399,22 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_obsolete_404_delayed_401_revalidates_after_releasing_the_captured_gate()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.ParentStatus = 401;
+        host.SessionStatus = 401;
+        var pending = host.Result<Trip, bool>("AccessDenied", "trip", 404, -1, false, null, host.Api.AuthorizationGeneration);
+        await Task.Delay(100);
+        host.Api.EndReconnect("trip", reconnect);
+        Assert.IsTrue(await pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     [DataRow(200, true)]
     [DataRow(403, true)]
     [DataRow(404, false)]
