@@ -173,6 +173,7 @@ public sealed class TripItRevocationReviewTests
     [TestMethod]
     [DataRow("demote", false, 403, "forbidden")]
     [DataRow("revoke", false, 409, "conflict")]
+    [DataRow("revoke-after-generation", false, 409, "conflict")]
     [DataRow("replace", true, 409, "conflict")]
     public async Task Draft_pagination_stops_after_another_cosmos_client_changes_access(string change, bool select, int status, string code)
     {
@@ -325,6 +326,11 @@ public sealed class TripItRevocationReviewTests
         public bool HasStoredDraft => store!.Snapshot().Values.Any(item => item.Type == "tripit-draft");
         public async Task ChangeDraftAccess(string change)
         {
+            if (change == "revoke-after-generation")
+            {
+                Gateway.AfterGeneration = () => ChangeDraftAccess("revoke");
+                return;
+            }
             var backing = store!;
             var before = backing.Snapshot();
             var writer = new CosmosGateway(backing);
@@ -403,6 +409,7 @@ public sealed class TripItRevocationReviewTests
         public IWorkerGateway Inner => inner;
         public string? Complete { get; set; }
         public bool FailState { get; set; }
+        public Func<Task>? AfterGeneration { get; set; }
         private bool completeAttempted;
         public CancellationTokenSource Cancel { get; } = new();
         public List<CancellationToken> RecoveryTokens { get; } = [];
@@ -422,7 +429,13 @@ public sealed class TripItRevocationReviewTests
             }
             if (sql == Sql("State") && FailState && completeAttempted) throw new DataUnavailableException();
             if (sql != Sql("Complete") && token.CanBeCanceled) RecoveryTokens.Add(token);
-            return await inner.Query(sql, args, token);
+            var result = await inner.Query(sql, args, token);
+            if (AfterGeneration is { } after && sql == Sql("Generation"))
+            {
+                AfterGeneration = null;
+                await after();
+            }
+            return result;
         }
         public Task<bool> Health(CancellationToken token) => inner.Health(token);
         public Task<bool> DocumentExists(string key, CancellationToken token) => inner.DocumentExists(key, token);

@@ -500,8 +500,8 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
             throw new TripItException(HttpStatusCode.Forbidden, Http.Forbidden.Code, Http.Forbidden.Message);
         if (await Generation(trip, user, token) != generation)
             throw new TripItException(HttpStatusCode.Conflict, Http.Conflict.Code, Http.Conflict.Message);
-        var current = await RequireCredential(trip, user, token, generation);
-        if (!TokenService.Equal(current.Token, access.Token) || !TokenService.Equal(current.Secret, access.Secret))
+        var current = await Credential(trip, user, token, generation);
+        if (current is null || !TokenService.Equal(current.Token, access.Token) || !TokenService.Equal(current.Secret, access.Secret))
             throw new TripItException(HttpStatusCode.Conflict, Http.Conflict.Code, Http.Conflict.Message);
     }
 
