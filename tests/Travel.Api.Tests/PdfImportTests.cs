@@ -3459,6 +3459,58 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Malformed_table_shapes_and_page_spans_fail_before_mapping()
+    {
+        const string valid = """{"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]}""";
+        var malformed = new[]
+        {
+            valid.Replace("\"rowIndex\":0", "\"rowIndex\":-1", StringComparison.Ordinal),
+            valid.Replace("\"columnIndex\":0", "\"columnIndex\":-1", StringComparison.Ordinal),
+            valid.Replace("\"content\":\"Origin\"", "\"content\":null", StringComparison.Ordinal),
+            valid.Replace("\"content\":\"Origin\"", "\"content\":\"" + new string('x', 513) + "\"", StringComparison.Ordinal),
+            valid.Replace("\"rowIndex\":0", "\"rowIndex\":0,\"rowSpan\":0", StringComparison.Ordinal),
+            valid.Replace("\"rowIndex\":0", "\"rowIndex\":0,\"columnSpan\":0", StringComparison.Ordinal),
+            valid.Replace("\"columnIndex\":0", "\"columnIndex\":1,\"columnSpan\":2147483647", StringComparison.Ordinal)
+        };
+        foreach (var cell in malformed)
+        {
+            var layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],"tables":[{"cells":[""" + cell + """]}]}}""";
+            var exception = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = layout }));
+            Assert.AreEqual("pdf_provider_unavailable", exception.Code);
+        }
+    }
+
+    [TestMethod]
+    public async Task Continued_values_reject_overlaps_and_preserve_source_page_categories()
+    {
+        const string overlap = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight","spans":[{"offset":0,"length":16}]}]},
+              {"pageNumber":2,"lines":[{"content":"Category: lodging","spans":[{"offset":50,"length":17}]},
+                {"content":"JFK","spans":[{"offset":50,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":6}]},
+                {"rowIndex":1,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":50,"length":3}]}
+              ]}]}}
+            """;
+        var crossed = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = overlap }));
+        Assert.AreEqual("pdf_unsupported_layout", crossed.Code);
+        const string same = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight","spans":[{"offset":0,"length":16}]}]},
+              {"pageNumber":2,"lines":[{"content":"JFK","spans":[{"offset":100,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":6}]},
+                {"rowIndex":1,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":100,"length":3}]}
+              ]}]}}
+            """;
+        var safe = PdfCandidates.Extract(await ReadLayout(new FakeHandler { Layout = same })).Single();
+        Assert.AreEqual("JFK", safe.Fields.Single(field => field.Name == "destination").Value);
+    }
+
+    [TestMethod]
     public async Task Provider_page_set_must_match_local_pages()
     {
         var handler = new FakeHandler { Layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""" };
