@@ -166,7 +166,11 @@ spans but no page must overlap exactly one page's lines or be rejected. An
 ambiguous non-header row that could consume a private label is rejected;
 unsupported source labels suppress only their own page. Successful owner
 recovery invalidates that user's pending uploads across trips without deleting
-existing drafts.
+existing drafts. Logout cleanup emits only fixed failed/timeout outcomes and a
+coarse trip-count measurement; known owner activity is retained at the logout
+cutoff when later point reads disagree. Inline private labels and numeric
+passenger suffixes are excluded, and provider span/page disagreements are
+rejected before mapping.
 Duplicate column
 indexes fail as invalid provider data. Logout also invalidates pinned uploads
 when no draft has yet been inserted.
