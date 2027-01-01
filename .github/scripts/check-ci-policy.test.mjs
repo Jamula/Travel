@@ -25,9 +25,10 @@ test("branch pushes and PRs cannot duplicate CI jobs, while main and release tag
     assert.match(triggers, /^  pull_request:\n/m);
     assert.match(triggers, /^  workflow_dispatch:\n/m);
     assert.doesNotMatch(triggers, /^    branches:.*\*/m);
-    assert.match(workflow, /group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}/);
     assert.match(workflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   }
+  assert.match(ci, /group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}/);
+  assert.match(release, /group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| inputs\.ref \|\| github\.ref \}\}/);
   assert.match(events(release), /^    tags: \['v\*'\]/m);
   assert.doesNotMatch(events(ci), /^    tags:/m);
   assert.match(events(release), /^  workflow_call:\n/m);
