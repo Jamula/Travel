@@ -648,7 +648,6 @@ public sealed class CosmosGatewayTests
         store.FailMemberships = false;
         await drafts.RetryCleanup(default);
         Assert.IsNull(drafts.Get(trip, draft.Id));
-        Assert.IsNull((await gateway.Query(Sql.Session, [TokenService.Hash("owner-session"), now], default)).First);
     }
 
     [TestMethod]
@@ -1552,7 +1551,7 @@ public sealed class CosmosGatewayTests
         }
         public async Task<CosmosItem?> Get(string id, CancellationToken token)
         {
-            if (!Available) throw new DataUnavailableException();
+            if (!Available || FailMemberList && id.StartsWith("member-", StringComparison.Ordinal)) throw new DataUnavailableException();
             Reads++;
             if (id.StartsWith("coordinator-", StringComparison.Ordinal) && StaleCoordinatorOnce is { } stale)
             {

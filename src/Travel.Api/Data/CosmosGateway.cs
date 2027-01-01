@@ -162,6 +162,9 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             return Decode(result.Resource, result.ETag);
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+        catch (Exception exception) when (exception is CosmosException or HttpRequestException or ArgumentException or JsonException ||
+            (exception is TaskCanceledException && !token.IsCancellationRequested))
+        { throw new DataUnavailableException(); }
     }
 
     internal static ItemRequestOptions StrongPointOptions() => new() { ConsistencyLevel = ConsistencyLevel.Strong };
