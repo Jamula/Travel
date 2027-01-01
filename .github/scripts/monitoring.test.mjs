@@ -1009,8 +1009,14 @@ test("alert retries reuse the recorded primary and never reopen retired duplicat
   assert.equal(issues.find(item => item.number === 1).state, "open");
   assert.equal(mutations.some(item => item.path.endsWith("/issues/1")), false);
 
+  const legacyClosure = "Duplicate monitoring alert closed. The owner-visible incident remains #219. No credentials or trip data are included.";
+  let staleOpen;
   const visible = githubMock(async (path, init) => {
-    if (!init.method || init.method === "GET") return response(200, path.endsWith("/issues") ? issues : []);
+    if (!init.method || init.method === "GET") {
+      if (path.endsWith("/issues/223/comments")) return response(200, [{ user: bot, body: legacyClosure }]);
+      if (path.endsWith("/issues/219/comments")) return response(200, [{ user: untrusted, body: legacyClosure }]);
+      return response(200, path.endsWith("/issues") ? issues.map(item => item.number === staleOpen ? { ...item, state: "open" } : item) : []);
+    }
     const body = JSON.parse(init.body);
     const match = path.match(/\/issues\/(\d+)$/);
     if (match && init.method === "PATCH") {
@@ -1024,6 +1030,16 @@ test("alert retries reuse the recorded primary and never reopen retired duplicat
   assert.equal(issues.find(item => item.number === 220).state, "closed");
   assert.equal(issues.find(item => item.number === 220).state_reason, "completed");
   assert.equal(issues.find(item => item.number === 1).state, "open");
+
+  const older = { number: 218, title: "Travel operational monitoring alert", state: "closed", body: marker, user: bot };
+  issues.push(older);
+  staleOpen = older.number;
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 219 }), { action: "updated", number: 219 });
+  assert.equal(issues.find(item => item.number === 219).state, "open");
+  assert.equal(older.state, "closed");
+  staleOpen = undefined;
+  issues.pop();
+
   const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
   issues.push({ number: 221, title: "Travel operational monitoring alert", state: "open", body: marker, user: bot });
   assert.deepEqual(await notify(visible, { ...recovered, trackingDeliveredRuns: [recovered.runId] }, { owner: "cyrusjamula" }), { action: "closed", number: 219 });
@@ -1040,6 +1056,12 @@ test("alert retries reuse the recorded primary and never reopen retired duplicat
   assert.equal(issues.find(item => item.number === 220).state, "closed");
   assert.equal(issues.find(item => item.number === 221).state, "closed");
   assert.equal(issues[0].state, "closed");
+
+  issues.find(item => item.number === 219).state = "closed";
+  const legacy = { number: 223, title: "Travel operational monitoring alert", state: "closed", state_reason: "completed", body: marker, user: bot };
+  issues.unshift(legacy);
+  assert.deepEqual(await notify(visible, evidence), { action: "reopened", number: 219 });
+  assert.equal(legacy.state, "closed");
 });
 
 test("duplicate alerts keep every requirement and synthetic run on the retained incident", async () => {
@@ -1150,7 +1172,10 @@ test("notification retry reuses the alert when the report is missing and the iss
       const save = () => writeFileSync(process.env.MOCK_STATE, JSON.stringify(state));
       const respond = value => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
       if (path.endsWith("/issues/333") && method === "GET") return respond(state.issue);
-      if (path.endsWith("/issues") && method === "GET") return respond([]);
+      if (path.endsWith("/issues") && method === "GET") {
+        if (process.env.MOCK_ALERT_LIST === "unavailable") return new Response("unavailable", { status: 503 });
+        return respond(process.env.MOCK_ALERT_LIST === "current" && state.issue ? [state.issue] : []);
+      }
       if (path.endsWith("/comments") && method === "GET") return respond([]);
       if (path.endsWith("/issues") && method === "POST") {
         state.created += 1;
@@ -1158,16 +1183,17 @@ test("notification retry reuses the alert when the report is missing and the iss
         save();
         return respond(state.issue);
       }
+      if (method === "PATCH" && process.env.MOCK_PATCH_FAILURE === "true") return new Response("unavailable", { status: 503 });
       if (method === "PATCH" || method === "POST") { save(); return respond({}); }
       throw new Error("Unexpected " + method + " " + path);
     };
   `;
   const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
   await writeFile(statePath, JSON.stringify({ issue: null, created: 0 }));
-  const cli = () => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "notify"], {
+  const cli = (extra = {}) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "notify"], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidencePath, REPORT_JSON: reportPath,
-      REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath }, encoding: "utf8",
+      REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath, ...extra }, encoding: "utf8",
   });
   const first = cli();
   assert.equal(first.status, 1, first.stderr);
@@ -1177,4 +1203,18 @@ test("notification retry reuses the alert when the report is missing and the iss
   assert.match(second.stdout, /Monitoring owner alert: updated #333/);
   assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
   assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
+
+  await t.test("an API error cannot discard the selected primary", async () => {
+    await rm(reportPath);
+    const patchFailure = cli({ MOCK_ALERT_LIST: "current", MOCK_PATCH_FAILURE: "true" });
+    assert.equal(patchFailure.status, 1);
+    assert.match(patchFailure.stderr, /Native alert: GitHub API HTTP 503/);
+    assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
+    const listFailure = cli({ MOCK_ALERT_LIST: "unavailable" });
+    assert.equal(listFailure.status, 1);
+    assert.match(listFailure.stderr, /Native alert: GitHub API HTTP 503/);
+    assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
+    assert.match(cli().stdout, /Monitoring owner alert: updated #333/);
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
+  });
 });

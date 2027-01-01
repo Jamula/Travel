@@ -16,6 +16,7 @@ const alertTitle = "Travel operational monitoring alert";
 const legacyAlertTitle = "M01 operational monitoring alert";
 const alertMarker = "<!-- travel-monitoring-alert:v1 -->";
 const retiredAlertMarker = "<!-- travel-monitoring-alert-retired:v1 -->";
+const legacyRetirement = /^Duplicate monitoring alert closed\. (?:Recovery is recorded on|The owner-visible incident remains) #\d+\. No credentials or trip data are included\.$/;
 const syntheticMarker = "<!-- travel-monitoring-synthetic -->";
 const syntheticRunMarker = "travel-monitoring-synthetic-run:";
 const trackingRequiredMarker = "travel-monitoring-tracking:";
@@ -455,12 +456,23 @@ async function trustedAlerts(github, knownNumber = null) {
   return matching;
 }
 
-async function findAlert(github, openOnly = false, knownNumber = null) {
-  const { issue, open } = mergedIncident(await trustedAlerts(github, knownNumber), knownNumber);
-  return openOnly && !open.length ? null : issue;
+export async function openAlert(github, knownNumber = null) {
+  return mergedIncident(await trustedAlerts(github, knownNumber), knownNumber).issue;
 }
 
-export const openAlert = (github, knownNumber = null) => findAlert(github, true, knownNumber);
+async function reusableAlert(github, alerts, knownNumber) {
+  const reusable = alerts.filter(issue => issue.state === "closed" && issue.state_reason !== "duplicate" && !marked(issue, retiredAlertMarker));
+  const known = reusable.findIndex(issue => issue.number === positive(knownNumber));
+  if (known > 0) reusable.unshift(...reusable.splice(known, 1));
+  for (const issue of reusable) {
+    if (issue.state_reason === "completed") {
+      const comments = await github.pages(`/issues/${issue.number}/comments`, "comments", Infinity);
+      if (comments.some(comment => botAuthored(comment) && legacyRetirement.test(comment.body))) continue;
+    }
+    return issue;
+  }
+  return null;
+}
 
 async function retireDuplicates(github, primaryNumber, duplicates, cleared) {
   for (const extra of duplicates) {
@@ -588,8 +600,7 @@ function setSyntheticRuns(body, runs) {
 
 function mergedIncident(alerts, knownNumber) {
   const open = alerts.filter(issue => issue.state === "open").sort((a, b) => a.number - b.number);
-  const reusable = alerts.filter(issue => issue.state === "closed" && issue.state_reason !== "duplicate" && !marked(issue, retiredAlertMarker));
-  const stored = open[0] ?? reusable.find(issue => issue.number === positive(knownNumber)) ?? reusable[0] ?? null;
+  const stored = open.find(issue => issue.number === positive(knownNumber)) ?? open[0] ?? null;
   if (!stored || open.length < 2) return { issue: stored, open, stored };
   const requirements = [...new Set(open.flatMap(previousRequirements))];
   const tracking = [...new Set(open.flatMap(trackingRuns))];
@@ -605,10 +616,13 @@ function mergedIncident(alerts, knownNumber) {
   return { issue: { ...stored, body }, open, stored };
 }
 
-export async function notify(github, evidence, { owner = defaultOwner, knownNumber = null, finalizeRecovery = true } = {}) {
+export async function notify(github, evidence, { owner = defaultOwner, knownNumber = null, finalizeRecovery = true, recordAlert } = {}) {
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
-  const { issue, open, stored } = mergedIncident(await trustedAlerts(github, knownNumber), knownNumber);
+  const alerts = await trustedAlerts(github, knownNumber);
+  const { issue: active, open, stored } = mergedIncident(alerts, knownNumber);
+  const issue = active ?? (evidence.status === "failed" ? await reusableAlert(github, alerts, knownNumber) : null);
+  if (issue) await recordAlert?.(issue.number);
   if (stored && issue?.state === "open" && issue.body !== stored.body)
     await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body: issue.body } });
   const finish = async result => {
@@ -681,8 +695,10 @@ export async function notify(github, evidence, { owner = defaultOwner, knownNumb
     return finish({ action: "reopened", number: issue.number });
   }
   const created = await github.request("/issues", { method: "POST", body: { title: alertTitle, body, assignees: [owner] } });
-  if (!positive(created?.number)) throw new Error("GitHub alert creation returned no issue number");
-  return finish({ action: "created", number: created.number });
+  const number = positive(created?.number);
+  if (!number) throw new Error("GitHub alert creation returned no issue number");
+  await recordAlert?.(number);
+  return finish({ action: "created", number });
 }
 
 export async function notifyTrackingIssue(github, evidence, owner = defaultOwner, incident = null) {
@@ -783,8 +799,9 @@ async function main() {
   }
   if (mode === "notify") {
     const report = await load(paths.REPORT_JSON) ?? {};
+    const alertAtCheck = report.alert;
     const stored = await load(paths.EVIDENCE_FILE);
-    const knownNumber = positive(stored?.alertNumber) || positive(report.alert?.number);
+    const knownNumber = positive(stored?.alertNumber) || positive(alertAtCheck?.number);
     const evidence = stored ?? {
       runId: positive(env.GITHUB_RUN_ID), attempt: positive(env.GITHUB_RUN_ATTEMPT) ?? 1,
       observedAt: timestamp(new Date().toISOString()), status: "failed", checks: {}, gates: {},
@@ -804,6 +821,15 @@ async function main() {
     const owner = env.MONITORING_OWNER || defaultOwner;
     const recovery = evidence.status === "passed";
     const finalizeRecovery = env.FINALIZE_RECOVERY !== "false";
+    const saveReport = async () => {
+      if (paths.REPORT_JSON) await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    };
+    const recordAlert = async number => {
+      if (report.alert?.number === number) return;
+      report.alert = { number };
+      await saveReport();
+    };
+    const alertOptions = { owner, knownNumber, finalizeRecovery, recordAlert };
     let alertResult;
     let trackingResult;
     if (recovery) {
@@ -834,11 +860,11 @@ async function main() {
       const alertEvidence = trackingResult.status === "rejected" || missing ? { ...evidence, status: "failed", checks: {
         ...evidence.checks, "notification-tracking": result("failed", "tracking notification failed; alert remains open"),
       } } : evidence;
-      [alertResult] = await Promise.allSettled([notify(github, alertEvidence, { owner, knownNumber, finalizeRecovery })]);
+      [alertResult] = await Promise.allSettled([notify(github, alertEvidence, alertOptions)]);
       }
     } else {
       [alertResult, trackingResult] = await Promise.allSettled([
-        notify(github, evidence, { owner, knownNumber }), notifyTrackingIssue(github, evidence, owner),
+        notify(github, evidence, alertOptions), notifyTrackingIssue(github, evidence, owner),
       ]);
     }
     const failed = alertResult.status === "rejected" || trackingResult.status === "rejected" ||
@@ -855,12 +881,11 @@ async function main() {
     const tracking = trackingResult.status === "fulfilled" ? trackingResult.value : { action: "failed" };
     const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""} Notification: ${evidence.checks.notification.status}.\n`;
     const content = dashboard(evidence, { repository: github.repository, baseline: report.baseline, lastSuccess: report.history?.lastSuccess,
-      failures: report.history?.failures, alert: report.alert, warnings: report.warnings }) + line;
-    if (paths.REPORT_JSON) {
-      report.alert = change.number ? { number: change.number, state: change.action === "closed" ? "closed" : "open" } : null;
-      report.evidence = evidence;
-      await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
-    }
+      failures: report.history?.failures, alert: alertAtCheck, warnings: report.warnings }) + line;
+    if (change.number) report.alert = { number: change.number, state: change.action === "closed" ? "closed" : "open" };
+    else if (change.action === "none") report.alert = null;
+    report.evidence = evidence;
+    await saveReport();
     if (paths.REPORT_FILE) await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     if (paths.GITHUB_STEP_SUMMARY) await writeFile(paths.GITHUB_STEP_SUMMARY, content);
     if (incomplete || failed || evidence.checks.artifact?.status === "failed") process.exitCode = 1;
