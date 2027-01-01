@@ -646,7 +646,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 var cells = rows[index];
                 foreach (var cell in cells)
                     if (EmbeddedPrivateValue(cell.Text) is { } privateValue) Add(cell with { Text = privateValue });
-                if (IsHeader(cells, rows, index + 1, headerActive, headers))
+                if (IsHeader(cells, rows, index + 1, headerActive, headers) && !cells.Any(cell => InlineCategory(cell) is not null))
                 {
                     headers = cells.ToDictionary(cell => cell.Column, cell => cell.Text);
                     headerActive = true;
@@ -685,6 +685,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             embeddedCells.Any(cell => !SeparateCells(cell, field.Cell))) return true;
         return exclusions.Values.Any(cells => cells.Any(cell => cell.Page == field.Cell.Page && OverlapsCells(cell, field.Cell) &&
             (field.Value.Length == 0 || NormalizeSpace(cell.Text).Contains(NormalizeSpace(field.Value), StringComparison.OrdinalIgnoreCase) ||
+             NormalizeSpace(field.Value).Contains(NormalizeSpace(cell.Text), StringComparison.OrdinalIgnoreCase) ||
              embedded is not null && NormalizeSpace(cell.Text).Equals(embedded, StringComparison.OrdinalIgnoreCase))));
     }
 
@@ -742,7 +743,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 foreach (var expired in carried.Where(item => !CoversRow(item.Value, cells[0].Row)).Select(item => item.Key).ToArray())
                     carried.Remove(expired);
                 var visible = carried.Values.Concat(cells).GroupBy(cell => cell.Column).Select(column => column.Last()).OrderBy(cell => cell.Column).ToArray();
-                if (IsHeader(cells, rows, index + 1, headerActive, headers))
+                if (IsHeader(cells, rows, index + 1, headerActive, headers) && !cells.Any(cell => InlineCategory(cell) is not null))
                 {
                     headers = cells.ToDictionary(cell => cell.Column, cell => cell.Text);
                     headerActive = true;
@@ -884,7 +885,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             for (var row = 0; row < rows.Length; row++)
             {
                 var cells = rows[row];
-                if (IsHeader(cells, rows, row + 1, active, headers))
+                if (IsHeader(cells, rows, row + 1, active, headers) && !cells.Any(cell => InlineCategory(cell) is not null))
                 {
                     headers = cells.ToDictionary(cell => cell.Column, cell => cell.Text);
                     active = true;
@@ -1517,12 +1518,15 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                      fields.Any(item => item.Cell == field && PdfCandidates.TableLabel(cell.Text) == item.Label))))
                 placed.Add(cell);
         if (placed.Count < 2) return;
+        var minSpan = placed.Where(cell => cell.Spans.Length != 0).Select(cell => cell.Spans[0].Start).DefaultIfEmpty(int.MaxValue).Min();
+        var maxSpan = placed.Where(cell => cell.Spans.Length != 0).Select(cell => cell.Spans[0].Start).DefaultIfEmpty(int.MinValue).Max();
+        var minTop = placed.Where(cell => cell.Box is not null).Select(cell => cell.Box!.Value.Top).DefaultIfEmpty(double.MaxValue).Min();
+        var maxTop = placed.Where(cell => cell.Box is not null).Select(cell => cell.Box!.Value.Top).DefaultIfEmpty(double.MinValue).Max();
         foreach (var line in layout)
         {
             if (!IsCategoryBoundary(line.Text)) continue;
-            for (var left = 0; left < placed.Count; left++)
-                for (var right = left + 1; right < placed.Count; right++)
-                    if (Separates(placed[left], placed[right], line)) throw UnsupportedLayout();
+            if (line.Spans.Length != 0 && minSpan < line.Spans[0].Start && line.Spans[0].Start < maxSpan ||
+                line.Box is { } box && minTop < box.Top && box.Top < maxTop) throw UnsupportedLayout();
         }
     }
 
@@ -1678,10 +1682,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     private static List<(string Label, string Source, string Value, AzureCell Cell)> PairFields(AzureCell[] cells, int pageNumber)
     {
         var fields = new List<(string Label, string Source, string Value, AzureCell Cell)>();
-        for (var index = 0; index < cells.Length; index += 2)
+        foreach (var (source, value) in AdjacentPairs(cells))
         {
-            var source = cells[index];
-            var value = cells[index + 1];
             if (value.Column != source.Column + source.ColumnSpan) continue;
             var label = PdfCandidates.TableLabel(source.Text);
             if (label.Length == 0 || value.Text.Length is 0 or > 180 || !AllowedValue(label, source.Text, value.Text)) continue;
@@ -1951,6 +1953,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         if (NormalizeSpace(line).Equals(text, StringComparison.OrdinalIgnoreCase)) return true;
         if (source.Length != 0 && LabeledCopy(source, text, line)) return true;
         if (LineValue(line) is not { } parsed) return false;
+        if (KnownPrivateFragment(parsed, text)) return !separate;
         if (KnownLabelPrefix(parsed) is not null && LineValue(parsed) is { } embedded &&
             NormalizeSpace(embedded).Equals(text, StringComparison.OrdinalIgnoreCase)) return !separate;
         if (!NormalizeSpace(parsed).Equals(text, StringComparison.OrdinalIgnoreCase)) return false;
@@ -1966,6 +1969,21 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         var normalized = NormalizeSpace(line);
         foreach (var separator in new[] { " ", ": ", ":", " | ", "|", "\t" })
             if (normalized.Equals(NormalizeSpace(source + separator + text), StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    private static bool KnownPrivateFragment(string parsed, string text)
+    {
+        var words = NormalizeSpace(parsed).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (var index = 0; index < words.Length; index++)
+        {
+            var label = KnownLabelPrefix(string.Join(' ', words.Skip(index)));
+            if (label is null) continue;
+            var labelWords = label.Split(' ').Length;
+            if (index + labelWords < words.Length && words[index + labelWords].All(char.IsDigit)) labelWords++;
+            var suffix = string.Join(' ', words.Skip(index + labelWords));
+            if (suffix.Equals(text, StringComparison.OrdinalIgnoreCase)) return true;
+        }
         return false;
     }
 
@@ -2080,12 +2098,16 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             var source = cells[index];
             var value = cells[index + 1];
             var label = PdfCandidates.TableLabel(source.Text);
-            if (value.Column != source.Column + source.ColumnSpan) return false;
+            if (value.Column != source.Column + source.ColumnSpan) return AdjacentPairs(cells).Any(pair =>
+                PdfCandidates.TableLabel(pair.Source.Text).Length != 0 && IsFieldValue(PdfCandidates.TableLabel(pair.Source.Text), pair.Source.Text, pair.Value.Text));
             if (label.Length == 0) continue;
             if (!IsFieldValue(label, source.Text, value.Text)) return false;
             if (headers.TryGetValue(source.Column, out var header) && !header.Equals(source.Text, StringComparison.OrdinalIgnoreCase)) return false;
             found = true;
         }
+        if (!found && cells.Any(cell => cell.Text.Length == 0))
+            found = AdjacentPairs(cells).Any(pair => PdfCandidates.TableLabel(pair.Source.Text).Length != 0 &&
+                IsFieldValue(PdfCandidates.TableLabel(pair.Source.Text), pair.Source.Text, pair.Value.Text));
         return found;
     }
 
