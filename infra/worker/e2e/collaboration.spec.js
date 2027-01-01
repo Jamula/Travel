@@ -166,7 +166,7 @@ async function collaboration(page) {
     if (path === `/api/v1/trips/${tripId}/messages` && method === "POST") {
       const body = request.postDataJSON();
       state.attempts.push({ path, body });
-      if (state.holdReplay && body.idempotencyKey === "synthetic-replay-key") {
+      if (state.holdReplay && body.idempotencyKey === (state.holdReplay === true ? "synthetic-replay-key" : state.holdReplay)) {
         state.replayStarted = true;
         await new Promise(resolve => { state.releaseReplay = resolve; });
         return denied(state.replayStatus);
@@ -1104,6 +1104,9 @@ test("a removed member cannot replay or expose cached data on reconnect", async 
   await context.setOffline(true);
   await queueMessage(page);
   expect(JSON.stringify(await privateContents(page))).toContain(itineraryTitle);
+  const queued = await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId });
+  expect(queued).toHaveLength(1);
+  const sessionsBeforeReconnect = state.sessionRequests;
   state.network = true;
   state.access = 404;
   await context.setOffline(false);
@@ -1114,14 +1117,41 @@ test("a removed member cannot replay or expose cached data on reconnect", async 
   await expect(page.getByText(offlineMessage, { exact: false })).toHaveCount(0);
   await expect.poll(() => page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
   await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  expect(state.sessionAtReplay).toBeGreaterThan(sessionsBeforeReconnect);
   expect(state.committed).toHaveLength(0);
-  expect(state.attempts.filter(item => item.body.body === offlineMessage)).toHaveLength(2);
-  expect(state.attempts[0].body.idempotencyKey).toBe(state.attempts[1].body.idempotencyKey);
+  expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key, queued[0].key]);
   expect(JSON.stringify(await privateContents(page))).not.toContain(itineraryTitle);
   expect(JSON.stringify(await privateContents(page))).not.toContain(offlineMessage);
   await page.reload();
   await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
   await expect(page.getByText(itineraryTitle, { exact: false })).toHaveCount(0);
+});
+
+test("reconnect replays before readiness can purge a removed trip while still denying access", async ({ page, context }) => {
+  const state = await collaboration(page);
+  await openTrip(page);
+  await optIn(page);
+  state.network = false;
+  await context.setOffline(true);
+  await queueMessage(page);
+  const queued = await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId });
+  expect(queued).toHaveLength(1);
+  state.holdReplay = queued[0].key;
+  state.replayStatus = 404;
+  state.network = true;
+  state.access = 404;
+  await context.setOffline(false);
+  await expect.poll(() => state.replayStarted).toBe(true);
+  expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key, queued[0].key]);
+  expect([state.readinessReads, state.documentReads]).toEqual([1, 1]);
+  expect(await page.evaluate(trip => window.Travel.itinerary(trip), tripId)).toEqual({ user, trip: tripId, entries: itinerary });
+  expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId })).toHaveLength(1);
+  state.releaseReplay();
+  await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+  expect(state.committed).toHaveLength(0);
+  expect(JSON.stringify(await privateContents(page))).not.toContain(itineraryTitle);
+  expect(JSON.stringify(await privateContents(page))).not.toContain(offlineMessage);
 });
 
 test("revoked session clears queued and cached private data and offers sign-in recovery", async ({ page, context }) => {

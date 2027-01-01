@@ -134,9 +134,12 @@ globalThis.Travel = {
 if (globalThis.navigator?.serviceWorker && (location.protocol === "https:" || location.hostname === "localhost")) {
   globalThis.navigator.serviceWorker.register("service-worker.js", { updateViaCache: "none" }).catch(() => {});
 }
-globalThis.addEventListener("online", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}); });
+globalThis.addEventListener("online", () => {
+  // Readiness can purge a removed trip; replay must finish before that revalidation.
+  if (reconnectReference) reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}).finally(revalidateReadiness);
+  else revalidateReadiness();
+});
 globalThis.addEventListener("offline", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Disconnected").catch(() => {}); });
-globalThis.addEventListener("online", revalidateReadiness);
 globalThis.addEventListener("focus", () => { if (!document.hidden) revalidateReadiness(); });
 globalThis.document?.addEventListener("visibilitychange", () => { if (!document.hidden) revalidateReadiness(); });
 Blazor.start();
