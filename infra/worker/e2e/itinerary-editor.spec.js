@@ -233,6 +233,39 @@ test("an uncertain create keeps its key and payload so retry cannot duplicate a 
   expect(state.creates).toHaveLength(1);
 });
 
+test("a retry confirmed while reconnect is still reloading is not replaced by the older replay notice", async ({ page }) => {
+  const state = await setup(page);
+  state.loseCreateResponse = true;
+  await page.getByLabel("Itinerary title").fill("Synthetic slow reconnect walk");
+  await page.getByLabel("Local date").fill("2027-04-03");
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByRole("alert")).toContainText("The change may already have been saved");
+
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  let held = false;
+  await page.route("**/history", async route => {
+    if (!held) { held = true; await released; }
+    await route.fallback();
+  });
+  const reconnectRead = page.waitForRequest(request => request.url().endsWith("/history"));
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  const heldRequest = await reconnectRead;
+  await page.getByRole("button", { name: "Add itinerary entry" }).click();
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+
+  // The reservation editor remounts only once the held reconnect has finished reloading.
+  const reconnected = page.waitForResponse(response => response.url().endsWith("/reservation-editor"));
+  release();
+  await (await heldRequest.response()).finished();
+  await reconnected;
+  await expect(page.getByText("Itinerary entry added.")).toBeVisible();
+  await expect(page.getByText("No changes were replayed", { exact: false })).toHaveCount(0);
+  expect(state.requests).toHaveLength(2);
+  expect(state.requests[0].body).toEqual(state.requests[1].body);
+  expect(state.creates).toHaveLength(1);
+});
+
 test("timed itinerary controls preserve offsets and the explicit time zone", async ({ page }) => {
   const state = await setup(page);
   await page.getByLabel("Itinerary title").fill("Synthetic timed walk");

@@ -544,7 +544,8 @@ else if (trip is not null)
         if (!CurrentRequest(tripId, navigation, version, authorization)) return;
         var outcome = notice;
         await OnParametersSetAsync();
-        if (outcome is not null && Current(tripId, navigation)) notice = outcome;
+        // A user action during the reload may have set a newer notice; don't overwrite it.
+        if (Current(tripId, navigation)) notice ??= outcome;
         if (Current(tripId, navigation)) StateHasChanged();
     }
     [JSInvokable] public void Disconnected()
