@@ -99,6 +99,8 @@
     private int generation;
     private int request;
     private CancellationTokenSource? deadline;
+    private (long Started, TimeSpan Delay)? watchedDeadline;
+    private bool deadlineFired;
     private CancellationTokenSource? poll;
     private bool unavailable;
     private bool retrying;
@@ -124,11 +126,13 @@
         await Load();
     }
 
-    private async Task Load(bool background = false)
+    private Task Load(bool background = false) => LoadCore(background, false);
+
+    private async Task LoadCore(bool background, bool expiry)
     {
         var trip = TripId;
         if (background) Cancel(ref poll);
-        else Invalidate();
+        else Invalidate(!expiry);
         var current = ++request;
         var retain = background && readiness is not null;
         loading = !retain;
@@ -176,11 +180,12 @@
         finally { retrying = false; }
     }
 
-    private void Invalidate()
+    private void Invalidate(bool resetDeadlineFired = true)
     {
         request++;
         AbandonDeadline();
         Cancel(ref poll);
+        if (resetDeadlineFired) deadlineFired = false;
         readiness = null;
         error = null;
     }
@@ -190,11 +195,14 @@
         deadline?.Cancel();
         deadline?.Dispose();
         deadline = null;
+        watchedDeadline = null;
     }
 
     private void Schedule()
     {
         Cancel(ref poll);
+        var watchedDue = deadlineFired || WatchedDeadlineDue();
+        deadlineFired = false;
         if (readiness is null || Unavailable)
         {
             AbandonDeadline();
@@ -202,10 +210,9 @@
         }
         if (DeadlinesDue())
         {
-            var hadTimer = deadline is not null;
             AbandonDeadline();
             ClearDueEvidence();
-            if (hadTimer)
+            if (watchedDue)
             {
                 loading = true;
                 _ = ReloadDue();
@@ -218,7 +225,9 @@
         if (remaining.Count > 0)
         {
             deadline = new CancellationTokenSource();
-            _ = Expire(remaining.Min(), deadline.Token);
+            var delay = remaining.Min();
+            watchedDeadline = (Stopwatch.GetTimestamp(), delay);
+            _ = Expire(delay, deadline.Token);
         }
         poll = new CancellationTokenSource();
         _ = Poll(TimeSpan.FromMinutes(1), poll.Token);
@@ -269,16 +278,20 @@
             await InvokeAsync(async () =>
             {
                 if (token.IsCancellationRequested || Unavailable) return;
+                deadlineFired = true;
                 loading = true;
                 readiness = null;
                 error = null;
                 StateHasChanged();
-                await Load();
+                await LoadCore(false, true);
                 StateHasChanged();
             });
         }
         catch (TaskCanceledException) when (token.IsCancellationRequested) { }
     }
+
+    private bool WatchedDeadlineDue() => watchedDeadline is { } watched &&
+        Stopwatch.GetElapsedTime(watched.Started) >= watched.Delay;
 
     private async Task Poll(TimeSpan delay, CancellationToken token)
     {
