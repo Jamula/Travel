@@ -279,12 +279,13 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     {
         var principal = Http.Principal(context);
         var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
-        var scope = drafts.BeginLogout(principal.UserId);
+        var scope = drafts.StartLogout();
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
+        drafts.MarkLogout(scope);
+        drafts.InvalidatePending(principal.UserId, scope.Cutoff);
         drafts.ExtendLogout(scope, principal.UserId);
         drafts.QueueLogoutCleanup(principal.UserId, scope);
-        drafts.InvalidatePending(principal.UserId, scope.Cutoff);
         var trips = scope.Trips.Keys.Take(PdfDraftStore.LogoutCheckLimit).ToArray();
         var failed = false;
         using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
