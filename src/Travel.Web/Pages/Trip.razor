@@ -423,6 +423,11 @@ else if (trip is not null)
         }
         if (activeTrip != Id)
         {
+            if (activeTrip is not null)
+            {
+                Api.SupersedeReconnect(activeTrip);
+                await SetReconnectTrip(Id);
+            }
             activeTrip = Id;
             navigationVersion++;
             busy = false;
@@ -506,16 +511,27 @@ else if (trip is not null)
         if (firstRender)
         {
             reference = DotNetObjectReference.Create(this);
+            await SetReconnectTrip(Id);
             try { await JS.InvokeVoidAsync("Travel.listenReconnect", reference); } catch (JSException) { }
         }
+    }
+    private async Task SetReconnectTrip(string trip)
+    {
+        try { await JS.InvokeVoidAsync("Travel.setReconnectTrip", trip); } catch (JSException) { }
     }
     [JSInvokable] public async Task Reconnect()
     {
         if (Id.Length == 0 || disposed) return;
+        var tripId = Id;
+        var reconnect = Api.BeginReconnect(tripId);
+        try { await ReconnectCore(tripId); }
+        finally { Api.EndReconnect(tripId, reconnect); }
+    }
+    private async Task ReconnectCore(string tripId)
+    {
         readinessUnavailable = false;
         readinessGeneration++;
         refreshVersion++;
-        var tripId = Id;
         var navigation = navigationVersion;
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;

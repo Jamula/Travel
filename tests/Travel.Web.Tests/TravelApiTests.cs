@@ -2508,6 +2508,35 @@ public sealed class TravelApiTests
     });
 
     [TestMethod]
+    public async Task Conflicted_replay_releases_only_the_current_reconnect_gate()
+    {
+        var js = new PrivateRuntime { Queue = [new("conflict", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), true)] };
+        var requests = new List<string>();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            return path == "/api/v1/auth/session"
+                ? JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""")
+                : JsonResponse("""{"tripId":"trip"}""");
+        })) { BaseAddress = new Uri("https://travel.test/") }, js);
+        await api.SessionAsync();
+        var old = api.BeginReconnect("trip");
+        var latest = api.BeginReconnect("trip");
+        api.EndReconnect("trip", old);
+        var readiness = api.ReadinessAsync("trip");
+        Assert.IsFalse(readiness.IsCompleted);
+        Assert.AreEqual(0, await api.ReplayAsync("synthetic-user", "trip", false, () => false));
+        Assert.IsFalse(readiness.IsCompleted);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.reconnectReadinessReady"));
+        Assert.AreEqual(409, await api.ReplayAsync("synthetic-user", "trip", false, () => true));
+        await readiness.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("trip", js.Calls.Single(call => call.Identifier == "Travel.reconnectReadinessReady").Arguments[0]);
+        Assert.IsFalse(requests.Any(path => path.EndsWith("/messages", StringComparison.Ordinal)));
+        api.EndReconnect("trip", latest);
+    }
+
+    [TestMethod]
     public async Task Replay_and_template_send_cover_missing_runtime_session_mismatch_and_error_envelopes()
     {
         var offline = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") })) { BaseAddress = new Uri("https://travel.test/") });

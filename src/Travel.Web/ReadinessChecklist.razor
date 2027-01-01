@@ -120,6 +120,7 @@
     }
 
     [JSInvokable] public Task Revalidate() => InvokeAsync(async () => { await Refresh(false); StateHasChanged(); });
+    [JSInvokable] public Task Expire() => InvokeAsync(NormalizeAndWatch);
 
     private Task Refresh(bool initial)
     {

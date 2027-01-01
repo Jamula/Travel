@@ -33,6 +33,7 @@ const tripKey = (user, trip) => `${user}:${trip}`;
 const queueKey = (user, trip, key) => `${tripKey(user, trip)}:${key}`;
 let reconnectReference;
 let reconnectSequence = 0, reconnectPending = 0, readinessRequested = false;
+let reconnectTrip;
 let readinessReference, readinessTimer;
 function revalidateReadiness() {
   if (reconnectPending) { readinessRequested = true; return; }
@@ -44,7 +45,9 @@ function releaseReconnectReadiness(sequence) {
   if (readinessRequested) { readinessRequested = false; revalidateReadiness(); }
 }
 function pollReadiness() {
-  if (!globalThis.document?.hidden) revalidateReadiness();
+  if (globalThis.document?.hidden) return;
+  if (reconnectPending && readinessReference) readinessReference.invokeMethodAsync("Expire").catch(() => {});
+  revalidateReadiness();
 }
 async function clearPrivate() {
   if (globalThis.caches) for (const name of await caches.keys()) if (name.startsWith("travel-private-")) await caches.delete(name);
@@ -126,7 +129,13 @@ globalThis.Travel = {
   },
   listenReconnect(reference) { reconnectReference = reference; },
   stopReconnect() { reconnectReference = null; reconnectPending = 0; readinessRequested = false; },
-  reconnectReadinessReady() { releaseReconnectReadiness(reconnectPending); },
+  setReconnectTrip(trip) {
+    if (reconnectTrip === trip) return;
+    reconnectTrip = trip;
+    reconnectPending = 0;
+    readinessRequested = false;
+  },
+  reconnectReadinessReady(trip) { if (trip === undefined || trip === reconnectTrip) releaseReconnectReadiness(reconnectPending); },
   watchReadiness(reference, delay) {
     readinessReference = reference;
     if (readinessTimer) clearTimeout(readinessTimer);

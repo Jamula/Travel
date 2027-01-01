@@ -115,22 +115,25 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
       calls.push("reconnect");
       return new Promise(resolve => pending.push(resolve));
     } };
-    const readiness = { invokeMethodAsync(method) { assert.equal(method, "Revalidate"); calls.push("readiness"); return Promise.resolve(); } };
+    const readiness = { invokeMethodAsync(method) { assert.ok(["Revalidate", "Expire"].includes(method)); calls.push(method === "Expire" ? "expiry" : "readiness"); return Promise.resolve(); } };
+    globalThis.Travel.setReconnectTrip("A");
     globalThis.Travel.listenReconnect(reconnect);
     globalThis.Travel.watchReadiness(readiness, 100);
-    const triggers = () => { handlers.get("focus")(); documentHandlers.get("visibilitychange")(); timers.get(100)(); };
+    const triggers = () => { handlers.get("focus")(); documentHandlers.get("visibilitychange")(); };
     handlers.get("online")();
     triggers();
     assert.deepEqual(calls, ["reconnect"]);
+    timers.get(100)();
+    assert.deepEqual(calls, ["reconnect", "expiry"]);
     handlers.get("online")();
     pending[0]();
     await new Promise(resolve => setImmediate(resolve));
     triggers();
-    assert.deepEqual(calls, ["reconnect", "reconnect"]);
-    globalThis.Travel.reconnectReadinessReady();
-    assert.deepEqual(calls, ["reconnect", "reconnect", "readiness"]);
+    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect"]);
+    globalThis.Travel.reconnectReadinessReady("A");
+    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "readiness"]);
     triggers();
-    assert.deepEqual(calls, ["reconnect", "reconnect", "readiness", "readiness", "readiness", "readiness"]);
+    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "readiness", "readiness", "readiness"]);
     handlers.get("online")();
     triggers();
     const duringLatest = calls.length;
@@ -141,6 +144,15 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls.length, duringLatest + 1);
     assert.equal(calls.at(-1), "readiness");
+    handlers.get("online")();
+    globalThis.Travel.setReconnectTrip("B");
+    triggers();
+    assert.deepEqual(calls.slice(-3), ["reconnect", "readiness", "readiness"]);
+    const afterNavigation = calls.length;
+    globalThis.Travel.reconnectReadinessReady("A");
+    pending[3]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, afterNavigation);
   } finally {
     for (const [name, descriptor] of originals) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);
