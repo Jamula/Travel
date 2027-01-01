@@ -621,7 +621,7 @@ public sealed class CosmosGatewayTests
     }
 
     [TestMethod]
-    public async Task Logout_fallback_keeps_the_session_retryable_if_cleanup_cannot_be_determined()
+    public async Task Logout_fallback_revokes_and_retries_cleanup_when_it_cannot_be_determined()
     {
         var store = new FakeCosmosStore();
         var gateway = new CosmosGateway(store);
@@ -631,7 +631,7 @@ public sealed class CosmosGatewayTests
         var now = Http.Stamp(TimeProvider.System.GetUtcNow());
         var expiry = Http.Stamp(TimeProvider.System.GetUtcNow().AddDays(1));
         await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
-        var drafts = new PdfDraftStore(TimeProvider.System);
+        var drafts = new PdfDraftStore(TimeProvider.System, gateway);
         var draft = drafts.Create(trip, [], [], TimeProvider.System.GetUtcNow())!;
         using var services = new ServiceCollection().AddSingleton(drafts).BuildServiceProvider();
         var context = new DefaultHttpContext { RequestServices = services };
@@ -639,12 +639,13 @@ public sealed class CosmosGatewayTests
         var service = new AccessService(gateway, Options.Create(new TravelOptions()), TimeProvider.System);
         store.FailMemberships = true;
         store.FailMemberList = true;
-        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => service.Logout(context, default));
-        Assert.IsNotNull((await gateway.Query(Sql.Session, [TokenService.Hash("owner-session"), now], default)).First);
+        var revoked = await service.Logout(context, default);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)revoked).StatusCode);
+        Assert.IsNull((await gateway.Query(Sql.Session, [TokenService.Hash("owner-session"), now], default)).First);
         Assert.IsNotNull(drafts.Get(trip, draft.Id));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => drafts.RetryCleanup(default));
         store.FailMemberList = false;
-        var logout = await service.Logout(context, default);
-        Assert.AreEqual(200, ((IStatusCodeHttpResult)logout).StatusCode);
+        await drafts.RetryCleanup(default);
         Assert.IsNull(drafts.Get(trip, draft.Id));
         Assert.IsNull((await gateway.Query(Sql.Session, [TokenService.Hash("owner-session"), now], default)).First);
     }
