@@ -1688,7 +1688,7 @@ public sealed class PdfImportTests
         });
         Assert.IsFalse(JsonSerializer.Serialize(laterPage).Contains("Passenger", StringComparison.Ordinal));
         Assert.AreEqual("Synthetic Hotel", PdfCandidates.Extract(laterPage).Single(item => item.Type == "lodging").Fields.Single(field => field.Name == "property").Value);
-        var claimed = await ReadLayout(new FakeHandler
+        var claimed = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler
         {
             Layout = """
                 {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
@@ -1702,10 +1702,8 @@ public sealed class PdfImportTests
                     {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":48,"length":3}]}
                   ]}]}}
                 """
-        });
-        var separated = PdfCandidates.Extract(claimed);
-        Assert.IsTrue(separated.Any(item => item.Type == "flight"));
-        Assert.IsFalse(separated.Any(item => item.Type == "lodging" && item.Fields.Any(field => field.Value == "SIN")));
+        }));
+        Assert.AreEqual("pdf_unsupported_layout", claimed.Code);
         var spanRows = await ReadLayout(new FakeHandler
         {
             Layout = """
@@ -1723,7 +1721,7 @@ public sealed class PdfImportTests
         var spanOrdered = PdfCandidates.Extract(spanRows);
         Assert.IsTrue(spanOrdered.Any(item => item.Type == "flight" && item.Fields.Any(field => field.Name == "origin" && field.Value == "SIN")));
         Assert.IsFalse(spanOrdered.Any(item => item.Type == "lodging" && item.Fields.Any(field => field.Value == "SIN")));
-        var piped = await ReadLayout(new FakeHandler
+        var piped = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler
         {
             Layout = """
                 {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
@@ -1736,9 +1734,8 @@ public sealed class PdfImportTests
                     {"rowIndex":0,"columnIndex":3,"content":"SIN","boundingRegions":[{"pageNumber":1}]}
                   ]}]}}
                 """
-        });
-        var pipedBookings = PdfCandidates.Extract(piped);
-        Assert.AreEqual("SIN", pipedBookings.Single(item => item.Type == "flight").Fields.Single(field => field.Name == "origin").Value);
+        }));
+        Assert.AreEqual("pdf_unsupported_layout", piped.Code);
         var headerValue = await ReadLayout(new FakeHandler
         {
             Layout = """

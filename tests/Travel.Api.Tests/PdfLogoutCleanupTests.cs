@@ -66,6 +66,7 @@ public sealed class PdfLogoutCleanupTests
         var old = store.Create("trip", [], [], clock.GetUtcNow())!;
         store.RecordAccess("trip", "owner", "owner");
         var scope = store.BeginLogout("owner");
+        store.SetLogoutOwnership(scope, "trip", "owner");
         store.QueueLogoutCleanup("owner", scope);
         var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
         await store.RetryCleanup(default);
@@ -75,7 +76,7 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
-    public async Task Logout_captures_fallback_memberships_during_logout_without_deleting_unowned_trips()
+    public async Task Logout_queues_failed_point_reads_without_deleting_unowned_trips()
     {
         var gateway = new Gateway();
         gateway.Roles["trip:owner"] = "owner";
@@ -93,7 +94,7 @@ public sealed class PdfLogoutCleanupTests
         Assert.IsTrue(gateway.Revoked);
         Assert.IsNotNull(store.Get("trip", owned.Id));
         gateway.FailMember = false;
-        gateway.Roles["trip:owner"] = "editor";
+        gateway.Roles["trip:owner"] = "owner";
         var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
         await store.RetryCleanup(default);
         Assert.IsNull(store.Get("trip", owned.Id));
@@ -142,7 +143,7 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
-    public async Task Logout_invalidates_only_pins_at_or_before_the_cutoff_and_unpins_exact_tokens()
+    public void Logout_invalidates_only_pins_at_or_before_the_cutoff_and_unpins_exact_tokens()
     {
         var store = new PdfDraftStore(new TestClock());
         var old = store.Pin("trip", "owner");

@@ -24,7 +24,7 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
-    Task<CosmosItem?> GetStrong(string id, CancellationToken token) => Get(id, token);
+    Task<CosmosItem?> GetStrong(string id, CancellationToken token) => throw new DataUnavailableException();
     async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
     {
         var items = new List<CosmosItem>();
