@@ -332,6 +332,8 @@ public sealed class PdfLogoutCleanupTests
         var sweep = (IPdfDraftSweep)store;
         await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => sweep.RetryCleanup(default));
         Assert.IsNotNull(store.Get("slow", slow.Id));
+        Assert.IsNotNull(store.Get("healthy", healthy.Id));
+        Assert.AreEqual(0, gateway.CallsFor("healthy"));
         await sweep.RetryCleanup(default);
         Assert.IsNull(store.Get("healthy", healthy.Id));
         Assert.AreEqual(1, gateway.CallsFor("slow"));

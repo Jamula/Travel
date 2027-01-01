@@ -2622,6 +2622,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         {
             var started = Stopwatch.StartNew();
             var reads = 0;
+            bool BudgetExhausted() => reads >= RetryCheckLimit || budget.IsCancellationRequested || started.Elapsed >= RetryBudget;
             KeyValuePair<string, LogoutRequest>[] requests;
             lock (gate)
             {
@@ -2634,7 +2635,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             var succeeded = false;
             foreach (var (user, request) in requests)
             {
-                if (reads >= RetryCheckLimit || started.Elapsed >= RetryBudget) break;
+                if (BudgetExhausted()) break;
                 Exception? userFailure = null;
                 foreach (var scope in request.Scopes)
                 {
@@ -2655,7 +2656,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                         }
                         if (owner is null)
                         {
-                            if (reads >= RetryCheckLimit || started.Elapsed >= RetryBudget) break;
+                            if (BudgetExhausted()) break;
                             reads++;
                             lock (gate) scope.LastTrip = trip;
                             try
@@ -2673,7 +2674,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                         if (owner == true) PurgeLogout(trip, scope.Cutoff);
                         lock (gate) scope.Trips.Remove(trip);
                     }
-                    if (reads >= RetryCheckLimit || started.Elapsed >= RetryBudget) break;
+                    if (BudgetExhausted()) break;
                 }
                 lock (gate)
                 {
@@ -2693,7 +2694,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                         }
                     }
                 }
-                if (reads >= RetryCheckLimit || started.Elapsed >= RetryBudget) break;
+                if (BudgetExhausted()) break;
             }
             if (failure is not null)
             {
