@@ -4056,6 +4056,25 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task An_invalidated_pin_cancels_credentials_before_the_azure_post()
+    {
+        var handler = new FakeHandler();
+        var credential = new BlockingCredential();
+        var provider = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions
+        {
+            PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
+        }), credential);
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: provider);
+        var owner = await host.Bootstrap();
+        var upload = host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        await credential.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Store.DeleteTrip(owner.Trip);
+        Assert.AreEqual(HttpStatusCode.Conflict, (await upload.WaitAsync(TimeSpan.FromSeconds(5))).StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+    }
+
+    [TestMethod]
     [DoNotParallelize]
     public async Task A_third_upload_is_pinned_before_waiting_for_a_slot()
     {
@@ -4707,6 +4726,41 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Same_table_category_boundaries_and_raw_closing_markers_stay_visible()
+    {
+        const string same = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Category: flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":16}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":0,"columnIndex":2,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":80,"length":3}]},
+                {"rowIndex":0,"columnIndex":3,"content":"Category: lodging","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":120,"length":17}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Category: ground","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":50,"length":16}]}
+              ]}]}}
+            """;
+        var crossing = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = same }));
+        Assert.AreEqual("pdf_unsupported_layout", crossing.Code);
+        const string raw = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: flight","spans":[{"offset":0,"length":16}]},
+              {"content":"Category","spans":[{"offset":50,"length":8}]},
+              {"content":"Origin: SIN","spans":[{"offset":100,"length":11}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":80,"length":3}]}
+              ]}]}}
+            """;
+        var rawCrossing = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = raw }));
+        Assert.AreEqual("pdf_unsupported_layout", rawCrossing.Code);
+        var eof = await ReadLayout(new FakeHandler { Layout = raw.Replace("\"offset\":50,\"length\":8", "\"offset\":150,\"length\":8", StringComparison.Ordinal) });
+        Assert.IsTrue(eof.Single().Lines.Contains("Category"));
+        var occurrence = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger - name 2 Alice Smith", "Property: Alice Smith"])]);
+        Assert.IsFalse(occurrence.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var prefix = PdfCandidates.Extract([new(1, ["Category: flight", "Booking reference: ABC123", "Origin: ABC"])]);
+        Assert.IsFalse(prefix.Single().Fields.Any(field => field.Name == "origin" && field.Value is not null));
+    }
+
+    [TestMethod]
     public async Task A_purge_while_the_body_is_pinned_cannot_repopulate_the_draft()
     {
         await using var host = await Host.Start();
@@ -5053,6 +5107,18 @@ public sealed class PdfImportTests
     {
         public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) => new("fixture-token", DateTimeOffset.MaxValue);
         public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken) => ValueTask.FromResult(GetToken(requestContext, cancellationToken));
+    }
+
+    private sealed class BlockingCredential : TokenCredential
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) => new("fixture-token", DateTimeOffset.MaxValue);
+        public override async ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return GetToken(requestContext, cancellationToken);
+        }
     }
 
     private sealed class UnmeasuredContent(int length) : HttpContent

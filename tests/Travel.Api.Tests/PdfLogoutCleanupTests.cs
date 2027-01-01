@@ -94,6 +94,26 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Failed_foreground_reads_do_not_apply_cached_owner_fallback()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var scope = store.StartLogout();
+        store.MarkLogout(scope, "owner");
+        store.ExtendLogout(scope, "owner");
+        store.NoteLogoutReadFailed(scope, "trip");
+        store.CompleteLogout(scope, "owner");
+        Assert.IsNull(scope.Trips["trip"]);
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+        Assert.AreEqual(1, gateway.MemberCalls);
+    }
+
+    [TestMethod]
     public void Cutoff_ownership_is_captured_at_mark_and_not_overwritten_by_extension()
     {
         var store = new PdfDraftStore(new TestClock());
@@ -153,7 +173,7 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
-    public async Task Failed_cutoff_read_keeps_the_owner_snapshot_after_demotion()
+    public async Task Failed_cutoff_read_rechecks_current_role_instead_of_purging_cached_owner()
     {
         var samples = new List<string>();
         using var listener = new System.Diagnostics.Metrics.MeterListener();
@@ -180,7 +200,8 @@ public sealed class PdfLogoutCleanupTests
         gateway.FailMember = false;
         gateway.Roles["trip:owner"] = "editor";
         await store.RetryCleanup(default);
-        Assert.IsNull(store.Get("trip", owned.Id));
+        Assert.IsNotNull(store.Get("trip", owned.Id));
+        Assert.AreEqual(2, gateway.MemberCalls);
     }
 
     [TestMethod]
