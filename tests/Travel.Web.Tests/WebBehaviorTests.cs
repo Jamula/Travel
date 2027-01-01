@@ -1617,6 +1617,37 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(200, false)]
+    [DataRow(403, false)]
+    [DataRow(503, false)]
+    [DataRow(403, true)]
+    public async Task Trip_stale_independent_403_rechecks_current_page_and_reconnect_ownership(int fresh, bool pageReload)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parents = 1;
+        host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" ? ++parents == 2 ? 403 : fresh : null;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var check = host.Invoke<Trip>("CheckReconnectAccess");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (pageReload) host.Set<Trip>("pageVersion", host.Field<Trip, int>("pageVersion") + 1);
+        else host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        release.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(fresh == 403, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        if (fresh == 200 || fresh == 503) Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
     public async Task Trip_disposed_old_404_rechecks_reopened_trip_before_forgetting_private_cache()
     {
         await using var host = new Host();
