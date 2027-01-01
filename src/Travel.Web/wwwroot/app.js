@@ -36,7 +36,11 @@ let reconnectSequence = 0, reconnectPending = 0, readinessRequested = false;
 let reconnectTrip;
 let readinessReference, readinessTimer;
 function revalidateReadiness() {
-  if (reconnectPending) { readinessRequested = true; return; }
+  if (reconnectPending) {
+    readinessRequested = true;
+    if (readinessReference) readinessReference.invokeMethodAsync("Expire").catch(() => {});
+    return;
+  }
   if (readinessReference) readinessReference.invokeMethodAsync("Revalidate").catch(() => {});
 }
 function releaseReconnectReadiness(sequence) {

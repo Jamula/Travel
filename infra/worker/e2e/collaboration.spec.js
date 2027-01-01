@@ -29,7 +29,7 @@ async function collaboration(page) {
     network: true, tripUnavailable: false, access: 200, session: 200, sessionUser: user, revision: 1, archiveAccess: 200,
     archived: false, title: "Synthetic collaboration trip", memories: [], lessons: [], archiveRequests: [], tripRequests: 0, sessionRequests: 0,
     messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0, sessionAtReplay: 0,
-    readinessStatus: 200, documentStatus: 200, readinessEvidence: null, documentEvidence: null, expiryMs: null,
+    readinessStatus: 200, documentStatus: 200, readinessEvidence: null, documentEvidence: null, expiryMs: null, expiryAt: null,
     secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [], secondReadinessReads: 0, secondDocumentReads: 0, secondRole: "editor",
     holdMutation: false, mutationStarted: false, mutationReleased: false, releaseMutation: null, pendingMutationStatus: 200,
     itineraryReads: 0, denyItineraryOn: 0, denyItineraryStatus: 200,
@@ -140,7 +140,8 @@ async function collaboration(page) {
       if (!state.network) return offline();
       if (state.access !== 200) return denied(state.access);
       if (state.readinessStatus !== 200) return json(failure("unavailable", "Synthetic readiness unavailable."), state.readinessStatus);
-      return json(state.readinessEvidence ? { ...state.readinessEvidence, sourceExpiresAt: state.expiryMs ? new Date(Date.now() + state.expiryMs).toISOString() : null }
+      if (state.expiryMs && !state.expiryAt) state.expiryAt = new Date(Date.now() + state.expiryMs).toISOString();
+      return json(state.readinessEvidence ? { ...state.readinessEvidence, sourceExpiresAt: state.expiryAt }
         : { tripId, entryStatus: "unverified", entryEligibility: "unverified" });
     }
     if (path === `/api/v1/trips/${tripId}/documents`) {
@@ -148,7 +149,8 @@ async function collaboration(page) {
       if (!state.network) return offline();
       if (state.access !== 200) return denied(state.access);
       if (state.documentStatus !== 200) return json(failure("unavailable", "Synthetic documents unavailable."), state.documentStatus);
-      return json({ documents: state.documentEvidence?.map(document => ({ ...document, sourceExpiresAt: state.expiryMs ? new Date(Date.now() + state.expiryMs).toISOString() : null })) ?? [] });
+      if (state.expiryMs && !state.expiryAt) state.expiryAt = new Date(Date.now() + state.expiryMs).toISOString();
+      return json({ documents: state.documentEvidence?.map(document => ({ ...document, sourceExpiresAt: state.expiryAt })) ?? [] });
     }
     if ([`/api/v1/trips/${tripId}/memories`, `/api/v1/trips/${tripId}/lessons`,
       `/api/v1/trips/${tripId}/archive/memories`, `/api/v1/trips/${tripId}/archive/lessons`].includes(path)) {
@@ -1441,6 +1443,7 @@ test("local expiry still normalizes evidence while reconnect session preflight i
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   try {
     await expect.poll(() => state.sessionStarted).toBe(true);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(0);
     await expect(checklist.getByText("Stale", { exact: true })).toHaveCount(1);
     await expect(checklist.getByText("Source freshness: Stale.", { exact: true })).toHaveCount(2);

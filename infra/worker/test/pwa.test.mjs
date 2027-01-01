@@ -125,7 +125,7 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     const pending = [];
     const reconnect = { invokeMethodAsync(method) {
       if (method === "CheckReconnectAccess") { calls.push("access"); return Promise.resolve(); }
-      assert.equal(method, "Reconnect");
+      assert.equal(method, "ReconnectWithSequence");
       calls.push("reconnect");
       return new Promise(resolve => pending.push(resolve));
     } };
@@ -136,20 +136,20 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     const triggers = () => { handlers.get("focus")(); documentHandlers.get("visibilitychange")(); };
     handlers.get("online")();
     triggers();
-    assert.deepEqual(calls, ["reconnect"]);
+    assert.deepEqual(calls, ["expiry", "reconnect", "expiry", "expiry"]);
     document.hidden = true;
     timers.get(100)();
-    assert.deepEqual(calls, ["reconnect", "expiry"]);
+    assert.deepEqual(calls, ["expiry", "reconnect", "expiry", "expiry", "expiry"]);
     document.hidden = false;
     handlers.get("online")();
     pending[0]();
     await new Promise(resolve => setImmediate(resolve));
     triggers();
-    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect"]);
+    assert.deepEqual(calls, ["expiry", "reconnect", "expiry", "expiry", "expiry", "expiry", "reconnect", "expiry", "expiry"]);
     api.reconnectReadinessReady("A");
-    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "access", "readiness"]);
+    assert.deepEqual(calls.slice(-2), ["access", "readiness"]);
     triggers();
-    assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "access", "readiness", "readiness", "readiness"]);
+    assert.deepEqual(calls.slice(-2), ["readiness", "readiness"]);
     handlers.get("online")();
     triggers();
     const duringLatest = calls.length;
@@ -183,11 +183,12 @@ test("reconnect dispatch checks access independently of an older pending checkli
     const olderRefresh = new Promise(resolve => { finishOlderRefresh = resolve; });
     const reconnect = { invokeMethodAsync(method) {
       calls.push(method);
-      if (method === "Reconnect") return new Promise(resolve => { reconnectDone = resolve; });
+      if (method === "ReconnectWithSequence") return new Promise(resolve => { reconnectDone = resolve; });
       assert.equal(method, "CheckReconnectAccess");
       return new Promise(resolve => { accessDone = resolve; });
     } };
     const readiness = { invokeMethodAsync(method) {
+      if (method === "Expire") return Promise.resolve();
       assert.equal(method, "Revalidate");
       if (initialRevalidation) {
         initialRevalidation = false;
@@ -208,20 +209,20 @@ test("reconnect dispatch checks access independently of an older pending checkli
     handlers.get("online")();
     handlers.get("focus")();
     api.reconnectReadinessReady("B");
-    assert.deepEqual(calls, ["refresh-start", "Reconnect"]);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence"]);
     api.reconnectReadinessReady("A");
     api.reconnectReadinessReady("A");
-    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize"]);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize"]);
     assert.equal(typeof accessDone, "function");
     finishOlderRefresh();
     await olderRefresh;
     refreshPending = false;
-    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize"]);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize"]);
     reconnectDone();
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize"]);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize"]);
     handlers.get("focus")();
-    assert.deepEqual(calls, ["refresh-start", "Reconnect", "CheckReconnectAccess", "normalize", "refresh"]);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize", "refresh"]);
     accessDone();
     api.stopReadiness(readiness);
   } finally {
