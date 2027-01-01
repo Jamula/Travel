@@ -3715,6 +3715,31 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Earlier_raw_fields_are_claimed_only_in_supported_formats()
+    {
+        const string split = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: flight"},{"content":"Origin:"},{"content":"SIN"},
+              {"content":"Origin","spans":[{"offset":50,"length":6}]},
+              {"content":"SIN","spans":[{"offset":60,"length":3}]}]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":50,"length":6}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":60,"length":3}]}]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = split });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(pages).Single().Fields.Single(field => field.Name == "origin").Value);
+        const string duplicate = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: flight"},{"content":"Origin | SIN"},
+              {"content":"Origin","spans":[{"offset":50,"length":6}]},
+              {"content":"SIN","spans":[{"offset":60,"length":3}]}]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":50,"length":6}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":60,"length":3}]}]}]}}
+            """;
+        var repeated = await ReadLayout(new FakeHandler { Layout = duplicate });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(repeated).Single().Fields.Single(field => field.Name == "origin").Value);
+    }
+
+    [TestMethod]
     public async Task Positioned_and_unpositioned_private_copies_preserve_independent_properties()
     {
         const string positioned = """
