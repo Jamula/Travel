@@ -595,12 +595,13 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         public Dictionary<string, List<AzureCell>> Values { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<(int Page, string Label, string Value)> Embedded { get; } = [];
         private readonly Dictionary<int, List<AzureCell>> byPage = [];
+        private readonly HashSet<AzureCell> seen = [];
         public void Add(AzureCell cell)
         {
             var value = NormalizeSpace(cell.Text);
             if (value.Length is 0 or > 512) return;
             if (!Values.TryGetValue(value, out var cells)) Values[value] = cells = [];
-            if (cells.Contains(cell)) return;
+            if (!seen.Add(cell)) return;
             cells.Add(cell);
             if (!byPage.TryGetValue(cell.Page, out var page)) byPage[cell.Page] = page = [];
             page.Add(cell);
@@ -2427,7 +2428,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
 
     internal static bool IsKnownFormLabel(string text)
     {
-        var value = NormalizeSpace(text.Trim().TrimEnd(':')).Replace('-', ' ');
+        var value = NormalizeSpace(NormalizeSpace(text.Trim().TrimEnd(':')).Replace('-', ' '));
         var suffix = value.LastIndexOf(' ');
         if (suffix > 0 && suffix + 1 < value.Length && value[(suffix + 1)..].All(char.IsDigit) &&
             IsPassengerOccurrence(value[..suffix]))
@@ -3411,18 +3412,25 @@ public static class PdfCandidates
         {
             var normalized = AzurePdfLayoutProvider.NormalizeSpace(value);
             if (normalized.Length is 0 or > 512 || !exact.Add(normalized)) return;
-            var reference = label.Trim().TrimEnd(':').ToLowerInvariant().Replace('-', ' ') is "booking reference" or "confirmation number" or "passport number" or "pnr";
+            var reference = AzurePdfLayoutProvider.NormalizeSpace(label.Trim().TrimEnd(':').ToLowerInvariant().Replace('-', ' ')) is
+                "booking reference" or "confirmation number" or "passport number" or "pnr";
             var tokens = Tokens(normalized);
             if (reference)
             {
                 for (var index = 0; index + 4 <= normalized.Length; index++)
+                {
+                    work.Charge(1);
                     Index(references, normalized.Substring(index, 4), normalized);
+                }
             }
             else
             {
                 if (tokens.Length != 0) Index(names, tokens[0], normalized);
                 foreach (var token in tokens)
+                {
+                    work.Charge(1);
                     if (token.Length >= 2) fragments.Add(token);
+                }
             }
         }
         public bool Excludes(string field, string value)
