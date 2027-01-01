@@ -3011,6 +3011,39 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 403)]
+    [DataRow(404, 200)]
+    [DataRow(404, 404)]
+    public async Task Readiness_parent_denial_rechecks_after_a_same_user_session_started_during_lookup(int denied, int restored)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var parents = 0;
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return Task.FromResult(JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""));
+            if (path.EndsWith("/readiness", StringComparison.Ordinal)) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (Interlocked.Increment(ref parents) == 1)
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)restored));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var readiness = api.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await api.SessionAsync(false);
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)denied));
+        var result = await readiness.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(restored is 403 or 404 ? restored : null, result.AccessStatus);
+        Assert.AreEqual(restored is 403 or 404, runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Unsupported_only_replay_releases_reconnect_readiness_without_dispatch()
     {
         var runtime = new PrivateRuntime { Queue = [new("unknown", "unsupported", JsonSerializer.SerializeToElement(new { }), false)] };

@@ -1381,6 +1381,59 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_current_404_delayed_401_revalidates_session_after_releasing_offline_gate()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.ParentStatus = 401;
+        host.SessionStatus = 401;
+        var pending = host.Result<Trip, bool>("AccessDenied", "trip", 404, navigation, false, version, host.Api.AuthorizationGeneration);
+        await Task.Delay(100);
+        host.Api.EndReconnect("trip", reconnect);
+        Assert.IsTrue(await pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    [DataRow(200, true)]
+    [DataRow(403, true)]
+    [DataRow(404, false)]
+    public async Task Trip_stale_itinerary_denial_releases_busy_only_for_the_current_page(int parent, bool navigate)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("selectedItinerary", Entry());
+        host.Set<Trip>("itineraryTitle", "Synthetic edit");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/itinerary/entry", StringComparison.Ordinal) && method == HttpMethod.Patch && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.MutationStatus = 404;
+        host.ParentStatus = parent;
+        var pending = host.Invoke<Trip>("SaveItinerary");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (navigate)
+        {
+            host.Parameter<Trip>("Id", "other");
+            host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        }
+        release.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(navigate, host.Field<Trip, bool>("busy"));
+        Assert.AreEqual(!navigate && parent == 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Trip_refresh_releases_held_session_preflight_with_an_empty_queue()
     {
         await using var host = new Host();
