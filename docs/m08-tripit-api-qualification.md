@@ -7,7 +7,8 @@ no provider contact, registration, sign-in, credentials, live API calls or real
 trip data were used. **Owner update:** 2026-12-23 Pacific: the owner explicitly
 authorized live qualification and registration at **$0 only**, including review
 of current terms, scopes and credential custody. This does not authorize paid
-resources, secrets in chat, or live API verification.
+resources, secrets in chat, or live API verification. **Public documentation
+recheck:** 2026-12-30; no TripIt service, account or live API was accessed.
 
 ## Decision
 
@@ -59,6 +60,40 @@ record sanitized evidence in [#83](https://github.com/Jamula/Travel/issues/83):
 registration availability/price, current terms, key issuance, read-only
 permission enforcement and credential custody. Never share passwords, tokens,
 consumer secrets or real trip data in GitHub, logs or chat.
+
+### 2026-12-30 public documentation recheck
+
+Only public documentation and TripIt's public GitHub support forum were read;
+the protected portal, account creation, registration and API service were not
+accessed. The [official API landing page](https://tripit.github.io/api/) still
+lists v1 and the public support forum. GitHub reports the
+[latest commit affecting the v1 documentation](https://github.com/tripit/api/commit/b47cd03d403a4eb352c4bddf0267422bae9bbca8)
+as 2020-05-13 UTC; it is not a statement of current service availability.
+The [OAuth detailed errors](https://tripit.github.io/api/doc/v1/index.html#oauth_detailed_error)
+include `106.3` for a request token found but not authorized and `106.5` for
+an expired request token; these are documented codes, not observed live
+responses. The [2015 contributor reply on logout](https://github.com/tripit/api/issues/130#issuecomment-95667701)
+still distinguishes developer-side token forgetting from user-side revocation
+on the TripIt website. None of these public sources establishes current key
+issuance, a provider-enforced read-only grant, terms, a quota, or revocation
+availability today. The 2026-12-23 anonymous protected-portal observations
+above remain separate evidence; they are not refreshed by this recheck.
+
+### Owner evidence needed for a go/no-go decision
+
+@cyrusjamula can record the following in a protected channel or as sanitized
+evidence in [#83](https://github.com/Jamula/Travel/issues/83). Do not include
+credential values, private account/trip identifiers, booking data or raw
+responses. These are qualification evidence, not permission for a live API
+call in #99.
+
+| Evidence | Minimum safe record |
+| --- | --- |
+| Developer access and $0 eligibility | Date reviewed; whether owner sign-in and application registration are available; whether an application consumer key can be issued at $0 and under what account/approval conditions. Record a non-secret alias or `not available`/`not confirmed`; never record a key or secret. Stop if any paid option is required. |
+| Current API terms and limits | Official link and terms version/effective date if shown; whether the intended per-authorized-user, non-competing import use is allowed; permitted retention/deletion obligations; any published quota, retry guidance or account/Pro requirement. If limits are not published, record that explicitly rather than assuming unlimited access. |
+| Read-only permission | Provider confirmation or a consent-screen description identifying the actual read-only grant and how it is enforced, including whether writes are unavailable to the token. A link to sanitized evidence is sufficient; do not record secrets or try a mutation to prove denial. If no enforceable grant is evidenced, mark it `unverified` and keep live access no-go. |
+| Revocation and credential custody | Provider account route/current UI wording or official documentation for revocation; whether an official remote programmatic endpoint exists (otherwise `unverified`); where the owner would approve protected consumer and user-token custody, and who can revoke. Local deletion alone does not prove provider revocation. |
+| Owner decision | Record `go` or `no-go`, UTC date, evidence references and remaining blockers. If no acceptable $0 path or enforceable permission is evidenced, record `no-go` and preserve the `.ics`/PDF fallback; do not treat qualification or registration as approval for #99 live verification. |
 
 ## OAuth 1.0 and permission boundaries
 
