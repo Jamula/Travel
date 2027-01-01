@@ -3333,6 +3333,34 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Embedded_private_suffixes_only_suppress_overlapping_or_unplaced_copies()
+    {
+        const string overlap = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: lodging"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"PNR","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"ABC123","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Hilton Booking reference ABC123","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]}
+              ]}]}}
+            """;
+        var overlapPages = await ReadLayout(new FakeHandler { Layout = overlap });
+        Assert.IsFalse(JsonSerializer.Serialize(overlapPages).Contains("ABC123", StringComparison.Ordinal));
+        const string separate = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: lodging","spans":[{"offset":0,"length":17}]},
+              {"content":"Hilton","spans":[{"offset":100,"length":6}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"PNR","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"ABC123","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Hilton","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":100,"length":6}]}
+              ]}]}}
+            """;
+        var safe = await ReadLayout(new FakeHandler { Layout = separate });
+        Assert.AreEqual("Hilton", PdfCandidates.Extract(safe).Single().Fields.Single(field => field.Name == "property").Value);
+    }
+
+    [TestMethod]
     public async Task Odd_offset_pairs_and_cross_table_categories_keep_their_identity()
     {
         const string pairs = """
