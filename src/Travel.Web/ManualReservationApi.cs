@@ -12,10 +12,10 @@ public sealed partial class TravelApi
         var result = await GetAsync<ManualReservationList>($"api/v1/trips/{Uri.EscapeDataString(trip)}/reservation-editor");
         if (result.IsSuccess && (result.Value?.Reservations is null || result.Value.Conflicts is null))
             return new(result.Status, null, "The service returned an unreadable response.");
-        if (result.Status == 403) NotifyTripAccessDenied(trip, 403);
-        if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status) is { } direct)
+        if (result.Status == 403) NotifyTripAccessDenied(trip, 403, authorization);
+        if (result.Status is 403 or 404 && await DelayedDenial(trip, result.Status, authorization: authorization) is { } direct)
         {
-            if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status);
+            if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status, authorization);
             if (direct.Status is 401 or 403 or 404) return await ReservationDenial(result, trip, authorization, direct.Status, clearDenied);
             if (direct.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
             return result;
@@ -29,8 +29,8 @@ public sealed partial class TravelApi
         if (result.Status == 403) return result with { AccessStatus = 403 };
         if (result.Status != 404) return result;
         var access = await TripAsync(trip, false);
-        if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status);
-        if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status) is { } refreshed) access = refreshed;
+        if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
+        if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, authorization: authorization) is { } refreshed) access = refreshed;
         if (authorization != AuthorizationGeneration) return result;
         if (access.Status is not (401 or 403 or 404)) return result with { AccessVerified = access.IsSuccess };
         if (clearDenied)

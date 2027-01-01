@@ -997,7 +997,7 @@ public sealed class TravelApiTests
                 });
             }
             if (path.EndsWith("/documents", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
             if (path == "/api/v1/trips/trip")
             {
                 parentStarted.TrySetResult();

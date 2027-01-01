@@ -1158,6 +1158,7 @@ test("reconnect gates readiness through session preflight and dispatches replay 
       window.dispatchEvent(new Event("focus"));
       document.dispatchEvent(new Event("visibilitychange"));
     });
+    await page.waitForTimeout(400);
     expect([state.readinessReads, state.documentReads]).toEqual([1, 1]);
     expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);
     expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId })).toHaveLength(1);

@@ -90,17 +90,15 @@ test("private offline data is opt-in, isolated across users, and purged with rev
   assert.deepEqual(plain(await api.queue("guest", "trip")), []);
 });
 
-let reconnectHarness;
-test("readiness gates all triggers for the latest reconnect and releases at dispatch", async () => {
+let savedHarness;
+async function reconnectHarness() {
   const handlers = new Map(), documentHandlers = new Map(), timers = new Map();
-  const calls = [];
   const document = { hidden: false, addEventListener(name, callback) { documentHandlers.set(name, callback); } };
   const originals = new Map();
   const replace = (name, value) => {
     originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
     Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
   };
-  try {
     replace("navigator", {});
     replace("location", { protocol: "http:", hostname: "travel.test" });
     replace("document", document);
@@ -109,8 +107,21 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     replace("Travel", undefined);
     replace("setTimeout", (callback, delay) => { timers.set(delay, callback); return delay; });
     replace("clearTimeout", delay => timers.delete(delay));
-    await import("../../../src/Travel.Web/wwwroot/app.js");
-    reconnectHarness = { api: globalThis.Travel, handlers };
+    if (!savedHarness) {
+      await import("../../../src/Travel.Web/wwwroot/app.js");
+      savedHarness = { api: globalThis.Travel, handlers, documentHandlers, timers };
+    }
+    return { ...savedHarness, document, restore() {
+      for (const [name, descriptor] of originals) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else delete globalThis[name];
+      }
+    } };
+}
+test("readiness gates all triggers for the latest reconnect and releases at dispatch", async () => {
+  const { api, handlers, documentHandlers, timers, document, restore } = await reconnectHarness();
+  const calls = [];
+  try {
     const pending = [];
     const reconnect = { invokeMethodAsync(method) {
       if (method === "CheckReconnectAccess") { calls.push("access"); return Promise.resolve(); }
@@ -119,9 +130,9 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
       return new Promise(resolve => pending.push(resolve));
     } };
     const readiness = { invokeMethodAsync(method) { assert.ok(["Revalidate", "Expire"].includes(method)); calls.push(method === "Expire" ? "expiry" : "readiness"); return Promise.resolve(); } };
-    globalThis.Travel.setReconnectTrip("A");
-    globalThis.Travel.listenReconnect(reconnect);
-    globalThis.Travel.watchReadiness(readiness, 100);
+    api.setReconnectTrip("A");
+    api.listenReconnect(reconnect);
+    api.watchReadiness(readiness, 100);
     const triggers = () => { handlers.get("focus")(); documentHandlers.get("visibilitychange")(); };
     handlers.get("online")();
     triggers();
@@ -135,7 +146,7 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     await new Promise(resolve => setImmediate(resolve));
     triggers();
     assert.deepEqual(calls, ["reconnect", "expiry", "reconnect"]);
-    globalThis.Travel.reconnectReadinessReady("A");
+    api.reconnectReadinessReady("A");
     assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "access", "readiness"]);
     triggers();
     assert.deepEqual(calls, ["reconnect", "expiry", "reconnect", "access", "readiness", "readiness", "readiness"]);
@@ -150,35 +161,23 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     assert.equal(calls.length, duringLatest + 2);
     assert.deepEqual(calls.slice(-2), ["access", "readiness"]);
     handlers.get("online")();
-    globalThis.Travel.setReconnectTrip("B");
+    api.setReconnectTrip("B");
     triggers();
     assert.deepEqual(calls.slice(-3), ["reconnect", "readiness", "readiness"]);
     const afterNavigation = calls.length;
-    globalThis.Travel.reconnectReadinessReady("A");
+    api.reconnectReadinessReady("A");
     pending[3]();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls.length, afterNavigation);
   } finally {
-    for (const [name, descriptor] of originals) {
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-      else delete globalThis[name];
-    }
+    restore();
   }
 });
 
 test("reconnect dispatch checks access independently of an older pending checklist refresh", async () => {
-  const { api, handlers } = reconnectHarness;
+  const { api, handlers, document, restore } = await reconnectHarness();
   const calls = [];
-  const document = { hidden: false, addEventListener() {} };
-  const originals = new Map();
-  const replace = (name, value) => {
-    originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-  };
   try {
-    replace("document", document);
-    replace("setTimeout", () => 1);
-    replace("clearTimeout", () => {});
     let reconnectDone, accessDone, finishOlderRefresh;
     let refreshPending = true, initialRevalidation = true;
     const olderRefresh = new Promise(resolve => { finishOlderRefresh = resolve; });
@@ -226,10 +225,7 @@ test("reconnect dispatch checks access independently of an older pending checkli
     accessDone();
     api.stopReadiness(readiness);
   } finally {
-    for (const [name, descriptor] of originals) {
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-      else delete globalThis[name];
-    }
+    restore();
   }
 });
 
