@@ -44,7 +44,11 @@ async function dashboard(page, initial = null) {
     const pathTrip = path.split("/")[4];
     if (pathTrip && [tripId, secondTripId].includes(pathTrip) && path.endsWith(pathTrip) && method === "GET") {
       const held = state.heldTrips.get(pathTrip);
-      if (held) { await held.wait; if (held.status === 404) return denied(); }
+      if (held) {
+        await held.wait;
+        if (held.status === 404) return denied();
+        if (held.trip) return json(held.trip);
+      }
       const target = pathTrip === tripId ? state.trip : state.otherTrip;
       return target && (pathTrip !== tripId || !state.inaccessible) ? json(target) : denied();
     }
@@ -217,6 +221,34 @@ test("dashboard removes inaccessible links and selected member data after a prot
   await expect(page.getByText("Synthetic dashboard member — owner")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Archive trip" })).toHaveCount(0);
   await expect(page.getByText("No trips are shared with you yet.")).toBeVisible();
+});
+
+test("dashboard ignores a delayed same-trip selection after a settings denial", async ({ page }) => {
+  const state = await dashboard(page, { ...trip(), role: "editor" });
+  await open(page);
+  const manage = page.getByRole("button", { name: "Manage" });
+  const settings = page.getByRole("button", { name: "Save trip settings" });
+  await manage.click();
+  await expect(settings).toBeVisible();
+  let release;
+  state.heldTrips.set(tripId, { wait: new Promise(resolve => { release = resolve; }), trip: state.trip });
+  await manage.click();
+  try {
+    await expect.poll(() => state.calls.filter(call => call.path === `/api/v1/trips/${tripId}`)).toHaveLength(2);
+    state.inaccessible = true;
+    await settings.click();
+    await expect(page.getByRole("alert")).toHaveText("This trip is unavailable or is no longer shared with you.");
+    await expect(page.getByText("No trips are shared with you yet.")).toBeVisible();
+    const response = page.waitForResponse(item => new URL(item.url()).pathname === `/api/v1/trips/${tripId}` && item.status() === 200);
+    release();
+    await (await response).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(page.getByRole("alert")).toHaveText("This trip is unavailable or is no longer shared with you.");
+    await expect(settings).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Manage Synthetic dashboard trip" })).toHaveCount(0);
+  } finally {
+    release();
+  }
 });
 
 for (const source of ["trip", "members"]) {

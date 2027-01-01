@@ -489,10 +489,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null, CancellationToken token = default, long? sessionSequence = null)
     {
         if (method != HttpMethod.Get && csrfToken is null && path != "api/v1/auth/session")
-        {
-            var session = await SessionAsync(false);
-            if (session.Value?.CsrfToken is not null) csrfToken = session.Value.CsrfToken;
-        }
+            await SessionAsync(false);
         using var request = new HttpRequestMessage(method, path);
         if (OperatingSystem.IsBrowser()) request.SetBrowserRequestCredentials(BrowserRequestCredentials.Include);
         request.Headers.Add("traceparent", $"00-{Guid.NewGuid():N}-{Guid.NewGuid().ToString("N")[..16]}-01");
@@ -517,8 +514,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                     if (value is SessionInfo session)
                     {
                         if (sessionSequence is not null && !CurrentSession(sessionSequence.Value)) return new(0, default, null);
-                        if (session.UserId is { } user && !await SetUser(user, session.CsrfToken, sessionSequence)) return new(0, default, null);
-                        else if (session.UserId is null) csrfToken = session.CsrfToken;
+                        if (string.IsNullOrWhiteSpace(session.UserId))
+                            return Complete<T>(path, 0, default, "The service returned an unreadable session response.", start);
+                        if (!await SetUser(session.UserId, session.CsrfToken, sessionSequence)) return new(0, default, null);
                     }
                     if (value is AccessResult access)
                     {

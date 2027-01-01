@@ -1207,6 +1207,9 @@ public sealed class TravelApiTests
     [DataRow(503, null, null, 0)]
     [DataRow(200, "user", null, 0)]
     [DataRow(200, "user", "  ", 0)]
+    [DataRow(200, null, "unverified-csrf", 0, DisplayName = "Replay rejects an unverified token from a missing identity")]
+    [DataRow(200, "", "unverified-csrf", 0, DisplayName = "Replay rejects an unverified token from an empty identity")]
+    [DataRow(200, "  ", "unverified-csrf", 0, DisplayName = "Replay rejects an unverified token from a whitespace identity")]
     public async Task Replay_preflight_requires_a_usable_token_for_the_same_user(
         int refreshStatus, string? refreshedUser, string? refreshedToken, int expected)
     {
@@ -1233,9 +1236,11 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public async Task Replay_ignores_a_session_denial_superseded_by_a_newer_probe(bool hasToken)
+    [DataRow(true, false)]
+    [DataRow(false, false)]
+    [DataRow(true, true)]
+    [DataRow(false, true)]
+    public async Task Replay_ignores_an_unusable_session_response_superseded_by_a_newer_probe(bool hasToken, bool missingUser)
     {
         var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseRefresh = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1264,7 +1269,7 @@ public sealed class TravelApiTests
         var replay = api.ReplayAsync("user", "trip");
         await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue((await api.SessionAsync()).IsSuccess);
-        releaseRefresh.SetResult(JsonResponse("{}", HttpStatusCode.Unauthorized));
+        releaseRefresh.SetResult(missingUser ? JsonResponse("""{"csrfToken":"unverified-csrf"}""") : JsonResponse("{}", HttpStatusCode.Unauthorized));
 
         Assert.AreEqual(hasToken ? 200 : 0, await replay.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.AreEqual(3, sessions);
@@ -2654,8 +2659,9 @@ public sealed class TravelApiTests
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"itinerary":[{"id":"entry","key":"key","title":"Synthetic","kind":"activity","status":"unverified","dateOnly":true,"day":"2027-04-02","position":1,"revision":1}]}""", Encoding.UTF8, "application/json") };
         })) { BaseAddress = new Uri("https://travel.test/") }, js);
         var session = await api.SessionAsync();
-        Assert.IsNull(session.Value!.UserId);
-        Assert.AreEqual("synthetic-csrf", session.Value.CsrfToken);
+        Assert.AreEqual(0, session.Status);
+        Assert.IsNull(session.Value);
+        Assert.AreEqual("The service returned an unreadable session response.", session.Error);
         js.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
         Assert.AreEqual(401, await api.ReplayAsync("synthetic-user", "trip"));
 

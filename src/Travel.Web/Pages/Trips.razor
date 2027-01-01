@@ -194,9 +194,10 @@ else
             return true;
         }
         if (code != 404) return false;
+        var deniedGeneration = ++selectionVersion;
         ClearSelection();
         await Load(false);
-        if (generation == selectionVersion && status is >= 200 and <= 299) message = "This trip is unavailable or is no longer shared with you.";
+        if (deniedGeneration == selectionVersion && status is >= 200 and <= 299) message = "This trip is unavailable or is no longer shared with you.";
         return true;
     }
 
