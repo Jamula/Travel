@@ -103,6 +103,37 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Failed_cutoff_read_keeps_the_owner_snapshot_after_demotion()
+    {
+        var samples = new List<string>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Name == "travel.pdf_import.access.count") meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) => samples.Add(string.Join(" ", tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}"))));
+        listener.Start();
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "owner";
+        gateway.FailMember = true;
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var owned = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)await service.Logout(context, default)).StatusCode);
+        Assert.IsTrue(samples.Any(sample => sample.Contains("operation=pdf_import.sweep", StringComparison.Ordinal) && sample.Contains("outcome=failed", StringComparison.Ordinal)));
+        Assert.IsNotNull(store.Get("trip", owned.Id));
+        gateway.FailMember = false;
+        gateway.Roles["trip:owner"] = "editor";
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", owned.Id));
+    }
+
+    [TestMethod]
     public async Task Retry_failure_is_per_user_and_hosted_backoff_is_capped()
     {
         var gateway = new Gateway();
