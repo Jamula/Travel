@@ -110,8 +110,11 @@ public sealed class ApiTests
         var owner = await Bootstrap(factory);
         var ownerSession = Session(factory, owner);
         factory.Gateway.FailSql = Sql.Memberships;
+        factory.Gateway.Statements.Clear();
         var logout = await Send(factory, "POST", "/api/v1/auth/logout", ownerSession, new { });
         Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode);
+        Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.Member));
+        Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.Memberships));
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", "/api/v1/auth/session", ownerSession)).StatusCode);
     }
 

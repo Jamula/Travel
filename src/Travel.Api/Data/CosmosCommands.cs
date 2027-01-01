@@ -170,7 +170,10 @@ internal static class CosmosCommands
             case "trip" or "m03-trip":
                 var membership = await c.Member(S(a[1]), S(a[0]));
                 return membership is not null && await c.Trip(S(a[1])) is { } current ? [Trip(current, membership, n == "m03-trip")] : [];
-            case "member" or "m07-access":
+            case "member":
+                var strongRole = await c.FreshMember(S(a[0]), S(a[1]));
+                return strongRole is null ? [] : [CosmosRow.Map(("role", strongRole.Text("role")))];
+            case "m07-access":
                 var role = await c.Member(S(a[0]), S(a[1]));
                 return role is null ? [] : [CosmosRow.Map(("role", role.Text("role")))];
             case "members":
