@@ -3132,6 +3132,43 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 503)]
+    [DataRow(403, 403)]
+    [DataRow(404, 200)]
+    [DataRow(404, 503)]
+    [DataRow(404, 404)]
+    public async Task Documents_parent_denial_rechecks_reconnect_started_during_lookup(int denied, int restored)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var parents = 0;
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/documents", StringComparison.Ordinal)) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (Interlocked.Increment(ref parents) == 1)
+            {
+                started.TrySetResult(Task.CompletedTask);
+                return pending.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)restored));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var documents = api.DocumentsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)denied));
+        await Task.Delay(100);
+        api.EndReconnect("trip", reconnect);
+        var result = await documents.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(restored == 503 ? 503 : 404, result.Status);
+        Assert.AreEqual(restored == 200, result.AccessVerified);
+        Assert.AreEqual(restored is 403 or 404 ? restored : null, result.AccessStatus);
+        Assert.AreEqual(restored is 403 or 404, runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Unsupported_only_replay_releases_reconnect_readiness_without_dispatch()
     {
         var runtime = new PrivateRuntime { Queue = [new("unknown", "unsupported", JsonSerializer.SerializeToElement(new { }), false)] };
