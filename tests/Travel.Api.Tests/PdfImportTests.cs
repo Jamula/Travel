@@ -1946,6 +1946,32 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Logout_revokes_when_both_membership_reads_fail_and_retries_owner_cleanup()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var editor = await host.Member(owner, "editor");
+        var separate = await host.Send("POST", "/api/v1/trips", editor, JsonContent.Create(new { title = "Separate trip", slug = "separate-trip" }));
+        Assert.AreEqual(HttpStatusCode.Created, separate.StatusCode);
+        var other = (await Body(separate)).GetProperty("id").GetString()!;
+        var owned = host.Store.Create(owner.Trip, [], [], host.Clock.GetUtcNow())!;
+        var unowned = host.Store.Create(other, [], [], host.Clock.GetUtcNow())!;
+        host.Gateway.FailSqls[Sql.Memberships] = 0;
+        host.Gateway.FailSqls[Sql.Trips] = 0;
+        var logout = await host.Send("POST", "/api/v1/auth/logout", owner);
+        Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode, await logout.Content.ReadAsStringAsync());
+        Assert.IsTrue(logout.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=;", StringComparison.Ordinal)));
+        var session = (await host.Gateway.Query("SELECT revoked_at FROM sessions WHERE token_hash=?", [TokenService.Hash(owner.Token)], default)).First;
+        Assert.IsNotNull(session!.Value.OptionalText("revoked_at"));
+        Assert.IsNotNull(host.Store.Get(owner.Trip, owned.Id));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(async () => await host.Store.RetryCleanup(default));
+        host.Gateway.FailSqls.Clear();
+        await host.Store.RetryCleanup(default);
+        Assert.IsNull(host.Store.Get(owner.Trip, owned.Id));
+        Assert.IsNotNull(host.Store.Get(other, unowned.Id));
+    }
+
+    [TestMethod]
     public async Task Reversed_and_ambiguous_layouts_do_not_attach_fields_to_another_booking()
     {
         var reversed = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await ReadLayout(new FakeHandler
