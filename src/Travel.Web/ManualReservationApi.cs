@@ -66,8 +66,11 @@ public sealed record ManualReservation(string Id, string Key, string Title, stri
         !PrivatePath(Uri.UnescapeDataString(uri.AbsolutePath))
             ? uri.AbsoluteUri : null;
 
-    private static bool PrivatePath(string path) => PrivateSourcePath.IsMatch(path) || ReferenceSourcePath.IsMatch(path) ||
-        ReferenceSourcePath.IsMatch(path.Replace('/', ' ').Replace('-', ' ').Replace('_', ' '));
+    // A percent escape that survives one decode could hide an identifier from the patterns.
+    private static bool PrivatePath(string path) => Regex.IsMatch(path, "%[0-9A-Fa-f]{2}") ||
+        PrivateIdentifier(path) || PrivateIdentifier(path.Replace('/', ' '));
+    private static bool PrivateIdentifier(string value) => PrivateSourcePath.IsMatch(value) || ReferenceSourcePath.IsMatch(value) ||
+        ReferenceSourcePath.IsMatch(value.Replace('-', ' ').Replace('_', ' '));
 }
 public sealed record ManualReservationOriginal(string? Title, string? Category, string? Status, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone);
 public sealed record ManualReservationConflict(string Id, string TargetType, string TargetId, string SourceId, string OtherSourceId, string Detail);

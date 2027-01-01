@@ -38,6 +38,7 @@ async function dashboard(page, initial = null) {
     if (path === "/api/v1/trips" && method === "POST") {
       if (state.heldCreate) await state.heldCreate;
       if (state.createStatus === 401) return json(failure("unauthorized", "A valid session is required."), 401);
+      if (state.createStatus === 409) return json(failure("conflict", "This short link is already in use."), 409);
       state.trip = { ...trip(data.title, data.slug), startDate: data.startDate, endDate: data.endDate };
       return json(state.trip, 201);
     }
@@ -131,28 +132,32 @@ for (const source of ["session", "create"]) {
   });
 }
 
-test("dashboard ignores a delayed creation denial after a newer selection succeeds", async ({ page }) => {
-  const state = await dashboard(page, trip());
-  let release;
-  state.heldCreate = new Promise(resolve => { release = resolve; });
-  state.createStatus = 401;
-  await open(page);
-  await page.getByText("Create a trip", { exact: true }).click();
-  await page.getByLabel("Title", { exact: true }).fill("Synthetic new trip");
-  await page.getByLabel("Short link slug").fill("synthetic-new");
-  const create = page.getByRole("button", { name: "Create trip" });
-  await create.click();
-  try {
-    await expect.poll(() => state.calls.some(call => call.method === "POST" && call.path === "/api/v1/trips")).toBe(true);
-    await page.getByRole("button", { name: "Manage" }).click();
+for (const [status, outcome] of [[401, "ignores a delayed creation denial"], [409, "shows a delayed creation conflict"]]) {
+  test(`dashboard ${outcome} after a newer selection succeeds`, async ({ page }) => {
+    const state = await dashboard(page, trip());
+    let release;
+    state.heldCreate = new Promise(resolve => { release = resolve; });
+    state.createStatus = status;
+    await open(page);
+    await page.getByText("Create a trip", { exact: true }).click();
+    await page.getByLabel("Title", { exact: true }).fill("Synthetic new trip");
+    await page.getByLabel("Short link slug").fill("synthetic-new");
+    const create = page.getByRole("button", { name: "Create trip" });
+    await create.click();
+    try {
+      await expect.poll(() => state.calls.some(call => call.method === "POST" && call.path === "/api/v1/trips")).toBe(true);
+      await page.getByRole("button", { name: "Manage" }).click();
+      await expect(page.getByText("Synthetic dashboard member — owner")).toBeVisible();
+    } finally {
+      release();
+    }
+    await expect(create).toBeEnabled();
+    if (status === 409) await expect(page.getByRole("alert")).toHaveText("This short link is already in use.");
+    else await expect(page.getByRole("alert")).toHaveCount(0);
     await expect(page.getByText("Synthetic dashboard member — owner")).toBeVisible();
-  } finally {
-    release();
-  }
-  await expect(create).toBeEnabled();
-  await expect(page.getByText("Synthetic dashboard member — owner")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Synthetic dashboard trip" })).toBeVisible();
-});
+    await expect(page.getByRole("link", { name: "Synthetic dashboard trip" })).toBeVisible();
+  });
+}
 
 test("dashboard ignores a delayed selection when a refresh denies access", async ({ page }) => {
   const state = await dashboard(page, trip());

@@ -169,10 +169,13 @@ public static class ManualReservations
     internal static string? SafeSourceUrl(string? value) =>
         value is { Length: > 0 and <= 2048 } && Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
         uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
-        Uri.CheckHostName(uri.Host) == UriHostNameType.Dns && !PrivateIdentifier(Uri.UnescapeDataString(uri.AbsolutePath), sourcePath: true)
+        Uri.CheckHostName(uri.Host) == UriHostNameType.Dns && !PrivateSourcePath(Uri.UnescapeDataString(uri.AbsolutePath))
             ? uri.AbsoluteUri : null;
-    private static bool PrivateIdentifier(string? value, bool sourcePath = false) => value is not null && (Private.IsMatch(value) ||
-        ReferenceShape.IsMatch(value) || ReferenceShape.IsMatch((sourcePath ? value.Replace('/', ' ') : value).Replace('-', ' ').Replace('_', ' ')));
+    // A percent escape that survives one decode could hide an identifier from the patterns.
+    private static bool PrivateSourcePath(string path) => Regex.IsMatch(path, "%[0-9A-Fa-f]{2}") ||
+        PrivateIdentifier(path) || PrivateIdentifier(path.Replace('/', ' '));
+    private static bool PrivateIdentifier(string? value) => value is not null && (Private.IsMatch(value) ||
+        ReferenceShape.IsMatch(value) || ReferenceShape.IsMatch(value.Replace('-', ' ').Replace('_', ' ')));
     private static bool Text(string? value, int max) => value is not null && value.Trim().Length is >= 1 && value.Trim().Length <= max && !PrivateIdentifier(value);
     private static bool Times(string? starts, string? ends, string? zone)
     {

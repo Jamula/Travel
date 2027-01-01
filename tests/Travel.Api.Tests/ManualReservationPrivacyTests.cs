@@ -24,6 +24,10 @@ public sealed class ManualReservationPrivacyTests
     {
         Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/pnr/TEST12"));
         Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/booking_ref/TEST12"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/pnr/AB-12"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/passenger/name/Synthetic"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/private/document/abc"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/pnr%252FTEST12"));
         Assert.AreEqual("https://example.test/booking/details", ManualReservations.SafeSourceUrl("https://example.test/booking/details"));
     }
 
