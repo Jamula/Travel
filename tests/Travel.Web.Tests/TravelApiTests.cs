@@ -2770,6 +2770,25 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Replay_obsolete_403_never_clears_a_newer_reconnect_queue()
+    {
+        var runtime = new PrivateRuntime { Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)] };
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+            request.RequestUri!.AbsolutePath == "/api/v1/auth/session" ? JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""") :
+                new HttpResponseMessage(HttpStatusCode.Forbidden))) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var current = true;
+        runtime.Pause = identifier =>
+        {
+            if (identifier == "Travel.measure") current = false;
+            return Task.CompletedTask;
+        };
+        var result = await api.ReplayAsync("synthetic-user", "trip", false, () => current);
+        Assert.AreEqual(0, result);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.clearQueue"));
+    }
+
+    [TestMethod]
     public async Task Document_denial_revalidates_authorization_before_private_cleanup()
     {
         var runtime = new PrivateRuntime();

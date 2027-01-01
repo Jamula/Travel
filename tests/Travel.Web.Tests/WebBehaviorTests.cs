@@ -863,6 +863,25 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_access_denial_rechecks_older_authorization_and_preserves_restored_parent()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        host.ParentStatus = 200;
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        host.ParentStatus = 404;
+        var pending = host.Invoke<Trip>("AccessDenied", "trip", 404, navigation, false, version, host.Api.AuthorizationGeneration);
+        await Task.Delay(100);
+        host.ParentStatus = 200;
+        host.Api.EndReconnect("trip", reconnect);
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Requests.Any(path => path == "/api/v1/trips/trip"));
+    }
+
+    [TestMethod]
     public async Task Trip_disposed_reconnect_parent_denials_route_through_session_and_trip_cleanup()
     {
         foreach (var status in new[] { 401, 404 })
