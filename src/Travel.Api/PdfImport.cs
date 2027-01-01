@@ -712,7 +712,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             var label = KnownLabelPrefix(string.Join(' ', words.Skip(index)));
             if (label is null) continue;
             var offset = index + label.Split(' ').Length;
-            if (offset < words.Length && words[offset].All(char.IsDigit)) offset++;
+            if (IsPassengerOccurrence(label) && offset + 1 < words.Length && words[offset].All(char.IsDigit)) offset++;
             if (offset < words.Length) return string.Join(' ', words.Skip(offset));
         }
         return null;
@@ -2052,12 +2052,16 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             if (index > 0 && label.Equals("Guest", StringComparison.OrdinalIgnoreCase) &&
                 index + 1 < words.Length && words[index + 1].Equals("House", StringComparison.OrdinalIgnoreCase)) continue;
             var labelWords = label.Split(' ').Length;
-            if (index + labelWords + 1 < words.Length && words[index + labelWords].All(char.IsDigit)) labelWords++;
+            if (IsPassengerOccurrence(label) && index + labelWords + 1 < words.Length && words[index + labelWords].All(char.IsDigit)) labelWords++;
             var suffix = string.Join(' ', words.Skip(index + labelWords));
             if (text is null ? suffix.Length != 0 : suffix.Equals(text, StringComparison.OrdinalIgnoreCase)) return true;
         }
         return false;
     }
+
+    private static bool IsPassengerOccurrence(string label) =>
+        label.Equals("Passenger", StringComparison.OrdinalIgnoreCase) || label.Equals("Guest", StringComparison.OrdinalIgnoreCase) ||
+        label.Equals("Passenger name", StringComparison.OrdinalIgnoreCase) || label.Equals("Guest name", StringComparison.OrdinalIgnoreCase);
 
     private static string LineLabel(string line)
     {
