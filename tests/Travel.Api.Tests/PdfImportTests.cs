@@ -4496,6 +4496,10 @@ public sealed class PdfImportTests
         Assert.AreEqual("Seaside Guest House", guestHouse.Single().Fields.Single(field => field.Name == "property").Value);
         var phrase = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Ada Lovelace", "Property: Ada Lovelace Hotel"])]);
         Assert.IsFalse(phrase.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var whitespace = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Alice Smith", "Property: Room Alice  Smith"])]);
+        Assert.IsFalse(whitespace.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var amy = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Amy Smith", "Property: Amy"])]);
+        Assert.IsFalse(amy.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
         var hyphen = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger - name Alice Smith", "Property: Smith"])]);
         Assert.IsFalse(hyphen.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
         var bareHyphen = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger - name", "Alice Smith", "Property: Smith"])]);
@@ -4566,6 +4570,31 @@ public sealed class PdfImportTests
             """;
         var ambiguity = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = overlaps }));
         Assert.AreEqual("pdf_unsupported_layout", ambiguity.Code);
+        var nested = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = overlaps
+            .Replace("\"offset\":20,\"length\":10", "\"offset\":10,\"length\":1", StringComparison.Ordinal) }));
+        Assert.AreEqual("pdf_unsupported_layout", nested.Code);
+        const string closing = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var closed = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = closing }));
+        Assert.AreEqual("pdf_unsupported_layout", closed.Code);
+        const string standaloneClosing = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var standalone = await ReadLayout(new FakeHandler { Layout = standaloneClosing });
+        Assert.IsTrue(standalone.Single().Lines.Contains("Category: [unknown]"));
     }
 
     [TestMethod]
