@@ -2718,6 +2718,43 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Replay_authorization_and_generation_changes_stop_each_pending_mutation_phase()
+    {
+        var runtime = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""");
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        runtime.Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        for (var stop = 1; stop <= 3; stop++)
+        {
+            var phase = 0;
+            var limit = stop;
+            Assert.AreEqual(0, await api.ReplayAsync("synthetic-user", "trip", false, () => ++phase <= limit));
+        }
+        runtime.Queue = [new("unknown", "unknown", JsonSerializer.SerializeToElement(new { }), false)];
+        Assert.AreEqual(0, await api.ReplayAsync("synthetic-user", "trip", false, () => true));
+        Assert.IsTrue(runtime.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+    }
+
+    [TestMethod]
+    public async Task Document_denial_revalidates_authorization_before_private_cleanup()
+    {
+        var runtime = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+            request.RequestUri!.AbsolutePath.EndsWith("/documents") ? new HttpResponseMessage(HttpStatusCode.Unauthorized) :
+                JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""))) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var result = await api.DocumentsAsync("trip");
+        Assert.AreEqual(401, result.Status);
+        Assert.AreEqual(401, result.AccessStatus);
+        Assert.IsTrue(runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Replay_and_template_send_cover_missing_runtime_session_mismatch_and_error_envelopes()
     {
         var offline = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") })) { BaseAddress = new Uri("https://travel.test/") });

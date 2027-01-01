@@ -210,6 +210,35 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public async Task Reservation_delayed_parent_denial_rechecks_newer_generation_before_cleanup()
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new Runtime();
+        var user = "first";
+        var api = new TravelApi(new HttpClient(new Handler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return Task.FromResult(JsonResponse(JsonSerializer.Serialize(new { userId = user, csrfToken = "synthetic-csrf" })));
+            if (path.EndsWith("/reservation-editor"))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var list = api.ReservationsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        user = "second";
+        await api.SessionAsync();
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(404, result.Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     [DataRow(401, "Travel.clearPrivate")]
     [DataRow(404, "Travel.forgetTrip")]
     public async Task Reservation_list_guards_delayed_denial_after_an_account_switch(int status, string cleanup)

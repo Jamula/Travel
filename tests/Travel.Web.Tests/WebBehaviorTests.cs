@@ -831,6 +831,38 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_access_denial_rechecks_same_route_and_disposed_session_generations()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        host.ParentStatus = 404;
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 404, navigation, false, version - 1, host.Api.AuthorizationGeneration));
+        host.ParentStatus = 200;
+        host.Set<Trip>("disposed", true);
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 401, navigation, false, null, null));
+        host.Set<Trip>("disposed", false);
+        host.SessionStatus = 401;
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 401, navigation, false, version, host.Api.AuthorizationGeneration));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_denial_when_page_is_not_current_does_not_restore_stale_state()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        host.SessionStatus = 401;
+        host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        await host.Invoke<Trip>("ReadinessAccessDenied", "trip", 401);
+        host.Api.EndReconnect("trip", reconnect);
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Trip_stale_reconnect_401_revalidates_the_current_session_without_clearing()
     {
         await using var host = new Host();
