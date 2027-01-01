@@ -141,7 +141,7 @@ globalThis.Travel = {
     readinessRequested = false;
   },
   supersedeReconnect(trip) { if (trip === reconnectTrip) releaseReconnectReadiness(reconnectPending); },
-  reconnectReadinessReady(trip) { if (trip === undefined || trip === reconnectTrip) releaseReconnectReadiness(reconnectPending); },
+  reconnectReadinessReady(trip, sequence) { if ((trip === undefined || trip === reconnectTrip) && (sequence === undefined || sequence === reconnectPending)) releaseReconnectReadiness(sequence ?? reconnectPending); },
   watchReadiness(reference, delay) {
     readinessReference = reference;
     if (readinessTimer) clearTimeout(readinessTimer);
@@ -163,7 +163,7 @@ globalThis.addEventListener("online", () => {
   reconnectPending = sequence;
   revalidateReadiness();
   // Readiness can purge a removed trip; wait for replay dispatch, not for its response.
-  reconnectReference.invokeMethodAsync("Reconnect").catch(() => {}).finally(() => releaseReconnectReadiness(sequence));
+  reconnectReference.invokeMethodAsync("ReconnectWithSequence", sequence).catch(() => {}).finally(() => releaseReconnectReadiness(sequence));
 });
 globalThis.addEventListener("offline", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Disconnected").catch(() => {}); });
 globalThis.addEventListener("focus", () => { if (!document.hidden) revalidateReadiness(); });

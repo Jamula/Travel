@@ -439,7 +439,8 @@ else if (trip is not null)
         });
     }
 
-    protected override async Task OnParametersSetAsync()
+    protected override Task OnParametersSetAsync() => LoadParameters(false);
+    private async Task LoadParameters(bool preserveReconnect)
     {
         var generation = ++pageGeneration;
         var tripId = Id;
@@ -477,7 +478,8 @@ else if (trip is not null)
         archiveLessons = null;
         archiveError = null;
         ClearTrip(0);
-        SupersedePageReconnect(tripId);
+        if (preserveReconnect) refreshVersion--;
+        if (!preserveReconnect) SupersedePageReconnect(tripId);
         _ = SetReconnectTrip(tripId);
         var version = refreshVersion;
         var navigation = navigationVersion;
@@ -528,7 +530,7 @@ else if (trip is not null)
         if (status == 404) ResetItinerary();
         if (trip?.Role != "owner") ResetImport();
         if (await AccessDenied(tripId, result.Status, navigation)) { if (Current(tripId, navigation)) loading = false; return; }
-        if (trip is not null) await Refresh();
+        if (trip is not null) await Refresh(preserveReconnect);
         if (status == 0 && offline.Enabled)
         {
             var cached = await Api.ItineraryAsync(tripId, false);
@@ -560,11 +562,17 @@ else if (trip is not null)
         pageReconnect = null;
         try { _ = JS.InvokeVoidAsync("Travel.supersedeReconnect", trip); } catch (JSException) { }
     }
-    [JSInvokable] public async Task Reconnect()
+    [JSInvokable] public Task Reconnect() => Reconnect(null);
+    [JSInvokable] public async Task ReconnectWithSequence(long sequence)
+    {
+        await ReconnectCoreSequence(sequence);
+    }
+    private Task Reconnect(long? sequence) => ReconnectCoreSequence(sequence);
+    private async Task ReconnectCoreSequence(long? sequence)
     {
         if (Id.Length == 0 || disposed) return;
         var tripId = Id;
-        var reconnect = Api.BeginReconnect(tripId);
+        var reconnect = Api.BeginReconnect(tripId, sequence);
         pageReconnect = (tripId, reconnect);
         try { await ReconnectCore(tripId); }
         finally
@@ -582,7 +590,7 @@ else if (trip is not null)
         var parent = await Api.TripAsync(tripId, false);
         if (disposed)
         {
-            if (parent.Status == 404) await Api.ForgetTripAsync(tripId, authorization);
+            if (parent.Status is 401 or 404) await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
             return;
         }
         if (!CurrentRequest(tripId, navigation, version, authorization))
@@ -603,7 +611,7 @@ else if (trip is not null)
         else if (parent.IsSuccess && hiddenDeniedTrip == tripId)
         {
             hiddenDeniedTrip = null;
-            await OnParametersSetAsync();
+            await LoadParameters(preserveReconnect: true);
             if (Current(tripId, navigation)) StateHasChanged();
         }
     }
@@ -667,7 +675,7 @@ else if (trip is not null)
         var navigation = navigationVersion;
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;
-        if (access == 401 && pageReconnect is not null)
+        if (access == 401)
         {
             await AccessDenied(id, 401, navigation, false, version, authorization);
             if (CurrentRequest(id, navigation, version, authorization)) { user = null; ResetImport(); ClearTrip(401); offline = new(false, 0, false); loading = false; StateHasChanged(); }
@@ -678,6 +686,12 @@ else if (trip is not null)
             if (refreshed.IsSuccess) return;
             if (refreshed.Status is not (401 or 403 or 404)) return;
             access = refreshed.Status;
+        }
+        if (access == 401)
+        {
+            await AccessDenied(id, 401, navigation, false, version, authorization);
+            if (CurrentRequest(id, navigation, version, authorization)) { user = null; ResetImport(); ClearTrip(401); offline = new(false, 0, false); loading = false; StateHasChanged(); }
+            return;
         }
         if (!CurrentRequest(id, navigation, version, authorization)) return;
         ResetImport();
@@ -722,32 +736,33 @@ else if (trip is not null)
             if (Current(id, navigation) && authorization == Api.AuthorizationGeneration) await Api.ForgetTripAsync(id, authorization);
         }
     }
-    private async Task<ApiResult<ItineraryResult>> Refresh()
+    private Task<ApiResult<ItineraryResult>> Refresh() => Refresh(false);
+    private async Task<ApiResult<ItineraryResult>> Refresh(bool preserveReconnect)
     {
         var tripId = Id;
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
-        var pendingReplay = Api.ReconnectReplayAsync(tripId);
+        var pendingReplay = Api.ReconnectOperationAsync(tripId);
         if (pendingReplay is null)
         {
-            if (pageReconnect is not null) SupersedePageReconnect(tripId);
-            return await RefreshCore(tripId, navigation, ++refreshVersion, authorization);
+            if (!preserveReconnect && pageReconnect is not null) SupersedePageReconnect(tripId);
+            return await RefreshCore(tripId, navigation, preserveReconnect ? refreshVersion : ++refreshVersion, authorization);
         }
-        if (pageReconnect is { } current && current.Trip == tripId && pendingReplay is not null)
+        if (pageReconnect is { } current && current.Trip == tripId)
         {
             var version = refreshVersion;
-            return await RefreshAfterReconnect(tripId, navigation, version, authorization);
+            return await RefreshAfterReconnect(tripId, navigation, version, authorization, preserveReconnect);
         }
-        return await RefreshCore(tripId, navigation, ++refreshVersion, authorization);
+        return await RefreshCore(tripId, navigation, preserveReconnect ? refreshVersion : ++refreshVersion, authorization);
     }
-    private async Task<ApiResult<ItineraryResult>> RefreshAfterReconnect(string tripId, int navigation, int version, int authorization)
+    private async Task<ApiResult<ItineraryResult>> RefreshAfterReconnect(string tripId, int navigation, int version, int authorization, bool preserveReconnect = false)
     {
-        var replay = Api.ReconnectReplayAsync(tripId);
-        if (replay is not null && !replay.IsCompleted)
+        var replay = Api.ReconnectOperationAsync(tripId);
+        if (replay is not null && !replay.IsCompleted && !preserveReconnect)
         {
             await replay;
         }
-        if (version == refreshVersion) version = ++refreshVersion;
+        if (version == refreshVersion && !preserveReconnect) version = ++refreshVersion;
         if (!CurrentRequest(tripId, navigation, version, authorization)) return new(0, null, null);
         return await RefreshCore(tripId, navigation, version, authorization);
     }
@@ -1250,16 +1265,18 @@ else if (trip is not null)
                 }
                 result = result with { Status = refreshed.Status };
             }
-            if (!CurrentRequest(tripId, navigation, version, authorization)) return;
+            if (!CurrentRequest(tripId, navigation, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
             if (result.Status == 404 && current is not null)
             {
                 var access = await Api.TripAsync(tripId, false);
+                if (!CurrentRequest(tripId, navigation, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
                 if (access.IsSuccess) { itineraryError = result.Error; pendingItineraryKey = null; pendingItineraryFingerprint = null; busy = false; return; }
                 if (access.Status == 0 || access.Status >= 500) { itineraryError = result.Error; busy = false; return; }
                 if (access.Status is 401 or 403 or 404) result = result with { Status = access.Status };
             }
-            if (result.Status == 401) { await AccessDenied(tripId, 401, navigation, false, version, authorization); if (CurrentRequest(tripId, navigation, version, authorization)) { status = 401; trip = null; } busy = false; return; }
+            if (result.Status == 401) { await AccessDenied(tripId, 401, navigation, false, version, authorization); if (CurrentRequest(tripId, navigation, version, authorization)) { status = 401; trip = null; } if (Current(tripId, navigation)) busy = false; return; }
             await Api.ForgetTripAsync(tripId, authorization);
+            if (!CurrentRequest(tripId, navigation, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
             status = result.Status;
             trip = null; itinerary = null; itineraryDetails = null; messages = null; history = null; conflicts = null;
             offline = new(false, 0, false); title = null; notice = null; itineraryOwner = null; CancelEdit(); ResetItinerary();
@@ -1603,8 +1620,8 @@ else if (trip is not null)
             else importNotice = null;
             if (draft.State is "committed" or "rolled_back")
             {
-                var itineraryTask = Api.ItineraryDetailsAsync(tripId);
-                var historyTask = Api.HistoryAsync(tripId);
+                var itineraryTask = Api.ItineraryDetailsAsync(tripId, false);
+                var historyTask = Api.HistoryAsync(tripId, false);
                 await Task.WhenAll(itineraryTask, historyTask);
                 if (!CurrentImport(tripId, owner, generation)) return;
                 var itineraryResult = itineraryTask.Result;

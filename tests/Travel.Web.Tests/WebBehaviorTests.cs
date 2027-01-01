@@ -863,6 +863,21 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_disposed_reconnect_parent_denials_route_through_session_and_trip_cleanup()
+    {
+        foreach (var status in new[] { 401, 404 })
+        {
+            await using var host = new Host();
+            await host.Render<Trip>(("Id", "trip"));
+            host.ParentStatus = status;
+            host.SessionStatus = status == 401 ? 401 : 200;
+            host.Set<Trip>("disposed", true);
+            await host.Invoke<Trip>("CheckReconnectAccess");
+            Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == (status == 401 ? "Travel.clearPrivate" : "Travel.forgetTrip")));
+        }
+    }
+
+    [TestMethod]
     public async Task Trip_stale_reconnect_401_revalidates_the_current_session_without_clearing()
     {
         await using var host = new Host();
