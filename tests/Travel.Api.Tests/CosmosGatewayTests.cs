@@ -44,6 +44,30 @@ public sealed class CosmosGatewayTests
             generation, null, null, trip, owner, trip, owner, generation], default)).Rows.Count);
 
     [TestMethod]
+    public async Task TripIt_draft_save_is_fenced_against_credential_replacement_before_commit()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string future = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("tripit-recovery"), now, future);
+        await SaveDraftCredential(gateway, trip, owner, now, 0);
+        store.BeforeCommit = async writes =>
+        {
+            Assert.IsTrue(writes.Any(write => write.Item.Type == "tripit-draft"));
+            store.BeforeCommit = null;
+            Assert.AreEqual(1, (await new CosmosGateway(store).Query(TripItStatement("SaveState"), ["draft-access", trip, owner, "access", "replaced", "secret", now, now,
+                0, null, null, trip, owner, trip, owner, 0], default)).Rows.Count);
+        };
+        var saved = await gateway.Query(TripItStatement("SaveDraft"), ["draft", trip, owner, "100", "{}", now, now, 0, trip, owner, trip, owner, 0, "draft-access", "token"], default);
+        Assert.AreEqual(0, saved.Rows.Count);
+        Assert.AreEqual(1, store.RejectedCommits);
+        Assert.IsFalse(store.Snapshot().Any(item => item.Type == "tripit-draft"));
+    }
+
+    [TestMethod]
     public async Task TripIt_cleanup_uses_bounded_index_queries_instead_of_trip_wide_lists()
     {
         var store = new FakeCosmosStore();
