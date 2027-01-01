@@ -579,7 +579,11 @@ else if (trip is not null)
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;
         var parent = await Api.TripAsync(tripId, false);
-        if (disposed) return;
+        if (disposed)
+        {
+            if (parent.Status == 404) await Api.ForgetTripAsync(tripId, authorization);
+            return;
+        }
         if (!CurrentRequest(tripId, navigation, version, authorization))
         {
             if (parent.Status is 401 or 404) await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);

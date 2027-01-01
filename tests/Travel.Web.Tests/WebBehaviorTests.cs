@@ -595,6 +595,93 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(401)]
+    [DataRow(403)]
+    [DataRow(404)]
+    public async Task Trip_reconnect_access_checks_current_denials_and_hides_without_clearing_queue(int access)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Runtime.OfflineEnabled = true;
+        host.Runtime.Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        host.ParentStatus = access;
+        host.SessionStatus = access == 401 ? 401 : 200;
+        await host.Invoke<Trip>("CheckReconnectAccess");
+        Assert.AreEqual(access, host.Field<Trip, int>("status"));
+        Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.dequeue"));
+        if (access == 401) Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        if (access is 403 or 404) Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_access_checks_stale_and_disposed_parent_without_touching_the_current_page()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.ParentStatus = 404;
+        var pending = host.Invoke<Trip>("CheckReconnectAccess");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("disposed", true);
+        release.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+        Assert.IsNull(host.Field<Trip, string>("hiddenDeniedTrip"));
+
+        await using var stale = new Host();
+        await stale.Render<Trip>(("Id", "trip"));
+        var staleStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var staleRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        stale.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !staleStarted.Task.IsCompleted)
+            {
+                staleStarted.TrySetResult();
+                await staleRelease.Task;
+            }
+        };
+        stale.ParentStatus = 404;
+        var stalePending = stale.Invoke<Trip>("CheckReconnectAccess");
+        await staleStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        stale.Parameter<Trip>("Id", "other");
+        stale.Set<Trip>("navigationVersion", stale.Field<Trip, int>("navigationVersion") + 1);
+        staleRelease.SetResult();
+        await stalePending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(stale.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+        Assert.IsNull(stale.Field<Trip, string>("hiddenDeniedTrip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_access_notification_hides_provisionally_and_restores_on_parent_success()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Runtime.OfflineEnabled = true;
+        host.Runtime.Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        await host.Invoke<Trip>("OnTripAccessDenied", "other", 404);
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+        await host.Invoke<Trip>("OnTripAccessDenied", "trip", 404);
+        Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
+        Assert.AreEqual("trip", host.Field<Trip, string>("hiddenDeniedTrip"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.dequeue" or "Travel.clearPrivate"));
+        host.ParentStatus = 200;
+        await host.Invoke<Trip>("CheckReconnectAccess");
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+        Assert.IsNull(host.Field<Trip, string>("hiddenDeniedTrip"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.dequeue" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Trip_stale_reconnect_401_revalidates_the_current_session_without_clearing()
     {
         await using var host = new Host();
