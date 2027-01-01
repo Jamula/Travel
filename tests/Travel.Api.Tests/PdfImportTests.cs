@@ -3544,6 +3544,61 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Multi_category_segments_reject_intervening_bookings_and_preserve_safe_segments()
+    {
+        const string split = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: ground","spans":[{"offset":50,"length":16}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":8}]},
+                {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":6}]},
+                {"rowIndex":0,"columnIndex":2,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":0,"columnIndex":3,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":80,"length":3}]},
+                {"rowIndex":0,"columnIndex":4,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":100,"length":8}]},
+                {"rowIndex":0,"columnIndex":5,"content":"lodging","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":110,"length":7}]},
+                {"rowIndex":0,"columnIndex":6,"content":"Property","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":120,"length":8}]},
+                {"rowIndex":0,"columnIndex":7,"content":"Hilton","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":130,"length":6}]}
+              ]}]}}
+            """;
+        var crossed = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = split }));
+        Assert.AreEqual("pdf_unsupported_layout", crossed.Code);
+        var safeLayout = split.Replace("Category: ground", "Notes", StringComparison.Ordinal);
+        var safe = await ReadLayout(new FakeHandler { Layout = safeLayout });
+        Assert.IsTrue(PdfCandidates.Extract(safe).Any(item => item.Type == "flight"));
+        Assert.IsTrue(PdfCandidates.Extract(safe).Any(item => item.Type == "lodging"));
+    }
+
+    [TestMethod]
+    public async Task Raw_categories_before_a_positioned_value_and_unpositioned_pairs_are_fenced()
+    {
+        const string positioned = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: lodging","spans":[{"offset":50,"length":17}]},
+              {"content":"SIN","spans":[{"offset":100,"length":3}]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":100,"length":3}]}
+              ]}]}}
+            """;
+        var crossed = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = positioned }));
+        Assert.AreEqual("pdf_unsupported_layout", crossed.Code);
+        const string unpositioned = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: lodging"},{"content":"Property:"},{"content":"Alice Smith"}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var ambiguous = await ReadLayout(new FakeHandler { Layout = unpositioned });
+        Assert.IsFalse(PdfCandidates.Extract(ambiguous).Any(item => item.Fields.Any(field => field.Name == "property" && field.Value is not null)));
+    }
+
+    [TestMethod]
     public async Task Positioned_and_unpositioned_private_copies_preserve_independent_properties()
     {
         const string positioned = """
