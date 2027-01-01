@@ -30,7 +30,7 @@ async function collaboration(page) {
     archived: false, title: "Synthetic collaboration trip", memories: [], lessons: [], archiveRequests: [], tripRequests: 0, sessionRequests: 0,
     messagesAccess: 200, mutationAccess: 200, messages: [messageView("synthetic-existing-message", sharedMessage)], attempts: [], committed: [], conflict: false, readinessReads: 0, documentReads: 0, sessionAtReplay: 0,
     readinessStatus: 200, documentStatus: 200, readinessEvidence: null, documentEvidence: null, expiryMs: null,
-    secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [], secondReadinessReads: 0, secondDocumentReads: 0,
+    secondAccess: 200, secondTripRequests: 0, secondEditStatus: 200, secondMessages: [], editRequests: [], secondReadinessReads: 0, secondDocumentReads: 0, secondRole: "editor",
     holdMutation: false, mutationStarted: false, mutationReleased: false, releaseMutation: null, pendingMutationStatus: 200,
     itineraryReads: 0, denyItineraryOn: 0, denyItineraryStatus: 200,
     holdSecondTrip: false, secondTripStarted: false, releaseSecondTrip: null,
@@ -84,7 +84,7 @@ async function collaboration(page) {
           await new Promise(resolve => { state.releaseSecondTrip = resolve; });
         }
         if (state.secondAccess !== 200) return denied(state.secondAccess);
-        return json({ id: secondTripId, slug: "synthetic-second", title: "Synthetic second trip", revision: 1, role: "editor", archivedAt: timestamp });
+        return json({ id: secondTripId, slug: "synthetic-second", title: "Synthetic second trip", revision: 1, role: state.secondRole, archivedAt: timestamp });
       }
       if (path.endsWith("/messages") && method === "POST") {
         const body = request.postDataJSON();
@@ -1210,6 +1210,40 @@ test("an outstanding document denial waits for reconnect replay before purging t
   }
 });
 
+test("an outstanding reservation denial waits for reconnect replay before purging the queue", async ({ page }) => {
+  const state = await collaboration(page);
+  await openTrip(page);
+  await optIn(page);
+  state.holdRead = "reservation-editor";
+  state.holdReadStatus = 404;
+  await page.getByRole("button", { name: "Refresh reservations" }).click();
+  await expect.poll(() => state.readStarted).toBe(true);
+  state.network = false;
+  await queueMessage(page);
+  const queued = await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId });
+  state.network = true;
+  state.access = 404;
+  state.holdSession = true;
+  state.holdSessionStatus = 200;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  try {
+    await expect.poll(() => state.sessionStarted).toBe(true);
+    state.releaseRead();
+    await expect.poll(() => state.readReleased).toBe(true);
+    expect(await page.evaluate(({ user, trip }) => window.Travel.queue(user, trip), { user, trip: tripId })).toHaveLength(1);
+    expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key]);
+    state.releaseSession();
+    await expect.poll(() => state.attempts.filter(item => item.body.body === offlineMessage).length).toBe(2);
+    expect(state.attempts.filter(item => item.body.body === offlineMessage).map(item => item.body.idempotencyKey)).toEqual([queued[0].key, queued[0].key]);
+    await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: false, pending: 0, conflict: false });
+    expect(state.committed).toHaveLength(0);
+  } finally {
+    state.releaseRead?.();
+    state.releaseSession?.();
+  }
+});
+
 test("checklist retry buttons cannot bypass a held reconnect session probe", async ({ page, context }) => {
   const state = await collaboration(page);
   state.readinessStatus = 503;
@@ -1290,6 +1324,48 @@ test("navigation to B releases A's held reconnect gate for B readiness", async (
   } finally { state.releaseSession?.(); }
 });
 
+test("navigation resets A's data and role before B's parent request completes", async ({ page }) => {
+  const state = await collaboration(page);
+  await openTrip(page);
+  await expect(page.getByText(sharedMessage, { exact: false })).toBeVisible();
+  await expect(page.getByText("Add a reservation", { exact: true })).toBeVisible();
+  state.secondRole = "viewer";
+  state.holdSecondTrip = true;
+  await page.evaluate(id => Blazor.navigateTo(`/trips/${id}`), secondTripId);
+  try {
+    await expect.poll(() => state.secondTripStarted).toBe(true);
+    await expect(page.getByText("Loading trip…", { exact: true })).toBeVisible();
+    await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Add a reservation", { exact: true })).toHaveCount(0);
+    state.releaseSecondTrip();
+    await expect(page.getByRole("heading", { name: "Synthetic second trip" })).toBeVisible();
+    await expect(page.getByText("Add a reservation", { exact: true })).toHaveCount(0);
+    await expect(page.getByText(sharedMessage, { exact: false })).toHaveCount(0);
+  } finally { state.releaseSecondTrip?.(); }
+});
+
+test("leaving and reopening A releases the disposed page's held reconnect gate", async ({ page }) => {
+  const state = await collaboration(page);
+  await openTrip(page);
+  await optIn(page);
+  const baseline = [state.readinessReads, state.documentReads];
+  state.holdSession = true;
+  state.holdSessionStatus = 200;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  try {
+    await expect.poll(() => state.sessionStarted).toBe(true);
+    await navigateList(page);
+    await page.evaluate(id => Blazor.navigateTo(`/trips/${id}`), tripId);
+    await expect(page.getByRole("heading", { name: "Synthetic collaboration trip" })).toBeVisible();
+    await expect.poll(() => state.readinessReads).toBeGreaterThan(baseline[0]);
+    await expect.poll(() => state.documentReads).toBeGreaterThan(baseline[1]);
+    expect(state.sessionReleased).toBe(false);
+    await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), tripId)).toEqual({ enabled: true, pending: 0, conflict: false });
+    state.releaseSession();
+    await expect.poll(() => state.sessionReleased).toBe(true);
+  } finally { state.releaseSession?.(); }
+});
+
 test("local expiry still normalizes evidence while reconnect session preflight is held", async ({ page }) => {
   const state = await collaboration(page);
   state.expiryMs = 7000;
@@ -1299,6 +1375,10 @@ test("local expiry still normalizes evidence while reconnect session preflight i
   const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
   await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(2);
   const baseline = [state.readinessReads, state.documentReads];
+  await page.evaluate(() => {
+    window.syntheticHidden = true;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => window.syntheticHidden });
+  });
   state.holdSession = true;
   state.holdSessionStatus = 200;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
@@ -1309,6 +1389,7 @@ test("local expiry still normalizes evidence while reconnect session preflight i
     await expect(checklist.getByText("Source freshness: Stale.", { exact: true })).toHaveCount(2);
     expect(state.sessionReleased).toBe(false);
     expect([state.readinessReads, state.documentReads]).toEqual(baseline);
+    await page.evaluate(() => { window.syntheticHidden = false; });
     state.releaseSession();
     await expect.poll(() => state.readinessReads).toBeGreaterThan(baseline[0]);
     await expect.poll(() => state.documentReads).toBeGreaterThan(baseline[1]);

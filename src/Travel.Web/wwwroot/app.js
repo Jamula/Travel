@@ -45,8 +45,8 @@ function releaseReconnectReadiness(sequence) {
   if (readinessRequested) { readinessRequested = false; revalidateReadiness(); }
 }
 function pollReadiness() {
+  if (readinessReference) readinessReference.invokeMethodAsync("Expire").catch(() => {});
   if (globalThis.document?.hidden) return;
-  if (reconnectPending && readinessReference) readinessReference.invokeMethodAsync("Expire").catch(() => {});
   revalidateReadiness();
 }
 async function clearPrivate() {

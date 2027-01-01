@@ -2537,6 +2537,28 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Readiness_waiting_for_reconnect_is_suppressed_when_invalidated()
+    {
+        var requests = new List<string>();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            requests.Add(request.RequestUri!.AbsolutePath);
+            return JsonResponse("""{"tripId":"trip"}""");
+        })) { BaseAddress = new Uri("https://travel.test/") });
+        var reconnect = api.BeginReconnect("trip");
+        var readiness = api.ReadinessAsync("trip");
+        Assert.IsFalse(readiness.IsCompleted);
+        api.InvalidateReadiness();
+        api.EndReconnect("trip", reconnect);
+        var result = await readiness.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, result.Status);
+        Assert.IsNull(result.Value);
+        Assert.IsEmpty(requests);
+        await api.ReadinessAsync("trip");
+        CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/readiness" }, requests);
+    }
+
+    [TestMethod]
     public async Task Replay_and_template_send_cover_missing_runtime_session_mismatch_and_error_envelopes()
     {
         var offline = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") })) { BaseAddress = new Uri("https://travel.test/") });

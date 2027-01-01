@@ -360,6 +360,7 @@ else if (trip is not null)
     private string? archiveError;
     private int refreshVersion, navigationVersion;
     private string? activeTrip, editingTrip;
+    private (string Trip, long Sequence)? pageReconnect;
     private bool disposed;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> offlineGates = new(StringComparer.Ordinal);
     private DotNetObjectReference<Trip>? reference;
@@ -423,15 +424,17 @@ else if (trip is not null)
         }
         if (activeTrip != Id)
         {
-            if (activeTrip is not null)
-            {
-                Api.SupersedeReconnect(activeTrip);
-                await SetReconnectTrip(Id);
-            }
+            var previousTrip = activeTrip;
             activeTrip = Id;
             navigationVersion++;
             busy = false;
             CancelEdit();
+            if (previousTrip is not null)
+            {
+                Api.SupersedeReconnect(previousTrip);
+                Api.InvalidateReadiness();
+                if (pageReconnect is { } reconnect && reconnect.Trip == previousTrip) pageReconnect = null;
+            }
         }
         loading = true;
         notice = null;
@@ -445,6 +448,7 @@ else if (trip is not null)
         archiveLessons = null;
         archiveError = null;
         ClearTrip(0);
+        _ = SetReconnectTrip(tripId);
         var version = refreshVersion;
         var navigation = navigationVersion;
         var authorization = Api.AuthorizationGeneration;
@@ -524,8 +528,13 @@ else if (trip is not null)
         if (Id.Length == 0 || disposed) return;
         var tripId = Id;
         var reconnect = Api.BeginReconnect(tripId);
+        pageReconnect = (tripId, reconnect);
         try { await ReconnectCore(tripId); }
-        finally { Api.EndReconnect(tripId, reconnect); }
+        finally
+        {
+            Api.EndReconnect(tripId, reconnect);
+            if (pageReconnect is { } current && current.Trip == tripId && current.Sequence == reconnect) pageReconnect = null;
+        }
     }
     private async Task ReconnectCore(string tripId)
     {
@@ -1582,6 +1591,8 @@ else if (trip is not null)
         disposed = true;
         navigationVersion++;
         refreshVersion++;
+        if (pageReconnect is { } reconnect) Api.EndReconnect(reconnect.Trip, reconnect.Sequence);
+        pageReconnect = null;
         Api.SessionRevoked -= OnSessionRevoked;
         Api.SessionUserChanged -= OnSessionUserChanged;
         if (reference is not null) { try { await JS.InvokeVoidAsync("Travel.stopReconnect"); } catch (JSException) { } reference.Dispose(); }

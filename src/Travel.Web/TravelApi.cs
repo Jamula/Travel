@@ -188,11 +188,12 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         return result;
     }
     public Task<ApiResult<TripReadiness>> ReadinessAsync(string trip) =>
-        ReconnectWait(trip) is { } gate ? ReadinessAfterReconnect(trip, gate) : ReadinessRequest(trip);
-    private async Task<ApiResult<TripReadiness>> ReadinessAfterReconnect(string trip, Task gate)
+        ReconnectWait(trip) is { } gate ? ReadinessAfterReconnect(trip, gate, readinessGeneration) : ReadinessRequest(trip);
+    private async Task<ApiResult<TripReadiness>> ReadinessAfterReconnect(string trip, Task gate, int generation)
     {
         await gate;
         await WaitForReconnect(trip);
+        if (generation != readinessGeneration) return new(0, null, null);
         return await ReadinessRequest(trip);
     }
     private Task<ApiResult<TripReadiness>> ReadinessRequest(string trip)

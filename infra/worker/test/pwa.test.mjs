@@ -123,8 +123,10 @@ test("readiness gates all triggers for the latest reconnect and releases at disp
     handlers.get("online")();
     triggers();
     assert.deepEqual(calls, ["reconnect"]);
+    document.hidden = true;
     timers.get(100)();
     assert.deepEqual(calls, ["reconnect", "expiry"]);
+    document.hidden = false;
     handlers.get("online")();
     pending[0]();
     await new Promise(resolve => setImmediate(resolve));
