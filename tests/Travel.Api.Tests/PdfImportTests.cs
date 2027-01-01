@@ -4615,6 +4615,56 @@ public sealed class PdfImportTests
         finally { release.TrySetResult(); }
     }
 
+    [TestMethod]
+    public void Whitespace_and_short_private_fragments_are_not_supported_properties()
+    {
+        var spaced = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Alice Smith", "Property: Room Alice  Smith", "Check-in: 2027-04-02"])]);
+        Assert.IsFalse(spaced.Any(item => item.Fields.Any(field => field.Name == "property" && field.Value is not null)));
+        var shortName = PdfCandidates.Extract([new(1, ["Category: lodging", "Passenger: Amy Smith", "Property: Amy", "Check-in: 2027-04-02"])]);
+        Assert.IsFalse(shortName.Any(item => item.Fields.Any(field => field.Name == "property" && field.Value is not null)));
+    }
+
+    [TestMethod]
+    public async Task Nested_spans_and_unpaired_categories_do_not_cross_bookings()
+    {
+        const string nested = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+              {"pageNumber":1,"lines":[{"content":"wide","spans":[{"offset":0,"length":100}]},{"content":"inner","spans":[{"offset":10,"length":1}]}]},
+              {"pageNumber":2,"lines":[{"content":"later","spans":[{"offset":50,"length":1}]}]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":50,"length":1}]}]}]}}
+            """;
+        var nestedFailure = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = nested }));
+        Assert.AreEqual("pdf_unsupported_layout", nestedFailure.Code);
+
+        const string unpaired = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":8}]},
+                {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":6}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":40,"length":8}]},
+                {"rowIndex":2,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":70,"length":6}]},
+                {"rowIndex":2,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":80,"length":3}]}
+              ]}]}}
+            """;
+        var unpairedFailure = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = unpaired }));
+        Assert.AreEqual("pdf_unsupported_layout", unpairedFailure.Code);
+
+        const string segments = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[
+                {"cells":[
+                  {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":0,"length":8}]},
+                  {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":6}]},
+                  {"rowIndex":0,"columnIndex":2,"content":"Origin","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":70,"length":6}]},
+                  {"rowIndex":0,"columnIndex":3,"content":"SIN","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":80,"length":3}]}
+                ]},
+                {"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category: ground","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":50,"length":16}]}]}
+              ]}}
+            """;
+        var segmentFailure = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = segments }));
+        Assert.AreEqual("pdf_unsupported_layout", segmentFailure.Code);
+    }
+
     private static AzurePdfLayoutProvider ApprovedProvider(FakeHandler handler) => new(new HttpClient(handler), Options.Create(new TravelOptions
     {
         PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
