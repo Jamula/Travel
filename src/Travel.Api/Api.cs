@@ -287,6 +287,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         drafts.ExtendLogout(scope, principal.UserId);
         drafts.QueueLogoutCleanup(principal.UserId, scope);
         var trips = drafts.LogoutTrips(scope).Take(PdfDraftStore.LogoutCheckLimit).ToArray();
+        if (trips.Length == 0) { Http.ClearCookies(context); return Http.Json(new { revoked = true }); }
         using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
         cleanup.CancelAfter(TimeSpan.FromSeconds(2));
         foreach (var tripId in trips)
