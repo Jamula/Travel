@@ -171,6 +171,24 @@ public sealed class TripItRevocationReviewTests
     }
 
     [TestMethod]
+    [DataRow("demote", false, 403, "forbidden")]
+    [DataRow("revoke", false, 409, "conflict")]
+    [DataRow("replace", true, 409, "conflict")]
+    public async Task Draft_pagination_stops_after_another_cosmos_client_changes_access(string change, bool select, int status, string code)
+    {
+        await using var fixture = new Fixture(true);
+        await fixture.SeedDraftAccess();
+        fixture.Handler.BeforeObjectPage = () => fixture.ChangeDraftAccess(change);
+        var result = await fixture.ReadDraft(select);
+        Assert.AreEqual(status, result.Status);
+        Assert.AreEqual(code, result.Body.GetProperty("error").GetProperty("code").GetString());
+        Assert.IsFalse(result.Body.TryGetProperty("items", out _));
+        Assert.IsFalse(result.Body.TryGetProperty("draft", out _));
+        Assert.AreEqual(1, fixture.Handler.ObjectPages);
+        Assert.IsFalse(fixture.HasStoredDraft);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Failed_retries_rotate_so_fresh_rows_are_not_starved_by_oldest_twenty_five(bool cosmos)
@@ -293,8 +311,33 @@ public sealed class TripItRevocationReviewTests
         }
 
         public Task<QueryResult> Query(string sql, object?[] args) => Gateway.Inner.Query(sql, args, default);
-        public async Task SeedAccess(string token, string secret) =>
-            await Query(Sql("SaveState"), [AccessId, Trip, Owner, "access", Encrypt(token, "token"), Encrypt(secret, "secret"), Future, Old, 0, null, null, Trip, Owner, Trip, Owner, 0]);
+        public async Task SeedAccess(string token, string secret, IWorkerGateway? writer = null) =>
+            Assert.HasCount(1, (await (writer ?? Gateway.Inner).Query(Sql("SaveState"),
+                [AccessId, Trip, Owner, "access", Encrypt(token, "token"), Encrypt(secret, "secret"), Future, Old, 0, null, null, Trip, Owner, Trip, Owner, 0], default)).Rows);
+        public async Task SeedDraftAccess()
+        {
+            store!.Seed("tripit-generation", [Trip, Owner], new { generation = 0 }, Trip);
+            await SeedAccess("synthetic-access", "synthetic-secret");
+        }
+        public async Task<Result> ReadDraft(bool select) =>
+            await Execute(select ? await service.Select(Trip, Owner, "100", default) :
+                await service.Preview(Trip, Owner, "100", default), Context());
+        public bool HasStoredDraft => store!.Snapshot().Values.Any(item => item.Type == "tripit-draft");
+        public async Task ChangeDraftAccess(string change)
+        {
+            var backing = store!;
+            var before = backing.Snapshot();
+            var writer = new CosmosGateway(backing);
+            if (change == "replace") await SeedAccess("synthetic-new-access", "synthetic-new-secret", writer);
+            else
+            {
+                var result = change == "demote"
+                    ? await writer.Query(SqlOther("ChangeMember"), [TokenService.NewId(), Owner, Trip, Owner, "viewer", Old, Trip, Other, Trip, Other, "viewer", Trip, Owner, Trip], default)
+                    : await writer.Query(Sql("Revoke"), [TokenService.NewId(), AccessId, Trip, Owner, Old, Trip, Owner], default);
+                Assert.HasCount(1, result.Rows);
+            }
+            backing.StalePointReads = before;
+        }
         public async Task<(string State, string Cookie)> Start()
         {
             var context = Context();
@@ -392,20 +435,30 @@ public sealed class TripItRevocationReviewTests
         public string Access { get; set; } = "access-token";
         public bool Fail { get; set; }
         public bool Terminal { get; set; }
+        public int ObjectPages { get; private set; }
+        public Func<Task>? BeforeObjectPage { get; set; }
         public List<string> Revocations { get; } = [];
         public List<CancellationToken> RevocationTokens { get; } = [];
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var path = request.RequestUri!.AbsolutePath;
-            if (path == "/oauth/request_token") return Task.FromResult(Text("oauth_token=request-token&oauth_token_secret=request-secret"));
-            if (path == "/oauth/access_token") return Task.FromResult(Text("oauth_token=" + Access + "&oauth_token_secret=access-secret"));
+            if (path == "/oauth/request_token") return Text("oauth_token=request-token&oauth_token_secret=request-secret");
+            if (path == "/oauth/access_token") return Text("oauth_token=" + Access + "&oauth_token_secret=access-secret");
             if (path == "/oauth/revoke")
             {
                 Revocations.Add(request.Headers.Authorization!.ToString());
                 RevocationTokens.Add(token);
-                return Task.FromResult(new HttpResponseMessage(Terminal ? HttpStatusCode.Forbidden : Fail ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK) { Content = new StringContent("") });
+                return new HttpResponseMessage(Terminal ? HttpStatusCode.Forbidden : Fail ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK) { Content = new StringContent("") };
             }
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (path.StartsWith("/v1/get/trip/", StringComparison.Ordinal))
+                return Text("""{"Trip":{"id":"100","display_name":"Synthetic trip"}}""");
+            if (path.StartsWith("/v1/list/object/", StringComparison.Ordinal))
+            {
+                ObjectPages++;
+                if (ObjectPages == 1 && BeforeObjectPage is { } action) await action();
+                return Text("""{"max_page":2,"NoteObject":{"id":"110","trip_id":"100"}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
         private static HttpResponseMessage Text(string text) => new(HttpStatusCode.OK) { Content = new StringContent(text) };
     }
@@ -413,8 +466,12 @@ public sealed class TripItRevocationReviewTests
     private sealed class Store : ICosmosStore
     {
         private readonly Dictionary<string, CosmosItem> items = new(StringComparer.Ordinal);
+        public IReadOnlyDictionary<string, CosmosItem>? StalePointReads { get; set; }
+        public IReadOnlyDictionary<string, CosmosItem> Snapshot() => new Dictionary<string, CosmosItem>(items, StringComparer.Ordinal);
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
-        public Task<CosmosItem?> Get(string id, CancellationToken token) => Task.FromResult(items.GetValueOrDefault(id));
+        public Task<CosmosItem?> Get(string id, CancellationToken token) =>
+            Task.FromResult((StalePointReads ?? items).GetValueOrDefault(id));
+        public Task<CosmosItem?> GetStrong(string id, CancellationToken token) => Task.FromResult(items.GetValueOrDefault(id));
         public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(items.ContainsKey(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? trip, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (trip is null || item.TripId == trip)).ToArray());

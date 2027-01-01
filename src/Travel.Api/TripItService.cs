@@ -599,7 +599,7 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     private async Task<bool> Owner(string trip, string user, CancellationToken token)
     {
         if (!Guid.TryParseExact(trip, "D", out _)) throw new TripItException(HttpStatusCode.NotFound, "not_found", "The resource was not found.");
-        var role = (await data.Query(Sql.Member, [trip, user], token)).First?.Text("role");
+        var role = (await data.Query(TripItSql.OwnerRole, [trip, user], token)).First?.Text("role");
         if (role is null) throw new TripItException(HttpStatusCode.NotFound, "not_found", "The resource was not found.");
         return role == "owner";
     }

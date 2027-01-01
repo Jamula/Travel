@@ -267,7 +267,7 @@ internal static class CosmosCollaborationCommands
         if (index is not null)
         {
             if (index.Text("grant_id") is not { } id) return false;
-            var old = await c.Read("grant", id);
+            var old = await c.Fresh("grant", id);
             if (old is null || !SubjectMatches(old, issuer, subject)) return false;
             if (old.Text("id") == target) return false;
             if (await LiveSubject(c, old, issuer, subject, grantNow, sessionNow)) return true;

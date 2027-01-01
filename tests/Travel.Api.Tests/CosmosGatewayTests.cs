@@ -977,8 +977,9 @@ public sealed class CosmosGatewayTests
         await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
         var first = TokenService.NewId(); var second = TokenService.NewId(); var third = TokenService.NewId();
         object?[] Static(string id) => [id, owner, trip, session, TokenService.Hash(id), "read", now, expiry, owner, trip, session, owner, now];
-        object?[] Bound(string id) => [id, owner, trip, session, TokenService.Hash(id), "read", now, expiry, owner, trip, session, owner, now,
-            issuer, subject, issuer, subject, now, now];
+        object?[] Bound(string id, string selectedIssuer = "https://issuer.test/tenant") =>
+            [id, owner, trip, session, TokenService.Hash(id), "read", now, expiry, owner, trip, session, owner, now,
+                selectedIssuer, subject, selectedIssuer, subject, now, now];
         object?[] Bind(string id, string selectedIssuer = "https://issuer.test/tenant") =>
             [selectedIssuer, subject, now, id, owner, session, now, now, selectedIssuer, subject, now, now];
         var external = SqlText("McpSql", "ExternalAuthenticate"); var boundGrant = SqlText("McpSql", "BoundGrant");
@@ -993,9 +994,14 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(0, (await gateway.Query(boundGrant, [issuer, subject, TokenService.NewId(), now, now], default)).Rows.Count);
         Assert.AreEqual(lists + 1, store.GrantListReads);
         Assert.AreEqual(second, (await gateway.Query(SqlText("McpSql", "Grant"), Static(second), default)).First!.Value.Text("id"));
+        var beforeBinding = store.Snapshot().Single(item => item.Type == "grant" && item.Data.Text("id") == second);
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Bind"), Bind(second), default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "GrantBound"), Bound(third), default)).Rows.Count);
         Assert.AreEqual(second, (await gateway.Query(SqlText("McpSql", "Bind"), Bind(second, otherIssuer), default)).First!.Value.Text("id"));
+        store.StaleGrantList = [beforeBinding];
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "GrantBound"), Bound(third, otherIssuer), default)).Rows.Count);
+        Assert.AreEqual(second, (await gateway.Query(boundGrant, [otherIssuer, subject, owner, now, now], default)).First!.Value.Text("id"));
+        store.StaleGrantList = null;
         Assert.AreEqual(owner, (await gateway.Query(external, [otherIssuer, subject, now, now], default)).First!.Value.Text("actor_id"));
         Assert.AreEqual(first, store.Snapshot().Single(item => item.Id == index.Id).Data.Text("grant_id"));
         Assert.AreEqual(first, (await gateway.Query(SqlText("McpSql", "Unbind"), [first, owner, session, now, now], default)).First!.Value.Text("id"));

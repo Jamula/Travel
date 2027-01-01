@@ -84,6 +84,7 @@ internal static class CosmosCommands
         (M07Sql.Entries, new("entries", true, 3)), (M07Sql.Entry, new("entry", true, 2)),
         (M07Sql.AddEntry, new("add-entry", false, 9)), (M07Sql.Itinerary, new("archive-itinerary", true, 1)),
         (M07Sql.Reservations, new("archive-reservations", true, 1)),
+        (TripItSql.OwnerRole, new("tripit-owner-role", true, 2)),
         (TripItSql.State, new("tripit-state", true, 1)), (TripItSql.Generation, new("tripit-generation", true, 2)),
         (TripItSql.SessionActive, new("tripit-session-active", true, 3)),
         (TripItSql.SaveState, new("tripit-save-state", false, 16)), (TripItSql.Complete, new("tripit-complete", false, 24)),
@@ -157,7 +158,7 @@ internal static class CosmosCommands
             case "trip" or "m03-trip":
                 var membership = await c.Member(S(a[1]), S(a[0]));
                 return membership is not null && await c.Trip(S(a[1])) is { } current ? [Trip(current, membership, n == "m03-trip")] : [];
-            case "member" or "m07-access":
+            case "member" or "m07-access" or "tripit-owner-role":
                 var role = await c.Member(S(a[0]), S(a[1]));
                 return role is null ? [] : [CosmosRow.Map(("role", role.Text("role")))];
             case "members":

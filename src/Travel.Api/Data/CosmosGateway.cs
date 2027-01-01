@@ -1315,7 +1315,8 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
     private async Task<QueryResult> Read(CosmosCommand command, object?[] args, CancellationToken token)
     {
         if (command.Name == "health") return await store.Health(token) ? CosmosRow.Result(CosmosRow.Map(("ok", 1))) : new([]);
-        var context = new CosmosContext(store, token, command.Name is "mcp-external-authenticate" or "mcp-bound-grant");
+        var context = new CosmosContext(store, token, command.Name is "mcp-external-authenticate" or "mcp-bound-grant" or
+            "tripit-owner-role" or "tripit-state" or "tripit-generation");
         return CosmosRow.Result(await CosmosCommands.Read(command, args, context));
     }
 

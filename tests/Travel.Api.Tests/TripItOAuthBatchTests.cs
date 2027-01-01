@@ -282,6 +282,7 @@ public sealed class TripItOAuthBatchTests
         private readonly Dictionary<string, CosmosItem> items = new(StringComparer.Ordinal);
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
         public Task<CosmosItem?> Get(string id, CancellationToken token) => Task.FromResult(items.GetValueOrDefault(id));
+        public Task<CosmosItem?> GetStrong(string id, CancellationToken token) => Get(id, token);
         public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(items.ContainsKey(id));
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<CosmosItem>>(items.Values.Where(item => item.Type == type && (tripId is null || item.TripId == tripId)).ToArray());

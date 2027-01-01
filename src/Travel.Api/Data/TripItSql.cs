@@ -2,6 +2,7 @@ namespace Travel.Api.Data;
 
 internal static class TripItSql
 {
+    internal const string OwnerRole = "SELECT m.role FROM trip_members m WHERE m.trip_id=? AND m.user_id=?";
     internal const string State = """
         WITH target AS (SELECT ? AS id)
         SELECT s.trip_id,s.owner_id,s.kind,s.token,s.secret,s.expires_at,s.generation,s.binding,s.session_id,NULL AS credential_id
