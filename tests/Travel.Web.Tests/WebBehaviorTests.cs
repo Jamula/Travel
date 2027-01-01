@@ -745,11 +745,9 @@ public sealed class WebBehaviorTests
         await host.Render<Trip>(("Id", "trip"));
         var reconnect = host.Api.BeginReconnect("trip");
         host.Set<Trip>("pageReconnect", ("trip", reconnect));
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.Api.TrackReconnectReplay("trip", reconnect, Task.Run(async () => { started.TrySetResult(); await release.Task; }));
+        host.Api.TrackReconnectReplay("trip", reconnect, release.Task);
         var refresh = host.Invoke<Trip>("Refresh");
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await Task.Delay(100);
         Assert.IsFalse(refresh.IsCompleted);
         host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
@@ -860,6 +858,41 @@ public sealed class WebBehaviorTests
         await host.Invoke<Trip>("ReadinessAccessDenied", "trip", 401);
         host.Api.EndReconnect("trip", reconnect);
         Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    public async Task Readiness_expiry_normalizes_loaded_component_without_reissuing_network_reads()
+    {
+        await using var host = new Host();
+        var expiry = DateTimeOffset.UtcNow.AddSeconds(-2).ToString("O");
+        host.Readiness = new("trip", "Synthetic entry", "confirmed", "confirmed", "source", null, null, "confirmed", null, SourceExpiresAt: expiry);
+        host.Documents = [new("document", "document", "Synthetic document", null, "confirmed", "source", null, "confirmed", null, SourceExpiresAt: expiry)];
+        await host.Render<ReadinessChecklist>(("Trip", new TripSummary("trip", null, "Synthetic", 1, "viewer")));
+        host.Reference<ReadinessChecklist>("reference");
+        var baseline = host.Requests.Count;
+        await host.Invoke<ReadinessChecklist>("Expire");
+        Assert.AreEqual(baseline, host.Requests.Count);
+        Assert.AreEqual("stale", host.Field<ReadinessChecklist, TripReadiness>("readiness").SourceStatus);
+        Assert.AreEqual("stale", host.Field<ReadinessChecklist, TravelDocument[]>("documents")[0].SourceStatus);
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.watchReadiness"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_refresh_tracks_current_replay_and_releases_obsolete_operations()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Api.TrackReconnectReplay("trip", reconnect, release.Task);
+        var refresh = host.Invoke<Trip>("Refresh");
+        await Task.Delay(100);
+        Assert.IsFalse(refresh.IsCompleted);
+        release.SetResult();
+        host.Api.EndReconnect("trip", reconnect);
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
     }
 
     [TestMethod]
