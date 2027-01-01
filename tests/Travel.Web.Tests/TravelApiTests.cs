@@ -3109,6 +3109,29 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403)]
+    [DataRow(404)]
+    public async Task Readiness_held_parent_is_suppressed_when_authorization_changes(int parent)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal)) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            started.TrySetResult(Task.CompletedTask);
+            return pending.Task;
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var readiness = api.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await api.ClearPrivateAsync();
+        runtime.Calls.Clear();
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)parent));
+        Assert.AreEqual(0, (await readiness.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Unsupported_only_replay_releases_reconnect_readiness_without_dispatch()
     {
         var runtime = new PrivateRuntime { Queue = [new("unknown", "unsupported", JsonSerializer.SerializeToElement(new { }), false)] };

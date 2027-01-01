@@ -1519,6 +1519,25 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_current_401_does_not_clear_when_navigation_changes_during_session_revalidation()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        host.SessionStatus = 401;
+        host.BeforeRespond = (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+            return Task.CompletedTask;
+        };
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 401, navigation, false, version, host.Api.AuthorizationGeneration).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual("Synthetic trip", host.Field<Trip, TripSummary>("trip").Title);
+    }
+
+    [TestMethod]
     [DataRow(401)]
     [DataRow(404)]
     public async Task Trip_stale_independent_403_routes_a_fresh_401_or_404_through_access_cleanup(int fresh)
