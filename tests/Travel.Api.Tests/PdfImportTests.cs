@@ -3395,6 +3395,28 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Private_region_copies_are_excluded_only_when_their_boxes_overlap()
+    {
+        const string layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: lodging","polygon":[0,20,2,20,2,21,0,21]},
+              {"content":"Hilton","polygon":[0,0,2,0,2,1,0,1]}]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Passenger","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Hilton","boundingRegions":[{"pageNumber":1,"polygon":[0,0,2,0,2,1,0,1]}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"Hilton","boundingRegions":[{"pageNumber":1,"polygon":[0,0,2,0,2,1,0,1]}]}
+              ]}]}}
+            """;
+        var overlap = await ReadLayout(new FakeHandler { Layout = layout });
+        Assert.IsFalse(PdfCandidates.Extract(overlap).Any(item => item.Fields.Any(field => field.Name == "property" && field.Value is not null)));
+        var separate = layout.Replace("\"rowIndex\":1,\"columnIndex\":1,\"content\":\"Hilton\",\"boundingRegions\":[{\"pageNumber\":1,\"polygon\":[0,0,2,0,2,1,0,1]}]",
+            "\"rowIndex\":1,\"columnIndex\":1,\"content\":\"Hilton\",\"boundingRegions\":[{\"pageNumber\":1,\"polygon\":[10,10,12,10,12,11,10,11]}]", StringComparison.Ordinal);
+        var independent = await ReadLayout(new FakeHandler { Layout = separate.Replace("\"content\":\"Hilton\",\"polygon\":[0,0,2,0,2,1,0,1]",
+            "\"content\":\"Hilton\",\"polygon\":[10,10,12,10,12,11,10,11]", StringComparison.Ordinal) });
+        Assert.AreEqual("Hilton", PdfCandidates.Extract(independent).Single().Fields.Single(field => field.Name == "property").Value);
+    }
+
+    [TestMethod]
     public async Task Odd_offset_pairs_and_cross_table_categories_keep_their_identity()
     {
         const string pairs = """
