@@ -67,7 +67,7 @@ public sealed class PdfLogoutCleanupTests
         store.RecordAccess("trip", "owner", "owner");
         var scope = store.BeginLogout("owner");
         store.QueueLogoutCleanup("owner", scope);
-        store.SetLogoutOwnership(scope, "trip", "editor");
+        store.SetLogoutOwnership(scope, "trip", "owner");
         var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
         await store.RetryCleanup(default);
         Assert.IsNull(store.Get("trip", old.Id));

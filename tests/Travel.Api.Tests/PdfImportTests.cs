@@ -391,7 +391,7 @@ public sealed class PdfImportTests
     public async Task Azure_layout_contract_uses_provider_page_evidence_and_rejects_external_operation()
     {
         var options = Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true } });
-        var handler = new FakeHandler();
+        var handler = new FakeHandler { Layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""" };
         var provider = new AzurePdfLayoutProvider(new HttpClient(handler), options, new FakeCredential());
         var pages = await provider.Read(Encoding.ASCII.GetBytes("%PDF-1.7"), default);
         Assert.AreEqual(1, pages.Length);
@@ -598,6 +598,7 @@ public sealed class PdfImportTests
         var owner = await host.Bootstrap();
         handler.OnResponse = async () => await host.Gateway.Query("UPDATE trip_members SET role='viewer' WHERE role='owner'", [], default);
         var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN", "Destination: JFK", "Flight number: XY123"]]);
+        handler.Layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""";
         var denied = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner, pdf);
         Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
         Assert.AreEqual(0, host.Store.Count);
@@ -3363,6 +3364,52 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Provider_page_set_must_match_local_pages()
+    {
+        var handler = new FakeHandler { Layout = """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""" };
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: ApprovedProvider(handler));
+        var owner = await host.Bootstrap();
+        var response = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        StringAssert.Contains(await response.Content.ReadAsStringAsync(), "pdf_provider_unavailable");
+    }
+
+    [TestMethod]
+    public async Task Empty_category_cells_and_mixed_anchor_rows_fail_closed()
+    {
+        const string empty = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]}]}]}}
+            """;
+        var pages = await ReadLayout(new FakeHandler { Layout = empty });
+        Assert.IsFalse(PdfCandidates.Extract(pages).Any(item => item.Fields.Any(field => field.Name == "origin" && field.Value == "SIN")));
+        const string mixed = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":10,"length":8}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Hilton","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":6}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":1,"content":"lodging","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var rejected = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = mixed }));
+        Assert.AreEqual("pdf_unsupported_layout", rejected.Code);
+    }
+
+    [TestMethod]
+    public void Raw_private_property_values_and_blank_category_continuations_close_bookings()
+    {
+        var privateValue = PdfCandidates.Extract([new(1, ["Category: lodging", "Property: Booking reference ABC123"])]);
+        Assert.IsFalse(JsonSerializer.Serialize(privateValue).Contains("ABC123", StringComparison.Ordinal));
+        var blank = PdfCandidates.Extract([new(1, ["Category: flight", "Category:", "   ", "Origin: SIN"])]);
+        Assert.IsFalse(blank.Any(item => item.Fields.Any(field => field.Name == "origin" && field.Value == "SIN")));
+    }
+
+    [TestMethod]
     public async Task Table_and_single_field_boundaries_reject_crossings_and_inline_private_values()
     {
         const string table = """
@@ -4325,7 +4372,7 @@ public sealed class PdfImportTests
             if (Failure == "failed") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"failed"}""") };
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent(Layout ?? """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":2,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""")
+                Content = new StringContent(Layout ?? """{"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight"},{"content":"Origin: SIN"}]}]}}""")
             };
         }
     }
