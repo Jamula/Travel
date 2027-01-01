@@ -194,7 +194,7 @@ export function checkEvidence(value, expectedCommit) {
       evidence(coverage.negativeEvidence.evidence, "coverage.negativeEvidence.evidence");
     }
   }
-  if (fields(value.review, ["headOid", "reviewedOid", "independent", "reviewerIsAuthor", "reviewerIsBot", "reviewerInPolicy", "reviewerInPolicyReviewers", "reviewerIsPolicyReviewer", "reviewerIsAgent", "reviewerIsImplementationAgent", "reviewer", "author", "policyReviewers", "reviewers", "implementationAgent", "agent", "state", "protectedMerge", "mergeMethod", "mergeCommitOid", "mergeEvidence", "threadsResolved", "noOutstandingChangeRequests", "noBlockingDismissedReview", "noBlockingDismissedReviews", "reviewsEvidence", "requiredChecksPassed", "checksEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence", "evidence"], "review")) {
+  if (fields(value.review, ["headOid", "reviewedOid", "independent", "reviewerIsAuthor", "reviewerIsBot", "reviewerInPolicy", "reviewerInPolicyReviewers", "reviewerIsPolicyReviewer", "reviewerIsAgent", "reviewerIsImplementationAgent", "reviewer", "author", "policyReviewers", "reviewers", "implementationAgent", "agent", "state", "protectedMerge", "mergeMethod", "mergeCommitOid", "mergeEvidence", "threadsResolved", "noOutstandingChangeRequests", "noBlockingDismissedReview", "noBlockingDismissedReviews", "reviewsEvidence", "requiredChecksPassed", "checkedCommitOid", "checksCommitOid", "checksHeadOid", "checkedOid", "checksEvidence", "independentApprovalEnforced", "independentApprovalRequired", "approvalEnforced", "approvalRequired", "requiredChecksEnforced", "statusChecksRequired", "writerHasWritePermission", "permittedWriterHasWritePermission", "writerWithoutApprovalBlocked", "permittedWriterWithoutApprovalBlocked", "writerWithFailedChecksBlocked", "permittedWriterWithFailedChecksBlocked", "writerWithMissingChecksBlocked", "permittedWriterWithMissingChecksBlocked", "approvalEnforcementEvidence", "checksEnforcementEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence", "evidence"], "review")) {
     const review = value.review;
     head(review.headOid, "review.headOid");
     head(review.reviewedOid, "review.reviewedOid");
@@ -207,6 +207,9 @@ export function checkEvidence(value, expectedCommit) {
     if (Object.hasOwn(review, "author")) login(review.author, "review.author");
     if (sameLogin(review.reviewer, review.author)) add("review.reviewer must differ from the PR author");
     if (isBot(review.reviewer)) add("review.reviewer cannot be a bot");
+    if ((Object.hasOwn(review, "policyReviewers") || Object.hasOwn(review, "reviewers")) &&
+      (typeof review.reviewer !== "string" || !githubLogin.test(review.reviewer)))
+      add("review.reviewer is required when a policy reviewer list is supplied");
     if (Object.hasOwn(review, "policyReviewers")) reviewerList(review.policyReviewers, "review.policyReviewers");
     if (Object.hasOwn(review, "reviewers")) reviewerList(review.reviewers, "review.reviewers");
     if (Object.hasOwn(review, "policyReviewers") && Object.hasOwn(review, "reviewers") &&
@@ -238,7 +241,18 @@ export function checkEvidence(value, expectedCommit) {
     claim(review, ["noBlockingDismissedReview", "noBlockingDismissedReviews"], true, "review");
     if (Object.hasOwn(review, "reviewsEvidence")) completeReviewEvidence(review.reviewsEvidence, "review.reviewsEvidence");
     equals(review.requiredChecksPassed, true, "review.requiredChecksPassed");
+    const checkedCommit = ["checkedCommitOid", "checksCommitOid", "checksHeadOid", "checkedOid"].filter(name => Object.hasOwn(review, name));
+    if (!checkedCommit.length) head(undefined, "review.checkedCommitOid");
+    else for (const name of checkedCommit) head(review[name], `review.${name}`);
     evidence(review.checksEvidence, "review.checksEvidence");
+    claim(review, ["independentApprovalEnforced", "independentApprovalRequired", "approvalEnforced", "approvalRequired"], true, "review");
+    claim(review, ["requiredChecksEnforced", "statusChecksRequired"], true, "review");
+    claim(review, ["writerHasWritePermission", "permittedWriterHasWritePermission"], true, "review");
+    claim(review, ["writerWithoutApprovalBlocked", "permittedWriterWithoutApprovalBlocked"], true, "review");
+    claim(review, ["writerWithFailedChecksBlocked", "permittedWriterWithFailedChecksBlocked"], true, "review");
+    claim(review, ["writerWithMissingChecksBlocked", "permittedWriterWithMissingChecksBlocked"], true, "review");
+    if (Object.hasOwn(review, "approvalEnforcementEvidence")) evidence(review.approvalEnforcementEvidence, "review.approvalEnforcementEvidence");
+    if (Object.hasOwn(review, "checksEnforcementEvidence")) evidence(review.checksEnforcementEvidence, "review.checksEnforcementEvidence");
     equals(review.unauthorizedMergeBlocked, true, "review.unauthorizedMergeBlocked");
     evidence(review.unauthorizedEvidence, "review.unauthorizedEvidence");
     completeReviewEvidence(review.evidence, "review.evidence");

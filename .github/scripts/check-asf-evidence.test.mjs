@@ -38,7 +38,9 @@ const receipt = () => ({
     headOid: head, reviewedOid: head, independent: true, reviewerIsAuthor: false, reviewerIsBot: false,
     reviewerInPolicy: true, reviewerIsAgent: false, reviewer: "travel-reviewer", policyReviewers: ["travel-reviewer"], implementationAgent: "travel-agent", state: "APPROVED",
     protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, mergeEvidence: url, threadsResolved: true,
-    noOutstandingChangeRequests: true, noBlockingDismissedReview: true, requiredChecksPassed: true, checksEvidence: url,
+    noOutstandingChangeRequests: true, noBlockingDismissedReview: true, requiredChecksPassed: true, checkedCommitOid: head, checksEvidence: url,
+    independentApprovalEnforced: true, requiredChecksEnforced: true, writerHasWritePermission: true,
+    writerWithoutApprovalBlocked: true, writerWithFailedChecksBlocked: true, writerWithMissingChecksBlocked: true,
     unauthorizedMergeBlocked: true, unauthorizedEvidence: url, evidence: url,
   },
 });
@@ -436,6 +438,46 @@ test("formal independent approval, protected checks and unauthorized merge refus
   ]);
 });
 
+test("required checks must identify the exact expected Travel commit even when their evidence URL is green", () => {
+  const value = receipt();
+  delete value.review.checkedCommitOid;
+  assert.deepEqual(checkEvidence(value, head), ["review.checkedCommitOid must be a 64-character Travel commit"]);
+  for (const invalid of [otherHead, "main", "0".repeat(64), null]) {
+    value.review.checkedCommitOid = invalid;
+    assert.deepEqual(checkEvidence(value, head), [invalid === otherHead ? "review.checkedCommitOid does not match the expected commit" : "review.checkedCommitOid must be a 64-character Travel commit"]);
+  }
+  value.review.checkedCommitOid = head.toUpperCase();
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.checksCommitOid = otherHead;
+  assert.deepEqual(checkEvidence(value, head), ["review.checksCommitOid does not match the expected commit"]);
+  delete value.review.checkedCommitOid;
+  value.review.checksCommitOid = head;
+  assert.deepEqual(checkEvidence(value, head), []);
+});
+
+test("protected merge requires writer-permission and separate approval and required-check refusal evidence", () => {
+  const value = receipt();
+  for (const [field, invalid] of [
+    ["independentApprovalEnforced", false], ["requiredChecksEnforced", false], ["writerHasWritePermission", false],
+    ["writerWithoutApprovalBlocked", false], ["writerWithFailedChecksBlocked", false], ["writerWithMissingChecksBlocked", false],
+  ]) {
+    value.review[field] = invalid;
+    assert.deepEqual(checkEvidence(value, head), [`review.${field} must be true`]);
+    delete value.review[field];
+    assert.deepEqual(checkEvidence(value, head), [`review.${field} must be true`]);
+    value.review[field] = true;
+  }
+  value.review.approvalEnforcementEvidence = "https://example.com/approval";
+  value.review.checksEnforcementEvidence = "https://github.com/Jamula/Travel/pull/261?token=private";
+  assert.deepEqual(checkEvidence(value, head), ["review.approvalEnforcementEvidence is invalid", "review.checksEnforcementEvidence is invalid"]);
+  value.review.approvalEnforcementEvidence = url;
+  value.review.checksEnforcementEvidence = url;
+  delete value.review.unauthorizedEvidence;
+  assert.deepEqual(checkEvidence(value, head), ["review.unauthorizedEvidence is invalid"]);
+  value.review.unauthorizedEvidence = url;
+  assert.deepEqual(checkEvidence(value, head), []);
+});
+
 test("formal approval and resolved threads still require no outstanding change requests backed by complete review evidence", () => {
   const value = receipt();
   delete value.review.noOutstandingChangeRequests;
@@ -547,6 +589,44 @@ test("approving reviewer must be in the policy and distinct from the implementat
   ]);
 });
 
+test("policy reviewer lists require a reviewer identity but fully anonymous claims remain supported", () => {
+  const value = receipt();
+  value.review.author = "travel-author";
+  value.review.policyReviewers = ["travel-author"];
+  delete value.review.reviewer;
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer is required when a policy reviewer list is supplied"]);
+  for (const invalid of [null, "", "invalid login"]) {
+    value.review.reviewer = invalid;
+    assert.deepEqual(checkEvidence(value, head), [
+      "review.reviewer is invalid", "review.reviewer is required when a policy reviewer list is supplied",
+    ]);
+  }
+  value.review.reviewer = "travel-reviewer";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer must be in policyReviewers"]);
+  value.review.reviewer = "travel-author";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer must differ from the PR author"]);
+  delete value.review.reviewer;
+  delete value.review.policyReviewers;
+  delete value.review.implementationAgent;
+  assert.deepEqual(checkEvidence(value, head), []);
+  delete value.review.author;
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.reviewers = ["travel-author"];
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer is required when a policy reviewer list is supplied"]);
+  value.review.reviewer = "invalid login";
+  assert.deepEqual(checkEvidence(value, head), [
+    "review.reviewer is invalid", "review.reviewer is required when a policy reviewer list is supplied",
+  ]);
+  value.review.reviewer = "travel-reviewer";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer must be in reviewers"]);
+  value.review.author = "travel-author";
+  value.review.reviewer = "travel-author";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer must differ from the PR author"]);
+  value.review.reviewer = "travel-reviewer";
+  value.review.reviewers = ["TRAVEL-REVIEWER"];
+  assert.deepEqual(checkEvidence(value, head), []);
+});
+
 test("public reviewer identities cannot contradict independence or identify a known bot", () => {
   const value = receipt();
   value.review.reviewer = "Travel-Author";
@@ -565,7 +645,9 @@ test("public reviewer identities cannot contradict independence or identify a kn
   }
   value.review.reviewer = "https://example.com/private";
   value.review.author = "invalid login";
-  assert.deepEqual(checkEvidence(value, head), ["review.reviewer is invalid", "review.author is invalid"]);
+  assert.deepEqual(checkEvidence(value, head), [
+    "review.reviewer is invalid", "review.author is invalid", "review.reviewer is required when a policy reviewer list is supplied",
+  ]);
   value.review.reviewer = "travel-reviewer";
   value.review.author = "github-actions[bot]";
   value.review.policyReviewers = ["travel-reviewer"];
