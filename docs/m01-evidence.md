@@ -30,8 +30,9 @@ authenticated or live-verified milestone.
 
 The active [Travel ruleset](https://github.com/Jamula/Travel/rules/30005293)
 currently permits squash only, requires review-thread resolution, enables
-Copilot review on push, and sets 98% coverage with zero drop. It reports zero
-required approving reviews and no required status-check rule. These settings
+Copilot review on push, and sets 98% coverage with zero drop. It requires
+GitHub Actions checks `checks`, `coverage` and `release-gates` on up-to-date PR
+branches and reports zero required approving reviews. These settings
 do not by themselves prove an independent human review, exact-head producer,
 or a protected merge in ASF. The public [release run](https://github.com/Jamula/Travel/actions/runs/51164787361)
 is not evidence of authenticated readiness or of any change in this lane.

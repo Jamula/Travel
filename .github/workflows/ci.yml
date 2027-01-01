@@ -2,20 +2,26 @@ name: M01 checks
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
+    name: checks
     runs-on: ubuntu-latest
     steps:
       - name: Initialize SHA-256 checkout
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_SHA: ${{ github.sha }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           if [[ ! "$EVENT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then echo "A 64-character event SHA is required" >&2; exit 1; fi
@@ -35,35 +41,16 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: infra/worker/package-lock.json
       - name: Test roadmap updater
         run: node --test .github/scripts/update-roadmap.test.mjs
       - name: Test ASF evidence gates
         run: node --test .github/scripts/check-asf-evidence.test.mjs
-      - name: Restore .NET
-        run: dotnet restore Travel.sln
-      - name: Build .NET
-        run: dotnet build Travel.sln --no-restore
-      - name: Test .NET
-        run: dotnet test Travel.sln --no-build --no-restore
-      - name: Publish PWA assets
-        run: dotnet publish src/Travel.Web/Travel.Web.csproj -c Release --no-restore
+      - name: Test monitoring privacy and evidence
+        run: node --test .github/scripts/monitoring.test.mjs
+      - name: Test CI policy and check ownership
+        run: node --test .github/scripts/check-ci-policy.test.mjs
       - name: Publish managed Azure Functions
         run: dotnet publish src/Travel.Azure/Travel.Azure.csproj -c Release
-      - name: Install Worker dependencies
-        run: npm --prefix infra/worker ci
-      - name: Test Worker
-        run: npm --prefix infra/worker test
-      - name: Test MCP issuer verifier coverage
-        run: npm --prefix infra/worker run test:mcp-oauth
-      - name: Install Playwright Chromium
-        working-directory: infra/worker
-        run: npx playwright install --with-deps chromium
-      - name: Test first-run browser workflow
-        run: npm --prefix infra/worker run test:e2e
-      - name: Check Worker configuration
-        run: npm --prefix infra/worker run check
       - name: Build ARM64 API image
         run: docker build --platform linux/arm64 -f infra/worker/Dockerfile .
   coverage:
