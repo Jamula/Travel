@@ -1,0 +1,304 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Travel.Api.Data;
+
+namespace Travel.Api.Tests;
+
+[TestClass]
+public sealed class PdfLogoutCleanupTests
+{
+    [TestMethod]
+    public async Task Second_logout_versions_an_in_progress_retry_without_losing_its_new_draft()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var old = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("owner");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, release);
+        var retry = store.RetryCleanup(default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("owner");
+        release.SetResult();
+        await retry;
+        Assert.IsNull(store.Get("trip", old.Id));
+        Assert.IsNotNull(store.Get("trip", newer.Id));
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", newer.Id));
+    }
+
+    [TestMethod]
+    public async Task Deferred_owner_cleanup_preserves_new_drafts_and_pins_even_at_the_same_timestamp()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var old = store.Create("trip", [], [], clock.GetUtcNow())!;
+        var oldPin = store.Pin("trip", "owner");
+        var cutoff = store.BeginLogout("owner");
+        store.QueueLogoutCleanup("owner", cutoff);
+        var newPin = store.Pin("trip", "co-owner");
+        var newer = store.Admit("trip", [], [], clock.GetUtcNow(), newPin).Draft!;
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", old.Id));
+        Assert.IsNotNull(store.Get("trip", newer.Id));
+        Assert.IsTrue(store.Admit("trip", [], [], clock.GetUtcNow(), oldPin).Superseded);
+        Assert.IsNotNull(store.Admit("trip", [], [], clock.GetUtcNow(), newPin).Draft);
+        store.Unpin("trip", "owner", oldPin);
+        store.Unpin("trip", "co-owner", newPin);
+    }
+
+    [TestMethod]
+    public async Task Current_role_changes_cannot_erase_logout_time_ownership()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var old = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var scope = store.BeginLogout("owner");
+        store.QueueLogoutCleanup("owner", scope);
+        var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", old.Id));
+        Assert.IsNotNull(store.Get("trip", newer.Id));
+        Assert.AreEqual(0, gateway.MemberCalls);
+    }
+
+    [TestMethod]
+    public async Task Logout_captures_fallback_memberships_during_logout_without_deleting_unowned_trips()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "owner";
+        gateway.Roles["other:owner"] = "editor";
+        gateway.FailMember = true;
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var owned = store.Create("trip", [], [], clock.GetUtcNow())!;
+        var unowned = store.Create("other", [], [], clock.GetUtcNow())!;
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)await service.Logout(context, default)).StatusCode);
+        Assert.IsTrue(gateway.Revoked);
+        Assert.IsNotNull(store.Get("trip", owned.Id));
+        gateway.FailMember = false;
+        gateway.Roles["trip:owner"] = "editor";
+        var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", owned.Id));
+        Assert.IsNotNull(store.Get("trip", newer.Id));
+        Assert.IsNotNull(store.Get("other", unowned.Id));
+    }
+
+    [TestMethod]
+    public async Task Retry_failure_is_per_user_and_hosted_backoff_is_capped()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["healthy:healthy"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var failing = store.Create("failing", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("failing");
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("healthy");
+        gateway.FailUsers.Add("failing");
+        var sweep = (IPdfDraftSweep)store;
+        using var cancellation = new CancellationTokenSource();
+        await sweep.RetryCleanup(cancellation.Token);
+        Assert.IsNotNull(store.Get("failing", failing.Id));
+        Assert.IsNull(store.Get("healthy", healthy.Id));
+        Assert.AreEqual(1, gateway.CallsFor("failing"));
+        await sweep.RetryCleanup(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await sweep.RetryCleanup(cancellation.Token);
+        Assert.AreEqual(1, gateway.CallsFor("failing"));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => sweep.RetryCleanup(cancellation.Token));
+        Assert.AreEqual(2, gateway.CallsFor("failing"));
+        foreach (var seconds in new[] { 4, 8, 16, 30, 30 })
+        {
+            clock.Advance(TimeSpan.FromSeconds(seconds - 1));
+            await sweep.RetryCleanup(cancellation.Token);
+            var calls = gateway.CallsFor("failing");
+            clock.Advance(TimeSpan.FromSeconds(1));
+            await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => sweep.RetryCleanup(cancellation.Token));
+            Assert.AreEqual(calls + 1, gateway.CallsFor("failing"));
+        }
+        gateway.FailUsers.Clear();
+        gateway.Roles["failing:failing"] = "owner";
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("failing", failing.Id));
+    }
+
+    [TestMethod]
+    public async Task Logout_invalidates_only_pins_at_or_before_the_cutoff_and_unpins_exact_tokens()
+    {
+        var store = new PdfDraftStore(new TestClock());
+        var old = store.Pin("trip", "owner");
+        var cutoff = store.BeginLogout("owner");
+        var newer = store.Pin("trip", "owner");
+        store.InvalidatePending("owner", cutoff.Cutoff);
+        Assert.IsTrue(store.Admit("trip", [], [], TimeProvider.System.GetUtcNow(), old).Superseded);
+        store.Unpin("trip", "owner", newer);
+        Assert.IsTrue(store.Admit("trip", [], [], TimeProvider.System.GetUtcNow(), newer).Superseded);
+        var fresh = store.Pin("trip", "owner");
+        Assert.IsNotNull(store.Admit("trip", [], [], TimeProvider.System.GetUtcNow(), fresh).Draft);
+        store.Unpin("trip", "owner", fresh);
+        store.Unpin("trip", "owner", old);
+    }
+
+    [TestMethod]
+    public async Task Revocation_captures_a_draft_admitted_after_the_initial_empty_snapshot()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        PdfDraft? admitted = null;
+        gateway.OnRevoke = () => admitted = store.Create("trip", [], [], clock.GetUtcNow());
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)await service.Logout(context, default)).StatusCode);
+        Assert.IsNotNull(admitted);
+        Assert.IsNull(store.Get("trip", admitted.Id));
+    }
+
+    [TestMethod]
+    public async Task Demoted_pinned_caller_cannot_purge_another_owners_drafts_or_pins()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:demoted"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var existing = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "demoted", "owner");
+        var caller = store.Pin("trip", "demoted");
+        var coowner = store.Pin("trip", "co-owner");
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("demoted", "session", "", true);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)await service.Logout(context, default)).StatusCode);
+        Assert.IsNotNull(store.Get("trip", existing.Id));
+        Assert.IsTrue(store.Admit("trip", [], [], clock.GetUtcNow(), caller).Superseded);
+        Assert.IsNotNull(store.Admit("trip", [], [], clock.GetUtcNow(), coowner).Draft);
+    }
+
+    [TestMethod]
+    public async Task Logout_revokes_before_bounded_ownership_checks_and_queues_remaining_trips()
+    {
+        var gateway = new Gateway();
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        for (var index = 0; index < PdfDraftStore.Capacity; index++)
+            Assert.IsNotNull(store.Create($"trip-{index}", [], [], clock.GetUtcNow()));
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)await service.Logout(context, default)).StatusCode);
+        Assert.IsTrue(gateway.Revoked);
+        Assert.IsTrue(gateway.MembersAfterRevocation);
+        Assert.AreEqual(PdfDraftStore.LogoutCheckLimit, gateway.MemberCalls);
+        await store.RetryCleanup(default);
+        Assert.AreEqual(PdfDraftStore.Capacity, gateway.MemberCalls);
+    }
+
+    [TestMethod]
+    public async Task Cosmos_member_cleanup_uses_the_registered_strong_ownership_point_read()
+    {
+        var strong = new StrongStore();
+        var gateway = new CosmosGateway(strong);
+        var membership = await gateway.Query(Sql.Member, ["trip", "owner"], default);
+        Assert.AreEqual("owner", membership.First?.Text("role"));
+        Assert.AreEqual(CosmosRow.Id("member", "trip", "owner"), strong.StrongId);
+        Assert.AreEqual(0, strong.OrdinaryReads);
+    }
+
+    private sealed class Gateway : IWorkerGateway
+    {
+        private readonly Dictionary<string, int> calls = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Roles { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> FailUsers { get; } = new(StringComparer.Ordinal);
+        public bool FailMember { get; set; }
+        public bool Revoked { get; private set; }
+        public int MemberCalls { get; private set; }
+        public bool MembersAfterRevocation { get; private set; } = true;
+        public Action? OnRevoke { get; set; }
+        public (TaskCompletionSource Entered, TaskCompletionSource Release)? Block { get; set; }
+
+        public int CallsFor(string user) => calls.GetValueOrDefault(user);
+
+        public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token)
+        {
+            if (sql == Sql.Member)
+            {
+                MemberCalls++;
+                MembersAfterRevocation &= Revoked;
+                var trip = (string)parameters[0]!;
+                var user = (string)parameters[1]!;
+                calls[user] = calls.GetValueOrDefault(user) + 1;
+                if (Block is { } block)
+                {
+                    Block = null;
+                    block.Entered.SetResult();
+                    await block.Release.Task.WaitAsync(token);
+                }
+                if (FailMember || FailUsers.Contains(user)) throw new DataUnavailableException();
+                return Roles.TryGetValue($"{trip}:{user}", out var role) ? new([JsonSerializer.SerializeToElement(new { role })]) : new([]);
+            }
+            if (sql == Sql.Memberships)
+            {
+                var user = (string)parameters[0]!;
+                return new(Roles.Where(item => item.Key.EndsWith(":" + user, StringComparison.Ordinal))
+                    .Select(item => JsonSerializer.SerializeToElement(new { id = item.Key[..item.Key.LastIndexOf(':')], role = item.Value })).ToArray());
+            }
+            if (sql == Sql.RevokeSession)
+            {
+                OnRevoke?.Invoke();
+                Revoked = true;
+                return new([JsonSerializer.SerializeToElement(new { id = parameters[2] })]);
+            }
+            return new([]);
+        }
+
+        public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
+        public Task<bool> DocumentExists(string key, CancellationToken token) => Task.FromResult(false);
+        public Task<byte[]?> GetDocument(string key, CancellationToken token) => Task.FromResult<byte[]?>(null);
+        public Task PutDocument(string key, byte[] content, CancellationToken token) => Task.CompletedTask;
+    }
+
+    private sealed class StrongStore : ICosmosStore
+    {
+        public string? StrongId { get; private set; }
+        public int OrdinaryReads { get; private set; }
+        public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
+        public Task<CosmosItem?> Get(string id, CancellationToken token)
+        {
+            OrdinaryReads++;
+            return Task.FromResult<CosmosItem?>(null);
+        }
+        public Task<CosmosItem?> GetStrong(string id, CancellationToken token)
+        {
+            StrongId = id;
+            return Task.FromResult<CosmosItem?>(new(id, "member", "trip", JsonSerializer.SerializeToElement(new { role = "owner" }), "synthetic-etag"));
+        }
+        public Task<bool> Exists(string id, CancellationToken token) => Task.FromResult(false);
+        public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) => Task.FromResult<IReadOnlyList<CosmosItem>>([]);
+        public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) => Task.FromResult<IReadOnlyList<CosmosItem>>([]);
+        public Task<bool> Commit(IReadOnlyList<CosmosWrite> writes, CancellationToken token) => Task.FromResult(true);
+    }
+}

@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.IO.Compression;
-using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -222,7 +221,7 @@ public static class PdfImport
                 outcome = "extracted";
                 return Http.Json(draft, 201);
                 }
-                finally { drafts.Unpin(tripId, user); }
+                finally { drafts.Unpin(tripId, user, generation); }
             }
             catch (PdfDocumentEncryptedException) { return Invalid("pdf_encrypted", "Encrypted PDFs are not supported."); }
             catch (PdfImportException exception) { outcome = exception.Code; return Http.Error(new ApiError(exception.Status, exception.Code, exception.Message)); }
@@ -305,7 +304,9 @@ public static class PdfImport
         var principal = Http.Principal(context);
         if (string.IsNullOrEmpty(principal.UserId) || string.IsNullOrEmpty(principal.SessionId)) return null;
         var clock = context.RequestServices.GetRequiredService<TimeProvider>();
-        return (await data.Query(Sql.SessionMember, [TokenService.Hash(cookie!), Http.Stamp(clock.GetUtcNow()), principal.UserId, tripId, principal.SessionId], token)).First?.Text("role");
+        var role = (await data.Query(Sql.SessionMember, [TokenService.Hash(cookie!), Http.Stamp(clock.GetUtcNow()), principal.UserId, tripId, principal.SessionId], token)).First?.Text("role");
+        if (role is not null) context.RequestServices.GetService<PdfDraftStore>()?.RecordAccess(tripId, principal.UserId, role);
+        return role;
     }
 
     private static IResult Denied()
@@ -2060,15 +2061,22 @@ public interface IPdfDraftSweep
     Task RetryCleanup(CancellationToken token) => Task.CompletedTask;
 }
 
-public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = null) : IPdfDraftSweep
+public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = null, ILogger<PdfDraftStore>? logger = null) : IPdfDraftSweep
 {
     public const int Capacity = 1000;
-    private readonly ConcurrentDictionary<string, PdfDraft> entries = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int> generations = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> logoutCleanup = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int> pins = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Dictionary<string, int>> pinUsers = new(StringComparer.Ordinal);
+    internal const int LogoutCheckLimit = 8;
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(30);
+    private readonly Dictionary<string, DraftEntry> entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> generations = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<int, UploadPin>> pins = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, bool>> ownership = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LogoutRequest> logoutCleanup = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RetryState> retries = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim cleanupGate = new(1, 1);
     private readonly object gate = new();
+    // Drafts and pins share an ordering so a logout cutoff is unambiguous even when the clock is unchanged.
+    private long sequence;
+    private int nextPin;
     internal Action<string>? BeforeAdmit { get; set; }
     internal int TrackedTrips { get { lock (gate) return generations.Count; } }
 
@@ -2076,10 +2084,11 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     {
         lock (gate)
         {
-            pins[tripId] = pins.TryGetValue(tripId, out var count) ? count + 1 : 1;
-            if (!pinUsers.TryGetValue(tripId, out var users)) pinUsers[tripId] = users = new(StringComparer.Ordinal);
-            users[user] = users.GetValueOrDefault(user) + 1;
-            return generations.GetOrAdd(tripId, 0);
+            var token = ++nextPin;
+            if (!pins.TryGetValue(tripId, out var tripPins)) pins[tripId] = tripPins = [];
+            tripPins[token] = new(user, ++sequence);
+            if (!generations.ContainsKey(tripId)) generations[tripId] = 0;
+            return token;
         }
     }
 
@@ -2087,25 +2096,48 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     {
         lock (gate)
         {
-            if (!pins.TryGetValue(tripId, out var count) || count <= 1) pins.Remove(tripId);
-            else pins[tripId] = count - 1;
-            if (pinUsers.TryGetValue(tripId, out var users))
+            if (pins.TryGetValue(tripId, out var tripPins))
             {
-                if (users.TryGetValue(user, out var userCount) && userCount > 1) users[user] = userCount - 1;
-                else users.Remove(user);
-                if (users.Count == 0) pinUsers.Remove(tripId);
+                var token = tripPins.FirstOrDefault(pin => pin.Value.User == user).Key;
+                if (token != 0) tripPins.Remove(token);
+                if (tripPins.Count == 0) pins.Remove(tripId);
             }
             if (pins.ContainsKey(tripId)) return;
-            var prefix = $"pdf-draft:{tripId}:";
-            foreach (var key in entries.Keys)
-                if (key.StartsWith(prefix, StringComparison.Ordinal)) return;
-            generations.TryRemove(tripId, out _);
+            if (entries.Values.Any(entry => entry.Draft.TripId == tripId)) return;
+            generations.Remove(tripId);
+            ownership.Remove(tripId);
         }
+    }
+
+    internal void Unpin(string tripId, string user, int token)
+    {
+        lock (gate)
+        {
+            if (pins.TryGetValue(tripId, out var tripPins))
+            {
+                if (tripPins.TryGetValue(token, out var pin) && pin.User == user) tripPins.Remove(token);
+                if (tripPins.Count == 0) pins.Remove(tripId);
+            }
+            if (pins.ContainsKey(tripId) || entries.Values.Any(entry => entry.Draft.TripId == tripId)) return;
+            generations.Remove(tripId);
+            ownership.Remove(tripId);
+        }
+    }
+
+    internal void RecordAccess(string tripId, string user, string role)
+    {
+        lock (gate) RecordAccessUnlocked(tripId, user, role);
+    }
+
+    private void RecordAccessUnlocked(string tripId, string user, string role)
+    {
+        if (!ownership.TryGetValue(tripId, out var users)) ownership[tripId] = users = new(StringComparer.Ordinal);
+        users[user] = role == "owner";
     }
 
     public PdfDraft? Create(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now)
     {
-        lock (gate) return Insert(tripId, candidates, warnings, now, generations.GetOrAdd(tripId, 0));
+        lock (gate) return Insert(tripId, candidates, warnings, now);
     }
 
     internal (PdfDraft? Draft, bool Superseded) Admit(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now, int generation)
@@ -2113,98 +2145,256 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         BeforeAdmit?.Invoke(tripId);
         lock (gate)
         {
-            if (generations.GetOrAdd(tripId, 0) != generation) return (null, true);
-            return (Insert(tripId, candidates, warnings, now, generation), false);
+            if (!pins.TryGetValue(tripId, out var tripPins) || !tripPins.TryGetValue(generation, out var pin) || pin.Invalidated)
+                return (null, true);
+            return (Insert(tripId, candidates, warnings, now), false);
         }
     }
 
-    private PdfDraft? Insert(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now, int generation)
+    private PdfDraft? Insert(string tripId, PdfCandidate[] candidates, string[] warnings, DateTimeOffset now)
     {
         SweepUnlocked();
         if (entries.Count >= Capacity) return null;
         var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var expires = now.AddMinutes(PdfImportPolicy.RetentionMinutes);
         var draft = new PdfDraft(id, tripId, "pdf", $"pdf:{id}", now, expires, "draft", candidates, warnings);
-        return entries.TryAdd(Key(tripId, id), draft) ? draft : null;
+        var key = Key(tripId, id);
+        if (entries.ContainsKey(key)) return null;
+        entries.Add(key, new(draft, ++sequence));
+        if (!generations.ContainsKey(tripId)) generations[tripId] = 0;
+        return draft;
     }
 
     public PdfDraft? Get(string tripId, string id)
     {
-        var key = Key(tripId, id);
-        if (!entries.TryGetValue(key, out var draft)) return null;
-        if (draft is not null && draft.ExpiresAt <= clock.GetUtcNow())
+        lock (gate)
         {
-            entries.TryRemove(key, out _);
-            return null;
+            var key = Key(tripId, id);
+            if (!entries.TryGetValue(key, out var entry)) return null;
+            if (entry.Draft.ExpiresAt <= clock.GetUtcNow())
+            {
+                entries.Remove(key);
+                return null;
+            }
+            return entry.Draft;
         }
-        return draft;
     }
 
     public PdfReceipt? Delete(string tripId, string id)
     {
-        var key = Key(tripId, id);
-        if (Get(tripId, id) is not { } draft) return null;
-        entries.TryRemove(key, out _);
-        return new(draft.Id, draft.Id, "deleted", clock.GetUtcNow());
+        lock (gate)
+        {
+            var key = Key(tripId, id);
+            if (Get(tripId, id) is not { } draft) return null;
+            entries.Remove(key);
+            return new(draft.Id, draft.Id, "deleted", clock.GetUtcNow());
+        }
     }
 
-    public int Count => entries.Count;
+    public int Count { get { lock (gate) return entries.Count; } }
 
     public string[] ActiveTrips()
     {
-        var now = clock.GetUtcNow();
-        var trips = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in entries)
+        lock (gate)
         {
-            if (entry.Value.ExpiresAt <= now) continue;
-            var first = entry.Key.IndexOf(':');
-            var second = first < 0 ? -1 : entry.Key.IndexOf(':', first + 1);
-            if (second > first) trips.Add(entry.Key[(first + 1)..second]);
+            var now = clock.GetUtcNow();
+            return entries.Values.Where(entry => entry.Draft.ExpiresAt > now).Select(entry => entry.Draft.TripId)
+                .Concat(pins.Keys).Distinct(StringComparer.Ordinal).ToArray();
         }
-        return trips.ToArray();
     }
 
-    internal void QueueLogoutCleanup(string user) => logoutCleanup.TryAdd(user, 0);
-
-    internal void InvalidatePending(string user)
-    {
-        string[] trips;
-        lock (gate) trips = pinUsers.Where(item => item.Value.ContainsKey(user)).Select(item => item.Key).ToArray();
-        foreach (var trip in trips) DeleteTrip(trip);
-    }
-
-    public async Task RetryCleanup(CancellationToken token)
+    internal LogoutScope BeginLogout(string user)
     {
         lock (gate)
         {
-            if (entries.IsEmpty && pins.Count == 0)
-            {
-                logoutCleanup.Clear();
-                return;
-            }
+            var scope = new LogoutScope(sequence);
+            CaptureLogoutUnlocked(scope, user);
+            return scope;
         }
-        if (data is null) return;
-        foreach (var user in logoutCleanup.Keys.ToArray())
+    }
+
+    internal void ExtendLogout(LogoutScope scope, string user)
+    {
+        lock (gate)
         {
-            foreach (var trip in ActiveTrips())
-            {
-                var role = (await data.Query(Sql.Member, [trip, user], token)).First?.Text("role");
-                if (role == "owner") DeleteTrip(trip);
-            }
-            logoutCleanup.TryRemove(user, out _);
+            scope.Cutoff = sequence;
+            CaptureLogoutUnlocked(scope, user);
         }
+    }
+
+    private void CaptureLogoutUnlocked(LogoutScope scope, string user)
+    {
+        var now = clock.GetUtcNow();
+        var trips = entries.Values.Where(entry => entry.Draft.ExpiresAt > now).Select(entry => entry.Draft.TripId)
+            .Concat(pins.Keys).Distinct(StringComparer.Ordinal);
+        foreach (var trip in trips)
+        {
+            var known = ownership.TryGetValue(trip, out var users) && users.TryGetValue(user, out var owner) ? owner : (bool?)null;
+            if (!scope.Trips.ContainsKey(trip)) scope.Trips.Add(trip, known);
+            else if (scope.Trips[trip] is null && known is not null) scope.Trips[trip] = known;
+        }
+    }
+
+    internal void SetLogoutOwnership(LogoutScope scope, string trip, string? role)
+    {
+        lock (gate)
+        {
+            if (scope.Trips.ContainsKey(trip)) scope.Trips[trip] = role == "owner";
+        }
+    }
+
+    internal void SetLogoutMemberships(LogoutScope scope, IEnumerable<(string Trip, string Role)> memberships)
+    {
+        var roles = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (trip, role) in memberships) roles[trip] = role;
+        lock (gate)
+        {
+            foreach (var trip in scope.Trips.Keys.ToArray())
+                if (scope.Trips[trip] is null)
+                {
+                    scope.Trips[trip] = roles.TryGetValue(trip, out var role) && role == "owner";
+                    scope.FallbackTrips.Add(trip);
+                }
+        }
+    }
+
+    internal void QueueLogoutCleanup(string user) => QueueLogoutCleanup(user, BeginLogout(user));
+
+    internal void QueueLogoutCleanup(string user, LogoutScope scope)
+    {
+        lock (gate)
+        {
+            var previous = logoutCleanup.GetValueOrDefault(user);
+            if (previous is null) logoutCleanup[user] = new([scope]);
+            else logoutCleanup[user] = new([.. previous.Scopes, scope]);
+        }
+    }
+
+    internal void InvalidatePending(string user) => InvalidatePending(user, long.MaxValue);
+
+    internal void InvalidatePending(string user, long cutoff)
+    {
+        lock (gate)
+            foreach (var trip in pins.Values)
+                foreach (var pin in trip.Values)
+                    if (pin.User == user && pin.Sequence <= cutoff) pin.Invalidated = true;
+    }
+
+    internal void PurgeLogout(string trip, long cutoff)
+    {
+        lock (gate)
+        {
+            foreach (var entry in entries.Where(entry => entry.Value.Draft.TripId == trip && entry.Value.Sequence <= cutoff).ToArray())
+                entries.Remove(entry.Key);
+            if (pins.TryGetValue(trip, out var tripPins))
+                foreach (var pin in tripPins.Values)
+                    if (pin.Sequence <= cutoff) pin.Invalidated = true;
+            if (tripPins is null && !entries.Values.Any(entry => entry.Draft.TripId == trip))
+            {
+                generations.Remove(trip);
+                ownership.Remove(trip);
+            }
+        }
+    }
+
+    public Task RetryCleanup(CancellationToken token) => RetryCleanup(token, true);
+
+    // The hosted sweeper honors per-user backoff; explicit callers can request an immediate retry.
+    Task IPdfDraftSweep.RetryCleanup(CancellationToken token) => RetryCleanup(token, false);
+
+    private async Task RetryCleanup(CancellationToken token, bool force)
+    {
+        await cleanupGate.WaitAsync(token);
+        try
+        {
+            KeyValuePair<string, LogoutRequest>[] requests;
+            lock (gate)
+            {
+                requests = logoutCleanup.Where(item => force || !retries.TryGetValue(item.Key, out var retry) || retry.Next <= clock.GetUtcNow()).ToArray();
+            }
+            if (data is null) return;
+            Exception? failure = null;
+            var succeeded = false;
+            foreach (var (user, request) in requests)
+            {
+                Exception? userFailure = null;
+                foreach (var scope in request.Scopes)
+                {
+                    string[] trips;
+                    lock (gate) trips = scope.Trips.Keys.ToArray();
+                    foreach (var trip in trips)
+                    {
+                        bool? owner;
+                        lock (gate)
+                        {
+                            if (!HasBeforeUnlocked(trip, scope.Cutoff)) { scope.Trips.Remove(trip); continue; }
+                            owner = scope.Trips[trip];
+                        }
+                        bool fallback;
+                        lock (gate) fallback = scope.FallbackTrips.Contains(trip);
+                        if (owner is null || owner == true && fallback)
+                        {
+                            try
+                            {
+                                var current = (await data.Query(Sql.Member, [trip, user], token)).First?.Text("role") == "owner";
+                                lock (gate)
+                                {
+                                    if (owner is null) scope.Trips[trip] = owner = current;
+                                    scope.FallbackTrips.Remove(trip);
+                                }
+                            }
+                            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                            catch (Exception exception) { userFailure ??= exception; continue; }
+                        }
+                        if (owner == true) PurgeLogout(trip, scope.Cutoff);
+                        lock (gate) scope.Trips.Remove(trip);
+                    }
+                }
+                lock (gate)
+                {
+                    if (userFailure is not null)
+                    {
+                        failure ??= userFailure;
+                        var previous = retries.GetValueOrDefault(user)?.Failures ?? 0;
+                        var failures = Math.Min(previous + 1, 5);
+                        var seconds = failures == 5 ? MaxRetryDelay.TotalSeconds : Math.Pow(2, failures);
+                        retries[user] = new(failures, clock.GetUtcNow().AddSeconds(seconds));
+                    }
+                    else
+                    {
+                        succeeded = true;
+                        if (logoutCleanup.TryGetValue(user, out var current) && ReferenceEquals(current, request))
+                        {
+                            logoutCleanup.Remove(user);
+                            retries.Remove(user);
+                        }
+                    }
+                }
+            }
+            if (failure is not null)
+            {
+                if (!succeeded) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                logger?.LogWarning("PDF draft cleanup {Operation} {Outcome}", "pdf_import.sweep", "failed");
+            }
+        }
+        finally { cleanupGate.Release(); }
     }
 
     public int DeleteTrip(string tripId)
     {
         lock (gate)
         {
-            generations.AddOrUpdate(tripId, 1, (_, current) => current + 1);
-            var prefix = $"pdf-draft:{tripId}:";
+            generations[tripId] = generations.GetValueOrDefault(tripId) + 1;
             var removed = 0;
-            foreach (var key in entries.Keys)
-                if (key.StartsWith(prefix, StringComparison.Ordinal) && entries.TryRemove(key, out _)) removed++;
-            if (!pins.ContainsKey(tripId)) generations.TryRemove(tripId, out _);
+            foreach (var entry in entries.Where(entry => entry.Value.Draft.TripId == tripId).ToArray())
+                if (entries.Remove(entry.Key)) removed++;
+            if (pins.TryGetValue(tripId, out var tripPins))
+                foreach (var pin in tripPins.Values) pin.Invalidated = true;
+            else
+            {
+                generations.Remove(tripId);
+                ownership.Remove(tripId);
+            }
             return removed;
         }
     }
@@ -2218,21 +2408,41 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     {
         var now = clock.GetUtcNow();
         var removed = 0;
-        foreach (var entry in entries)
-            if (entry.Value.ExpiresAt <= now && entries.TryRemove(entry.Key, out _)) removed++;
+        foreach (var entry in entries.ToArray())
+            if (entry.Value.Draft.ExpiresAt <= now && entries.Remove(entry.Key)) removed++;
         var live = new HashSet<string>(pins.Keys, StringComparer.Ordinal);
-        foreach (var key in entries.Keys)
-        {
-            var first = key.IndexOf(':');
-            var second = first < 0 ? -1 : key.IndexOf(':', first + 1);
-            if (second > first) live.Add(key[(first + 1)..second]);
-        }
+        foreach (var entry in entries.Values) live.Add(entry.Draft.TripId);
         foreach (var trip in generations.Keys.ToArray())
-            if (!live.Contains(trip)) generations.TryRemove(trip, out _);
+            if (!live.Contains(trip)) generations.Remove(trip);
+        foreach (var trip in ownership.Keys.ToArray())
+            if (!live.Contains(trip)) ownership.Remove(trip);
         return removed;
     }
 
+    private bool HasBeforeUnlocked(string trip, long cutoff) =>
+        entries.Values.Any(entry => entry.Draft.TripId == trip && entry.Sequence <= cutoff && entry.Draft.ExpiresAt > clock.GetUtcNow()) ||
+        pins.TryGetValue(trip, out var tripPins) && tripPins.Values.Any(pin => pin.Sequence <= cutoff && !pin.Invalidated);
+
     private static string Key(string tripId, string id) => $"pdf-draft:{tripId}:{id}";
+
+    private sealed record DraftEntry(PdfDraft Draft, long Sequence);
+    private sealed class UploadPin(string user, long sequence)
+    {
+        public string User { get; } = user;
+        public long Sequence { get; } = sequence;
+        public bool Invalidated { get; set; }
+    }
+    internal sealed class LogoutScope(long cutoff)
+    {
+        public long Cutoff { get; set; } = cutoff;
+        public Dictionary<string, bool?> Trips { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> FallbackTrips { get; } = new(StringComparer.Ordinal);
+    }
+    private sealed class LogoutRequest(LogoutScope[] scopes)
+    {
+        public LogoutScope[] Scopes { get; } = scopes;
+    }
+    private sealed record RetryState(int Failures, DateTimeOffset Next);
 }
 
 public sealed class PdfDraftSweeper(IPdfDraftSweep store, TimeProvider? clock = null, ILogger<PdfDraftSweeper>? logger = null) : BackgroundService
