@@ -682,6 +682,84 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 503)]
+    [DataRow(404, 200)]
+    [DataRow(404, 503)]
+    [DataRow(404, 401)]
+    [DataRow(404, 403)]
+    public async Task Trip_delayed_readiness_and_reservation_denials_recheck_parent_before_hiding(int initial, int restored)
+    {
+        foreach (var operation in new[] { "ReadinessAccessDenied", "ReservationAccessDenied" })
+        {
+            await using var host = new Host();
+            await host.Render<Trip>(("Id", "trip"));
+            var reconnect = host.Api.BeginReconnect("trip");
+            host.ParentStatus = restored;
+            var pending = host.Invoke<Trip>(operation, "trip", initial);
+            await Task.Delay(100);
+            Assert.IsFalse(pending.IsCompleted);
+            host.Api.EndReconnect("trip", reconnect);
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            if (restored == 200 || restored == 503)
+            {
+                Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+                Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+            }
+            else if (restored == 401)
+            {
+                if (operation == "ReadinessAccessDenied") Assert.AreEqual(401, host.Field<Trip, int>("status"));
+                else Assert.IsTrue(host.Requests.Any(path => path == "/api/v1/trips/trip"));
+            }
+            else
+            {
+                Assert.AreEqual(403, host.Field<Trip, int>("status"));
+                Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_refresh_releases_obsolete_replay_but_retains_current_replay()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        host.Api.TrackReconnectReplay("trip", reconnect, Task.CompletedTask);
+        await host.Invoke<Trip>("Refresh");
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        await host.Invoke<Trip>("RefreshAfterReconnect", "trip", host.Field<Trip, int>("navigationVersion"), host.Field<Trip, int>("refreshVersion") - 1, host.Api.AuthorizationGeneration);
+        host.Api.EndReconnect("trip", reconnect);
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        await host.Invoke<Trip>("Refresh");
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_refresh_preserves_queued_replay_until_dispatch_and_fences_later_refresh()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Api.TrackReconnectReplay("trip", reconnect, Task.Run(async () => { started.TrySetResult(); await release.Task; }));
+        var refresh = host.Invoke<Trip>("Refresh");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        Assert.IsFalse(refresh.IsCompleted);
+        host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        release.SetResult();
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+        host.Api.EndReconnect("trip", reconnect);
+    }
+
+    [TestMethod]
     public async Task Trip_stale_reconnect_401_revalidates_the_current_session_without_clearing()
     {
         await using var host = new Host();

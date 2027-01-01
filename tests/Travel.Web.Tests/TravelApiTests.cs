@@ -2591,6 +2591,45 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 401)]
+    [DataRow(403, 403)]
+    [DataRow(403, 404)]
+    [DataRow(403, 503)]
+    [DataRow(404, 200)]
+    [DataRow(404, 401)]
+    [DataRow(404, 403)]
+    [DataRow(404, 404)]
+    [DataRow(404, 503)]
+    public async Task Readiness_delayed_denial_rechecks_access_and_preserves_restored_membership(int initial, int parent)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness"))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)parent));
+        })) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var readiness = api.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
+        await Task.Delay(100);
+        Assert.IsFalse(readiness.IsCompleted);
+        api.EndReconnect("trip", reconnect);
+        var result = await readiness.WaitAsync(TimeSpan.FromSeconds(5));
+        if (parent == 200) Assert.AreEqual(initial == 403 ? 0 : 404, result.Status);
+        else if (parent == 503) Assert.AreEqual(initial, result.Status);
+        else Assert.AreEqual(parent, result.AccessStatus);
+        if (parent == 200 || parent == 503) Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Document_denial_hides_access_immediately_without_clearing_a_held_reconnect_queue()
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);

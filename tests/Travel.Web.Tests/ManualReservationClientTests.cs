@@ -171,6 +171,45 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 401)]
+    [DataRow(403, 403)]
+    [DataRow(403, 404)]
+    [DataRow(403, 503)]
+    [DataRow(404, 200)]
+    [DataRow(404, 401)]
+    [DataRow(404, 403)]
+    [DataRow(404, 404)]
+    [DataRow(404, 503)]
+    public async Task Reservation_delayed_denial_rechecks_access_before_purging(int initial, int parent)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new Runtime();
+        var api = new TravelApi(new HttpClient(new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/reservation-editor"))
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            return Task.FromResult(new HttpResponseMessage((HttpStatusCode)parent) { Content = new StringContent("""{"id":"trip","title":"Synthetic"}""", Encoding.UTF8, "application/json") });
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        var list = api.ReservationsAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
+        await Task.Delay(100);
+        Assert.IsFalse(list.IsCompleted);
+        api.EndReconnect("trip", reconnect);
+        var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
+        if (parent == 200) Assert.AreEqual(initial == 403 ? 0 : 404, result.Status);
+        else if (parent == 503) Assert.AreEqual(initial, result.Status);
+        else Assert.AreEqual(parent, result.AccessStatus);
+        if (parent == 200 || parent == 503) Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     [DataRow(401, "Travel.clearPrivate")]
     [DataRow(404, "Travel.forgetTrip")]
     public async Task Reservation_list_guards_delayed_denial_after_an_account_switch(int status, string cleanup)
