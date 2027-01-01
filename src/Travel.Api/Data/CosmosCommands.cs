@@ -139,6 +139,7 @@ internal static class CosmosCommands
                     [CosmosRow.Map(("id", session.Text("id")), ("user_id", session.Text("user_id")), ("csrf_hash", session.Text("csrf_hash")),
                         ("expires_at", session.Text("expires_at")), ("is_owner", user.Number("is_owner")))] : [];
             case "session-member":
+                if (string.IsNullOrEmpty(S(a[2])) || string.IsNullOrEmpty(S(a[3])) || string.IsNullOrEmpty(S(a[4]))) return [];
                 var memberSession = await ActiveMemberSession(c, a);
                 if (memberSession is null) return [];
                 var memberRole = await c.FreshMember(S(a[3]), memberSession.Text("user_id"));

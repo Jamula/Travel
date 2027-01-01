@@ -84,7 +84,7 @@ public sealed class ApiTests
         var drafts = factory.Services.GetRequiredService<PdfDraftStore>();
         var owned = drafts.Create(trip, [], [], factory.Clock.GetUtcNow())!;
         var unowned = drafts.Create(otherTrip, [], [], factory.Clock.GetUtcNow())!;
-        factory.Gateway.FailSql = Sql.Memberships;
+        factory.Gateway.FailSql = Sql.Member;
         var editorLogout = await Send(factory, "POST", "/api/v1/auth/logout", editor, new { });
         Assert.AreEqual(HttpStatusCode.OK, editorLogout.StatusCode);
         Assert.IsNotNull(drafts.Get(trip, owned.Id));
