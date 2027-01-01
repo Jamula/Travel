@@ -222,10 +222,10 @@ export async function verifyM03({
     check(data !== null && typeof data === "object" && tripSettings.every(field => !Object.hasOwn(data, field)),
       `${label}: trip settings leaked`);
   };
-  const fields = (data, expected, label, allowMissing = false) => {
+  const fields = (data, expected, label) => {
     check(data !== null && typeof data === "object" && !Array.isArray(data) &&
-      Object.keys(data).every(field => expected.includes(field)) && (allowMissing || expected.every(field => Object.hasOwn(data, field))),
-      `${label}: unexpected fields`);
+      Object.keys(data).every(field => expected.includes(field)), `${label}: unexpected fields`);
+    check(expected.every(field => Object.hasOwn(data, field)), `${label}: missing fields`);
   };
   const archiveShape = (data, label, exported = false, requireCollections = false) => {
     noPrivateFields(data, label);
@@ -242,7 +242,7 @@ export async function verifyM03({
     for (const [key, allowed] of [["itinerary", archiveItineraryFields], ["reservations", reservationFields], ["sources", archiveSourceFields]]) {
       if (!Object.hasOwn(data, key)) continue;
       check(Array.isArray(data[key]), `${label}: missing ${key}`);
-      for (const row of data[key]) fields(row, allowed, `${label} ${key}`, true);
+      for (const row of data[key]) fields(row, allowed, `${label} ${key}`);
     }
   };
   const archiveMetadata = (data, target, label) => {
@@ -806,6 +806,7 @@ export async function verifyM03({
     archiveShape(siblingArchive, "Owner reads sibling archive", false, true);
     archiveMetadata(siblingArchive, archivedSibling, "Owner reads sibling archive");
     crossTrip(siblingArchive, archived, first, archivedSibling, "Owner reads sibling archive");
+    sameItinerary(siblingArchive.itinerary, secondItinerary, "Owner reads sibling archive");
     sameRecords(siblingArchive.memories, [siblingMemory], "Owner reads sibling archive memories");
     denial(await call(accountB, archivePath(second)), "Cross-trip archived snapshot denied");
     await request(accountB, archivePath(first, "export"), 403, "Viewer cannot export archived clone");

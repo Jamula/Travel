@@ -515,6 +515,16 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "empty-archive-itinerary") result.body.itinerary = [];
       if (fault === "wrong-archive-itinerary" || fault === "wrong-owner-itinerary") result.body.itinerary[0].id = randomUUID();
     }
+    if (fault?.startsWith("sibling-archive-") && pathParts[4] === "archive" && method === "GET" && result?.status === 200 &&
+      trips.get(pathParts[3])?.slug.endsWith("-two")) {
+      const collection = fault.slice("sibling-archive-".length);
+      if (collection === "foreign-itinerary") {
+        const first = [...trips.values()].find(row => row.slug.endsWith("-one"));
+        result.body.itinerary[0] = archive(first).itinerary[0];
+      } else {
+        result.body[collection] = [{}];
+      }
+    }
     if (fault?.startsWith("archive-settings-") && pathParts[4] === "archive" && method === "GET" && result?.status === 200) {
       const [, , actor, field] = fault.split("-");
       if (actor === "viewer" && !pathParts[5] || actor === "owner" && pathParts[5] === "export") result.body[field] = null;
@@ -1308,6 +1318,19 @@ test("M03 rejects missing or altered archive itineraries and private fields in v
   }
 });
 
+test("M03 rejects incomplete sibling archive rows and itinerary records from the other clone", async () => {
+  for (const [fault, label] of [
+    ["itinerary", /Owner reads sibling archive itinerary: missing fields/],
+    ["reservations", /Owner reads sibling archive reservations: missing fields/],
+    ["sources", /Owner reads sibling archive sources: missing fields/],
+    ["foreign-itinerary", /Owner reads sibling archive: itinerary IDs or retained fields changed/],
+  ]) {
+    const fixture = mock(`sibling-archive-${fault}`);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), label);
+    assert.equal(fixture.templates.size, 0);
+  }
+});
+
 test("M03 compares complete reservation and source sets and safe fields in both archive snapshots", async () => {
   for (const actor of ["viewer", "owner"]) for (const collection of ["reservations", "sources"]) {
     const fields = collection === "reservations" ? ["id", "key", "title", "category", "status", "sourceReference", "startsAtUtc", "endsAtUtc", "timeZone"] :
@@ -1319,7 +1342,8 @@ test("M03 compares complete reservation and source sets and safe fields in both 
       const fixture = mock(`snapshot-${actor}-${collection}-${fault}`);
       const label = `${actor === "viewer" ? "Viewer reads archive" : "Owner exports selected archive"} ${collection}`;
       await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }),
-        new RegExp(`${label}: IDs or (?:record count|retained fields) changed`), `${actor} ${collection} ${fault}`);
+        new RegExp(`${label}: ${fault.startsWith("absent-") ? "missing fields" : "IDs or (?:record count|retained fields) changed"}`),
+        `${actor} ${collection} ${fault}`);
       assert.equal(fixture.templates.size, 0);
     }
   }
@@ -1432,7 +1456,7 @@ test("M03 enforces archive allowlists and selected-trip metadata in viewer and o
   for (const actor of ["viewer", "owner"]) {
     const label = actor === "viewer" ? "Viewer reads archive" : "Owner exports selected archive";
     for (const [fault, expected] of [
-      ["root-extra", /unexpected fields/], ["root-missing", /unexpected fields/], ["root-id", actor === "viewer" ? /unexpected identifier/ : /unexpected fields/],
+      ["root-extra", /unexpected fields/], ["root-missing", /missing fields/], ["root-id", actor === "viewer" ? /unexpected identifier/ : /unexpected fields/],
       ["metadata-slug", /slug changed/], ["metadata-title", /title changed/], ["metadata-start", /startDate changed/],
       ["metadata-end", /endDate changed/], ["metadata-archived", /archivedAt changed/],
       ["metadata-foreign", /inaccessible trip disclosed/],

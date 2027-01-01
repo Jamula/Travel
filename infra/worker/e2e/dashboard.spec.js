@@ -12,7 +12,7 @@ const trip = (title = "Synthetic dashboard trip", slug = "synthetic-dashboard") 
 
 async function dashboard(page, initial = null) {
   const state = { trip: initial, otherTrip: null, dashboardStatus: 200, memberStatus: 200, inaccessible: false, conflict: false,
-    afterConflict: null, sessionStatus: 200, createStatus: 201, calls: [], heldTrips: new Map(), heldMembers: new Map(), heldLifecycle: new Map() };
+    afterConflict: null, sessionStatus: 200, createStatus: 201, heldCreate: null, calls: [], heldTrips: new Map(), heldMembers: new Map(), heldLifecycle: new Map() };
   const origin = new URL(test.info().project.use.baseURL).origin;
   await page.route("**/appsettings.Development.json", route => route.fulfill({ json: { Travel: { ApiUrl: `${origin}/` } } }));
   await page.route("**/api/v1/**", async route => {
@@ -36,6 +36,7 @@ async function dashboard(page, initial = null) {
         past: trips.filter(row => row.state === "past") });
     }
     if (path === "/api/v1/trips" && method === "POST") {
+      if (state.heldCreate) await state.heldCreate;
       if (state.createStatus === 401) return json(failure("unauthorized", "A valid session is required."), 401);
       state.trip = { ...trip(data.title, data.slug), startDate: data.startDate, endDate: data.endDate };
       return json(state.trip, 201);
@@ -125,6 +126,29 @@ for (const source of ["session", "create"]) {
     expect(state.calls.filter(call => call.path === "/api/v1/trips/dashboard")).toHaveLength(1);
   });
 }
+
+test("dashboard ignores a delayed creation denial after a newer selection succeeds", async ({ page }) => {
+  const state = await dashboard(page, trip());
+  let release;
+  state.heldCreate = new Promise(resolve => { release = resolve; });
+  state.createStatus = 401;
+  await open(page);
+  await page.getByText("Create a trip", { exact: true }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Synthetic new trip");
+  await page.getByLabel("Short link slug").fill("synthetic-new");
+  const create = page.getByRole("button", { name: "Create trip" });
+  await create.click();
+  try {
+    await expect.poll(() => state.calls.some(call => call.method === "POST" && call.path === "/api/v1/trips")).toBe(true);
+    await page.getByRole("button", { name: "Manage" }).click();
+    await expect(page.getByText("Synthetic dashboard member — owner")).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(create).toBeEnabled();
+  await expect(page.getByText("Synthetic dashboard member — owner")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Synthetic dashboard trip" })).toBeVisible();
+});
 
 test("dashboard ignores a delayed selection when a refresh denies access", async ({ page }) => {
   const state = await dashboard(page, trip());

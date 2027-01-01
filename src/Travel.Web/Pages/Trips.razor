@@ -202,10 +202,12 @@ else
 
     private async Task Create()
     {
+        var generation = selectionVersion;
         busy = true;
         var result = await Client.CreateTripAsync(new { title, slug, startDate = start?.ToString("yyyy-MM-dd"), endDate = end?.ToString("yyyy-MM-dd") });
+        if (!result.IsSuccess && generation != selectionVersion) { busy = false; return; }
         message = result.Error;
-        if (result.Status == 401 && await ClearUnavailable(result.Status, selectionVersion)) { busy = false; return; }
+        if (result.Status == 401 && await ClearUnavailable(result.Status, generation)) { busy = false; return; }
         if (result.IsSuccess) { title = ""; slug = ""; start = null; end = null; await Load(); }
         busy = false;
     }

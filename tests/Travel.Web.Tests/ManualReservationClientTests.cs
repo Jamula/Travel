@@ -30,6 +30,14 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public void Source_link_rejects_private_identifiers_in_path_segments()
+    {
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/pnr/TEST12"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/booking_ref/TEST12"));
+        Assert.AreEqual("https://example.test/booking/details", ManualReservation.SafeSourceUrl("https://example.test/booking/details"));
+    }
+
+    [TestMethod]
     public async Task Reservation_list_rejects_successful_but_incomplete_payloads()
     {
         foreach (var body in new[] { "{}", """{"reservations":[]}""", """{"conflicts":[]}""",

@@ -67,7 +67,7 @@ public sealed record ManualReservation(string Id, string Key, string Title, stri
             ? uri.AbsoluteUri : null;
 
     private static bool PrivatePath(string path) => PrivateSourcePath.IsMatch(path) || ReferenceSourcePath.IsMatch(path) ||
-        ReferenceSourcePath.IsMatch(path.Replace('-', ' ').Replace('_', ' '));
+        ReferenceSourcePath.IsMatch(path.Replace('/', ' ').Replace('-', ' ').Replace('_', ' '));
 }
 public sealed record ManualReservationOriginal(string? Title, string? Category, string? Status, string? StartsAtUtc, string? EndsAtUtc, string? TimeZone);
 public sealed record ManualReservationConflict(string Id, string TargetType, string TargetId, string SourceId, string OtherSourceId, string Detail);
