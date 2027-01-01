@@ -508,7 +508,7 @@ public sealed class CoverageGapImportBranchesTests
 
     private static AzurePdfLayoutProvider Provider(Func<HttpRequestMessage, int, HttpResponseMessage> respond, TimeSpan? timeout = null) =>
         new(new HttpClient(new ScriptHandler(respond)) { Timeout = TimeSpan.FromSeconds(30) },
-            Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" } }),
+            Options.Create(new TravelOptions { PdfImport = new() { AzureEnabled = true, AzureRetentionApproved = true, AzureEndpoint = "https://pdf.test" } }),
             new FixedCredential(), timeout);
 
     private static HttpResponseMessage Accepted()
@@ -755,7 +755,8 @@ public sealed class CoverageGapImportBranchesTests
             if (azure) builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Travel:PdfImport:AzureEnabled"] = "true", ["Travel:PdfImport:AzureEndpoint"] = "https://pdf.test",
-                ["Travel:PdfImport:AllowOwnerApprovedRealDocuments"] = real ? "true" : "false"
+                ["Travel:PdfImport:AllowOwnerApprovedRealDocuments"] = real ? "true" : "false",
+                ["Travel:PdfImport:AzureRetentionApproved"] = real ? "true" : "false"
             });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             if (provider is not null) { builder.Services.RemoveAll<AzurePdfLayoutProvider>(); builder.Services.AddSingleton(provider); }
