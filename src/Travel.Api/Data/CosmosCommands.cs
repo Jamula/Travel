@@ -96,7 +96,7 @@ internal static class CosmosCommands
         (TripItSql.DeleteOwnerState, new("tripit-delete-owner-state", false, 3)), (TripItSql.DeleteOwnerDrafts, new("tripit-delete-owner-drafts", false, 3)),
         (TripItSql.PendingCleanup, new("tripit-cleanup-pending", true, 0)), (TripItSql.CleanupOwner, new("tripit-cleanup-owner", false, 3)),
         (TripItSql.Draft, new("tripit-draft", true, 3)),
-        (TripItSql.SaveDraft, new("tripit-save-draft", false, 13)), (TripItSql.DeleteDraft, new("tripit-delete-draft", false, 9))
+        (TripItSql.SaveDraft, new("tripit-save-draft", false, 15)), (TripItSql.DeleteDraft, new("tripit-delete-draft", false, 9))
     ];
 
     public static bool IsSupported(string sql) => Commands.Any(command => command.Sql == sql);

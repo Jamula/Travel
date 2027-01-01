@@ -390,14 +390,17 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
         if (!await Owner(trip, user, token)) return Http.Error(Http.Forbidden);
         if (string.IsNullOrWhiteSpace(providerTripId)) return Http.Error(Http.Invalid);
         var generation = await Generation(trip, user, token);
-        var access = await RequireCredential(trip, user, token, generation);
+        var accessId = AccessId(trip, user);
+        var row = await AccessRow(trip, user, token, generation) ?? throw AuthorizationRequired();
+        var access = Unprotect(row, accessId) ?? throw AuthorizationRequired();
         var draft = await ReadDraft(trip, user, generation, providerTripId, access, token);
         var now = Http.Stamp(clock.GetUtcNow());
         var id = TokenService.Hash(trip + "\0" + user + "\0" + providerTripId);
         var payload = TripItDrafts.Serialize(draft);
         ValidateDraftSize(payload, trip, user, providerTripId, id, now, generation);
+        // Each credential write produces new ciphertext, so the save rejects a replacement that leaves the generation unchanged.
         var saved = (await data.Query(TripItSql.SaveDraft, [id, trip, user, providerTripId, payload, now, now, generation,
-            trip, user, trip, user, generation], token)).First;
+            trip, user, trip, user, generation, accessId, row.Text("token")], token)).First;
         return saved is null ? Http.Error(Http.Conflict) : Http.Json(new { draft, committed = false }, 201);
     });
 
@@ -566,15 +569,19 @@ public sealed class TripItService(IWorkerGateway data, TripItClient client, IOpt
     }
 
     private async Task<TripItToken> RequireCredential(string trip, string user, CancellationToken token, long? generation = null) =>
-        await Credential(trip, user, token, generation) ?? throw new TripItException(HttpStatusCode.Forbidden, "tripit_authorization_required", "The owner must authorize TripIt before reading trips.");
+        await Credential(trip, user, token, generation) ?? throw AuthorizationRequired();
 
-    private async Task<TripItToken?> Credential(string trip, string user, CancellationToken token, long? expectedGeneration = null)
+    private static TripItException AuthorizationRequired() =>
+        new(HttpStatusCode.Forbidden, "tripit_authorization_required", "The owner must authorize TripIt before reading trips.");
+
+    private async Task<TripItToken?> Credential(string trip, string user, CancellationToken token, long? expectedGeneration = null) =>
+        await AccessRow(trip, user, token, expectedGeneration) is { } row ? Unprotect(row, AccessId(trip, user)) : null;
+
+    private async Task<JsonElement?> AccessRow(string trip, string user, CancellationToken token, long? expectedGeneration)
     {
-        var id = AccessId(trip, user);
-        var row = (await data.Query(TripItSql.State, [id], token)).First;
+        var row = (await data.Query(TripItSql.State, [AccessId(trip, user)], token)).First;
         return row is { } current && current.Text("kind") == "access" && current.Number("generation") == await Generation(trip, user, token) &&
-            (expectedGeneration is null || current.Number("generation") == expectedGeneration) ?
-            Unprotect(current, id) : null;
+            (expectedGeneration is null || current.Number("generation") == expectedGeneration) ? current : null;
     }
 
     private async Task<bool> Save(string id, string trip, string user, string kind, TripItToken value, DateTimeOffset expires, DateTimeOffset now,

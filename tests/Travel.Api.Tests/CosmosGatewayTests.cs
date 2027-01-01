@@ -24,7 +24,7 @@ public sealed class CosmosGatewayTests
         var state = "synthetic-state";
         await gateway.Query(TripItStatement("SaveState"), [state, trip, owner, "access", "encrypted-token", "encrypted-secret", now, now, 0, null, null, trip, owner, trip, owner, 0], default);
         Assert.AreEqual("encrypted-token", (await gateway.Query(TripItStatement("State"), [state], default)).First!.Value.Text("token"));
-        await gateway.Query(TripItStatement("SaveDraft"), ["draft", trip, owner, "100", """{"source":{"type":"TripItApi"}}""", now, now, 0, trip, owner, trip, owner, 0], default);
+        await gateway.Query(TripItStatement("SaveDraft"), ["draft", trip, owner, "100", """{"source":{"type":"TripItApi"}}""", now, now, 0, trip, owner, trip, owner, 0, state, "encrypted-token"], default);
         Assert.AreEqual(1, (await gateway.Query(TripItStatement("Draft"), [trip, owner, "100"], default)).Rows.Count);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("Draft"), [trip, "other-owner", "100"], default)).Rows.Count);
         await gateway.Query(TripItStatement("SaveState"), ["pending", trip, owner, "request", "encrypted-token", "encrypted-secret", now, now, 0, null, null, trip, owner, trip, owner, 0], default);
@@ -39,6 +39,10 @@ public sealed class CosmosGatewayTests
     private static string TripItStatement(string name) => (string)typeof(TripItClient).Assembly.GetType("Travel.Api.Data.TripItSql")!
         .GetField(name, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetRawConstantValue()!;
 
+    private static async Task SaveDraftCredential(CosmosGateway gateway, string trip, string owner, string now, long generation) =>
+        Assert.AreEqual(1, (await gateway.Query(TripItStatement("SaveState"), ["draft-access", trip, owner, "access", "token", "secret", now, now,
+            generation, null, null, trip, owner, trip, owner, generation], default)).Rows.Count);
+
     [TestMethod]
     public async Task TripIt_cleanup_uses_bounded_index_queries_instead_of_trip_wide_lists()
     {
@@ -49,8 +53,9 @@ public sealed class CosmosGatewayTests
         const string now = "2026-12-21T00:00:00Z";
         const string future = "2027-01-01T00:00:00Z";
         await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("tripit-recovery"), now, future);
+        await SaveDraftCredential(gateway, trip, owner, now, 0);
         for (var index = 0; index < 60; index++)
-            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0], default);
+            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0, "draft-access", "token"], default);
         var initialLists = store.TripItListReads;
         var rows = await gateway.Query(TripItStatement("DeleteOwnerDrafts"), [trip, owner, 1], default);
         Assert.AreEqual(25, rows.Rows.Count);
@@ -68,8 +73,9 @@ public sealed class CosmosGatewayTests
         const string now = "2026-12-21T00:00:00Z";
         const string future = "2027-01-01T00:00:00Z";
         await Bootstrap(gateway, owner, trip, TokenService.NewId(), TokenService.Hash("tripit-recovery"), now, future);
+        await SaveDraftCredential(gateway, trip, owner, now, 0);
         for (var index = 0; index < 130; index++)
-            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0], default);
+            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0, "draft-access", "token"], default);
         await gateway.Query(TripItStatement("Revoke"), ["generation", "access", trip, owner, now, trip, owner], default);
         Assert.AreEqual(1, (await gateway.Query(TripItStatement("PendingCleanup"), [], default)).Rows.Count);
         await TripItCleanupService.Drain(gateway, NullLogger.Instance, default);
@@ -118,10 +124,11 @@ public sealed class CosmosGatewayTests
         await Invite(gateway, TokenService.NewId(), trip, owner, null, "owner", invitation, now, future);
         await gateway.Query(Sql.Redeem, [TokenService.NewId(), next, TokenService.Hash("next-session"), TokenService.NewId(), TokenService.Hash("next-csrf"),
             "Synthetic next", now, future, invitation, now, null], default);
+        await SaveDraftCredential(gateway, trip, owner, now, 0);
         for (var index = 0; index < 80; index++)
         {
             await gateway.Query(TripItStatement("SaveState"), ["request-" + index, trip, owner, "request", "token", "secret", future, now, 0, null, null, trip, owner, trip, owner, 0], default);
-            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0], default);
+            await gateway.Query(TripItStatement("SaveDraft"), ["draft-" + index, trip, owner, index.ToString(), "{}", now, now, 0, trip, owner, trip, owner, 0, "draft-access", "token"], default);
         }
         await gateway.Query(TripItStatement("SaveState"), ["access", trip, owner, "access", "token", "secret", future, now, 0, null, null, trip, owner, trip, owner, 0], default);
         var oldOwner = store.Snapshot().Single(item => item.Type == "member" && item.Data.Text("user_id") == owner);
@@ -135,18 +142,20 @@ public sealed class CosmosGatewayTests
         var generation = store.Snapshot().Single(item => item.Type == "tripit-generation");
         var oldGeneration = generation with { Data = JsonSerializer.SerializeToElement(new { generation = 0 }) };
         store.StalePointReads = new Dictionary<string, CosmosItem> { [oldOwner.Id] = oldOwner, [generation.Id] = oldGeneration };
-        Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0], default)).Rows.Count);
+        Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0, "draft-access", "token"], default)).Rows.Count);
         store.StalePointReads = null;
         var restored = await gateway.Query(Sql.ChangeMember, [TokenService.NewId(), next, trip, owner, "owner", now, trip, next, trip, owner, "owner", trip, owner, trip], default);
         Assert.AreEqual(1, restored.Rows.Count);
         var retainedDraft = store.Snapshot().First(item => item.Type == "tripit-draft");
         store.StalePointReads = new Dictionary<string, CosmosItem> { [generation.Id] = oldGeneration };
-        Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0], default)).Rows.Count);
+        Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("SaveDraft"), ["stale", trip, owner, "stale", "{}", now, now, 0, trip, owner, trip, owner, 0, "draft-access", "token"], default)).Rows.Count);
         Assert.AreEqual(0, (await staleCaller.Query(TripItStatement("DeleteDraft"), [trip, owner, retainedDraft.Data.Text("provider_trip_id"), 0, trip, owner, trip, owner, 0], default)).Rows.Count);
         Assert.IsTrue(store.Snapshot().Any(item => item.Id == retainedDraft.Id));
         store.StalePointReads = null;
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("Draft"), [trip, owner, "stale"], default)).Rows.Count);
-        await gateway.Query(TripItStatement("SaveDraft"), ["fresh", trip, owner, "fresh", "{}", now, now, 1, trip, owner, trip, owner, 1], default);
+        await SaveDraftCredential(gateway, trip, owner, now, 1);
+        await gateway.Query(TripItStatement("SaveDraft"), ["fresh", trip, owner, "fresh", "{}", now, now, 1, trip, owner, trip, owner, 1, "draft-access", "token"], default);
+        await gateway.Query(TripItStatement("DeleteState"), ["draft-access"], default);
         Assert.AreEqual(1, (await gateway.Query(TripItStatement("PendingCleanup"), [], default)).Rows.Count);
         await TripItCleanupService.Drain(gateway, NullLogger.Instance, default);
         Assert.AreEqual(0, (await gateway.Query(TripItStatement("PendingCleanup"), [], default)).Rows.Count);

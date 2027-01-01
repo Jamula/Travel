@@ -192,6 +192,20 @@ public sealed class TripItRevocationReviewTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task Draft_save_rejects_a_credential_replaced_after_the_final_access_check(bool cosmos)
+    {
+        await using var fixture = new Fixture(cosmos);
+        await fixture.SeedAccess("synthetic-access", "synthetic-secret");
+        fixture.Gateway.BeforeSaveDraft = () => fixture.SeedAccess("synthetic-new-access", "synthetic-new-secret");
+        var result = await fixture.ReadDraft(true);
+        Assert.AreEqual(409, result.Status);
+        Assert.IsFalse(result.Body.TryGetProperty("draft", out _));
+        Assert.AreEqual(0, (await fixture.Query(Sql("Draft"), [fixture.Trip, fixture.Owner, "100"])).Rows.Count);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Failed_retries_rotate_so_fresh_rows_are_not_starved_by_oldest_twenty_five(bool cosmos)
     {
         await using var fixture = new Fixture(cosmos);
@@ -410,6 +424,7 @@ public sealed class TripItRevocationReviewTests
         public string? Complete { get; set; }
         public bool FailState { get; set; }
         public Func<Task>? AfterGeneration { get; set; }
+        public Func<Task>? BeforeSaveDraft { get; set; }
         private bool completeAttempted;
         public CancellationTokenSource Cancel { get; } = new();
         public List<CancellationToken> RecoveryTokens { get; } = [];
@@ -429,6 +444,11 @@ public sealed class TripItRevocationReviewTests
             }
             if (sql == Sql("State") && FailState && completeAttempted) throw new DataUnavailableException();
             if (sql != Sql("Complete") && token.CanBeCanceled) RecoveryTokens.Add(token);
+            if (BeforeSaveDraft is { } before && sql == Sql("SaveDraft"))
+            {
+                BeforeSaveDraft = null;
+                await before();
+            }
             var result = await inner.Query(sql, args, token);
             if (AfterGeneration is { } after && sql == Sql("Generation"))
             {

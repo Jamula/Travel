@@ -287,7 +287,7 @@ public sealed class TripItMappingReviewTests
                 return Task.FromResult(new QueryResult([JsonSerializer.SerializeToElement(new { role = "owner" })]));
             if (sql.Contains("tripit_generation", StringComparison.Ordinal) && sql.StartsWith("SELECT", StringComparison.Ordinal))
                 return Task.FromResult(new QueryResult([JsonSerializer.SerializeToElement(new { generation = 0 })]));
-            if (sql.Contains("FROM tripit_state", StringComparison.Ordinal))
+            if (sql.Contains("FROM tripit_state", StringComparison.Ordinal) && !sql.Contains("INSERT INTO tripit_drafts", StringComparison.Ordinal))
             {
                 var id = (string)args[0]!;
                 return Task.FromResult(new QueryResult([JsonSerializer.SerializeToElement(new
