@@ -727,14 +727,14 @@ public sealed class WebBehaviorTests
         var reconnect = host.Api.BeginReconnect("trip");
         host.Set<Trip>("pageReconnect", ("trip", reconnect));
         host.Api.TrackReconnectReplay("trip", reconnect, Task.CompletedTask);
-        await host.Invoke<Trip>("Refresh");
+        await host.Invoke<Trip>("Refresh").WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
         host.Set<Trip>("pageReconnect", ("trip", reconnect));
         host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
-        await host.Invoke<Trip>("RefreshAfterReconnect", "trip", host.Field<Trip, int>("navigationVersion"), host.Field<Trip, int>("refreshVersion") - 1, host.Api.AuthorizationGeneration, false);
+        await host.Invoke<Trip>("RefreshAfterReconnect", "trip", host.Field<Trip, int>("navigationVersion"), host.Field<Trip, int>("refreshVersion") - 1, host.Api.AuthorizationGeneration, false).WaitAsync(TimeSpan.FromSeconds(5));
         host.Api.EndReconnect("trip", reconnect);
         host.Set<Trip>("pageReconnect", ("trip", reconnect));
-        await host.Invoke<Trip>("Refresh");
+        await host.Invoke<Trip>("Refresh").WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
     }
 
@@ -890,9 +890,10 @@ public sealed class WebBehaviorTests
         await Task.Delay(100);
         Assert.IsFalse(refresh.IsCompleted);
         release.SetResult();
-        host.Api.EndReconnect("trip", reconnect);
         await refresh.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+        Assert.IsNotNull(host.Api.ReconnectOperationAsync("trip"));
+        host.Api.EndReconnect("trip", reconnect);
     }
 
     [TestMethod]
