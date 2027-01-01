@@ -602,7 +602,15 @@ else if (trip is not null)
         {
             if (parent.Status == 403)
             {
+                var probeVersion = refreshVersion;
+                var probeAuthorization = Api.AuthorizationGeneration;
                 var current = await Api.TripAsync(tripId, false);
+                if (current.Status is 401 or 404)
+                {
+                    await AccessDenied(tripId, current.Status, navigation, false, probeVersion, probeAuthorization);
+                    if (Current(tripId, navigation)) StateHasChanged();
+                    return;
+                }
                 if (current.Status == 403 && Current(tripId, navigation) && authorization == Api.AuthorizationGeneration)
                     OnTripAccessDenied(tripId, 403);
             }
@@ -1009,6 +1017,9 @@ else if (trip is not null)
                         if (obsolete.Status == 401) return await AccessDenied(tripId, 401, navigation, false, refresh, authorization);
                         if (obsolete.IsSuccess || obsolete.Status is not (401 or 403 or 404)) return true;
                     }
+                    var captured = await Api.RecheckedTripAccess(tripId);
+                    if (captured.Code == "stale" || captured.IsSuccess || captured.Status is not (401 or 403 or 404)) return true;
+                    if (captured.Status == 401) return await AccessDenied(tripId, 401, navigation, false, refresh, authorization);
                     await Api.ForgetTripAsync(tripId, authorization);
                 }
                 return true;

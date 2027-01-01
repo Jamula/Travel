@@ -236,6 +236,7 @@ public sealed class WebBehaviorTests
     {
         await using var host = new Host();
         await host.Render<Trip>(("Id", "trip"));
+        host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/old-trip" ? 404 : null;
         var refresh = host.Field<Trip, int>("refreshVersion");
         Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "old-trip", 401, -1, false, refresh, 0));
         Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
@@ -1411,6 +1412,47 @@ public sealed class WebBehaviorTests
         host.Api.EndReconnect("trip", reconnect);
         Assert.IsTrue(await pending.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    [DataRow(401)]
+    [DataRow(404)]
+    public async Task Trip_stale_independent_403_routes_a_fresh_401_or_404_through_access_cleanup(int fresh)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parents = 1;
+        host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" ? ++parents == 2 ? 403 : fresh : null;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.SessionStatus = fresh == 401 ? 401 : 200;
+        var check = host.Invoke<Trip>("CheckReconnectAccess");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("refreshVersion", host.Field<Trip, int>("refreshVersion") + 1);
+        release.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == (fresh == 401 ? "Travel.clearPrivate" : "Travel.forgetTrip")));
+    }
+
+    [TestMethod]
+    public async Task Trip_disposed_old_404_rechecks_reopened_trip_before_forgetting_private_cache()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        host.Set<Trip>("disposed", true);
+        host.ParentStatus = 200;
+        Assert.IsTrue(await host.Result<Trip, bool>("AccessDenied", "trip", 404, navigation, false, version, host.Api.AuthorizationGeneration).WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
@@ -2896,6 +2938,7 @@ public sealed class WebBehaviorTests
         await disposedForget.Render<Trip>(("Id", "trip"));
         navigation = disposedForget.Field<Trip, int>("navigationVersion");
         disposedForget.Set<Trip>("disposed", true);
+        disposedForget.ParentStatus = 404;
         Assert.IsTrue(await disposedForget.Result<Trip, bool>("AccessDenied", "trip", 404, navigation, false, -1, 0));
         Assert.AreEqual("trip", disposedForget.Runtime.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[0]);
         disposedForget.Runtime.Calls.Clear();

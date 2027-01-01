@@ -59,6 +59,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             return new UriBuilder(origin) { Path = azure ? "/api/mcp" : "/mcp", Query = "", Fragment = "" }.Uri.AbsoluteUri;
         }
     }
+    public Task<ApiResult<TripSummary>> RecheckedTripAccess(string trip) => RecheckTripAccess(trip);
     public string FeedbackEndpoint => new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), "api/v1/feedback").AbsoluteUri;
     public string OidcSignInEndpoint => new Uri(http.BaseAddress ?? new Uri("https://travel.jamula.net"), "api/v1/auth/oidc/signin").AbsoluteUri;
     public string OidcSignInEndpointFor(string provider) => OidcSignInEndpoint + "/" + Uri.EscapeDataString(provider);
@@ -299,8 +300,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 }
                 if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
                 sessionSequence = Interlocked.Read(ref latestSessionRequest);
-                var parent = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
-                if (!ReadinessCurrent(token, generation, authorization) || !CurrentSession(sessionSequence)) return new(0, null, null);
+                var parent = await RecheckTripAccess(trip, token);
+                if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
+                if (parent.Code == "stale") return new(0, null, null);
                 if (parent.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
                 if (parent.Status is 403 or 404)
                 {
@@ -333,14 +335,15 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (result.Status == 404)
         {
             sessionSequence = Interlocked.Read(ref latestSessionRequest);
-            var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
+            var access = await RecheckTripAccess(trip, token);
             if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
+            if (access.Code == "stale") return new(0, null, null);
             if (access.Status is 403 or 404 && !CurrentSession(sessionSequence))
             {
                 NotifyTripAccessDenied(trip, access.Status, authorization);
                 sessionSequence = Interlocked.Read(ref latestSessionRequest);
                 if (await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } stale) access = stale;
-                else access = await TripAsync(trip, false);
+                else access = await RecheckTripAccess(trip, token);
             }
             if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
             if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } refreshed)
@@ -592,6 +595,30 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return waited; }
         }
         return waited;
+    }
+    private async Task<ApiResult<TripSummary>> RecheckTripAccess(string trip, CancellationToken token = default)
+    {
+        while (true)
+        {
+            var session = Interlocked.Read(ref latestSessionRequest);
+            var reconnect = ReconnectSequence(trip);
+            var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
+            if (token.IsCancellationRequested) return new(0, null, null, Code: "stale");
+            if (access.Status is 401 or 403 or 404)
+            {
+                if (reconnect != ReconnectSequence(trip) || ReconnectWaitAsync(trip) is not null)
+                {
+                    if (ReconnectWaitAsync(trip) is { } gate)
+                    {
+                        try { await gate.WaitAsync(token); }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested) { return new(0, null, null, Code: "stale"); }
+                    }
+                    continue;
+                }
+                if (!CurrentSession(session)) return new(0, null, null, Code: "stale");
+            }
+            return access;
+        }
     }
     public async Task<ApiResult<TripSummary>?> DelayedDenial(string trip, int status, CancellationToken token = default, int? authorization = null, long? sessionSequence = null)
     {

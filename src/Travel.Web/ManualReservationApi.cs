@@ -31,13 +31,9 @@ public sealed partial class TravelApi
             {
                 var parentReconnect = ReconnectSequence(trip);
                 var parentGate = ReconnectWaitAsync(trip);
-                access = await TripAsync(trip, false);
-                if (access.Status is 401 or 403 or 404 && (parentReconnect != ReconnectSequence(trip) || parentGate is not null || ReconnectWaitAsync(trip) is not null))
-                {
-                    delayed = true;
-                    if (ReconnectWaitAsync(trip) is { } currentGate) await currentGate;
-                    access = await TripAsync(trip, false);
-                }
+                access = await RecheckTripAccess(trip);
+                if (parentReconnect != ReconnectSequence(trip) || parentGate is not null) delayed = true;
+                if (access.Code == "stale") return result;
             }
             if (access is not null)
             {
