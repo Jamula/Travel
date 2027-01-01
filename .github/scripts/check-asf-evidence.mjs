@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 const travelCommit = /^(?=.*[1-9a-f])[0-9a-f]{64}$/i;
 const callerPin = /^(?=.*[1-9a-f])(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const githubEvidence = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?:#[A-Za-z0-9_-]+)?$/;
-const singleReview = /\/pull\/\d+#(?:pullrequestreview-|discussion_r)\d+$/i;
+const singleReview = /#(?:pullrequestreview-|discussion_r|r)\d+(?:$|[-_])/i;
 const githubLogin = /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?(?:\[bot\])?$/i;
 const botLogin = /^(?:copilot|copilot-pull-request-reviewer|copilot-swe-agent|github-(?:actions|advanced-security|code-scanning)|dependabot)(?:\[bot\])?$/i;
 
@@ -62,6 +62,17 @@ export function checkEvidence(value, expectedCommit) {
   const sameLogin = (left, right) => typeof left === "string" && typeof right === "string" && left.toLowerCase() === right.toLowerCase();
   const isBot = value => typeof value === "string" && (value.toLowerCase().endsWith("[bot]") || botLogin.test(value));
   const alias = (record, name, alternative) => Object.hasOwn(record, alternative) && !Object.hasOwn(record, name) ? alternative : name;
+  const claim = (record, names, expected, label) => {
+    const supplied = names.filter(name => Object.hasOwn(record, name));
+    if (!supplied.length) equals(undefined, expected, `${label}.${names[0]}`);
+    else for (const name of supplied) equals(record[name], expected, `${label}.${name}`);
+  };
+  const reviewerList = (reviewers, label) => {
+    if (!Array.isArray(reviewers) || !reviewers.length || reviewers.some(reviewer => typeof reviewer !== "string" || !githubLogin.test(reviewer)))
+      return add(`${label} must be a nonempty array of GitHub logins`);
+    if (new Set(reviewers.map(reviewer => reviewer.toLowerCase())).size !== reviewers.length)
+      add(`${label} must not contain duplicate GitHub logins`);
+  };
   const paired = (record, name, alternative, label) => {
     if (Object.hasOwn(record, name) && Object.hasOwn(record, alternative) &&
       (typeof record[name] !== "string" || typeof record[alternative] !== "string" ||
@@ -139,8 +150,12 @@ export function checkEvidence(value, expectedCommit) {
       const validRollback = immutable(registration.rollback[rollback], `registration.rollback.${rollback}`);
       paired(registration.rollback, "priorCommitOid", "priorCommit", "registration.rollback");
       paired(registration.rollback, "rollbackCommitOid", "rollbackCommit", "registration.rollback");
-      if (validPrior && validRollback && registration.rollback[prior].toLowerCase() === registration.rollback[rollback].toLowerCase())
-        add(`registration.rollback.${rollback} must differ from the prior commit`);
+      if (validPrior && validRollback) {
+        if (registration.rollback[prior].length !== registration.rollback[rollback].length)
+          add(`registration.rollback.${rollback} must use the same object ID length as the prior commit`);
+        if (registration.rollback[prior].toLowerCase() === registration.rollback[rollback].toLowerCase())
+          add(`registration.rollback.${rollback} must differ from the prior commit`);
+      }
       equals(registration.rollback.commitCount, 1, "registration.rollback.commitCount");
       equals(registration.rollback.priorMode, "disabled", "registration.rollback.priorMode");
       if (Object.hasOwn(registration.rollback, "restoredMode") || !Object.hasOwn(registration.rollback, "restoredDisabled"))
@@ -179,17 +194,37 @@ export function checkEvidence(value, expectedCommit) {
       evidence(coverage.negativeEvidence.evidence, "coverage.negativeEvidence.evidence");
     }
   }
-  if (fields(value.review, ["headOid", "reviewedOid", "independent", "reviewerIsAuthor", "reviewerIsBot", "reviewer", "author", "state", "protectedMerge", "mergeMethod", "mergeCommitOid", "mergeEvidence", "threadsResolved", "noOutstandingChangeRequests", "reviewsEvidence", "requiredChecksPassed", "checksEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence", "evidence"], "review")) {
+  if (fields(value.review, ["headOid", "reviewedOid", "independent", "reviewerIsAuthor", "reviewerIsBot", "reviewerInPolicy", "reviewerInPolicyReviewers", "reviewerIsPolicyReviewer", "reviewerIsAgent", "reviewerIsImplementationAgent", "reviewer", "author", "policyReviewers", "reviewers", "implementationAgent", "agent", "state", "protectedMerge", "mergeMethod", "mergeCommitOid", "mergeEvidence", "threadsResolved", "noOutstandingChangeRequests", "noBlockingDismissedReview", "noBlockingDismissedReviews", "reviewsEvidence", "requiredChecksPassed", "checksEvidence", "unauthorizedMergeBlocked", "unauthorizedEvidence", "evidence"], "review")) {
     const review = value.review;
     head(review.headOid, "review.headOid");
     head(review.reviewedOid, "review.reviewedOid");
     equals(review.independent, true, "review.independent");
     equals(review.reviewerIsAuthor, false, "review.reviewerIsAuthor");
     equals(review.reviewerIsBot, false, "review.reviewerIsBot");
+    claim(review, ["reviewerInPolicy", "reviewerInPolicyReviewers", "reviewerIsPolicyReviewer"], true, "review");
+    claim(review, ["reviewerIsAgent", "reviewerIsImplementationAgent"], false, "review");
     if (Object.hasOwn(review, "reviewer")) login(review.reviewer, "review.reviewer");
     if (Object.hasOwn(review, "author")) login(review.author, "review.author");
     if (sameLogin(review.reviewer, review.author)) add("review.reviewer must differ from the PR author");
     if (isBot(review.reviewer)) add("review.reviewer cannot be a bot");
+    if (Object.hasOwn(review, "policyReviewers")) reviewerList(review.policyReviewers, "review.policyReviewers");
+    if (Object.hasOwn(review, "reviewers")) reviewerList(review.reviewers, "review.reviewers");
+    if (Object.hasOwn(review, "policyReviewers") && Object.hasOwn(review, "reviewers") &&
+      (Array.isArray(review.policyReviewers) && Array.isArray(review.reviewers)) &&
+      (review.policyReviewers.length !== review.reviewers.length ||
+        !review.policyReviewers.every(reviewer => typeof reviewer === "string" && review.reviewers.some(other => sameLogin(reviewer, other)))))
+      add("review.reviewers must match policyReviewers");
+    if (typeof review.reviewer === "string" && githubLogin.test(review.reviewer))
+      for (const name of ["policyReviewers", "reviewers"])
+        if (Array.isArray(review[name]) && review[name].length && review[name].every(reviewer => typeof reviewer === "string" && githubLogin.test(reviewer)) &&
+          !review[name].some(reviewer => sameLogin(reviewer, review.reviewer)))
+          add(`review.reviewer must be in ${name}`);
+    if (Object.hasOwn(review, "implementationAgent")) login(review.implementationAgent, "review.implementationAgent");
+    if (Object.hasOwn(review, "agent")) login(review.agent, "review.agent");
+    if (Object.hasOwn(review, "implementationAgent") && Object.hasOwn(review, "agent") && !sameLogin(review.implementationAgent, review.agent))
+      add("review.agent must match implementationAgent");
+    if (["implementationAgent", "agent"].some(name => sameLogin(review.reviewer, review[name])))
+      add("review.reviewer must differ from the implementation agent");
     equals(review.state, "APPROVED", "review.state");
     equals(review.protectedMerge, true, "review.protectedMerge");
     equals(review.mergeMethod, "squash", "review.mergeMethod");
@@ -200,13 +235,13 @@ export function checkEvidence(value, expectedCommit) {
     evidence(review.mergeEvidence, "review.mergeEvidence");
     equals(review.threadsResolved, true, "review.threadsResolved");
     equals(review.noOutstandingChangeRequests, true, "review.noOutstandingChangeRequests");
+    claim(review, ["noBlockingDismissedReview", "noBlockingDismissedReviews"], true, "review");
     if (Object.hasOwn(review, "reviewsEvidence")) completeReviewEvidence(review.reviewsEvidence, "review.reviewsEvidence");
     equals(review.requiredChecksPassed, true, "review.requiredChecksPassed");
     evidence(review.checksEvidence, "review.checksEvidence");
     equals(review.unauthorizedMergeBlocked, true, "review.unauthorizedMergeBlocked");
     evidence(review.unauthorizedEvidence, "review.unauthorizedEvidence");
-    if (Object.hasOwn(review, "reviewsEvidence")) evidence(review.evidence, "review.evidence");
-    else completeReviewEvidence(review.evidence, "review.evidence");
+    completeReviewEvidence(review.evidence, "review.evidence");
   }
   return failures;
 }

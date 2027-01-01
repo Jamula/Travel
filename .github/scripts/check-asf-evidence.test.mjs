@@ -11,7 +11,7 @@ const otherHead = "12345678".repeat(8);
 const mergeCommit = "fedcba98".repeat(8);
 const pin = "12345678".repeat(5);
 const priorCommit = "87654321".repeat(5);
-const rollbackCommit = "abcdef12".repeat(8);
+const rollbackCommit = "abcdef12".repeat(5);
 const url = "https://github.com/Jamula/Travel/actions/runs/123";
 const baselineUrl = "https://github.com/Jamula/Travel/actions/runs/122";
 const external = "https://github.com/Jamula/SoftwareFactory/issues/316#issuecomment-123";
@@ -35,9 +35,10 @@ const receipt = () => ({
     negativeEvidence: { lineBelowFloor: true, branchBelowFloor: true, missingFailsClosed: true, staleFailsClosed: true, evidence: url },
   },
   review: {
-    headOid: head, reviewedOid: head, independent: true, reviewerIsAuthor: false, reviewerIsBot: false, state: "APPROVED",
+    headOid: head, reviewedOid: head, independent: true, reviewerIsAuthor: false, reviewerIsBot: false,
+    reviewerInPolicy: true, reviewerIsAgent: false, reviewer: "travel-reviewer", policyReviewers: ["travel-reviewer"], implementationAgent: "travel-agent", state: "APPROVED",
     protectedMerge: true, mergeMethod: "squash", mergeCommitOid: mergeCommit, mergeEvidence: url, threadsResolved: true,
-    noOutstandingChangeRequests: true, requiredChecksPassed: true, checksEvidence: url,
+    noOutstandingChangeRequests: true, noBlockingDismissedReview: true, requiredChecksPassed: true, checksEvidence: url,
     unauthorizedMergeBlocked: true, unauthorizedEvidence: url, evidence: url,
   },
 });
@@ -310,6 +311,8 @@ test("null object IDs are rejected for external rollback and caller pins and for
     const zero = "0".repeat(length);
     for (const field of ["priorCommitOid", "rollbackCommitOid"]) {
       const value = receipt();
+      value.registration.rollback.priorCommitOid = "87654321".repeat(length / 8).slice(0, length);
+      value.registration.rollback.rollbackCommitOid = "abcdef12".repeat(length / 8).slice(0, length);
       value.registration.rollback[field] = zero;
       assert.deepEqual(checkEvidence(value, head), [`registration.rollback.${field} must be a 40- or 64-character immutable commit`]);
       value.registration.rollback[field] = `000${"1".repeat(length - 3)}`;
@@ -317,6 +320,7 @@ test("null object IDs are rejected for external rollback and caller pins and for
     }
     const alias = receipt();
     delete alias.registration.rollback.priorCommitOid;
+    alias.registration.rollback.rollbackCommitOid = "abcdef12".repeat(length / 8).slice(0, length);
     alias.registration.rollback.priorCommit = zero;
     assert.deepEqual(checkEvidence(alias, head), ["registration.rollback.priorCommit must be a 40- or 64-character immutable commit"]);
     const caller = receipt();
@@ -344,6 +348,25 @@ test("null object IDs are rejected for external rollback and caller pins and for
     "registration.rollback.priorCommitOid must be a 40- or 64-character immutable commit",
     "registration.rollback.rollbackCommitOid must be a 40- or 64-character immutable commit",
   ]);
+});
+
+test("prior and rollback object IDs must use matching external repository formats", () => {
+  for (const [prior, rollback] of [[priorCommit, rollbackCommit.repeat(2).slice(0, 64)], [priorCommit.repeat(2).slice(0, 64), rollbackCommit]]) {
+    const value = receipt();
+    value.registration.rollback.priorCommitOid = prior;
+    value.registration.rollback.rollbackCommitOid = rollback;
+    assert.deepEqual(checkEvidence(value, head), ["registration.rollback.rollbackCommitOid must use the same object ID length as the prior commit"]);
+  }
+  const aliases = receipt();
+  delete aliases.registration.rollback.priorCommitOid;
+  delete aliases.registration.rollback.rollbackCommitOid;
+  aliases.registration.rollback.priorCommit = priorCommit;
+  aliases.registration.rollback.rollbackCommit = rollbackCommit.repeat(2).slice(0, 64);
+  assert.deepEqual(checkEvidence(aliases, head), ["registration.rollback.rollbackCommit must use the same object ID length as the prior commit"]);
+  aliases.registration.rollback.priorCommit = priorCommit.repeat(2).slice(0, 64);
+  assert.deepEqual(checkEvidence(aliases, head), []);
+  aliases.registration.rollback.rollbackCommit = rollbackCommit;
+  assert.deepEqual(checkEvidence(aliases, head), ["registration.rollback.rollbackCommit must use the same object ID length as the prior commit"]);
 });
 
 test("rollback must restore the Travel-only kill switch even when disabled mode and a prior stop pass", () => {
@@ -430,13 +453,24 @@ test("formal approval and resolved threads still require no outstanding change r
   value.review.reviewsEvidence = `${url}?token=synthetic-do-not-print`;
   assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence is invalid"]);
   assert.doesNotMatch(checkEvidence(value, head).join("\n"), /synthetic-do-not-print/);
-  for (const fragment of ["pullrequestreview-123", "discussion_r123"]) {
-    value.review.evidence = `https://github.com/Jamula/Travel/pull/261#${fragment}`;
-    value.review.reviewsEvidence = value.review.evidence;
+  for (const path of ["pull/261#pullrequestreview-123", "pull/261#discussion_r123", "pull/261/files#r123", "pull/x/../215#discussion_r123", "pull/215/files#r123-extra"]) {
+    const link = `https://github.com/Jamula/Travel/${path}`;
+    value.review.evidence = link;
+    value.review.reviewsEvidence = link;
+    assert.deepEqual(checkEvidence(value, head), [
+      "review.reviewsEvidence must link complete review history, not a single review or thread",
+      "review.evidence must link complete review history, not a single review or thread",
+    ]);
+    value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261";
+    assert.deepEqual(checkEvidence(value, head), ["review.evidence must link complete review history, not a single review or thread"]);
+    value.review.evidence = "https://github.com/Jamula/Travel/pull/261";
+    value.review.reviewsEvidence = link;
     assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence must link complete review history, not a single review or thread"]);
     delete value.review.reviewsEvidence;
+    value.review.evidence = link;
     assert.deepEqual(checkEvidence(value, head), ["review.evidence must link complete review history, not a single review or thread"]);
   }
+  value.review.evidence = "https://github.com/Jamula/Travel/pull/261";
   value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261";
   assert.deepEqual(checkEvidence(value, head), []);
   value.review.evidence = url;
@@ -444,17 +478,89 @@ test("formal approval and resolved threads still require no outstanding change r
   assert.deepEqual(checkEvidence(value, head), []);
 });
 
+test("no blocking dismissed review is independently required and backed by complete history", () => {
+  const value = receipt();
+  for (const invalid of [undefined, false, "true"]) {
+    if (invalid === undefined) delete value.review.noBlockingDismissedReview;
+    else value.review.noBlockingDismissedReview = invalid;
+    assert.deepEqual(checkEvidence(value, head), ["review.noBlockingDismissedReview must be true"]);
+  }
+  value.review.noBlockingDismissedReview = true;
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261/files#r123";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewsEvidence must link complete review history, not a single review or thread"]);
+  value.review.reviewsEvidence = "https://github.com/Jamula/Travel/pull/261";
+  assert.deepEqual(checkEvidence(value, head), []);
+  delete value.review.reviewsEvidence;
+  delete value.review.evidence;
+  assert.deepEqual(checkEvidence(value, head), ["review.evidence is invalid"]);
+  value.review.evidence = url;
+  delete value.review.noBlockingDismissedReview;
+  value.review.noBlockingDismissedReviews = true;
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.noBlockingDismissedReview = false;
+  assert.deepEqual(checkEvidence(value, head), ["review.noBlockingDismissedReview must be true"]);
+});
+
+test("approving reviewer must be in the policy and distinct from the implementation agent", () => {
+  const value = receipt();
+  delete value.review.reviewerInPolicy;
+  delete value.review.reviewerIsAgent;
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewerInPolicy must be true", "review.reviewerIsAgent must be false"]);
+  value.review.reviewerInPolicy = false;
+  value.review.reviewerIsAgent = true;
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewerInPolicy must be true", "review.reviewerIsAgent must be false"]);
+  value.review.reviewerInPolicy = true;
+  value.review.reviewerIsAgent = false;
+  value.review.policyReviewers = ["not-the-reviewer"];
+  value.review.implementationAgent = "TRAVEL-REVIEWER";
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewer must be in policyReviewers", "review.reviewer must differ from the implementation agent"]);
+  value.review.policyReviewers = ["not-the-reviewer", "TRAVEL-REVIEWER"];
+  value.review.implementationAgent = "travel-agent";
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.policyReviewers = ["travel-reviewer", "TRAVEL-REVIEWER"];
+  assert.deepEqual(checkEvidence(value, head), ["review.policyReviewers must not contain duplicate GitHub logins"]);
+  value.review.policyReviewers = [];
+  value.review.implementationAgent = "bad login";
+  assert.deepEqual(checkEvidence(value, head), ["review.policyReviewers must be a nonempty array of GitHub logins", "review.implementationAgent is invalid"]);
+  value.review.policyReviewers = ["travel-reviewer"];
+  value.review.implementationAgent = "travel-agent";
+  delete value.review.reviewer;
+  delete value.review.policyReviewers;
+  delete value.review.implementationAgent;
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.reviewerInPolicyReviewers = true;
+  value.review.reviewerIsImplementationAgent = false;
+  delete value.review.reviewerInPolicy;
+  delete value.review.reviewerIsAgent;
+  assert.deepEqual(checkEvidence(value, head), []);
+  value.review.reviewerIsPolicyReviewer = false;
+  value.review.reviewerIsAgent = true;
+  assert.deepEqual(checkEvidence(value, head), ["review.reviewerIsPolicyReviewer must be true", "review.reviewerIsAgent must be false"]);
+  const aliases = receipt();
+  aliases.review.reviewers = ["TRAVEL-REVIEWER"];
+  aliases.review.agent = "travel-agent";
+  assert.deepEqual(checkEvidence(aliases, head), []);
+  aliases.review.reviewers = ["someone-else"];
+  aliases.review.agent = "other-agent";
+  assert.deepEqual(checkEvidence(aliases, head), [
+    "review.reviewers must match policyReviewers", "review.reviewer must be in reviewers", "review.agent must match implementationAgent",
+  ]);
+});
+
 test("public reviewer identities cannot contradict independence or identify a known bot", () => {
   const value = receipt();
   value.review.reviewer = "Travel-Author";
   value.review.author = "travel-author";
+  value.review.policyReviewers = ["Travel-Author"];
   assert.deepEqual(checkEvidence(value, head), ["review.reviewer must differ from the PR author"]);
   for (const bot of ["copilot", "copilot[bot]", "copilot-pull-request-reviewer[bot]", "copilot-pull-request-reviewer", "copilot-swe-agent", "github-actions", "github-advanced-security", "github-code-scanning", "dependabot[bot]", "another[bot]"]) {
     value.review.reviewer = bot;
+    value.review.policyReviewers = [bot];
     assert.deepEqual(checkEvidence(value, head), ["review.reviewer cannot be a bot"]);
   }
   for (const human of ["copilot-contributor", "copilot-reviewer", "copilot-pull-request-reviewer-helper", "github-actions-maintainer"]) {
     value.review.reviewer = human;
+    value.review.policyReviewers = [human];
     assert.deepEqual(checkEvidence(value, head), []);
   }
   value.review.reviewer = "https://example.com/private";
@@ -462,6 +568,7 @@ test("public reviewer identities cannot contradict independence or identify a kn
   assert.deepEqual(checkEvidence(value, head), ["review.reviewer is invalid", "review.author is invalid"]);
   value.review.reviewer = "travel-reviewer";
   value.review.author = "github-actions[bot]";
+  value.review.policyReviewers = ["travel-reviewer"];
   assert.deepEqual(checkEvidence(value, head), []);
 });
 
