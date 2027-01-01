@@ -319,7 +319,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         {
             if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
             if (direct.Status is 403 or 404) NotifyTripAccessDenied(trip, direct.Status, authorization);
-            if (direct.Status == 401) return await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest));
+            if (direct.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
             if (direct.Status is 403 or 404) await ForgetTripAsync(trip, authorization);
             if (direct.Status is 403 or 404) return new(result.Status, null, result.Error, direct.Status);
             if (direct.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
@@ -349,7 +349,6 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (access.Status is 403 or 404 && await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } refreshed)
             {
                 access = refreshed;
-                sessionSequence = Interlocked.Read(ref latestSessionRequest);
             }
             if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
             if (access.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);

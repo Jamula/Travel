@@ -759,6 +759,49 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_older_manual_refresh_cannot_overwrite_a_newer_completed_read()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        host.Api.TrackReconnectReplay("trip", reconnect, Task.CompletedTask);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        HttpRequestMessage? firstRequest = null;
+        host.BeforeRespond = (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/itinerary", StringComparison.Ordinal) && request.Method == HttpMethod.Get && Interlocked.Increment(ref reads) == 1)
+                firstRequest = request;
+            return Task.CompletedTask;
+        };
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/itinerary", StringComparison.Ordinal) && method == HttpMethod.Get && reads == 1 && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.BodyOverride = request =>
+        {
+            if (!request.RequestUri!.AbsolutePath.EndsWith("/itinerary", StringComparison.Ordinal)) return null;
+            var title = ReferenceEquals(request, firstRequest) ? "Older" : "Newer";
+            return JsonSerializer.Serialize(new { itinerary = new[] { Entry() with { Title = title } } }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        };
+        var first = host.Result<Trip, ApiResult<ItineraryResult>>("Refresh");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = host.Result<Trip, ApiResult<ItineraryResult>>("Refresh");
+        Assert.IsTrue((await second.WaitAsync(TimeSpan.FromSeconds(5))).IsSuccess);
+        Assert.AreEqual("Newer", host.Field<Trip, ItineraryEntry[]>("itineraryDetails").Single().Title);
+        release.SetResult();
+        await first.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("Newer", host.Field<Trip, ItineraryEntry[]>("itineraryDetails").Single().Title);
+        host.Api.EndReconnect("trip", reconnect);
+    }
+
+    [TestMethod]
     public async Task Trip_refresh_waits_for_reconnect_queue_read_without_invalidating_replay()
     {
         await using var host = new Host();
@@ -1624,7 +1667,10 @@ public sealed class WebBehaviorTests
         await pending.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(host.Requests.Any(path => path == "/api/v1/trips/trip"));
         if (parent is 403 or 404)
+        {
             Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+            if (!navigate) Assert.IsNull(host.Field<Trip, CollaborationHistory>("history"));
+        }
         else
         {
             Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
