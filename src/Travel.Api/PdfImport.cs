@@ -189,12 +189,22 @@ public static class PdfImport
                     if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
                 }
                 PdfPage[] pages;
-                try { pages = mode == "azure" ? await azure.Read(content, token) : localPages; }
+                try
+                {
+                    if (mode == "azure")
+                    {
+                        using var providerToken = CancellationTokenSource.CreateLinkedTokenSource(token, drafts.PinToken(tripId, user, generation));
+                        pages = await azure.Read(content, providerToken.Token);
+                    }
+                    else pages = localPages;
+                }
                 catch
                 {
+                    if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
                     await PurgeIfRevoked(tripId, context, data, drafts, user, generation);
                     throw;
                 }
+                if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
                 string? currentAccess;
                 try { currentAccess = await Access(tripId, context, data, token); }
                 catch
@@ -469,9 +479,11 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
 
     private async Task<PdfPage[]> ReadOperation(byte[] bytes, Uri uri, CancellationToken token, TimeSpan limit)
     {
+        token.ThrowIfCancellationRequested();
         using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = new ByteArrayContent(bytes) };
         request.Content.Headers.ContentType = new("application/pdf");
         request.Headers.Authorization = new("Bearer", (await identity.GetTokenAsync(new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]), token)).Token);
+        token.ThrowIfCancellationRequested();
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if ((int)response.StatusCode is >= 300 and < 400 || !response.IsSuccessStatusCode)
             throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service could not process this PDF.", 503);
@@ -974,7 +986,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                         if (currentCategory == 0 && all[0].Label != "category") continue;
                         var segmentCategory = all[currentCategory].Cell;
                         var segmentValue = all[segment].Cell;
-                        foreach (var (_, boundary) in byPage.GetValueOrDefault(segmentPage, []).Where(item => item.Table != tableIndex))
+                        foreach (var (_, boundary) in byPage.GetValueOrDefault(segmentPage, []).Where(item =>
+                            item.Table != tableIndex || !categories.Any(category => ReferenceEquals(category, item.Cell))))
                         {
                             work.Charge(1);
                             if (OverlapsCells(boundary, segmentValue)) throw UnsupportedLayout();
@@ -1217,7 +1230,10 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 var value = layout[index + 1].Text.Trim();
                 if (value.Length is > 0 and <= 180 && (PdfCandidates.TableLabel(value).Length == 0 || IsCategoryValue(value)))
                     yield return (index, value);
+                else if (PdfCandidates.TableLabel(value).Length != 0 || IsKnownFormLabel(value))
+                    yield return (index, "");
             }
+            else if (PdfCandidates.TableLabel(text) == "category") yield return (index, "");
         }
     }
 
@@ -2274,9 +2290,9 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
 
     private static bool IsPassengerOccurrence(string label)
     {
-        label = label.Replace('-', ' ');
-        var words = label.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var words = label.Replace('-', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length > 1 && words[^1].All(char.IsDigit)) label = string.Join(' ', words[..^1]);
+        else label = string.Join(' ', words);
         return label.Equals("Passenger", StringComparison.OrdinalIgnoreCase) || label.Equals("Guest", StringComparison.OrdinalIgnoreCase) ||
         label.Equals("Passenger name", StringComparison.OrdinalIgnoreCase) || label.Equals("Guest name", StringComparison.OrdinalIgnoreCase) ||
         label.Equals("Passenger-name", StringComparison.OrdinalIgnoreCase) || label.Equals("Guest-name", StringComparison.OrdinalIgnoreCase);
@@ -2807,6 +2823,14 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             pin.User == user && !pin.Invalidated;
     }
 
+    internal CancellationToken PinToken(string tripId, string? user, int? token)
+    {
+        if (user is null || token is null) return new(true);
+        lock (gate)
+            return pins.TryGetValue(tripId, out var tripPins) && tripPins.TryGetValue(token.Value, out var pin) &&
+                pin.User == user && !pin.Invalidated ? pin.Cancellation.Token : new(true);
+    }
+
     internal void PurgeIfCurrent(string tripId, string? user, int? token)
     {
         if (user is null || token is null) return;
@@ -2824,7 +2848,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             if (pins.TryGetValue(tripId, out var tripPins))
             {
                 var token = tripPins.FirstOrDefault(pin => pin.Value.User == user).Key;
-                if (token != 0) tripPins.Remove(token);
+                if (token != 0 && tripPins.Remove(token, out var pin)) pin.Invalidate();
                 if (tripPins.Count == 0) pins.Remove(tripId);
             }
             if (pins.ContainsKey(tripId)) return;
@@ -2840,7 +2864,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         {
             if (pins.TryGetValue(tripId, out var tripPins))
             {
-                if (tripPins.TryGetValue(token, out var pin) && pin.User == user) tripPins.Remove(token);
+                if (tripPins.TryGetValue(token, out var pin) && pin.User == user && tripPins.Remove(token)) pin.Invalidate();
                 if (tripPins.Count == 0) pins.Remove(tripId);
             }
             if (pins.ContainsKey(tripId) || entries.Values.Any(entry => entry.Draft.TripId == tripId)) return;
@@ -3001,7 +3025,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         lock (gate)
         {
             foreach (var trip in scope.Trips.Keys.ToArray())
-                if (scope.Trips[trip] is null && scope.CutoffOwners.TryGetValue(trip, out var owner) && owner)
+                if (scope.Trips[trip] is null && !scope.FailedReads.Contains(trip) && scope.CutoffOwners.TryGetValue(trip, out var owner) && owner)
                     scope.Trips[trip] = true;
             QueueLogoutCleanup(user, scope);
         }
@@ -3038,7 +3062,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     {
         foreach (var trip in pins.Values)
             foreach (var pin in trip.Values)
-                if (pin.User == user && pin.Sequence <= cutoff) pin.Invalidated = true;
+                if (pin.User == user && pin.Sequence <= cutoff) pin.Invalidate();
     }
 
     internal void InvalidateSession(string session)
@@ -3046,7 +3070,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         lock (gate)
             foreach (var trip in pins.Values)
                 foreach (var pin in trip.Values)
-                    if (pin.Session == session) pin.Invalidated = true;
+                    if (pin.Session == session) pin.Invalidate();
     }
 
     internal void PurgeLogout(string trip, long cutoff)
@@ -3057,7 +3081,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                 entries.Remove(entry.Key);
             if (pins.TryGetValue(trip, out var tripPins))
                 foreach (var pin in tripPins.Values)
-                    if (pin.Sequence <= cutoff) pin.Invalidated = true;
+                    if (pin.Sequence <= cutoff) pin.Invalidate();
             if (tripPins is null && !entries.Values.Any(entry => entry.Draft.TripId == trip))
             {
                 generations.Remove(trip);
@@ -3203,7 +3227,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         foreach (var entry in entries.Where(entry => entry.Value.Draft.TripId == tripId).ToArray())
             if (entries.Remove(entry.Key)) removed++;
         if (pins.TryGetValue(tripId, out var tripPins))
-            foreach (var pin in tripPins.Values) pin.Invalidated = true;
+            foreach (var pin in tripPins.Values) pin.Invalidate();
         else
         {
             generations.Remove(tripId);
@@ -3245,6 +3269,13 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         public long Sequence { get; } = sequence;
         public string? Session { get; } = session;
         public bool Invalidated { get; set; }
+        public CancellationTokenSource Cancellation { get; } = new();
+        public void Invalidate()
+        {
+            if (Invalidated) return;
+            Invalidated = true;
+            _ = Cancellation.CancelAsync();
+        }
     }
     internal sealed class LogoutScope(long cutoff)
     {
