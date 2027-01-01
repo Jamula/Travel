@@ -10,7 +10,7 @@ An AI-first, cloud-native travel management platform for planning, organizing, a
 
 Use [GitHub milestones](https://github.com/Jamula/Travel/milestones) for the roadmap and [open GitHub issues](https://github.com/Jamula/Travel/issues?q=is%3Aissue+is%3Aopen) for actionable work. The generated [GitHub status table](#project-gantt-and-github-status) links each milestone and its open issues and refreshes on GitHub events. The manual roadmap snapshot in the table below was last broadly updated **2026-12-26**. The Azure production row in that same snapshot was rechecked **2026-12-31** and records public liveness only; it is not authenticated readiness. No secrets, real bookings or private trip data belong in this README or GitHub.
 
-**Operational dashboard:** [Open the latest M01 monitoring report](https://github.com/Jamula/Travel/actions/workflows/monitoring.yml) and select a `main` run, then `monitor` and its job summary. It publishes exact revisions, last successful check, failures and separate owner gates without paid Azure services. See the [report and access guide](docs/m01-monitoring.md) for refresh, retention and evidence boundaries.
+**Operational dashboard:** [Open the latest M01 monitoring report](https://github.com/Jamula/Travel/actions/workflows/monitoring.yml) and select a scheduled or manually dispatched `main` run. Sign in to view the `monitor` job summary on the run's **Summary** page or download the report from **Artifacts**. It publishes exact revisions, the last successful check, failures and separate owner gates without paid Azure services. See the [report and access guide](docs/m01-monitoring.md) for refresh, retention and evidence boundaries.
 
 | Gate | Current evidence | Tracking |
 | --- | --- | --- |

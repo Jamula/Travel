@@ -488,6 +488,7 @@ export function dashboard(evidence, { repository, baseline = null, lastSuccess =
   const current = known.runId ? { id: known.runId, attempt: known.attempt, revision: known.workflowRevision, at: known.observedAt, conclusion: known.status === "passed" ? "checks-passed" : "failed" } : null;
   const allFailures = uniqueRuns([...failures, ...(known.status === "failed" && current ? [current] : [])]).slice(0, 5);
   const latestSuccess = known.status === "passed" && current ? current : lastSuccess;
+  const expectedRevision = known.expectedRevision ?? baseline?.revision;
   const lines = [
     "# M01 operational monitoring",
     "",
@@ -499,7 +500,7 @@ export function dashboard(evidence, { repository, baseline = null, lastSuccess =
     `| Public origin | ${known.origin ?? "unavailable"} |`,
     `| Public static revision | ${revisionLink(repository, known.staticBuild)} |`,
     `| Public API revision | ${revisionLink(repository, known.apiBuild)} |`,
-    `| Expected production revision | ${known.expectedRevision || baseline?.revision ? revisionLink(repository, known.expectedRevision ?? baseline?.revision) : "unverified; public revisions must still match"} |`,
+    `| Expected production revision | ${expectedRevision ? revisionLink(repository, expectedRevision) : "unverified; public revisions must still match"} |`,
     `| Latest verified production baseline | ${baseline ? `[run ${baseline.id}](${actionUrl(repository, baseline.id, baseline.attempt)}) (${revisionLink(repository, baseline.revision)})` : "unverified; no saved baseline found"} |`,
     `| Production job completion | ${baseline?.completedAt ?? "unavailable"} |`,
     `| Last successful check | ${latestSuccess ? `[run ${latestSuccess.id}, attempt ${latestSuccess.attempt ?? 1}](${actionUrl(repository, latestSuccess.id, latestSuccess.attempt)}) (${latestSuccess.at ?? "unavailable"})` : "none observed in available GitHub history"} |`,
@@ -522,7 +523,7 @@ export function dashboard(evidence, { repository, baseline = null, lastSuccess =
   for (const [key, value] of Object.entries(gateText))
     lines.push(`| ${value} | ${safeText(known.gates?.[key] ?? "not-verified")} |`);
   lines.push("", "Public checks do not prove authenticated readiness, Azure OTel or recovery. Local tests are not live evidence.");
-  lines.push("", "Refresh: every six hours at minute 17 UTC plus manual dispatch; GitHub scheduling can be delayed. Artifact retention: 14 days; GitHub workflow/issue history follows repository policy. No Azure monitoring service, external collector or paid dashboard is used.");
+  lines.push("", "Refresh: every six hours at minute 17 UTC plus manual dispatch; GitHub scheduling can be delayed. Artifact retention: up to 14 days, capped by the repository's GitHub Actions retention policy. See the run's Artifacts for availability. GitHub issue history is separate. No Azure monitoring service, external collector or paid dashboard is used.");
   if (warnings.length) lines.push("", `Evidence lookup warnings: ${warnings.map(safeText).join("; ")}.`);
   lines.push("", `[Monitoring workflow](https://github.com/${repository}/actions/workflows/monitoring.yml) · [Monitoring documentation](https://github.com/${repository}/blob/main/docs/m01-monitoring.md) · [M01 evidence](https://github.com/${repository}/blob/main/docs/m01-evidence.md) · [#45](https://github.com/${repository}/issues/45) · [#109](https://github.com/${repository}/issues/109) · [#110](https://github.com/${repository}/issues/110)`);
   return lines.join("\n") + "\n";

@@ -232,11 +232,11 @@ test("dashboard reports exact evidence, previous attempts, external gates and sa
   const report = dashboard(evidence, { repository, baseline: { id: 321, attempt: 1, revision: otherRevision },
     lastSuccess: { id: 120, attempt: 3, at: now }, failures: [{ id: 121, attempt: 2, at: now, conclusion: "failure" }],
     alert: { number: 333 } });
-  const commit = hash => '[`' + hash + '`](https://github.com/' + repository + '/commit/' + hash + ')';
-  assert.match(report, new RegExp(revision));
-  assert.match(report, new RegExp(otherRevision));
-  assert.ok(report.includes(commit(revision)));
-  assert.ok(report.includes(commit(otherRevision)));
+  const commit = hash => `[\`${hash}\`](https://github.com/${repository}/commit/${hash})`;
+  for (const label of ["Workflow revision", "Public static revision", "Public API revision"])
+    assert.ok(report.includes(`| ${label} | ${commit(revision)} |`), label);
+  assert.ok(report.includes(`| Expected production revision | ${commit(otherRevision)} |`));
+  assert.ok(report.includes(`[run 321](https://github.com/${repository}/actions/runs/321/attempts/1) (${commit(otherRevision)})`));
   assert.match(report, /run 120, attempt 3/);
   assert.match(report, /Run 121, attempt 2/);
   assert.match(report, /Run 123, attempt 1/);
@@ -245,7 +245,7 @@ test("dashboard reports exact evidence, previous attempts, external gates and sa
   assert.match(report, /Recovery and a verified production baseline/);
   assert.match(report, /Owner approvals/);
   assert.match(report, /Local tests are not live evidence/);
-  assert.match(report, /14 days/);
+  assert.match(report, /Artifact retention: up to 14 days, capped by the repository's GitHub Actions retention policy/);
   assert.match(report, /10 most recent distinct runs/);
   assert.doesNotMatch(report, /sentinel|private trip data/);
 });
@@ -255,12 +255,14 @@ test("owner navigation and report distinguish checkout from deployed revisions a
   const documentation = await readFile(new URL("../../docs/m01-monitoring.md", import.meta.url), "utf8");
   assert.match(readme, /\[Open the latest M01 monitoring report\]\(https:\/\/github\.com\/Jamula\/Travel\/actions\/workflows\/monitoring\.yml\)/);
   assert.match(readme, /\[report and access guide\]\(docs\/m01-monitoring\.md\)/);
-  assert.match(documentation, /GitHub may require sign-in to view job details or download artifacts/);
+  assert.match(documentation, /Sign in to GitHub to view the `monitor` job summary or download the report/);
   assert.match(documentation, /`Workflow revision` is the exact monitoring checkout; `Public static revision` and `Public API revision` are the deployed build identities/);
   const report = dashboard({ status: "failed", workflowRevision: "unsafe-revision", staticBuild: null, apiBuild: null, checks: {}, gates: {} }, { repository });
   assert.match(report, /\| Workflow revision \| unavailable \|/);
   assert.match(report, /\| Public static revision \| unavailable \|/);
   assert.match(report, /\| Public API revision \| unavailable \|/);
+  assert.match(report, /\| Expected production revision \| unverified; public revisions must still match \|/);
+  assert.match(report, /\| Latest verified production baseline \| unverified; no saved baseline found \|/);
   assert.doesNotMatch(report, /unsafe-revision|\/commit\/null/);
 });
 
