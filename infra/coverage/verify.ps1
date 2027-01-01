@@ -82,6 +82,33 @@ if ((Get-FileHash -LiteralPath $coverlet -Algorithm SHA256).Hash -ine $data.cove
 }
 try { $modules = Get-Content -Raw -LiteralPath $coverlet | ConvertFrom-Json -AsHashtable }
 catch { throw "Invalid Coverlet coverage report JSON: $($_.Exception.Message)" }
+$testProjects = @($assemblies | ForEach-Object { "$_.Tests" })
+if ($data.tests -isnot [hashtable] -or (Compare-Object $testProjects @($data.tests.Keys | Sort-Object) -CaseSensitive)) {
+    throw 'Missing or invalid coverage test results.'
+}
+foreach ($project in $testProjects) {
+    $expected = $data.tests[$project]
+    if ($expected -isnot [hashtable] -or
+        ($expected.passed -isnot [int] -and $expected.passed -isnot [long]) -or $expected.passed -le 0 -or
+        ($expected.skipped -isnot [int] -and $expected.skipped -isnot [long]) -or $expected.skipped -lt 0 -or
+        $expected.trxSha256 -isnot [string] -or $expected.trxSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "Missing or invalid coverage test results for $project."
+    }
+    $trx = Join-Path (Split-Path -Parent $Receipt) "$project.trx"
+    if (-not (Test-Path -LiteralPath $trx -PathType Leaf)) { throw "Missing TRX test report for $project." }
+    if ((Get-FileHash -LiteralPath $trx -Algorithm SHA256).Hash -ine $expected.trxSha256) {
+        throw "Stale TRX test report for ${project}: SHA-256 does not match the receipt."
+    }
+    try { [xml] $testRun = Get-Content -Raw -LiteralPath $trx }
+    catch { throw "Invalid TRX test report for ${project}: $($_.Exception.Message)" }
+    $outcomes = @($testRun.SelectNodes('/*[local-name()="TestRun"]/*[local-name()="Results"]/*[local-name()="UnitTestResult"]') |
+        ForEach-Object { $_.GetAttribute('outcome') })
+    $passed = @($outcomes | Where-Object { $_ -ceq 'Passed' }).Count
+    $skipped = @($outcomes | Where-Object { $_ -ceq 'NotExecuted' }).Count
+    if ($passed -ne $expected.passed -or $skipped -ne $expected.skipped -or $passed + $skipped -ne $outcomes.Count) {
+        throw "Inconsistent TRX test results for $project."
+    }
+}
 if ($data.assemblyBranches -isnot [hashtable] -or
     (Compare-Object $assemblies @($data.assemblyBranches.Keys | Sort-Object) -CaseSensitive)) {
     throw 'Missing or invalid receipt assembly branch counts.'
