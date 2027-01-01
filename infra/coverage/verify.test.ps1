@@ -30,10 +30,10 @@ foreach ($key in $hosted.Keys) {
     [Environment]::SetEnvironmentVariable($key, $hosted[$key], 'Process')
 }
 
-function Set-FixtureTrx($project, [string[]] $outcomes) {
+function Set-FixtureTrx($project, [string[]] $outcomes, $summary = '<ResultSummary outcome="Completed" />') {
     $path = Join-Path $dir.FullName "$project.trx"
     $nodes = -join ($outcomes | ForEach-Object { "<UnitTestResult outcome=`"$_`" />" })
-    Set-Content -LiteralPath $path "<TestRun xmlns=`"http://microsoft.com/schemas/VisualStudio/TeamTest/2010`"><Results>$nodes</Results></TestRun>"
+    Set-Content -LiteralPath $path "<TestRun xmlns=`"http://microsoft.com/schemas/VisualStudio/TeamTest/2010`"><Results>$nodes</Results>$summary</TestRun>"
     return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
@@ -712,6 +712,17 @@ try {
     $data = New-Fixture
     $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' 'Passed', 'NotExecuted', 'Failed'
     Test-Receipt 'failed-trx-test-fails' $data 'Inconsistent TRX test results for Travel.Api.Tests.'
+    foreach ($outcome in 'Failed', 'Aborted') {
+        $data = New-Fixture
+        $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') "<ResultSummary outcome=`"$outcome`" />"
+        Test-Receipt "trx-$outcome-summary-fails" $data 'TRX test run did not complete successfully for Travel.Api.Tests.'
+    }
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') ''
+    Test-Receipt 'trx-missing-summary-fails' $data 'TRX test run did not complete successfully for Travel.Api.Tests.'
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') '<ResultSummary outcome="Completed"><RunInfos><RunInfo outcome="Error" /></RunInfos></ResultSummary>'
+    Test-Receipt 'trx-run-error-fails' $data 'TRX test run reported an error for Travel.Api.Tests.'
     $data = New-Fixture
     $data.tests['Travel.Api.Tests'].passed = 2
     Test-Receipt 'trx-count-mismatch-fails' $data 'Inconsistent TRX test results for Travel.Api.Tests.'

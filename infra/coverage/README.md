@@ -25,7 +25,8 @@ when the same document, class and method have one unambiguous raw signature;
 other mismatches still fail.
 The receipt's `tests` entries record passed and skipped counts and a SHA-256
 for each of the three TRX reports. The verifier fails closed when an entry or
-report is missing or stale, no test passed, any outcome is neither passed nor
+report is missing or stale, the run summary is not completed or records a
+run-level error, no test passed, any test outcome is neither passed nor
 skipped, or counts disagree. Keep the TRX files beside the receipt. Receipts
 without `trxSha256` must be regenerated, or rechecked with the verifier from
 their own commit.

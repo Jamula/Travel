@@ -101,7 +101,18 @@ foreach ($project in $testProjects) {
     }
     try { [xml] $testRun = Get-Content -Raw -LiteralPath $trx }
     catch { throw "Invalid TRX test report for ${project}: $($_.Exception.Message)" }
-    $outcomes = @($testRun.SelectNodes('/*[local-name()="TestRun"]/*[local-name()="Results"]/*[local-name()="UnitTestResult"]') |
+    $root = $testRun.DocumentElement
+    if ($root.LocalName -cne 'TestRun') { throw "Invalid TRX test report for $project." }
+    $summaries = $root.SelectNodes('*[local-name()="ResultSummary"]')
+    if ($summaries.Count -ne 1 -or $summaries[0].GetAttribute('outcome') -cne 'Completed') {
+        throw "TRX test run did not complete successfully for $project."
+    }
+    foreach ($info in $summaries[0].SelectNodes('*[local-name()="RunInfos"]/*[local-name()="RunInfo"]')) {
+        if ($info.GetAttribute('outcome') -cnotin @('Warning', 'Informational')) {
+            throw "TRX test run reported an error for $project."
+        }
+    }
+    $outcomes = @($root.SelectNodes('*[local-name()="Results"]/*[local-name()="UnitTestResult"]') |
         ForEach-Object { $_.GetAttribute('outcome') })
     $passed = @($outcomes | Where-Object { $_ -ceq 'Passed' }).Count
     $skipped = @($outcomes | Where-Object { $_ -ceq 'NotExecuted' }).Count
