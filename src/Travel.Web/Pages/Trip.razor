@@ -706,7 +706,11 @@ else if (trip is not null)
                 OnTripAccessDenied(tripId, 403);
                 await ReadinessAccessDenied(tripId, parent.Status);
             }
-            else await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+            else
+            {
+                if (parent.Status == 404) OnTripAccessDenied(tripId, 404);
+                await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+            }
             if (Current(tripId, navigation)) StateHasChanged();
         }
         else if (parent.IsSuccess && hiddenDeniedTrip == tripId)
@@ -990,7 +994,7 @@ else if (trip is not null)
         if (!CurrentRequest(tripId, navigation, null, authorization) || reconnect != pageReconnect && (pageReconnect is not null || sequence != Api.ReconnectSequence(tripId))) return RefreshStale(ownership);
         if (ownership != latestManualRefresh) return new(0, null, null, Code: "stale");
         if (manual is not null && pageReconnect is { } active && active.Trip == tripId) version = refreshVersion;
-        if (!preserveReconnect && (waited && pageReconnect is { } owner && owner.Trip == tripId && !(loading && trip is null) || version == refreshVersion && pageReconnect is null)) version = ++refreshVersion;
+        if (!preserveReconnect && (manual is not null || waited && pageReconnect is { } owner && owner.Trip == tripId && !(loading && trip is null) || version == refreshVersion && pageReconnect is null)) version = ++refreshVersion;
         if (!CurrentRequest(tripId, navigation, version, authorization)) return RefreshStale(ownership);
         return await RefreshCoreOwned(tripId, navigation, version, authorization, ownership);
     }

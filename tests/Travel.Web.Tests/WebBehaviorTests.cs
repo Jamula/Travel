@@ -694,6 +694,49 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_confirmed_parent_404_hides_before_storage_cleanup_completes()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.ParentStatus = 404;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.forgetTrip" && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var check = host.Invoke<Trip>("CheckReconnectAccess");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
+        release.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task Trip_manual_refresh_gets_distinct_version_while_reconnect_reload_is_loading()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        host.Set<Trip>("loading", true);
+        host.Set<Trip>("trip", null);
+        host.Set<Trip>("latestManualRefresh", 1L);
+        var version = host.Field<Trip, int>("refreshVersion");
+        var replay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Api.TrackReconnectReplay("trip", reconnect, replay.Task);
+        var refresh = host.Result<Trip, ApiResult<ItineraryResult>>("RefreshAfterReconnectOwned", "trip", host.Field<Trip, int>("navigationVersion"), version, host.Api.AuthorizationGeneration, false, 1L);
+        replay.SetResult();
+        Assert.IsTrue((await refresh.WaitAsync(TimeSpan.FromSeconds(5))).IsSuccess);
+        Assert.IsTrue(host.Field<Trip, int>("refreshVersion") > version);
+        host.Api.EndReconnect("trip", reconnect);
+    }
+
+    [TestMethod]
     public async Task Trip_reconnect_releases_obsolete_navigation_and_signed_out_success_without_replay()
     {
         await using var host = new Host();
