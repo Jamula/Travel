@@ -207,7 +207,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         else if (access is 403 or 404) await ForgetTripAsync(trip, generation);
         if (await SessionReplaced(generation, clearedPrivate, clearedPrivate ? null : sessionSequence)) return SuppressedDocuments();
-        return new(result.Status, result.Value?.Documents, result.Error, access);
+        return new(result.Status, result.Value?.Documents, result.Error, access, clearedPrivate ? "revoked" : null);
     }
 
     private static ApiResult<TravelDocument[]> SuppressedDocuments() => new(0, null, null);
@@ -226,10 +226,11 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     private async Task<bool> ConfirmedSessionDenial(int authorization)
     {
-        var session = await SessionAsync(false);
+        var sequence = NewSessionRequest();
+        var session = await SendAsync<SessionInfo>(HttpMethod.Get, "api/v1/auth/session", sessionSequence: sequence);
         if (authorization != AuthorizationGeneration || session.Code == "stale") return false;
         if (session.Status != 401 && !(session.IsSuccess && session.Value?.UserId is null)) return false;
-        var cleared = await ClearPrivateCore(authorization, Interlocked.Read(ref latestSessionRequest));
+        var cleared = await ClearPrivateCore(authorization, sequence);
         if (cleared && authorization + 1 == AuthorizationGeneration) NotifySessionRevoked();
         return cleared;
     }
@@ -382,7 +383,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     private async Task<ApiResult<TripReadiness>> ReadinessRevoked(ApiResult<TripReadiness> result, int authorization, long sessionSequence)
     {
         if (!await ClearPrivateCore(authorization, sessionSequence)) return new(0, null, null);
-        return new(result.Status, result.Value, result.Error, 401);
+        return new(result.Status, result.Value, result.Error, 401, "revoked");
     }
     public Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key) => MessageAsync(trip, kind, body, key, null);
     private Task<ApiResult<CollaborationMessageView>> MessageAsync(string trip, string kind, string body, string key, Action? dispatched) =>
@@ -685,6 +686,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         bool CurrentReplay() => current?.Invoke() != false;
         if (js is null || !CurrentReplay()) return 0;
+        if (current is null && ReconnectOperationAsync(trip) is not null) return 0;
         var start = Stopwatch.GetTimestamp();
         var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
         if (!queue.Any(mutation => mutation.Operation is "message" or "trip.edit" or "message.edit")) ReconnectReady(trip, current);
@@ -729,7 +731,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 if (result.Status == 403)
                 {
                     if (!CurrentReplay()) return ReplayResult(0, start);
-                    if (!await ReplayPrivate(user, trip, null, authorization, "clearQueue", reconnect)) return ReplayResult(401, start);
+                    if (!await ReplayPrivate(user, trip, null, authorization, "clearQueue", reconnect))
+                        return ReplayResult(reconnect != 0 && reconnect != ReconnectSequence(trip) ? 0 : 401, start);
                 }
                 else if (result.Status == 404 && operation == "message.edit")
                 {

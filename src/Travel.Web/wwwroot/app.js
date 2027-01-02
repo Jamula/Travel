@@ -63,12 +63,13 @@ async function clearPrivate() {
   for (const name of privateStores) await privateOperation(name, "readwrite", store => store.clear());
 }
 async function activeUser() { return await privateOperation("state", "readonly", store => store.get("active")); }
-async function clearQueue(user, trip) {
+async function clearQueue(user, trip, sequence) {
   if (!user) user = await activeUser();
-  if (!user || await activeUser() !== user) return;
+  if (!user || await activeUser() !== user || sequence !== undefined && sequence !== reconnectSequence) return;
   await privateOperation("queue", "readwrite", store => {
     const request = store.openCursor();
     request.onsuccess = () => {
+      if (sequence !== undefined && sequence !== reconnectSequence) return;
       const cursor = request.result;
       if (cursor) { if (cursor.value.user === user && cursor.value.trip === trip) cursor.delete(); cursor.continue(); }
     };
@@ -128,7 +129,7 @@ globalThis.Travel = {
       request.onsuccess = () => { const value = request.result; if (value) { value.conflict = true; store.put(value, queueKey(user, trip, key)); } };
     });
   },
-  async clearQueue(user, trip, sequence) { if (sequence !== undefined && sequence !== reconnectSequence) return; await clearQueue(user, trip); },
+  async clearQueue(user, trip, sequence) { if (sequence !== undefined && sequence !== reconnectSequence) return; await clearQueue(user, trip, sequence); },
   async offlineState(trip) {
     const user = await activeUser();
     if (!user) return { enabled: false, pending: 0, conflict: false };

@@ -3396,7 +3396,7 @@ public sealed class TravelApiTests
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var newer = api.BeginReconnect("trip");
         release.SetResult();
-        Assert.AreEqual(401, await replay.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(0, await replay.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.clearQueue"));
         api.EndReconnect("trip", old);
         api.EndReconnect("trip", newer);

@@ -225,7 +225,7 @@ else if (trip is not null)
         else { <button type="button" @onclick="OptIn" disabled="@busy">Save approved itinerary for offline use</button> }
         @Itinerary
     </section>
-    <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" />
+    <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" Revoked="ReadinessRevocation" />
     @if (trip.Role is "owner" or "editor" && itineraryDetails is not null)
     {
         <section aria-labelledby="itinerary-editor-heading">
@@ -473,6 +473,7 @@ else if (trip is not null)
                 preserveReconnect = true;
             }
         }
+        if (generation != pageGeneration) return;
         if (hiddenDeniedTrip == tripId) hiddenDeniedTrip = null;
         if (importTripId != tripId)
         {
@@ -616,7 +617,7 @@ else if (trip is not null)
         var page = pageVersion;
         var authorization = Api.AuthorizationGeneration;
         var parent = await Api.TripAsync(tripId, false);
-        if (parent.Status == 401 && !disposed && !CurrentRequest(tripId, navigation, version, authorization) && Api.ReconnectWaitAsync(tripId) is { } gate)
+        if (parent.Status == 401 && !CurrentRequest(tripId, navigation, version, authorization) && Api.ReconnectWaitAsync(tripId) is { } gate)
         {
             await gate;
             parent = await Api.TripAsync(tripId, false);
@@ -686,8 +687,12 @@ else if (trip is not null)
         }
         else if (parent.IsSuccess && hiddenDeniedTrip == tripId)
         {
+            if (Api.ReconnectReplayAsync(tripId) is { IsCompleted: false } replay)
+            {
+                await replay;
+                if (!CurrentRequest(tripId, navigation, null, authorization) || hiddenDeniedTrip != tripId) return;
+            }
             hiddenDeniedTrip = null;
-            if (Api.ReconnectReplayAsync(tripId) is { IsCompleted: false }) return;
             await LoadParameters(preserveReconnect: true);
             if (Current(tripId, navigation)) StateHasChanged();
         }
@@ -803,6 +808,19 @@ else if (trip is not null)
     }
     private async Task ReadinessRevoked(string id, int navigation, int version, int authorization)
     {
+        if (Current(id, navigation))
+        {
+            ResetImport();
+            trip = null;
+            itinerary = null;
+            itineraryDetails = null;
+            messages = null;
+            history = null;
+            conflicts = null;
+            offline = new(false, 0, false);
+            loading = false;
+            StateHasChanged();
+        }
         await AccessDenied(id, 401, navigation, false, version, authorization);
         if (Current(id, navigation))
         {
@@ -817,6 +835,16 @@ else if (trip is not null)
             StateHasChanged();
         }
     }
+    private async Task ReadinessAccessDenied(string id, int access, string? code)
+    {
+        if (access == 401 && code == "revoked")
+        {
+            if (Current(id, navigationVersion)) { ResetImport(); user = null; ClearTrip(401); offline = new(false, 0, false); loading = false; StateHasChanged(); }
+            return;
+        }
+        await ReadinessAccessDenied(id, access);
+    }
+    private Task ReadinessRevocation(string code) => ReadinessAccessDenied(Id, 401, code);
     private async Task ReservationAccessDenied(string id, int access)
     {
         if (id != Id) return;
@@ -907,6 +935,7 @@ else if (trip is not null)
         if (!CurrentRefresh()) return new(0, null, null);
         offline = currentOffline;
         var itineraryResult = await Api.ItineraryDetailsAsync(tripId, false);
+        if (manual is null && latestManualRefresh > 0 && version == refreshVersion) return new(0, null, null, Code: "stale");
         if (ObsoleteManual()) return new(0, null, null, Code: "stale");
         if (itineraryResult.Status == 0)
         {

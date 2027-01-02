@@ -90,6 +90,7 @@
 @code {
     [Parameter, EditorRequired] public TripSummary Trip { get; set; } = default!;
     [Parameter] public EventCallback<int> AccessDenied { get; set; }
+    [Parameter] public EventCallback<string> Revoked { get; set; }
     private string TripId => Trip.Id;
     private TripSummary? loadedTrip;
     private TripReadiness? readiness;
@@ -189,6 +190,7 @@
     {
         var result = await request;
         if (current != generation || trip != TripId) return;
+        if (result.Code == "revoked") { await Revoked.InvokeAsync("revoked"); await DenyAccess(401); return; }
         if (result.AccessStatus is { } access) { await DenyAccess(access); return; }
         if (result.Status is 401 or 403) { await DenyAccess(result.Status); return; }
         if (accessDenied) return;
@@ -204,6 +206,7 @@
     {
         var result = await request;
         if (current != generation || trip != TripId) return;
+        if (result.Code == "revoked") { await Revoked.InvokeAsync("revoked"); await DenyAccess(401); return; }
         if (result.AccessStatus is { } access) { await DenyAccess(access); return; }
         if (result.Status is 401 or 403) { await DenyAccess(result.Status); return; }
         if (accessDenied) return;
