@@ -114,6 +114,32 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Caller_cancellation_keeps_the_attempted_trip_unresolved_for_strong_retry()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        using var cancellation = new CancellationTokenSource();
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        var logout = service.Logout(context, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => logout);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+        Assert.AreEqual(2, gateway.MemberCalls);
+    }
+
+    [TestMethod]
     public void Cutoff_ownership_is_captured_at_mark_and_not_overwritten_by_extension()
     {
         var store = new PdfDraftStore(new TestClock());
