@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using AngleSharp.Html.Dom;
 using Bunit;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
@@ -125,6 +126,30 @@ public sealed class ComponentBaselineCoverageTests
         Assert.IsTrue(component.Markup.Contains("Synthetic refresh failure"));
         Assert.IsTrue(component.Markup.Contains("Reservation metadata saved"));
         Assert.AreEqual("", component.Find("#reservation-title").GetAttribute("value") ?? "");
+    }
+
+    [TestMethod]
+    public void Reservation_editor_successful_edit_refreshes_list_and_resets_the_editable_status()
+    {
+        using var fixture = new Fixture();
+        fixture.Reservations = [Reservation("editable") with { Status = "optional" }];
+        var component = fixture.Context.Render<ReservationEditor>(parameters => parameters.Add(p => p.Trip, "trip").Add(p => p.Role, "editor"));
+        component.Find("li button").Click();
+        Assert.AreEqual("optional", ((IHtmlSelectElement)component.Find("#reservation-status")).Value);
+        component.Find("#reservation-title").Change("Updated reservation");
+        component.Find("#reservation-status").Change("unverified");
+        fixture.ReservationMutation = (200, JsonSerializer.Serialize(Reservation("editable") with { Title = "Updated reservation", Revision = 8 }, Json));
+        fixture.Reservations = [Reservation("editable") with { Title = "Updated reservation", Revision = 8 }];
+        component.Find("form").Submit();
+        var edit = fixture.Requests.Single(request => request.Method == HttpMethod.Patch);
+        Assert.AreEqual("/api/v1/trips/trip/reservations/editable", edit.Path);
+        Assert.AreEqual(7, edit.Body!.Value.GetProperty("revision").GetInt64());
+        Assert.AreEqual("unverified", edit.Body.Value.GetProperty("status").GetString());
+        Assert.IsTrue(component.Markup.Contains("Updated reservation"));
+        Assert.IsTrue(component.Markup.Contains("Reservation metadata saved; the external booking was not changed."));
+        Assert.AreEqual("", component.Find("#reservation-title").GetAttribute("value") ?? "");
+        Assert.AreEqual("unverified", ((IHtmlSelectElement)component.Find("#reservation-status")).Value);
+        Assert.AreEqual("Add reservation", component.Find("button[type='submit']").TextContent);
     }
 
     [TestMethod]
