@@ -528,7 +528,7 @@ else if (trip is not null)
         var version = refreshVersion;
         var session = await Api.SessionAsync(false);
         if (await AccessDenied(tripId, session.Status, navigation, false, version, authorization)) return;
-        if (generation != pageGeneration || Id != tripId || version != refreshVersion) return;
+        if (generation != pageGeneration || Id != tripId || version != refreshVersion && !preserveReconnect) return;
         user = session.Value?.UserId;
         if (session.IsSuccess && itineraryOwner != user)
         {
@@ -547,7 +547,7 @@ else if (trip is not null)
         offline = currentOffline;
         var result = await Api.TripAsync(tripId, false);
         if (await AccessDenied(tripId, result.Status, navigation, false, version, authorization)) return;
-        if (generation != pageGeneration || Id != tripId || version != refreshVersion) return;
+        if (generation != pageGeneration || Id != tripId || version != refreshVersion && !preserveReconnect) return;
         status = result.Status;
         trip = result.Value;
         message = result.Error;
