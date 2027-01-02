@@ -528,16 +528,6 @@ else if (trip is not null)
             importInputSource = "synthetic";
             calendarInput = "";
         }
-        if (await AccessDenied(tripId, session.Status, navigation))
-        {
-            ResetImport();
-            calendarInput = "";
-            importInputSource = "synthetic";
-            ResetItinerary();
-            itineraryOwner = null;
-            if (Current(tripId, navigation)) loading = false;
-            return;
-        }
         var currentOffline = await Api.OfflineStateAsync(tripId);
         if (!Current(tripId, navigation)) return;
         offline = currentOffline;
@@ -555,9 +545,7 @@ else if (trip is not null)
             titleRevision = trip?.Revision;
         }
         if (trip is not null && titleRevision is null) titleRevision = trip.Revision;
-        if (status == 404) ResetItinerary();
         if (trip?.Role != "owner") ResetImport();
-        if (await AccessDenied(tripId, result.Status, navigation)) { if (Current(tripId, navigation)) loading = false; return; }
         if (trip is not null) await Refresh(preserveReconnect);
         if (status == 0 && offline.Enabled)
         {

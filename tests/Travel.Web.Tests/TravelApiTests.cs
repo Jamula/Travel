@@ -3450,6 +3450,24 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Replay_reconnect_started_during_dispatch_suppresses_private_cleanup()
+    {
+        var runtime = new PrivateRuntime { Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)] };
+        TravelApi? api = null;
+        api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""");
+            api!.BeginReconnect("trip");
+            return JsonResponse("{}");
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        Assert.AreEqual(0, await api.ReplayAsync("synthetic-user", "trip", current: () => true));
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.dequeue" or "Travel.clearPrivate"));
+        Assert.IsNotNull(api.ReconnectOperationAsync("trip"));
+    }
+
+    [TestMethod]
     public async Task Replay_obsolete_403_never_clears_a_newer_reconnect_queue()
     {
         var runtime = new PrivateRuntime { Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)] };
