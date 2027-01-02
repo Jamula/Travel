@@ -1220,6 +1220,41 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_import_sibling_401_is_handled_while_parent_404_lookup_is_held()
+    {
+        await using var host = new Host { TripRole = "owner" };
+        await host.Render<Trip>(("Id", "trip"));
+        var generation = host.Field<Trip, int>("importGeneration");
+        var historyStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var historyRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parentStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parentRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/history", StringComparison.Ordinal) && method == HttpMethod.Get && !historyStarted.Task.IsCompleted)
+            {
+                historyStarted.TrySetResult();
+                await historyRelease.Task;
+            }
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !parentStarted.Task.IsCompleted)
+            {
+                parentStarted.TrySetResult();
+                await parentRelease.Task;
+            }
+        };
+        host.StatusFor = (path, method) => path.EndsWith("/itinerary", StringComparison.Ordinal) ? 404 : path.EndsWith("/history", StringComparison.Ordinal) ? 401 : null;
+        host.SessionStatus = 401;
+        var pending = host.Invoke<Trip>("ApplyImport", new ApiResult<ImportDraft>(200, new ImportDraft("draft", "trip", 1, "committed"), null), "trip", "synthetic-user", generation, false);
+        await historyStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await parentStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        historyRelease.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(parentRelease.Task.IsCompleted);
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        parentRelease.SetResult();
+    }
+
+    [TestMethod]
     public async Task Trip_document_restoration_event_reloads_a_provisionally_hidden_trip()
     {
         await using var host = new Host();

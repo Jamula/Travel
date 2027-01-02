@@ -2145,6 +2145,7 @@ public sealed class TravelApiTests
         var pending = host.InvokeAsync(phase == "preview" ? "PreviewImport" : phase == "confirm" ? "ConfirmImport" : "CommitImport");
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(host.Field<bool>("importBusy"));
+        if (access == 401) host.SessionStatus = 401;
         await host.InvokeAsync("ReadinessAccessDenied", "trip", access);
         Assert.IsNull(host.Field<string?>("user"));
         Assert.IsNull(host.Field<ImportDraft?>("importDraft"));
@@ -2159,6 +2160,7 @@ public sealed class TravelApiTests
         if (reloadBeforeResponse)
         {
             host.PreviewRevision = 1;
+            host.SessionStatus = 200;
             await host.InvokeAsync("OnParametersSetAsync");
             html = await host.RenderAsync();
             Assert.Contains("Preview import", html);
@@ -2173,6 +2175,7 @@ public sealed class TravelApiTests
         if (!reloadBeforeResponse)
         {
             Assert.IsFalse(host.Field<bool>("importBusy"));
+            host.SessionStatus = 200;
             await host.InvokeAsync("OnParametersSetAsync");
             html = await host.RenderAsync();
             Assert.Contains("Preview import", html);
@@ -2215,6 +2218,7 @@ public sealed class TravelApiTests
         var pending = host.InvokeAsync("CommitImport");
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(host.Field<bool>("importBusy"));
+        if (access == 401) host.SessionStatus = 401;
         await host.InvokeAsync("ReadinessAccessDenied", "trip", access);
         release.SetResult();
         await pending;
@@ -2223,6 +2227,7 @@ public sealed class TravelApiTests
         Assert.IsNull(host.Field<CollaborationHistory?>("history"));
         host.ItineraryTitle = "Synthetic itinerary";
         host.HistoryAction = "synthetic-history";
+        host.SessionStatus = 200;
         await host.InvokeAsync("OnParametersSetAsync");
         var html = await host.RenderAsync();
         Assert.Contains("Preview import", html);

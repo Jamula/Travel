@@ -663,6 +663,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         if (!CurrentSession(sessionSequence.Value)) return new(0, null, null);
         if (access.Status is 403 or 404) NotifyTripAccessDenied(trip, access.Status, authorization);
+        if (access.IsSuccess && (authorization is null || authorization == AuthorizationGeneration)) TripAccessRestored?.Invoke(trip);
         return access;
     }
     private Task? ReconnectWait(string trip)
