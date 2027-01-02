@@ -649,6 +649,41 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_reconnect_tolerates_an_empty_session_response()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.BodyOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/auth/session" ? "null" : null;
+        Assert.IsTrue(await host.Result<Trip, bool>("ReconnectWithSequence", 42L));
+        Assert.IsFalse(host.Mutations.Any(item => item.Method == HttpMethod.Post));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_does_not_reload_when_page_ownership_changes_during_replay_cleanup()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.dequeue" && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var reconnect = host.Result<Trip, bool>("ReconnectWithSequence", 42L);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("pageReconnect", ("trip", 43L));
+        var parents = host.Requests.Count(path => path == "/api/v1/trips/trip");
+        release.SetResult();
+        Assert.IsTrue(await reconnect.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(parents, host.Requests.Count(path => path == "/api/v1/trips/trip"));
+    }
+
+    [TestMethod]
     [DataRow(0)]
     [DataRow(503)]
     public async Task Trip_hidden_reconnect_denial_offers_retry_when_parent_is_unverified(int parent)
