@@ -128,6 +128,30 @@ public sealed class ComponentBaselineCoverageTests
     }
 
     [TestMethod]
+    public void Reservation_editor_successful_edit_refreshes_list_and_resets_the_editable_status()
+    {
+        using var fixture = new Fixture();
+        fixture.Reservations = [Reservation("editable") with { Status = "optional" }];
+        var component = fixture.Context.Render<ReservationEditor>(parameters => parameters.Add(p => p.Trip, "trip").Add(p => p.Role, "editor"));
+        component.Find("li button").Click();
+        Assert.AreEqual("optional", component.Find("#reservation-status").GetAttribute("value") ?? component.Find("#reservation-status option[value='optional']").GetAttribute("value"));
+        component.Find("#reservation-title").Change("Updated reservation");
+        component.Find("#reservation-status").Change("unverified");
+        fixture.ReservationMutation = (200, JsonSerializer.Serialize(Reservation("editable") with { Title = "Updated reservation", Revision = 8 }, Json));
+        fixture.Reservations = [Reservation("editable") with { Title = "Updated reservation", Revision = 8 }];
+        component.Find("form").Submit();
+        var edit = fixture.Requests.Single(request => request.Method == HttpMethod.Patch);
+        Assert.AreEqual("/api/v1/trips/trip/reservations/editable", edit.Path);
+        Assert.AreEqual(7, edit.Body!.Value.GetProperty("revision").GetInt64());
+        Assert.AreEqual("unverified", edit.Body.Value.GetProperty("status").GetString());
+        Assert.IsTrue(component.Markup.Contains("Updated reservation"));
+        Assert.IsTrue(component.Markup.Contains("Reservation metadata saved; the external booking was not changed."));
+        Assert.AreEqual("", component.Find("#reservation-title").GetAttribute("value") ?? "");
+        Assert.AreEqual("unverified", component.Find("#reservation-status").GetAttribute("value") ?? component.Find("#reservation-status option[value='unverified']").GetAttribute("value"));
+        Assert.AreEqual("Add reservation", component.Find("button[type='submit']").TextContent);
+    }
+
+    [TestMethod]
     public async Task Reservation_editor_refresh_discards_superseded_responses_and_denies_only_current_access()
     {
         using var fixture = new Fixture();
