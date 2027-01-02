@@ -34,7 +34,9 @@ const queueKey = (user, trip, key) => `${tripKey(user, trip)}:${key}`;
 let reconnectReference;
 let reconnectSequence = 0, reconnectPending = 0, readinessRequested = false;
 let reconnectTrip;
+const reconnectTrips = new Map();
 let readinessReference, readinessTimer;
+function reconnectOwned(trip, sequence) { return sequence === undefined || sequence === (reconnectTrips.get(trip) ?? 0); }
 function revalidateReadiness() {
   if (reconnectPending) {
     readinessRequested = true;
@@ -65,11 +67,11 @@ async function clearPrivate() {
 async function activeUser() { return await privateOperation("state", "readonly", store => store.get("active")); }
 async function clearQueue(user, trip, sequence) {
   if (!user) user = await activeUser();
-  if (!user || await activeUser() !== user || sequence !== undefined && sequence !== reconnectSequence) return;
+  if (!user || await activeUser() !== user || !reconnectOwned(trip, sequence)) return;
   await privateOperation("queue", "readwrite", store => {
     const request = store.openCursor();
     request.onsuccess = () => {
-      if (sequence !== undefined && sequence !== reconnectSequence) return;
+      if (!reconnectOwned(trip, sequence)) return;
       const cursor = request.result;
       if (cursor) { if (cursor.value.user === user && cursor.value.trip === trip) cursor.delete(); cursor.continue(); }
     };
@@ -77,9 +79,9 @@ async function clearQueue(user, trip, sequence) {
 }
 async function forgetTrip(user, trip, sequence) {
   if (!user) user = await activeUser();
-  if (!user || sequence !== undefined && sequence !== reconnectSequence) return;
+  if (!user || !reconnectOwned(trip, sequence)) return;
   await privateOperation("itineraries", "readwrite", store => {
-    if (sequence === undefined || sequence === reconnectSequence) store.delete(tripKey(user, trip));
+    if (reconnectOwned(trip, sequence)) store.delete(tripKey(user, trip));
   });
   await clearQueue(user, trip, sequence);
 }
@@ -131,7 +133,7 @@ globalThis.Travel = {
       request.onsuccess = () => { const value = request.result; if (value) { value.conflict = true; store.put(value, queueKey(user, trip, key)); } };
     });
   },
-  async clearQueue(user, trip, sequence) { if (sequence !== undefined && sequence !== reconnectSequence) return; await clearQueue(user, trip, sequence); },
+  async clearQueue(user, trip, sequence) { if (!reconnectOwned(trip, sequence)) return; await clearQueue(user, trip, sequence); },
   async offlineState(trip) {
     const user = await activeUser();
     if (!user) return { enabled: false, pending: 0, conflict: false };
@@ -167,10 +169,11 @@ if (globalThis.navigator?.serviceWorker && (location.protocol === "https:" || lo
 globalThis.addEventListener("online", () => {
   if (!reconnectReference) { revalidateReadiness(); return; }
   const sequence = ++reconnectSequence;
+  if (reconnectTrip) reconnectTrips.set(reconnectTrip, sequence);
   reconnectPending = sequence;
   revalidateReadiness();
   // Readiness can purge a removed trip; wait for replay dispatch, not for its response.
-  reconnectReference.invokeMethodAsync("ReconnectWithSequence", sequence).catch(() => {}).finally(() => releaseReconnectReadiness(sequence));
+  reconnectReference.invokeMethodAsync("ReconnectWithSequence", sequence).then(released => { if (released !== false) releaseReconnectReadiness(sequence); }).catch(() => {});
 });
 globalThis.addEventListener("offline", () => { if (reconnectReference) reconnectReference.invokeMethodAsync("Disconnected").catch(() => {}); });
 globalThis.addEventListener("focus", () => { if (!document.hidden) revalidateReadiness(); });

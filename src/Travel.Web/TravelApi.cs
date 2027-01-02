@@ -198,7 +198,17 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
 
     private async Task<ApiResult<TravelDocument[]>> DocumentDenial(ApiResult<TravelDocuments> result, string trip, int generation, int access, long sessionSequence)
     {
-        if (await SessionReplaced(generation, false, sessionSequence)) return SuppressedDocuments();
+        if (await SessionReplaced(generation, false, sessionSequence))
+        {
+            if (access != 401) return SuppressedDocuments();
+            var session = await SessionAsync(false);
+            if (session.Status != 401)
+            {
+                if (!session.IsSuccess) { TripAccessDenied?.Invoke(trip, 401); return new(401, null, result.Error, 401); }
+                return SuppressedDocuments();
+            }
+            sessionSequence = Interlocked.Read(ref latestSessionRequest);
+        }
         var clearedPrivate = false;
         if (access == 401)
         {
@@ -290,6 +300,14 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
         if (!CurrentSession(sessionSequence))
         {
+            if (result.Status == 401)
+            {
+                TripAccessDenied?.Invoke(trip, 401);
+                var session = await SessionAsync(false);
+                if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
+                if (session.Status == 401) return await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest));
+                return session.IsSuccess ? new(0, null, null) : new(401, null, result.Error, 401);
+            }
             if (result.Status is 403 or 404)
             {
                 NotifyTripAccessDenied(trip, result.Status, authorization);
@@ -483,19 +501,25 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         finally { authorizationGate.Release(); }
     }
-    public async Task ForgetTripAsync(string trip, int? generation = null, string? user = null)
+    public async Task<bool> ForgetTripAsync(string trip, int? generation = null, string? user = null, bool explicitRemoval = false)
     {
         var authorization = generation ?? AuthorizationGeneration;
         var reconnect = ReconnectSequence(trip);
         var active = ReconnectOperationAsync(trip) is not null;
+        if (!explicitRemoval && active && ReconnectWaitAsync(trip) is { } ready) await ready;
         await authorizationGate.WaitAsync();
         try
         {
-            if (authorization != AuthorizationGeneration || user is not null && observedUser != user) return;
-            if (reconnect != ReconnectSequence(trip) || !active && ReconnectOperationAsync(trip) is not null) return;
+            if (authorization != AuthorizationGeneration || user is not null && observedUser != user) return false;
+            if (explicitRemoval)
+            {
+                if (ReconnectOperationAsync(trip) is not null) SupersedeReconnect(trip);
+            }
+            else if (reconnect != ReconnectSequence(trip) || !active && ReconnectOperationAsync(trip) is not null) return false;
             tripWrites.AddOrUpdate(trip, 1, (_, value) => value + 1);
-            if (active) await PrivateAsync<object?>("forgetTrip", trip, reconnect);
+            if (active && !explicitRemoval) await PrivateAsync<object?>("forgetTrip", trip, reconnect);
             else await PrivateAsync<object?>("forgetTrip", trip);
+            return true;
         }
         finally { authorizationGate.Release(); }
     }
@@ -688,11 +712,12 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     }
     public async Task<int> ReplayAsync(string user, string trip, bool clearDenied = true, Func<bool>? current = null)
     {
-        bool CurrentReplay() => current?.Invoke() != false;
+        bool CurrentReplay() => current?.Invoke() != false && (current is not null || ReconnectOperationAsync(trip) is null);
         if (js is null || !CurrentReplay()) return 0;
         if (current is null && ReconnectOperationAsync(trip) is not null) return 0;
         var start = Stopwatch.GetTimestamp();
         var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
+        if (current is null && !CurrentReplay()) return ReplayResult(0, start);
         if (!queue.Any(mutation => mutation.Operation is "message" or "trip.edit" or "message.edit")) ReconnectReady(trip, current);
         var done = 0;
         foreach (var mutation in queue)

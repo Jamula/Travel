@@ -99,6 +99,7 @@ test("private offline forgetTrip fences a newer reconnect before storage deletio
   const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
   Object.defineProperty(globalThis, "indexedDB", { configurable: true, writable: true, value: indexedDB });
   try {
+    api.setReconnectTrip("trip");
     api.listenReconnect({ invokeMethodAsync() { return Promise.resolve(); } });
     await api.setUser("owner");
     await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
@@ -112,6 +113,13 @@ test("private offline forgetTrip fences a newer reconnect before storage deletio
     assert.equal(await api.itinerary("trip"), undefined);
     assert.equal((await api.queue("owner", "trip")).length, 1);
     await api.forgetTrip("trip", 2);
+    assert.equal((await api.queue("owner", "trip")).length, 0);
+    await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
+    await api.enqueue("owner", "trip", "key", "message", { body: "Synthetic" });
+    api.setReconnectTrip("other");
+    handlers.get("online")();
+    await api.forgetTrip("trip", 2);
+    assert.equal(await api.itinerary("trip"), undefined);
     assert.equal((await api.queue("owner", "trip")).length, 0);
   } finally {
     if (original) Object.defineProperty(globalThis, "indexedDB", original);
@@ -265,6 +273,23 @@ test("reconnect dispatch checks access independently of an older pending checkli
   } finally {
     restore();
   }
+});
+
+test("inconclusive reconnect preflight leaves readiness gated until a later retry", async () => {
+  const { api, handlers, restore } = await reconnectHarness();
+  const calls = [];
+  let result = false;
+  try {
+    api.setReconnectTrip("held");
+    api.listenReconnect({ invokeMethodAsync(method) { calls.push(method); return Promise.resolve(result); } });
+    handlers.get("online")();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ["ReconnectWithSequence"]);
+    result = true;
+    handlers.get("online")();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ["ReconnectWithSequence", "ReconnectWithSequence", "CheckReconnectAccess"]);
+  } finally { api.stopReconnect(); restore(); }
 });
 
 function fakeIndexedDB(beforeCursor) {
