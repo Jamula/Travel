@@ -45,6 +45,8 @@ Follow [Azure hosting](azure-hosting.md) for operator setup and inviting a separ
 
 If alert validation fails after discovery, the sanitized JSON report keeps candidate issue numbers separate from the confirmed alert. A later notification step in the same job rechecks those issues before updating, reopening or creating an alert. JSON is saved before Markdown so a Markdown write failure does not discard that identity or count as finalized evidence. If the runner cannot save JSON, notification still attempts the GitHub alert and reports the write failure separately.
 
+The workflow rechecks the recorded primary directly rather than trusting the issue list. Recovery retires duplicates before closing the primary, so a cleanup failure leaves the primary open for retry.
+
 No Azure monitoring resource, Log Analytics workspace, Application Insights resource, external collector, metered exporter or paid dashboard is provisioned or required. GitHub-hosted Actions usage is subject to GitHub's public-repository included usage; the workflow uses no paid Azure service. If GitHub changes repository Actions permissions or issue notification access, those are owner/external gates and must be surfaced explicitly.
 
 ## Local validation

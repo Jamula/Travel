@@ -830,6 +830,7 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
       if (path.endsWith("/issues") && method === "POST") {
         state.issue = { ...JSON.parse(options.body), number: 333, state: "open", user: { login: "github-actions[bot]", type: "Bot" } }; save(); return respond(state.issue, 201);
       }
+      if (path.endsWith("/issues/333") && method === "GET") return state.issue ? respond(state.issue) : respond({}, 404);
       if (path.endsWith("/issues/333") && method === "PATCH") {
         state.issue = { ...state.issue, ...JSON.parse(options.body) }; save(); return respond(state.issue);
       }
@@ -1139,6 +1140,70 @@ test("duplicate alerts keep every requirement and synthetic run on the retained 
   assert.match(issues.find(item => item.number === 219).body, /456/);
   assert.equal(issues.find(item => item.number === 219).state, "open");
   assert.equal(issues.find(item => item.number === 220).state, "closed");
+});
+
+test("alert recovery keeps an open incident when GitHub state or cleanup fails", async t => {
+  const alert = (number, state = "open") => ({
+    number, state, title: "Travel operational monitoring alert", user: bot,
+    body: "<!-- travel-monitoring-alert:v1 -->",
+  });
+  const githubFor = ({ issues, list, failDuplicateClose = () => false }) => {
+    const comments = new Map();
+    return githubMock(async (path, init) => {
+      if (path.endsWith("/issues") && init.method === "GET") return response(200, list());
+      const match = path.match(/\/issues\/(\d+)(\/comments)?$/);
+      const issue = match && issues.find(item => item.number === Number(match[1]));
+      if (!issue) throw new Error("Unexpected " + path);
+      if (match[2]) {
+        if (init.method === "GET") return response(200, comments.get(issue.number) ?? []);
+        if (init.method === "POST") {
+          comments.set(issue.number, [...(comments.get(issue.number) ?? []), { user: bot, ...JSON.parse(init.body) }]);
+          return response(201, {});
+        }
+      }
+      if (init.method === "GET") return response(200, issue);
+      if (init.method === "PATCH") {
+        const body = JSON.parse(init.body);
+        if (issue.number === 220 && body.state === "closed" && failDuplicateClose()) return response(503, {});
+        Object.assign(issue, body);
+        return response(200, issue);
+      }
+      throw new Error("Unexpected " + init.method + " " + path);
+    });
+  };
+
+  await t.test("a recorded primary listed as open cannot displace a truly open alert", async () => {
+    const closed = alert(219, "closed");
+    const active = alert(220);
+    const github = githubFor({ issues: [closed, active], list: () => [{ ...closed, state: "open" }, active] });
+    const failure = await collectEvidence({ ...options, fetchImpl: fixture({ apiBuild: otherRevision }).fetchImpl });
+    assert.deepEqual(await notify(github, failure, { knownNumber: 219 }), { action: "updated", number: 220 });
+    assert.deepEqual(closed, alert(219, "closed"));
+    assert.equal(active.state, "open");
+  });
+
+  await t.test("failed duplicate cleanup leaves the primary open for recovery retry", async () => {
+    const primary = alert(219);
+    const duplicate = alert(220);
+    let fail = true;
+    let knownNumber = 219;
+    const github = githubFor({ issues: [primary, duplicate], list: () => fail ? [duplicate, primary] : [duplicate],
+      failDuplicateClose: () => fail });
+    const recover = async () => notify(github, await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl }), {
+      knownNumber, recordAlert: number => { knownNumber = number; },
+    });
+    await assert.rejects(recover(), /GitHub API HTTP 503/);
+    assert.equal(primary.state, "open");
+    assert.equal(duplicate.state, "open");
+    assert.equal(knownNumber, 219);
+
+    fail = false;
+    assert.deepEqual(await recover(), { action: "closed", number: 219 });
+    assert.equal(knownNumber, 219);
+    assert.equal(primary.state, "closed");
+    assert.equal(duplicate.state, "closed");
+    assert.match(duplicate.body, /travel-monitoring-alert-retired:v1/);
+  });
 });
 
 test("native alert ignores spoofed issue markers and never mutates an untrusted issue", async () => {

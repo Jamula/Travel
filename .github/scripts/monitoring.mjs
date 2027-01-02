@@ -463,7 +463,7 @@ async function trustedAlerts(github, options = {}) {
   const matching = new Map(issues.filter(eligible).map(issue => [issue.number, issue]));
   const known = positive(options.knownNumber);
   const refresh = new Set(options.candidateNumbers);
-  if (known && matching.get(known)?.state !== "open") refresh.add(known);
+  if (known) refresh.add(known);
   await rememberAlertCandidates([...matching.values()].filter(issue => issue.state === "open"), options);
   for (const number of refresh) {
     const direct = await github.request(`/issues/${number}`, { allowNotFound: true });
@@ -652,10 +652,8 @@ export async function notify(github, evidence, options = {}) {
   if (issue) await recordAlert?.(issue.number);
   if (stored && issue?.state === "open" && issue.body !== stored.body)
     await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body: issue.body } });
-  const finish = async result => {
-    if (result?.number) await retireDuplicates(github, result.number, open.filter(item => item.number !== result.number), result.action === "closed");
-    return result;
-  };
+  const retireOtherAlerts = (number, cleared = false) =>
+    retireDuplicates(github, number, open.filter(item => item.number !== number), cleared);
   const previous = issue?.state === "open" ? previousRequirements(issue) : [];
   const required = [...new Set([...(evidence.status === "failed" ? previous : outstanding(issue, evidence)), ...currentFailures(evidence)])];
   evidence.requiredChecks = required;
@@ -682,16 +680,17 @@ export async function notify(github, evidence, options = {}) {
         let body = setRequirements(issue.body, remaining.filter(key => key !== "notification-tracking"));
         if (tracking.length || /travel-monitoring-synthetic-runs:/.test(body)) body = setSyntheticRuns(body, tracking);
         if (issue.title !== alertTitle || body !== issue.body) await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body } });
-        return finish({ action: "pending", number: issue.number, remaining });
       }
-      if (!finalizeRecovery) return finish({ action: "pending", number: issue.number, remaining });
+      const readyToClose = !remaining.length && finalizeRecovery;
+      await retireOtherAlerts(issue.number, readyToClose);
+      if (!readyToClose) return { action: "pending", number: issue.number, remaining };
       await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
         body: `Recovery verified: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). @${owner}, this alert is cleared. No trip data or credentials are included.`,
       } });
       await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, state: "closed", state_reason: "completed" } });
-      return finish({ action: "closed", number: issue.number });
+      return { action: "closed", number: issue.number };
     }
-    return finish({ action: "none" });
+    return { action: "none" };
   }
   const historicalSynthetic = issue?.state === "open" && marked(issue, syntheticMarker);
   let body = alertBody(evidence, github.repository, owner);
@@ -712,20 +711,21 @@ export async function notify(github, evidence, options = {}) {
       } });
     }
     await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body } });
-    return finish({ action: "updated", number: issue.number });
+    await retireOtherAlerts(issue.number);
+    return { action: "updated", number: issue.number };
   }
   if (issue?.state === "closed") {
     await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body, state: "open", assignees: [owner] } });
     await github.request(`/issues/${issue.number}/comments`, { method: "POST", body: {
       body: `Monitoring failure reopened this alert: [run ${evidence.runId}, attempt ${evidence.attempt}](${actionUrl(github.repository, evidence.runId, evidence.attempt)}). @${owner}`,
     } });
-    return finish({ action: "reopened", number: issue.number });
+    return { action: "reopened", number: issue.number };
   }
   const created = await github.request("/issues", { method: "POST", body: { title: alertTitle, body, assignees: [owner] } });
   const number = positive(created?.number);
   if (!number) throw new Error("GitHub alert creation returned no issue number");
   await recordAlert?.(number);
-  return finish({ action: "created", number });
+  return { action: "created", number };
 }
 
 export async function notifyTrackingIssue(github, evidence, owner = defaultOwner, incident = null) {
