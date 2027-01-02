@@ -8,6 +8,7 @@ internal static class CosmosCommands
     [
         (Sql.Health, new("health", true, 0)), (Sql.Session, new("session", true, 2)),
         (Sql.SessionMember, new("session-member", true, 5)),
+        (Sql.PdfLogoutSession, new("pdf-logout-session", true, 2)),
         (Sql.Bootstrap, new("bootstrap", false, 14)), (Sql.Invite, new("invite", false, 21)),
         (Sql.InviteNonmember, new("invite-nonmember", false, 23)),
         (Sql.InviteTarget, new("invite-target", true, 2)), (Sql.CancelInvite, new("cancel-invite", false, 8)), (Sql.Redeem, new("redeem", false, 11)),
@@ -139,6 +140,10 @@ internal static class CosmosCommands
                 return session is null ? [] : (await c.User(session.Text("user_id"))) is { } user ?
                     [CosmosRow.Map(("id", session.Text("id")), ("user_id", session.Text("user_id")), ("csrf_hash", session.Text("csrf_hash")),
                         ("expires_at", session.Text("expires_at")), ("is_owner", user.Number("is_owner")))] : [];
+            case "pdf-logout-session":
+                var logoutSession = await c.Session(S(a[0]));
+                return logoutSession is null || logoutSession.Text("user_id") != S(a[1]) ? [] :
+                    [CosmosRow.Map(("revoked_at", logoutSession.Text("revoked_at")))];
             case "session-member":
                 if (string.IsNullOrEmpty(S(a[2])) || string.IsNullOrEmpty(S(a[3])) || string.IsNullOrEmpty(S(a[4]))) return [];
                 var memberSession = await ActiveMemberSession(c, a);

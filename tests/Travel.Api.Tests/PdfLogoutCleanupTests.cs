@@ -288,6 +288,43 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Repeated_logout_scopes_coalesce_unresolved_trip_work()
+    {
+        var gateway = new Gateway { FailMember = true };
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        var first = store.BeginLogout("owner");
+        store.QueueLogoutCleanup("owner", first);
+        var second = store.BeginLogout("owner");
+        store.QueueLogoutCleanup("owner", second);
+        Assert.IsEmpty(first.Trips);
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.RetryCleanup(default));
+        Assert.AreEqual(1, gateway.CallsFor("owner", "trip"));
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+    }
+
+    [TestMethod]
+    public async Task Unknown_logout_revocation_is_verified_before_cleanup()
+    {
+        var gateway = new Gateway { FailRevoke = true };
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => service.Logout(context, default));
+        gateway.Roles["trip:owner"] = "owner";
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+        gateway.Revoked = true;
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", draft.Id));
+    }
+
+    [TestMethod]
     public async Task Wrapped_cleanup_caller_cancellation_is_not_recorded_as_failure()
     {
         var samples = new List<string>();
@@ -704,8 +741,9 @@ public sealed class PdfLogoutCleanupTests
         public HashSet<string> FailUsers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> FailTrips { get; } = new(StringComparer.Ordinal);
         public bool FailMember { get; set; }
+        public bool FailRevoke { get; set; }
         public bool WrapCancellation { get; set; }
-        public bool Revoked { get; private set; }
+        public bool Revoked { get; set; }
         public int MemberCalls { get; private set; }
         public bool MembersAfterRevocation { get; private set; } = true;
         public Action? OnRevoke { get; set; }
@@ -742,9 +780,12 @@ public sealed class PdfLogoutCleanupTests
             if (sql == Sql.RevokeSession)
             {
                 OnRevoke?.Invoke();
+                if (FailRevoke) throw new DataUnavailableException();
                 Revoked = true;
                 return new([JsonSerializer.SerializeToElement(new { id = parameters[2] })]);
             }
+            if (sql == Sql.PdfLogoutSession)
+                return Revoked ? new([JsonSerializer.SerializeToElement(new { revoked_at = "synthetic" })]) : new([]);
             return new([]);
         }
 

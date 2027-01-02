@@ -5258,6 +5258,15 @@ public sealed class PdfImportTests
         Assert.IsFalse(splitName.Any(candidate => Leaks(candidate, "Alice Smith")));
         var dotted = PdfCandidates.Extract([new(1, ["Category: flight", "Booking ref.: XY123", "Flight number: XY123"])]);
         Assert.IsFalse(dotted.Any(candidate => Leaks(candidate, "XY123")));
+        foreach (var raw in new[] { "Notes: Passenger: Alice Smith\tBooking reference: AB12345", "Notes: Passenger: Alice Smith Booking reference: AB12345" })
+        {
+            var multiple = PdfCandidates.Extract([new(1, ["Category: flight", raw, "Flight number: AB123"])]);
+            Assert.IsFalse(multiple.Any(candidate => Leaks(candidate, "AB123")), raw);
+        }
+        var delimited = PdfCandidates.Extract([new(1, ["Category: lodging", "Property: Guest | Alice Smith", "Property: Alice Smith"])]);
+        Assert.IsFalse(delimited.Any(candidate => Leaks(candidate, "Alice Smith")));
+        var spacedName = PdfCandidates.Extract([new(1, ["Category: lodging", "Name Alice Smith", "Property: Alice Smith"])]);
+        Assert.IsFalse(spacedName.Any(candidate => Leaks(candidate, "Alice Smith")));
     }
 
     [TestMethod]

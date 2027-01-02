@@ -135,6 +135,9 @@ public static class PdfImport
         int? generation = null;
         try
         {
+            if (!Queue.Wait(0)) { outcome = "pdf_capacity"; return Http.Error(new ApiError(503, outcome, "The PDF upload queue is temporarily full.")); }
+            queued = true;
+            PdfImportPolicy.ObserveQueue?.Invoke(PdfImportPolicy.MaxQueuedUploads - Queue.CurrentCount);
             if (Guid.TryParseExact(tripId, "D", out _) && context.Items.TryGetValue(typeof(Principal), out var principal) &&
                 principal is Principal caller && !string.IsNullOrEmpty(caller.UserId) && !string.IsNullOrEmpty(caller.SessionId))
             {
@@ -160,9 +163,6 @@ public static class PdfImport
             if (mode == "local" && (approved.Length != 0 || classification.Length != 0))
                 return Invalid("invalid_pdf_mode", "Approval and data classification are only accepted in Azure mode.");
             if (context.Request.ContentLength is > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
-            if (!Queue.Wait(0)) { outcome = "pdf_capacity"; return Http.Error(new ApiError(503, outcome, "The PDF upload queue is temporarily full.")); }
-            queued = true;
-            PdfImportPolicy.ObserveQueue?.Invoke(PdfImportPolicy.MaxQueuedUploads - Queue.CurrentCount);
             using var intake = user is null || generation is null
                 ? CancellationTokenSource.CreateLinkedTokenSource(token)
                 : CancellationTokenSource.CreateLinkedTokenSource(token, drafts.PinToken(tripId, user, generation));
@@ -1053,8 +1053,18 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
 
     internal static IEnumerable<(string Label, string Value)> EmbeddedPrivatePairs(string text)
     {
-        var normalized = NormalizeSpace(text);
+        var normalized = text;
         var parts = normalized.Split(['|', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        var trailing = "";
+        if (normalized.IndexOfAny(['|', '\t']) is var initialSplit && initialSplit > 0)
+        {
+            var prefix = normalized[..initialSplit].Trim();
+            var value = normalized[(initialSplit + 1)..].Trim();
+            if (value.Length > 0 && prefix.EndsWith("Booking reference", StringComparison.OrdinalIgnoreCase))
+                yield return ("Booking reference", value);
+            if (value.Length > 0 && prefix.EndsWith("Guest", StringComparison.OrdinalIgnoreCase))
+                yield return ("Guest", value);
+        }
         foreach (var part in parts)
         {
             var words = part.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -1090,6 +1100,11 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 var label = IsKnownFormLabel(rawLabel) ? rawLabel : KnownLabelPrefix(remaining);
                 if (label is null || label.Equals("Guest", StringComparison.OrdinalIgnoreCase) &&
                     index + 1 < words.Length && words[index + 1].Equals("House", StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsKnownFormLabel(remaining) && trailing.Length != 0)
+                {
+                    yield return (label, trailing);
+                    trailing = "";
+                }
                 if (IsReferenceLabel(label) && remaining.Length > label.Length &&
                     remaining[label.Length] == '-' && remaining[(label.Length + 1)..].All(char.IsDigit))
                 {
@@ -1099,22 +1114,31 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 if (separator > 0 && rawLabel.Equals(label, StringComparison.OrdinalIgnoreCase))
                 {
                     var suffix = remaining[(separator + 1)..].Trim();
-                    var next = suffix.IndexOf("Booking reference", StringComparison.OrdinalIgnoreCase);
-                    if (next >= 0 && next > 0) suffix = suffix[..next].Trim();
+                    var next = Regex.Match(suffix, @"(?:Booking reference|Booking ref|Confirmation code|Passport number|Passport|Passenger|Guest|Name|PNR)(?:\s|:)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                    if (next.Success && next.Index > 0) suffix = suffix[..next.Index].Trim();
                     yield return (label, suffix);
                 }
                 else if (ValueAfter(remaining, label) is { Length: > 0 } value)
                     yield return (label, value);
                 else if (IsKnownFormLabel(remaining))
+                {
+                    trailing = label;
                     yield return (label, "");
+                }
+                if (separator > 0 && remaining[(separator + 1)..].IndexOfAny([':', '|']) >= 0)
+                {
+                    foreach (var nested in EmbeddedPrivatePairs(remaining[(separator + 1)..]))
+                        yield return nested;
+                }
                 break;
             }
-            if (normalized.IndexOfAny(['|', '\t']) is var split && split > 0)
+            if (trailing.Length != 0 && !part.Trim().Equals(trailing, StringComparison.OrdinalIgnoreCase))
             {
-                var preceding = normalized[..split].Trim();
-                var following = normalized[(split + 1)..].Trim();
-                if (following.Length > 0 && preceding.EndsWith("Booking reference", StringComparison.OrdinalIgnoreCase))
-                    yield return ("Booking reference", following);
+                var value = part.Trim();
+                if (value.IndexOf(':') is var colon && colon >= 0 && IsKnownFormLabel(value[..colon].Trim()))
+                    value = value[(colon + 1)..].Trim();
+                yield return (trailing, value);
+                trailing = "";
             }
         }
     }
@@ -2662,7 +2686,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     internal static string? KnownLabelPrefix(string line)
     {
         var normalized = NormalizeSpace(line);
-        foreach (var label in new[] { "Booking reference", "Booking ref", "Booking number", "Confirmation number", "Confirmation code", "Passport number", "Passport", "Passenger name", "Guest name", "Passenger", "Guest", "PNR" })
+        foreach (var label in new[] { "Booking reference", "Booking ref", "Booking number", "Confirmation number", "Confirmation code", "Passport number", "Passport", "Passenger name", "Guest name", "Passenger", "Guest", "Name", "PNR" })
         {
             var words = label.Split(' ');
             if (words.Length == 1)
@@ -3468,13 +3492,37 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
 
     internal void QueueLogoutCleanup(string user) => QueueLogoutCleanup(user, BeginLogout(user));
 
+    internal void QueueLogoutVerification(string user, string session, LogoutScope scope)
+    {
+        lock (gate)
+        {
+            scope.VerificationSession = session;
+            QueueLogoutCleanup(user, scope);
+        }
+    }
+
     internal void QueueLogoutCleanup(string user, LogoutScope scope)
     {
         lock (gate)
         {
             var previous = logoutCleanup.GetValueOrDefault(user);
             if (previous is null) logoutCleanup[user] = new([scope]);
-            else logoutCleanup[user] = new([.. previous.Scopes, scope]) { LastScope = previous.LastScope };
+            else
+            {
+                var scopes = previous.Scopes.Where(item => item.Trips.Count != 0).ToList();
+                foreach (var existing in scopes)
+                    foreach (var trip in scope.Trips.Keys.ToArray())
+                        if (existing.Trips.ContainsKey(trip) && existing.Trips[trip] is null &&
+                            scope.Trips[trip] is null && scope.Cutoff >= existing.Cutoff)
+                        {
+                            existing.Trips.Remove(trip);
+                            existing.TripOrder.Remove(trip);
+                        }
+                scopes.RemoveAll(item => item.Trips.Count == 0);
+                if (scope.Trips.Count != 0) scopes.Add(scope);
+                if (scopes.Count != 0) logoutCleanup[user] = new(scopes.ToArray()) { LastScope = previous.LastScope };
+                else logoutCleanup.Remove(user);
+            }
         }
     }
 
@@ -3556,6 +3604,21 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                 foreach (var scope in scopes)
                 {
                     lock (gate) request.LastScope = scope;
+                    if (scope.VerificationSession is { } verificationSession)
+                    {
+                        try
+                        {
+                            var session = (await data.Query(Sql.PdfLogoutSession, [verificationSession, user], budget.Token)).First;
+                            if (session?.OptionalText("revoked_at") is null) continue;
+                            lock (gate) scope.VerificationSession = null;
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested) { RecordRetryFailure(user, "cancelled"); throw; }
+                        catch (Exception exception)
+                        {
+                            userFailure ??= exception;
+                            continue;
+                        }
+                    }
                     string[] trips;
                     lock (gate)
                     {
@@ -3627,6 +3690,12 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                             logoutCleanup.Remove(user);
                             retries.Remove(user);
                         }
+                    }
+                    else if (logoutCleanup.TryGetValue(user, out var active) && ReferenceEquals(active, request))
+                    {
+                        var remaining = request.Scopes.Where(scope => scope.Trips.Count != 0).ToArray();
+                        if (remaining.Length != request.Scopes.Length)
+                            logoutCleanup[user] = new(remaining) { LastScope = remaining.Contains(request.LastScope) ? request.LastScope : null };
                     }
                 }
                 if (BudgetExhausted()) break;
@@ -3724,6 +3793,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         public string? LastTrip { get; set; }
         public Dictionary<string, bool> CutoffOwners { get; } = new(StringComparer.Ordinal);
         public HashSet<string> FailedReads { get; } = new(StringComparer.Ordinal);
+        public string? VerificationSession { get; set; }
     }
     private sealed class LogoutRequest(LogoutScope[] scopes)
     {

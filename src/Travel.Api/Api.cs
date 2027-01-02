@@ -282,7 +282,17 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
         var scope = drafts.StartLogout();
         drafts.InvalidateSession(principal.SessionId);
-        var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
+        QueryResult result;
+        try { result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token); }
+        catch (Exception exception) when (exception is DataUnavailableException or OperationCanceledException)
+        {
+            drafts.MarkLogout(scope, principal.UserId);
+            drafts.ExtendLogout(scope, principal.UserId);
+            drafts.NoteLogoutUnresolved(scope, []);
+            drafts.QueueLogoutVerification(principal.UserId, principal.SessionId, scope);
+            if (exception is OperationCanceledException || token.IsCancellationRequested) throw new OperationCanceledException(token);
+            throw;
+        }
         if (result.First is null) return Http.Error(Http.Unauthorized);
         drafts.MarkLogout(scope, principal.UserId);
         drafts.ExtendLogout(scope, principal.UserId);

@@ -402,6 +402,29 @@ public sealed class PdfCoverageBranchTests
         Assert.IsTrue(bounded.Text.Length < 200);
     }
 
+    [TestMethod]
+    public void Embedded_private_pair_parser_covers_delimiters_and_aliases()
+    {
+        var cases = new (string Raw, string Label, string Value)[]
+        {
+            ("Notes: Passenger: Alice Smith\tBooking reference: AB12345", "Booking reference", "AB12345"),
+            ("Notes: Passenger: Alice Smith Booking reference: AB12345", "Booking reference", "AB12345"),
+            ("Property: Guest | Alice Smith", "Guest", "Alice Smith"),
+            ("Name Alice Smith", "Name", "Alice Smith"),
+            ("Booking reference 123456", "Booking reference", "123456"),
+            ("Passport number 654321", "Passport number", "654321"),
+            ("Passport-123456", "Passport", "123456"),
+            ("Guest House", "", ""),
+            ("Booking reference|XY123", "Booking reference", "XY123")
+        };
+        foreach (var (raw, label, value) in cases)
+        {
+            var found = AzurePdfLayoutProvider.EmbeddedPrivatePairs(raw).ToArray();
+            if (label.Length == 0) Assert.IsEmpty(found);
+            else Assert.IsTrue(found.Any(pair => pair.Label.Equals(label, StringComparison.OrdinalIgnoreCase) && pair.Value == value), raw);
+        }
+    }
+
     private static void Expect(string name, string? code, params object?[] args)
     {
         try

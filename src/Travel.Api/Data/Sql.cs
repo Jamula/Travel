@@ -10,6 +10,7 @@ public static class Sql
         FROM sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>?
         """;
+    public const string PdfLogoutSession = "SELECT revoked_at FROM sessions WHERE id=? AND user_id=?";
     public const string SessionMember = """
         SELECT m.role
         FROM sessions s JOIN trip_members m ON m.user_id=s.user_id
