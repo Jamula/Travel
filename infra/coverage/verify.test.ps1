@@ -30,7 +30,7 @@ foreach ($key in $hosted.Keys) {
     [Environment]::SetEnvironmentVariable($key, $hosted[$key], 'Process')
 }
 
-function Set-FixtureTrx($project, [string[]] $outcomes, $summary = '<ResultSummary outcome="Completed" />') {
+function Set-FixtureTrx($project, [string[]] $outcomes, $summary = '<ResultSummary outcome="Completed"><Counters total="2" executed="1" passed="1" failed="0" notExecuted="0" /></ResultSummary>') {
     $path = Join-Path $dir.FullName "$project.trx"
     $nodes = -join ($outcomes | ForEach-Object { "<UnitTestResult outcome=`"$_`" />" })
     Set-Content -LiteralPath $path "<TestRun xmlns=`"http://microsoft.com/schemas/VisualStudio/TeamTest/2010`"><Results>$nodes</Results>$summary</TestRun>"
@@ -726,6 +726,16 @@ try {
     $data = New-Fixture
     $data.tests['Travel.Api.Tests'].passed = 2
     Test-Receipt 'trx-count-mismatch-fails' $data 'Inconsistent TRX test results for Travel.Api.Tests.'
+    foreach ($case in @(
+        @{ name = 'missing'; counters = ''; error = 'Missing or duplicate' }
+        @{ name = 'contradictory'; counters = '<Counters total="3" executed="2" passed="2" failed="0" />'; error = 'Inconsistent' }
+        @{ name = 'unsuccessful'; counters = '<Counters total="2" executed="1" passed="1" failed="0" aborted="1" />'; error = 'Inconsistent' }
+    )) {
+        $data = New-Fixture
+        $summary = '<ResultSummary outcome="Completed">' + $case.counters + '</ResultSummary>'
+        $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') $summary
+        Test-Receipt "trx-$($case.name)-counters-fail" $data "$($case.error) TRX summary counters for Travel.Api.Tests."
+    }
     $data = New-Fixture
     Set-Content -LiteralPath $raw '<coverage><packages><package name="Travel.Api"/></packages></coverage>'
     $data.coberturaSha256 = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash.ToLowerInvariant()

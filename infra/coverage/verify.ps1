@@ -119,6 +119,23 @@ foreach ($project in $testProjects) {
     if ($passed -ne $expected.passed -or $skipped -ne $expected.skipped -or $passed + $skipped -ne $outcomes.Count) {
         throw "Inconsistent TRX test results for $project."
     }
+    $counters = $summaries[0].SelectNodes('*[local-name()="Counters"]')
+    if ($counters.Count -ne 1) { throw "Missing or duplicate TRX summary counters for $project." }
+    $counter = $counters[0]
+    if ($counter.GetAttribute('total') -cne "$($outcomes.Count)" -or
+        $counter.GetAttribute('executed') -cne "$passed" -or $counter.GetAttribute('passed') -cne "$passed" -or
+        $counter.GetAttribute('failed') -cne '0') {
+        throw "Inconsistent TRX summary counters for $project."
+    }
+    # The pinned TRX logger can report zero here even with NotExecuted results.
+    if ($counter.HasAttribute('notExecuted') -and $counter.GetAttribute('notExecuted') -cnotin @('0', "$skipped")) {
+        throw "Inconsistent TRX summary counters for $project."
+    }
+    foreach ($field in 'error', 'timeout', 'aborted', 'inconclusive', 'passedButRunAborted', 'notRunnable', 'disconnected', 'inProgress', 'pending') {
+        if ($counter.HasAttribute($field) -and $counter.GetAttribute($field) -cne '0') {
+            throw "Inconsistent TRX summary counters for $project."
+        }
+    }
 }
 if ($data.assemblyBranches -isnot [hashtable] -or
     (Compare-Object $assemblies @($data.assemblyBranches.Keys | Sort-Object) -CaseSensitive)) {
