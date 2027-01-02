@@ -299,11 +299,21 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                     drafts.SetLogoutOwnership(scope, tripId, role);
                     if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
                 }
+                catch (DataUnavailableException) when (token.IsCancellationRequested)
+                {
+                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    throw new OperationCanceledException(token);
+                }
                 catch (DataUnavailableException)
                 {
                     drafts.NoteLogoutReadFailed(scope, tripId);
                     PdfImport.CountCleanup(cleanup.IsCancellationRequested && !token.IsCancellationRequested ? "timeout" : "failed");
                     if (cleanup.IsCancellationRequested && !token.IsCancellationRequested) break;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    throw;
                 }
                 catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested)
                 {

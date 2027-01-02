@@ -173,6 +173,32 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Cancelled_logout_read_does_not_apply_cached_owner_evidence()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, release);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        using var cancellation = new CancellationTokenSource();
+        var logout = service.Logout(context, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        try { await logout; Assert.Fail(); }
+        catch (OperationCanceledException) { }
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+    }
+
+    [TestMethod]
     public async Task Failed_cutoff_read_rechecks_current_role_instead_of_purging_cached_owner()
     {
         var samples = new List<string>();
