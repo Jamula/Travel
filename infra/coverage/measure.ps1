@@ -116,14 +116,19 @@ try {
         if (-not (Test-Path -LiteralPath $previous -PathType Leaf)) {
             throw "Missing Coverlet JSON for $name."
         }
-        [xml] $trx = Get-Content -Raw -LiteralPath (Join-Path $out "$name.trx")
+        $trxPath = Join-Path $out "$name.trx"
+        [xml] $trx = Get-Content -Raw -LiteralPath $trxPath
         $results = $trx.TestRun.Results.UnitTestResult
         $passed = @($results | Where-Object outcome -eq 'Passed').Count
         $skipped = @($results | Where-Object outcome -eq 'NotExecuted').Count
         if ($passed -eq 0 -or $passed + $skipped -ne @($results).Count) {
             throw "$name did not complete successfully with tests executed."
         }
-        $testResults[$name] = @{ passed = $passed; skipped = $skipped }
+        $testResults[$name] = @{
+            passed = $passed
+            skipped = $skipped
+            trxSha256 = (Get-FileHash -LiteralPath $trxPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
     }
 
     $packages = @($report.coverage.packages.package.name | Sort-Object)

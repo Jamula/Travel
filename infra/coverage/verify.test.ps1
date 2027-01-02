@@ -30,6 +30,13 @@ foreach ($key in $hosted.Keys) {
     [Environment]::SetEnvironmentVariable($key, $hosted[$key], 'Process')
 }
 
+function Set-FixtureTrx($project, [string[]] $outcomes, $summary = '<ResultSummary outcome="Completed"><Counters total="2" executed="1" passed="1" failed="0" notExecuted="0" /></ResultSummary>') {
+    $path = Join-Path $dir.FullName "$project.trx"
+    $nodes = -join ($outcomes | ForEach-Object { "<UnitTestResult outcome=`"$_`" />" })
+    Set-Content -LiteralPath $path "<TestRun xmlns=`"http://microsoft.com/schemas/VisualStudio/TeamTest/2010`"><Results>$nodes</Results>$summary</TestRun>"
+    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
 function New-Fixture($lines = 950, $branches = 950, $commit = $head, $total = 1000) {
     if (Test-Path -LiteralPath $receipt) { Remove-Item -LiteralPath $receipt }
     $key = "$lines/$branches/$total"
@@ -47,7 +54,12 @@ function New-Fixture($lines = 950, $branches = 950, $commit = $head, $total = 10
         $script:fixtureCoverletKey = $key
         $script:fixtureCoverletHash = (Get-FileHash -LiteralPath $coverlet -Algorithm SHA256).Hash
     }
+    $tests = @{}
+    foreach ($project in 'Travel.Api.Tests', 'Travel.Web.Tests', 'Travel.Azure.Tests') {
+        $tests[$project] = @{ passed = 1; skipped = 1; trxSha256 = Set-FixtureTrx $project 'Passed', 'NotExecuted' }
+    }
     $data = @{
+        tests = $tests
         schemaVersion = 2
         repository = 'Jamula/Travel'
         commitOid = $commit
@@ -680,6 +692,51 @@ try {
     $data.assemblies = @('Travel.Api', 'Travel.Web')
     Test-Receipt 'missing-receipt-assembly-fails' $data 'Missing or invalid Travel coverage assemblies.'
     $data = New-Fixture
+    $data.Remove('tests')
+    Test-Receipt 'missing-test-results-fails' $data 'Missing or invalid coverage test results.'
+    $data = New-Fixture
+    $data.tests.Remove('Travel.Web.Tests')
+    Test-Receipt 'missing-test-project-fails' $data 'Missing or invalid coverage test results.'
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].passed = 0
+    Test-Receipt 'zero-passed-tests-fails' $data 'Missing or invalid coverage test results for Travel.Api.Tests.'
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].Remove('trxSha256')
+    Test-Receipt 'missing-trx-hash-fails' $data 'Missing or invalid coverage test results for Travel.Api.Tests.'
+    $data = New-Fixture
+    Remove-Item -LiteralPath (Join-Path $dir.FullName 'Travel.Azure.Tests.trx')
+    Test-Receipt 'missing-trx-report-fails' $data 'Missing TRX test report for Travel.Azure.Tests.'
+    $data = New-Fixture
+    Add-Content -LiteralPath (Join-Path $dir.FullName 'Travel.Web.Tests.trx') ' '
+    Test-Receipt 'stale-trx-report-fails' $data 'Stale TRX test report for Travel.Web.Tests: SHA-256 does not match the receipt.'
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' 'Passed', 'NotExecuted', 'Failed'
+    Test-Receipt 'failed-trx-test-fails' $data 'Inconsistent TRX test results for Travel.Api.Tests.'
+    foreach ($outcome in 'Failed', 'Aborted') {
+        $data = New-Fixture
+        $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') "<ResultSummary outcome=`"$outcome`" />"
+        Test-Receipt "trx-$outcome-summary-fails" $data 'TRX test run did not complete successfully for Travel.Api.Tests.'
+    }
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') ''
+    Test-Receipt 'trx-missing-summary-fails' $data 'TRX test run did not complete successfully for Travel.Api.Tests.'
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') '<ResultSummary outcome="Completed"><RunInfos><RunInfo outcome="Error" /></RunInfos></ResultSummary>'
+    Test-Receipt 'trx-run-error-fails' $data 'TRX test run reported an error for Travel.Api.Tests.'
+    $data = New-Fixture
+    $data.tests['Travel.Api.Tests'].passed = 2
+    Test-Receipt 'trx-count-mismatch-fails' $data 'Inconsistent TRX test results for Travel.Api.Tests.'
+    foreach ($case in @(
+        @{ name = 'missing'; counters = ''; error = 'Missing or duplicate' }
+        @{ name = 'contradictory'; counters = '<Counters total="3" executed="2" passed="2" failed="0" />'; error = 'Inconsistent' }
+        @{ name = 'unsuccessful'; counters = '<Counters total="2" executed="1" passed="1" failed="0" aborted="1" />'; error = 'Inconsistent' }
+    )) {
+        $data = New-Fixture
+        $summary = '<ResultSummary outcome="Completed">' + $case.counters + '</ResultSummary>'
+        $data.tests['Travel.Api.Tests'].trxSha256 = Set-FixtureTrx 'Travel.Api.Tests' ('Passed', 'NotExecuted') $summary
+        Test-Receipt "trx-$($case.name)-counters-fail" $data "$($case.error) TRX summary counters for Travel.Api.Tests."
+    }
+    $data = New-Fixture
     Set-Content -LiteralPath $raw '<coverage><packages><package name="Travel.Api"/></packages></coverage>'
     $data.coberturaSha256 = (Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash.ToLowerInvariant()
     Test-Receipt 'missing-cobertura-assembly-fails' $data 'Missing or invalid Cobertura coverage assemblies.'
@@ -979,5 +1036,6 @@ try {
     if (Test-Path -LiteralPath $receipt) { Remove-Item -LiteralPath $receipt }
     if (Test-Path -LiteralPath $raw) { Remove-Item -LiteralPath $raw }
     if (Test-Path -LiteralPath $coverlet) { Remove-Item -LiteralPath $coverlet }
+    Remove-Item -Path (Join-Path $dir.FullName '*.trx')
     Remove-Item -LiteralPath $dir.FullName
 }
