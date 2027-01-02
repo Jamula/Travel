@@ -2836,9 +2836,11 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public async Task Stale_401_revalidates_current_session_and_hides_when_unavailable(bool readiness)
+    [DataRow(true, 503)]
+    [DataRow(false, 503)]
+    [DataRow(true, 200)]
+    [DataRow(false, 200)]
+    public async Task Stale_401_revalidates_current_session_and_hides_when_unavailable(bool readiness, int session)
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2848,7 +2850,7 @@ public sealed class TravelApiTests
         {
             var path = request.RequestUri!.AbsolutePath;
             if (path == "/api/v1/auth/session")
-                return Task.FromResult(JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""", ++sessions == 1 ? HttpStatusCode.OK : HttpStatusCode.ServiceUnavailable));
+                return Task.FromResult(JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""", ++sessions == 1 ? HttpStatusCode.OK : (HttpStatusCode)session));
             if (path.EndsWith(readiness ? "/readiness" : "/documents"))
             {
                 started.TrySetResult();
@@ -2863,8 +2865,8 @@ public sealed class TravelApiTests
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await api.SessionAsync(false);
         pending.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
-        Assert.AreEqual(readiness ? 401 : 401, await operation.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.AreEqual(401, await denied.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(session == 200 ? 0 : 401, await operation.WaitAsync(TimeSpan.FromSeconds(5)));
+        if (readiness || session == 503) Assert.AreEqual(401, await denied.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
         async Task<int> Readiness() => (await api.ReadinessAsync("trip")).Status;
         async Task<int> Documents() => (await api.DocumentsAsync("trip")).Status;

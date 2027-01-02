@@ -660,6 +660,45 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow("gate")]
+    [DataRow("session")]
+    [DataRow("unavailable")]
+    [DataRow("title")]
+    public async Task Trip_import_access_revalidation_fences_held_reconnect_and_preserves_failed_session(string change)
+    {
+        await using var host = new Host { TripRole = "owner" };
+        await host.Render<Trip>(("Id", "trip"));
+        var generation = host.Field<Trip, int>("importGeneration");
+        var page = host.Field<Trip, int>("pageGeneration");
+        if (change == "gate")
+        {
+            var reconnect = host.Api.BeginReconnect("trip");
+            var pending = host.Invoke<Trip>("RevalidateImportAccess", "trip", generation, page);
+            host.Set<Trip>("importGeneration", generation + 1);
+            host.Api.EndReconnect("trip", reconnect);
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        else if (change == "session")
+        {
+            host.BeforeRespond = (request, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
+                    host.Set<Trip>("importGeneration", generation + 1);
+                return Task.CompletedTask;
+            };
+            await host.Invoke<Trip>("RevalidateImportAccess", "trip", generation, page);
+        }
+        else
+        {
+            if (change == "unavailable") host.SessionStatus = 503;
+            else host.BodyOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" ? """{"id":"trip","title":null,"role":"owner","revision":1}""" : null;
+            await host.Invoke<Trip>("RevalidateImportAccess", "trip", generation, page);
+            if (change == "unavailable") Assert.AreEqual(503, host.Field<Trip, int>("status"));
+            else Assert.IsNull(host.Field<Trip, string>("title"));
+        }
+    }
+
+    [TestMethod]
     [DataRow(401)]
     [DataRow(404)]
     [DataRow(403)]
