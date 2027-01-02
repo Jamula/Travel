@@ -212,6 +212,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             var existing = await data.Query(Sql.RedeemTargeted, [TokenService.NewId(), principal!.SessionId, Http.Stamp(now), hash,
                 Http.Stamp(now), target, principal.SessionId, Http.Stamp(now)], token);
             if (existing.First is not { } current) return Http.Error(InviteUnavailable);
+            context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(current.Text("trip_id"));
             if (invite.Value.Text("role") != "owner")
                 await TripItService.CleanupOwnership(data, current.Text("trip_id"), target, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
             var expiry = DateTimeOffset.Parse(current.Text("expires_at"), CultureInfo.InvariantCulture);
@@ -245,6 +246,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
             TokenService.Hash(csrf), TokenService.Hash(recovery), Http.Stamp(now), Http.Stamp(expires), Http.Stamp(recoveryExpires),
             TokenService.Hash(body.Token), Http.Stamp(now)], token);
         if (result.First is not { } row) return Http.Error(Http.Forbidden);
+        context.RequestServices.GetRequiredService<PdfDraftStore>().InvalidatePending(row.Text("user_id"));
         return Session(context, row.Text("user_id"), sessionId, csrf, sessionToken, expires, null, recovery, recoveryExpires);
     }
 
@@ -277,8 +279,72 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
     public async Task<IResult> Logout(HttpContext context, CancellationToken token)
     {
         var principal = Http.Principal(context);
-        var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
+        var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
+        var scope = drafts.StartLogout();
+        drafts.InvalidateSession(principal.SessionId);
+        QueryResult result;
+        try { result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token); }
+        catch (Exception exception) when (exception is DataUnavailableException or OperationCanceledException)
+        {
+            drafts.MarkLogout(scope, principal.UserId);
+            drafts.ExtendLogout(scope, principal.UserId);
+            drafts.NoteLogoutUnresolved(scope, []);
+            drafts.QueueLogoutVerification(principal.UserId, principal.SessionId, scope);
+            if (exception is OperationCanceledException || token.IsCancellationRequested) throw new OperationCanceledException(token);
+            throw;
+        }
         if (result.First is null) return Http.Error(Http.Unauthorized);
+        drafts.MarkLogout(scope, principal.UserId);
+        drafts.ExtendLogout(scope, principal.UserId);
+        var trips = drafts.LogoutTrips(scope).Take(PdfDraftStore.LogoutCheckLimit).ToArray();
+        if (trips.Length == 0) { drafts.CompleteLogout(scope, principal.UserId); Http.ClearCookies(context); return Http.Json(new { revoked = true }); }
+        using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
+        cleanup.CancelAfter(TimeSpan.FromSeconds(2));
+        var resolved = new HashSet<string>(StringComparer.Ordinal);
+        void MarkUnread()
+        {
+            drafts.NoteLogoutUnresolved(scope, resolved);
+        }
+        try
+        {
+            foreach (var tripId in trips)
+            {
+                try
+                {
+                    var role = (await data.Query(Sql.PdfMember, [tripId, principal.UserId], cleanup.Token)).First?.Text("role");
+                    drafts.SetLogoutOwnership(scope, tripId, role);
+                    resolved.Add(tripId);
+                    if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
+                }
+                catch (DataUnavailableException) when (token.IsCancellationRequested)
+                {
+                    MarkUnread();
+                    throw new OperationCanceledException(token);
+                }
+                catch (DataUnavailableException)
+                {
+                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    PdfImport.CountCleanup(cleanup.IsCancellationRequested && !token.IsCancellationRequested ? "timeout" : "failed");
+                    if (cleanup.IsCancellationRequested && !token.IsCancellationRequested) break;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    MarkUnread();
+                    throw;
+                }
+                catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    PdfImport.CountCleanup("timeout");
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            if (token.IsCancellationRequested || cleanup.IsCancellationRequested) MarkUnread();
+            drafts.CompleteLogout(scope, principal.UserId);
+        }
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }
@@ -291,7 +357,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (access != "owner") return Denied("revoke");
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.RevokeMemberSession, [Now, principal.UserId, sessionId, tripId, principal.UserId, tripId], token);
-        return result.First is null ? Http.Error(Http.NotFound) : Http.Json(new { revoked = true });
+        if (result.First is null) return Http.Error(Http.NotFound);
+        context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
+        context.RequestServices.GetRequiredService<PdfDraftStore>().InvalidateSession(sessionId);
+        return Http.Json(new { revoked = true });
     }
 
     public async Task<IResult> Health(CancellationToken token)
@@ -348,8 +417,12 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.ChangeMember, [TokenService.NewId(), principal.UserId, tripId, userId, body.Role, Now,
             tripId, principal.UserId, tripId, userId, body.Role, tripId, userId, tripId], token);
-        if (result.First is not null && body.Role != "owner")
-            await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+        if (result.First is { } member && member.RoleChanged(body.Role))
+        {
+            context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
+            if (body.Role != "owner")
+                await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+        }
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = body.Role });
     }
 
@@ -364,7 +437,10 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var result = await data.Query(Sql.RemoveMember, [TokenService.NewId(), principal.UserId, tripId, userId, Now,
             tripId, principal.UserId, tripId, userId, tripId, userId, tripId], token);
         if (result.First is not null)
+        {
+            context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
             await TripItService.CleanupOwnership(data, tripId, userId, token, context.RequestServices?.GetService<ILogger<TripItCleanupService>>());
+        }
         return result.First is null ? Http.Error(Http.Conflict) : Http.Json(new { userId, role = (string?)null, removed = true });
     }
 

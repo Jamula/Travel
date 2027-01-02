@@ -237,7 +237,7 @@ public static class Observability
         "trip.documents", "trip.edit", "trip.import", "trip.import.capability", "trip.itinerary", "trip.itinerary.create", "trip.itinerary.read",
         "trip.itinerary.edit", "trip.list", "trip.read", "trip.readiness", "trip.reservations",
         "trip.reservation.editor", "trip.reservation.create", "trip.reservation.edit", "trip.reservation.read",
-        "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import",
+        "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import", "pdf_import.access", "pdf_import.sweep", "pdf_import.logout_cleanup",
         "trip.restore", "trip.settings", "trip.source.delete", "trip.source.read", "trip.source.update", "trip.sources", "trip.template_entries",
         "origin", "session", "schedule", "retry", "read", "update", "entry.create", "memories", "lessons", "export", "restore", "message.create", "message.edit",
         "delivery", "failure", "unknown", "cosmos.operation"

@@ -2,8 +2,11 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Azure.Cosmos;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Travel.Api.Data;
 
@@ -195,6 +198,7 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(ConsistencyLevel.Strong, readOptions.ConsistencyLevel);
         Assert.AreEqual(new PartitionKey(CosmosStore.Partition), readOptions.PartitionKey);
         Assert.AreEqual(CosmosStore.MembershipSnapshotPageSize, readOptions.MaxItemCount);
+        Assert.AreEqual(ConsistencyLevel.Strong, CosmosStore.StrongPointOptions().ConsistencyLevel);
         var options = (CosmosClientOptions)typeof(CosmosRegistration).GetMethod("CreateClientOptions", flags)!.Invoke(null, null)!;
         Assert.AreEqual(ConsistencyLevel.Session, options.ConsistencyLevel);
         var encode = typeof(CosmosStore).GetMethod("Encode", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
@@ -450,6 +454,12 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(owner, session.Text("user_id"));
         Assert.IsTrue(session.Boolean("is_owner"));
         Assert.AreEqual("owner", (await gateway.Query(Sql.Member, [trip, owner], default)).First!.Value.Text("role"));
+        Assert.AreEqual("owner", (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, owner, trip, ownerSession], default)).First!.Value.Text("role"));
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, TokenService.NewId(), trip, ownerSession], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, owner, TokenService.NewId(), ownerSession], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("missing"), now, owner, trip, ownerSession], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), "2028-01-01T00:00:00Z", owner, trip, ownerSession], default)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, owner, trip, TokenService.NewId()], default)).Rows.Count);
         var invite = TokenService.Hash("invite");
         var inviteId = TokenService.NewId();
         await Invite(gateway, inviteId, trip, owner, null, "editor", invite, now, expiry);
@@ -483,6 +493,161 @@ public sealed class CosmosGatewayTests
         Assert.IsFalse(data.Contains("owner-session", StringComparison.Ordinal));
         Assert.IsFalse(data.Contains("private-token", StringComparison.Ordinal));
         Assert.IsTrue(store.Snapshot().Any(item => item.Type == "audit"));
+    }
+
+    [TestMethod]
+    public async Task Session_member_uses_uncached_strong_point_reads_and_another_client_revocation()
+    {
+        var backing = new ConcurrentDictionary<string, CosmosItem>();
+        var writer = new FakeCosmosStore(backing);
+        var reader = new FakeCosmosStore(backing);
+        var gateway = new CosmosGateway(writer);
+        var other = new CosmosGateway(reader);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var session = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var sessionId = CosmosRow.Id("session", session);
+        var memberId = CosmosRow.Id("member", trip, owner);
+        object?[] Args() => [TokenService.Hash("owner-session"), now, owner, trip, session];
+        for (var index = 0; index < 120; index++)
+            Assert.IsTrue(await writer.Commit([new(new("session-unrelated-" + index, "session", null, CosmosRow.Json(new { id = "unrelated" })))], default));
+        var lists = reader.ListReads.Count;
+        var initialReads = reader.Reads;
+        Assert.AreEqual("owner", (await other.Query(Sql.SessionMember, Args(), default)).First!.Value.Text("role"));
+        Assert.AreEqual(lists, reader.ListReads.Count);
+        Assert.AreEqual(initialReads + 4, reader.Reads);
+        CollectionAssert.AreEqual(new[] { sessionId, memberId, sessionId, memberId }, reader.StrongReads);
+        var initial = await writer.Get(sessionId, default);
+        Assert.IsNotNull(initial);
+        Assert.AreEqual(1, (await gateway.Query(Sql.RevokeSession, [now, owner, session, owner], default)).Rows.Count);
+        Assert.AreNotEqual(initial!.ETag, (await reader.Get(sessionId, default))!.ETag);
+        Assert.IsEmpty((await other.Query(Sql.SessionMember, Args(), default)).Rows);
+        Assert.AreEqual(lists, reader.ListReads.Count);
+        reader.FailStrong = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => other.Query(Sql.SessionMember, Args(), default));
+        reader.FailStrong = false;
+        reader.FailStrongArgument = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => other.Query(Sql.SessionMember, Args(), default));
+    }
+
+    [TestMethod]
+    [DataRow("session-revoked")]
+    [DataRow("session-etag")]
+    [DataRow("member-removed")]
+    [DataRow("member-role")]
+    [DataRow("member-etag")]
+    public async Task Session_member_rechecks_session_and_membership_between_reads(string mutation)
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var session = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var sessionId = CosmosRow.Id("session", session);
+        var memberId = CosmosRow.Id("member", trip, owner);
+        var target = mutation.StartsWith("session-", StringComparison.Ordinal) ? sessionId : memberId;
+        var calls = 0;
+        store.OnStrongGet = async (id, count) =>
+        {
+            if (id != target || count != 1) return;
+            calls++;
+            var item = (await store.Get(id, default))!;
+            if (mutation == "member-removed")
+            {
+                Assert.IsTrue(await store.Commit([new(item, true)], default));
+                return;
+            }
+            var values = CosmosRow.ValuesOf(item.Data);
+            if (mutation == "session-revoked") values["revoked_at"] = now;
+            if (mutation == "member-role") values["role"] = "viewer";
+            if (mutation is "session-etag" or "member-etag") values["synthetic"] = "changed";
+            Assert.IsTrue(await store.Commit([new(item with { Data = CosmosRow.Json(values) })], default));
+        };
+        var rows = await gateway.Query(Sql.SessionMember, [TokenService.Hash("owner-session"), now, owner, trip, session], default);
+        Assert.IsEmpty(rows.Rows, mutation);
+        Assert.AreEqual(1, calls, mutation);
+        Assert.AreEqual(2, store.StrongReads.Count(id => id == target), mutation);
+        if (mutation.StartsWith("session-", StringComparison.Ordinal))
+            Assert.AreEqual(1, store.StrongReads.Count(id => id == memberId));
+        else
+            Assert.AreEqual(2, store.StrongReads.Count(id => id == sessionId));
+    }
+
+    [TestMethod]
+    public async Task Session_member_fails_closed_without_strong_or_missing_versions()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var session = TokenService.NewId();
+        const string now = "2026-12-21T00:00:00Z";
+        const string expiry = "2027-01-01T00:00:00Z";
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        object?[] args = [TokenService.Hash("owner-session"), now, owner, trip, session];
+        Assert.IsFalse(CosmosGateway.IsSupported(Sql.SessionMember, 4));
+        Assert.IsTrue(CosmosGateway.IsSupported(Sql.SessionMember, 5));
+        store.FailStrong = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(Sql.SessionMember, args, default));
+        store.FailStrong = false;
+        store.FailStrongArgument = true;
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(Sql.SessionMember, args, default));
+        store.FailStrongArgument = false;
+        var memberId = CosmosRow.Id("member", trip, owner);
+        store.OnStrongGet = (id, count) =>
+        {
+            if (id == memberId && count == 1) store.FailStrong = true;
+            return Task.CompletedTask;
+        };
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(Sql.SessionMember, args, default));
+        store.FailStrong = false;
+        store.OnStrongGet = (id, count) =>
+        {
+            if (id == memberId && count == 2) throw new DataUnavailableException();
+            return Task.CompletedTask;
+        };
+        store.ResetStrongReads();
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(Sql.SessionMember, args, default));
+        store.FailStrong = false;
+        store.OnStrongGet = null;
+        store.StripEtag(memberId);
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => gateway.Query(Sql.SessionMember, args, default));
+    }
+
+    [TestMethod]
+    public async Task Logout_fallback_revokes_and_retries_cleanup_when_it_cannot_be_determined()
+    {
+        var store = new FakeCosmosStore();
+        var gateway = new CosmosGateway(store);
+        var owner = TokenService.NewId();
+        var trip = TokenService.NewId();
+        var session = TokenService.NewId();
+        var now = Http.Stamp(TimeProvider.System.GetUtcNow());
+        var expiry = Http.Stamp(TimeProvider.System.GetUtcNow().AddDays(1));
+        await Bootstrap(gateway, owner, trip, session, TokenService.Hash("recovery"), now, expiry);
+        var drafts = new PdfDraftStore(TimeProvider.System, gateway);
+        var draft = drafts.Create(trip, [], [], TimeProvider.System.GetUtcNow())!;
+        using var services = new ServiceCollection().AddSingleton(drafts).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal(owner, session, "", true);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), TimeProvider.System);
+        store.FailMemberships = true;
+        store.FailMemberList = true;
+        var revoked = await service.Logout(context, default);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)revoked).StatusCode);
+        Assert.IsNull((await gateway.Query(Sql.Session, [TokenService.Hash("owner-session"), now], default)).First);
+        Assert.IsNotNull(drafts.Get(trip, draft.Id));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => drafts.RetryCleanup(default));
+        store.FailMemberList = false;
+        store.FailMemberships = false;
+        await drafts.RetryCleanup(default);
+        Assert.IsNull(drafts.Get(trip, draft.Id));
     }
 
     [TestMethod]
@@ -1346,7 +1511,13 @@ public sealed class CosmosGatewayTests
         public bool HideGrantList { get; set; }
         public bool FailMemberships { get; set; }
         public bool FailMembershipArgument { get; set; }
+        public bool FailMemberList { get; set; }
+        public bool FailStrong { get; set; }
+        public bool FailStrongArgument { get; set; }
         public int Reads { get; private set; }
+        public List<string> StrongReads { get; } = [];
+        public Func<string, int, Task>? OnStrongGet { get; set; }
+        private readonly Dictionary<string, int> strongReads = new(StringComparer.Ordinal);
         public int EtagReads { get; private set; }
         public int CalendarPageListReads { get; private set; }
         public int GrantListReads { get; private set; }
@@ -1380,7 +1551,7 @@ public sealed class CosmosGatewayTests
         }
         public async Task<CosmosItem?> Get(string id, CancellationToken token)
         {
-            if (!Available) throw new DataUnavailableException();
+            if (!Available || FailMemberList && id.StartsWith("member-", StringComparison.Ordinal)) throw new DataUnavailableException();
             Reads++;
             if (id.StartsWith("coordinator-", StringComparison.Ordinal) && StaleCoordinatorOnce is { } stale)
             {
@@ -1391,6 +1562,19 @@ public sealed class CosmosGatewayTests
             if (approvalBarrier is { } barrier) await barrier.Wait(item, token);
             return item;
         }
+        public async Task<CosmosItem?> GetStrong(string id, CancellationToken token)
+        {
+            if (FailStrong) throw new DataUnavailableException();
+            if (FailStrongArgument) throw new ArgumentException("Consistency level is not supported.");
+            var item = await Get(id, token);
+            StrongReads.Add(id);
+            var count = strongReads.GetValueOrDefault(id) + 1;
+            strongReads[id] = count;
+            if (OnStrongGet is { } hook) await hook(id, count);
+            return item;
+        }
+        public void ResetStrongReads() { strongReads.Clear(); StrongReads.Clear(); }
+        public void StripEtag(string id) => items[id] = items[id] with { ETag = null };
         public void HoldApprovalReads(string approvalId, int participants) => approvalBarrier = new(approvalId, participants);
         public Task<bool> Exists(string id, CancellationToken token)
         {
@@ -1403,6 +1587,7 @@ public sealed class CosmosGatewayTests
             ListReads.Add((type, tripId));
             if (type == "grant") GrantListReads++;
             if (type == "member") MembershipListReads++;
+            if (type == "member" && FailMemberList) throw new DataUnavailableException();
             if (type is "tripit-state" or "tripit-draft") TripItListReads++;
             if (type == "import-calendar-page") CalendarPageListReads++;
             if (type == "oidc-continuation") ContinuationListReads++;

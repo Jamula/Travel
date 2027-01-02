@@ -635,9 +635,24 @@ public sealed class ObservabilityTests
         Assert.AreEqual(approved, explicitOptions.Endpoint);
     }
 
+    [TestMethod]
+    public void Pdf_sweep_operation_survives_log_processing()
+    {
+        var logs = new ConcurrentQueue<string>();
+        using var factory = LoggerFactory.Create(logging => logging.AddOpenTelemetry(options =>
+        {
+            options.IncludeFormattedMessage = true;
+            options.AddProcessor(new SafeLogProcessor());
+            options.AddProcessor(new CaptureLogs(logs));
+        }));
+        factory.CreateLogger<PdfDraftSweeper>().LogWarning("PDF draft cleanup {Operation} {Outcome}", "pdf_import.sweep", "failed");
+        Assert.IsTrue(logs.Any(log => log.Contains("Operation=pdf_import.sweep", StringComparison.Ordinal) &&
+            log.Contains("Outcome=failed", StringComparison.Ordinal)));
+    }
+
     private static void New_fixed_operations_and_outcomes_are_preserved()
     {
-        foreach (var operation in new[] { "document_exists", "identity.oidc.complete", "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import",
+        foreach (var operation in new[] { "document_exists", "identity.oidc.complete", "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import", "pdf_import.access", "pdf_import.sweep", "pdf_import.logout_cleanup",
                      "auth.session.trips", "trip.import.capability", "trip.itinerary.create", "trip.itinerary.read", "trip.itinerary.edit",
                      "trip.reservation.editor", "trip.reservation.create", "trip.reservation.edit", "trip.reservation.read" })
             Assert.IsTrue(Observability.AllowedTag("operation", operation), operation);

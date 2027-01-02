@@ -124,6 +124,7 @@ internal static class CosmosFeatureCommands
             case "m03-member":
                 var operation = S(a[1])!;
                 var member = await c.Member(S(a[3]), S(a[4]));
+                var oldRole = member?.Text("role");
                 if (!await c.Owner(S(a[7]), S(a[8])) || await c.User(S(a[9])) is null ||
                     operation == "member_add" && member is not null || operation != "member_add" && member is null ||
                     operation != "member_add" && S(a[5]) != "owner" && member?.Text("role") == "owner" && await c.Owners(S(a[3])!) <= 1 ||
@@ -140,7 +141,7 @@ internal static class CosmosFeatureCommands
                 if (lostOwnership)
                     await CosmosTripIt.LoseOwnership(c, S(a[3])!, S(a[4])!);
                 c.Audit(S(a[2])!, S(a[3]), operation == "member_add" ? "member.add" : operation == "member_change" ? "member.role" : "member.remove", S(a[6])!);
-                return [CosmosRow.Map(("target_user_id", a[4]))];
+                return [CosmosRow.Map(("target_user_id", a[4]), ("old_role", oldRole))];
             case "template-create" or "template-update" or "template-delete":
                 var existing = n == "template-create" ? null : await c.Read("template", S(a[2])!);
                 if (n == "template-create" && await c.User(S(a[1])) is null || n != "template-create" && (existing?.Text("owner_id") != S(a[1]) || S(a[n == "template-delete" ? 4 : 6]) != S(a[2]) || S(a[n == "template-delete" ? 5 : 7]) != S(a[1])) ||

@@ -13,6 +13,9 @@ public sealed class TestGateway : IWorkerGateway, IDisposable
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly ConcurrentDictionary<string, byte[]> documents = new();
     public bool Available { get; set; } = true;
+    public int FailNextQueries { get; set; }
+    public string? FailSql { get; set; }
+    public ConcurrentDictionary<string, byte> FailSqls { get; } = new();
     public Func<string, CancellationToken, Task<bool>>? Availability { get; set; }
     public List<string> Statements { get; } = [];
 
@@ -39,6 +42,8 @@ public sealed class TestGateway : IWorkerGateway, IDisposable
 
     public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
     {
+        if (FailNextQueries > 0) { FailNextQueries--; throw new DataUnavailableException(); }
+        if (FailSql is not null && sql == FailSql || FailSqls.ContainsKey(sql)) throw new DataUnavailableException();
         if (!Available) throw new DataUnavailableException();
         await gate.WaitAsync(cancellationToken);
         try

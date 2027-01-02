@@ -10,6 +10,12 @@ public static class Sql
         FROM sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>?
         """;
+    public const string PdfLogoutSession = "SELECT revoked_at FROM sessions WHERE id=? AND user_id=?";
+    public const string SessionMember = """
+        SELECT m.role
+        FROM sessions s JOIN trip_members m ON m.user_id=s.user_id
+        WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND s.user_id=? AND m.trip_id=? AND s.id=?
+        """;
     public const string Bootstrap = """
         INSERT INTO auth_commands(id,kind,user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,role,expires_at,session_expires_at,trip_title,trip_slug,recovery_hash,created_at)
         SELECT ?, 'bootstrap', ?, ?, ?, ?, ?, ?, ?, 'owner', ?, ?, ?, ?, ?, ?
@@ -91,6 +97,7 @@ public static class Sql
         JOIN trip_members m ON m.trip_id=t.id LEFT JOIN trip_lifecycle l ON l.trip_id=t.id WHERE m.user_id=? AND t.id=?
         """;
     public const string Member = "SELECT role FROM trip_members WHERE trip_id=? AND user_id=?";
+    public const string PdfMember = "SELECT m.role FROM trip_members m WHERE m.trip_id=? AND m.user_id=?";
     public const string EditTrip = """
         UPDATE trips SET title=?, revision=revision+1, updated_at=?, updated_by=?
         WHERE id=? AND revision=? AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role IN ('owner','editor'))
@@ -107,7 +114,8 @@ public static class Sql
           AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?)
           AND (?='owner' OR NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
             OR (SELECT COUNT(*) FROM trip_members WHERE trip_id=? AND role='owner')>1)
-        RETURNING target_user_id AS user_id, role
+        RETURNING target_user_id AS user_id, role,
+          (SELECT role FROM trip_members WHERE trip_id=auth_commands.trip_id AND user_id=auth_commands.target_user_id) AS old_role
         """;
     public const string RemoveMember = """
         INSERT INTO auth_commands(id,kind,user_id,trip_id,target_user_id,created_at)
@@ -138,4 +146,6 @@ public static class RowExtensions
         JsonValueKind.False => false,
         _ => row.GetProperty(name).GetInt64() != 0
     };
+    public static bool RoleChanged(this JsonElement row, string? role) =>
+        !row.TryGetProperty("old_role", out var previous) || previous.ValueKind == JsonValueKind.Null || previous.GetString() != role;
 }

@@ -50,6 +50,14 @@ public sealed class ApiTests
         var invite = await Invite(factory, ownerSession, trip, "editor");
         var editor = await Redeem(factory, invite.Get("token"), "Synthetic editor");
         var editorSession = Session(factory, editor);
+        var store = factory.Services.GetRequiredService<PdfDraftStore>();
+        var clock = factory.Services.GetRequiredService<TimeProvider>();
+        var unrelatedTrip = TokenService.NewId();
+        var unrelated = store.Pin(unrelatedTrip, "editor", editor.Get("sessionId"));
+        var wrong = await Send(factory, "POST", $"/api/v1/trips/{unrelatedTrip}/sessions/{editor.Get("sessionId")}/revoke", ownerSession, new { });
+        Assert.AreEqual(HttpStatusCode.NotFound, wrong.StatusCode);
+        Assert.IsFalse(store.Admit(unrelatedTrip, [], [], clock.GetUtcNow(), unrelated).Superseded);
+        var scoped = store.Pin(trip, "editor", editor.Get("sessionId"));
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "GET", $"/api/v1/trips/{trip}", editorSession)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "GET", $"/api/v1/trips/{trip}", editorSession)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "PATCH", $"/api/v1/trips/{trip}/content", editorSession, new { title = "Synthetic title", revision = 1 })).StatusCode);
@@ -59,9 +67,65 @@ public sealed class ApiTests
         Assert.AreEqual(HttpStatusCode.Forbidden, (await Send(factory, "PATCH", $"/api/v1/trips/{trip}/content", viewer, new { title = "Denied", revision = 2 })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await Send(factory, "POST", "/api/v1/auth/invites", viewer, new { tripId = trip, role = "viewer" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "POST", $"/api/v1/trips/{trip}/sessions/{editor.Get("sessionId")}/revoke", ownerSession, new { })).StatusCode);
+        Assert.IsTrue(store.Admit(trip, [], [], clock.GetUtcNow(), scoped).Superseded);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", $"/api/v1/trips/{trip}", editorSession)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "POST", "/api/v1/auth/logout", viewer, new { })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", $"/api/v1/trips/{trip}", viewer)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Logout_revokes_and_purges_owned_drafts_when_the_membership_snapshot_fails()
+    {
+        using var factory = new Factory();
+        var owner = await Bootstrap(factory);
+        var ownerSession = Session(factory, owner);
+        var ownerToken = ownerSession.Token;
+        var trip = owner.Get("tripId");
+        var otherTrip = TokenService.NewId();
+        var now = Http.Stamp(factory.Clock.GetUtcNow());
+        await factory.Gateway.Query("INSERT INTO trips(id,slug,title,created_at,updated_at) VALUES (?,?,?,?,?)",
+            [otherTrip, "other-family", "Synthetic other", now, now], default);
+        var otherUser = TokenService.NewId();
+        await factory.Gateway.Query("INSERT INTO users(id,display_name,is_owner,created_at) VALUES (?,?,0,?)", [otherUser, "Synthetic other", now], default);
+        await factory.Gateway.Query("INSERT INTO trip_members(trip_id,user_id,role,created_at) VALUES (?,?, 'owner',?)", [otherTrip, otherUser, now], default);
+        await factory.Gateway.Query("INSERT INTO trip_members(trip_id,user_id,role,created_at) VALUES (?,?, 'editor',?)", [otherTrip, owner.Get("userId"), now], default);
+        var editor = Session(factory, await Redeem(factory, (await Invite(factory, ownerSession, trip, "editor")).Get("token"), "Synthetic editor"));
+        var drafts = factory.Services.GetRequiredService<PdfDraftStore>();
+        var owned = drafts.Create(trip, [], [], factory.Clock.GetUtcNow())!;
+        var unowned = drafts.Create(otherTrip, [], [], factory.Clock.GetUtcNow())!;
+        factory.Gateway.FailSql = Sql.PdfMember;
+        var editorLogout = await Send(factory, "POST", "/api/v1/auth/logout", editor, new { });
+        Assert.AreEqual(HttpStatusCode.OK, editorLogout.StatusCode);
+        Assert.IsNotNull(drafts.Get(trip, owned.Id));
+        Assert.IsNotNull(drafts.Get(otherTrip, unowned.Id));
+        var logout = await Send(factory, "POST", "/api/v1/auth/logout", ownerSession, new { });
+        Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode, await logout.Content.ReadAsStringAsync());
+        Assert.IsTrue((await Body(logout)).GetProperty("revoked").GetBoolean());
+        Assert.IsTrue(logout.Headers.GetValues("Set-Cookie").Any(cookie => cookie.StartsWith(Http.SessionCookie + "=;", StringComparison.Ordinal)));
+        Assert.IsNotNull(drafts.Get(trip, owned.Id));
+        Assert.IsNotNull(drafts.Get(otherTrip, unowned.Id));
+        factory.Sessions[ownerSession.Id] = ownerToken;
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", $"/api/v1/trips/{trip}", ownerSession)).StatusCode);
+        factory.Gateway.FailSql = null;
+        await drafts.RetryCleanup(default);
+        Assert.IsNull(drafts.Get(trip, owned.Id));
+        Assert.IsNotNull(drafts.Get(otherTrip, unowned.Id));
+    }
+
+    [TestMethod]
+    public async Task Logout_without_local_drafts_does_not_require_the_membership_snapshot()
+    {
+        using var factory = new Factory();
+        var owner = await Bootstrap(factory);
+        var ownerSession = Session(factory, owner);
+        factory.Gateway.FailSql = Sql.Memberships;
+        factory.Gateway.Statements.Clear();
+        var logout = await Send(factory, "POST", "/api/v1/auth/logout", ownerSession, new { });
+        Assert.AreEqual(HttpStatusCode.OK, logout.StatusCode);
+        Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.Member));
+        Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.PdfMember));
+        Assert.IsFalse(factory.Gateway.Statements.Contains(Sql.Memberships));
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", "/api/v1/auth/session", ownerSession)).StatusCode);
     }
 
     [TestMethod]
