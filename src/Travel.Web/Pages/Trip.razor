@@ -1004,7 +1004,11 @@ else if (trip is not null)
         var messageResult = await Api.MessagesAsync(tripId, false);
         if (ObsoleteManual())
         {
-            if (messageResult.Status is 401 or 404) await AccessDenied(tripId, messageResult.Status, navigation, false, version, authorization);
+            if (messageResult.Status is 401 or 404)
+            {
+                var access = await Api.RecheckedTripAccess(tripId);
+                if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
+            }
             return new(0, null, null, Code: "stale");
         }
         if (await AccessDenied(tripId, messageResult.Status, navigation, false, version, authorization)) return itineraryResult;
@@ -1013,7 +1017,11 @@ else if (trip is not null)
         var historyResult = await Api.HistoryAsync(tripId, false);
         if (ObsoleteManual())
         {
-            if (historyResult.Status is 401 or 404) await AccessDenied(tripId, historyResult.Status, navigation, false, version, authorization);
+            if (historyResult.Status is 401 or 404)
+            {
+                var access = await Api.RecheckedTripAccess(tripId);
+                if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
+            }
             return new(0, null, null, Code: "stale");
         }
         if (await AccessDenied(tripId, historyResult.Status, navigation, false, version, authorization)) return itineraryResult;
@@ -1022,7 +1030,11 @@ else if (trip is not null)
         var conflictResult = await Api.ConflictsAsync(tripId, false);
         if (ObsoleteManual())
         {
-            if (conflictResult.Status is 401 or 404) await AccessDenied(tripId, conflictResult.Status, navigation, false, version, authorization);
+            if (conflictResult.Status is 401 or 404)
+            {
+                var access = await Api.RecheckedTripAccess(tripId);
+                if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
+            }
             return new(0, null, null, Code: "stale");
         }
         if (await AccessDenied(tripId, conflictResult.Status, navigation, false, version, authorization)) return itineraryResult;

@@ -1711,6 +1711,46 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow("itinerary", 401)]
+    [DataRow("itinerary", 404)]
+    [DataRow("messages", 401)]
+    [DataRow("messages", 404)]
+    [DataRow("history", 401)]
+    [DataRow("history", 404)]
+    [DataRow("conflicts", 401)]
+    [DataRow("conflicts", 404)]
+    public async Task Trip_obsolete_manual_child_denials_recheck_captured_access_before_discarding(string endpoint, int status)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        host.Set<Trip>("latestManualRefresh", 1L);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/" + endpoint, StringComparison.Ordinal) && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.StatusFor = (path, method) => path.EndsWith("/" + endpoint, StringComparison.Ordinal) ? status : null;
+        host.ParentStatus = 200;
+        host.SessionStatus = 200;
+        var refresh = host.Result<Trip, ApiResult<ItineraryResult>>("RefreshCoreOwned", "trip", navigation, version, host.Api.AuthorizationGeneration, 1L);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("latestManualRefresh", 2L);
+        release.SetResult();
+        var result = await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("stale", result.Code);
+        if (status == 401) Assert.IsTrue(host.Requests.Any(path => path == "/api/v1/auth/session"));
+        if (status == 404) Assert.IsTrue(host.Requests.Any(path => path == "/api/v1/trips/trip"));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Trip_disposed_old_404_rechecks_reopened_trip_before_forgetting_private_cache()
     {
         await using var host = new Host();
