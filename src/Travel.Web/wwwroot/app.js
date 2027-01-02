@@ -156,14 +156,16 @@ globalThis.Travel = {
     const all = await privateOperation("queue", "readonly", store => store.getAll());
     return (all || []).filter(item => item.user === user && item.trip === trip).sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
   },
-  async dequeue(user, trip, key) {
-    if (await activeUser() === user) await privateOperation("queue", "readwrite", store => store.delete(queueKey(user, trip, key)));
+  async dequeue(user, trip, key, sequence) {
+    if (await activeUser() === user && reconnectOwned(trip, sequence)) await privateOperation("queue", "readwrite", store => {
+      if (reconnectOwned(trip, sequence)) store.delete(queueKey(user, trip, key));
+    });
   },
-  async markConflict(user, trip, key) {
-    if (await activeUser() !== user) return;
+  async markConflict(user, trip, key, sequence) {
+    if (await activeUser() !== user || !reconnectOwned(trip, sequence)) return;
     await privateOperation("queue", "readwrite", store => {
       const request = store.get(queueKey(user, trip, key));
-      request.onsuccess = () => { const value = request.result; if (value) { value.conflict = true; store.put(value, queueKey(user, trip, key)); } };
+      request.onsuccess = () => { const value = request.result; if (value && reconnectOwned(trip, sequence)) { value.conflict = true; store.put(value, queueKey(user, trip, key)); } };
     });
   },
   async clearQueue(user, trip, sequence) { if (!reconnectOwned(trip, sequence)) return; await clearQueue(user, trip, sequence); },

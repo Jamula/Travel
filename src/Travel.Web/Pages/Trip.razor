@@ -6,6 +6,11 @@
 
 <PageTitle>Trip | Jamula Travel</PageTitle>
 <h1>@(trip?.Name ?? "Trip")</h1>
+@if (reconnectRetry)
+{
+    <p role="alert">Travel could not reconnect. Retry to replay queued changes.</p>
+    <button type="button" @onclick="RetryReconnect">Retry reconnect</button>
+}
 @if (loading)
 {
     <p role="status">Loading trip…</p>
@@ -37,11 +42,6 @@ else if (message is not null)
 {
     <p role="alert">@message</p>
     @if (trip is null && status == 0) { <button type="button" @onclick="ReloadTrip">Retry trip</button> }
-}
-@if (reconnectRetry)
-{
-    <p role="alert">Travel could not reconnect. Retry to replay queued changes.</p>
-    <button type="button" @onclick="RetryReconnect">Retry reconnect</button>
 }
 else if (trip is not null)
 {
@@ -499,6 +499,7 @@ else if (trip is not null)
         {
             var previousTrip = activeTrip;
             activeTrip = Id;
+            reconnectRetry = false;
             navigationVersion++;
             busy = false;
             CancelEdit();
@@ -731,10 +732,11 @@ else if (trip is not null)
         var version = refreshVersion;
         var authorization = Api.AuthorizationGeneration;
         var owned = pageReconnect;
+        bool Owned() => pageReconnect == owned;
         var session = await Api.SessionAsync(false);
         if (session.Status == 401)
         {
-            reconnectRetry = false;
+            if (Current(tripId, navigation) && Owned()) reconnectRetry = false;
             reconnectSessionProbe.Value = true;
             try
             {
@@ -746,13 +748,13 @@ else if (trip is not null)
             if (Current(tripId, navigation)) StateHasChanged();
             return true;
         }
-        if (!CurrentRequest(tripId, navigation, version, authorization) || !session.IsSuccess)
+        if (!CurrentRequest(tripId, navigation, version, authorization) || !session.IsSuccess || session.Value is null)
         {
             var release = !Current(tripId, navigation) || (await Api.OfflineStateAsync(tripId)).Pending == 0;
-            if (Current(tripId, navigation)) { reconnectRetry = !release; StateHasChanged(); }
+            if (Current(tripId, navigation) && Owned()) { reconnectRetry = !release; StateHasChanged(); }
             return release;
         }
-        reconnectRetry = false;
+        if (Current(tripId, navigation) && Owned()) reconnectRetry = false;
         user = session.Value?.UserId;
         if (user is null)
         {
@@ -1020,10 +1022,15 @@ else if (trip is not null)
             var parent = await Api.TripAsync(tripId, false);
             var parentVersion = version;
             var parentAuthorization = authorization;
-            if (ObsoleteManual() && parent.Status is 401 or 404)
+            if (ObsoleteManual() && parent.Status is 401 or 403 or 404)
             {
                 var current = await Api.RecheckedTripAccess(tripId);
                 if (current.Status is 401 or 404) await AccessDenied(tripId, current.Status, navigation, false, parentVersion, parentAuthorization);
+                else if (current.Status == 403)
+                {
+                    if (Current(tripId, navigation)) { OnTripAccessDenied(tripId, 403); await ReadinessAccessDenied(tripId, 403); }
+                    else if (parentAuthorization == Api.AuthorizationGeneration) await Api.ForgetTripAsync(tripId, parentAuthorization);
+                }
                 return new(0, null, null, Code: "stale");
             }
             if (parent.Status == 403 && !CurrentRequest(tripId, navigation, version, authorization) && Current(tripId, navigation))
@@ -1084,6 +1091,11 @@ else if (trip is not null)
             {
                 var access = await Api.RecheckedTripAccess(tripId);
                 if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
+                else if (access.Status == 403)
+                {
+                    if (Current(tripId, navigation)) { OnTripAccessDenied(tripId, 403); await ReadinessAccessDenied(tripId, 403); }
+                    else if (authorization == Api.AuthorizationGeneration) await Api.ForgetTripAsync(tripId, authorization);
+                }
             }
         }
     }
@@ -1983,8 +1995,7 @@ else if (trip is not null)
                         if (status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
                         else if (status == 404)
                         {
-                            var parent = await Api.RecheckedTripAccess(tripId);
-                            if (parent.Status is 401 or 404) await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+                            await HandleImportParent();
                         }
                     }
                 }

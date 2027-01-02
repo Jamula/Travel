@@ -625,6 +625,22 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_reconnect_retry_prompt_preserves_the_loading_and_trip_render_chain()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("reconnectRetry", true);
+        await host.Rerender<Trip>();
+        Assert.Contains("Retry reconnect", await host.Html<Trip>());
+        Assert.Contains("Your trip role", await host.Html<Trip>());
+        host.Set<Trip>("loading", true);
+        await host.Rerender<Trip>();
+        var html = await host.Html<Trip>();
+        Assert.Contains("Loading trip", html);
+        Assert.DoesNotContain("Your trip role", html);
+    }
+
+    [TestMethod]
     public async Task Trip_reconnect_releases_obsolete_navigation_and_signed_out_success_without_replay()
     {
         await using var host = new Host();
@@ -748,6 +764,7 @@ public sealed class WebBehaviorTests
 
     [TestMethod]
     [DataRow(200)]
+    [DataRow(403)]
     [DataRow(404)]
     public async Task Trip_import_parent_removal_observes_a_later_sibling_404(int parent)
     {
@@ -779,6 +796,7 @@ public sealed class WebBehaviorTests
         release.SetResult();
         await parentProbe.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(parents >= 2);
+        if (parent is 403 or 404) Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
     [TestMethod]
@@ -2678,18 +2696,22 @@ public sealed class WebBehaviorTests
     [DataRow("itinerary", 401, 200, 401)]
     [DataRow("itinerary", 404, 200, 200)]
     [DataRow("itinerary", 404, 404, 200)]
+    [DataRow("itinerary", 404, 403, 200)]
     [DataRow("messages", 401, 200, 200)]
     [DataRow("messages", 401, 200, 401)]
     [DataRow("messages", 404, 200, 200)]
     [DataRow("messages", 404, 404, 200)]
+    [DataRow("messages", 404, 403, 200)]
     [DataRow("history", 401, 200, 200)]
     [DataRow("history", 401, 200, 401)]
     [DataRow("history", 404, 200, 200)]
     [DataRow("history", 404, 404, 200)]
+    [DataRow("history", 404, 403, 200)]
     [DataRow("conflicts", 401, 200, 200)]
     [DataRow("conflicts", 401, 200, 401)]
     [DataRow("conflicts", 404, 200, 200)]
     [DataRow("conflicts", 404, 404, 200)]
+    [DataRow("conflicts", 404, 403, 200)]
     public async Task Trip_obsolete_manual_child_denials_recheck_captured_access_before_discarding(string endpoint, int status, int parent, int session)
     {
         await using var host = new Host();
@@ -2720,7 +2742,7 @@ public sealed class WebBehaviorTests
         if (status == 401) Assert.IsTrue(host.Requests.Skip(requests).Any(path => path == "/api/v1/auth/session"));
         if (status == 404) Assert.IsTrue(host.Requests.Skip(requests).Any(path => path == "/api/v1/trips/trip"));
         Assert.AreEqual(session == 401, host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
-        Assert.AreEqual(parent == 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual(parent is 403 or 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
     [TestMethod]

@@ -60,6 +60,10 @@ test("private offline data is opt-in, isolated across users, and purged with rev
   await api.setUser("owner");
   assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), false);
   assert.equal((await api.queue("owner", "trip")).length, 1);
+  await api.dequeue("owner", "trip", "key", 999);
+  await api.markConflict("owner", "trip", "key", 999);
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  assert.equal((await api.queue("owner", "trip"))[0].conflict, false);
   assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), false);
   assert.equal((await api.queue("owner", "trip")).length, 1);
   assert.equal(await api.itinerary("trip"), undefined);

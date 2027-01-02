@@ -804,7 +804,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (!Authorized(user, authorization) || observedUser != user) return false;
             if (reconnect != 0 ? reconnect != ReconnectSequence(trip) : ReconnectOperationAsync(trip) is not null) return false;
             if (key is null) await PrivateAsync<object?>(operation, user, trip, reconnect);
-            else await PrivateAsync<object?>(operation, user, trip, key);
+            else await PrivateAsync<object?>(operation, user, trip, key, reconnect);
             return true;
         }
         finally { authorizationGate.Release(); }
