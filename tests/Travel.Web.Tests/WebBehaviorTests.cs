@@ -694,6 +694,32 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_stale_title_404_forgets_only_the_captured_trip()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("title", "Synthetic title");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/collaboration") && method == HttpMethod.Patch && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        host.MutationStatus = 404;
+        var edit = host.Invoke<Trip>("EditTrip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Parameter<Trip>("Id", "other");
+        host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        release.SetResult();
+        await edit.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip" && Equals(call.Arguments[0], "trip")));
+    }
+
+    [TestMethod]
     public async Task Trip_confirmed_parent_404_hides_before_storage_cleanup_completes()
     {
         await using var host = new Host();
@@ -734,6 +760,25 @@ public sealed class WebBehaviorTests
         Assert.IsTrue((await refresh.WaitAsync(TimeSpan.FromSeconds(5))).IsSuccess);
         Assert.IsTrue(host.Field<Trip, int>("refreshVersion") > version);
         host.Api.EndReconnect("trip", reconnect);
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_refresh_rejects_a_new_sequence_after_page_owner_is_cleared()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        host.Set<Trip>("latestManualRefresh", 1L);
+        var replay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Api.TrackReconnectReplay("trip", reconnect, replay.Task);
+        var refresh = host.Result<Trip, ApiResult<ItineraryResult>>("RefreshAfterReconnectOwned", "trip", host.Field<Trip, int>("navigationVersion"), host.Field<Trip, int>("refreshVersion"), host.Api.AuthorizationGeneration, false, 1L);
+        await Task.Delay(10);
+        host.Set<Trip>("pageReconnect", null);
+        var newer = host.Api.BeginReconnect("trip");
+        replay.SetResult();
+        Assert.AreEqual("stale", (await refresh.WaitAsync(TimeSpan.FromSeconds(5))).Code);
+        host.Api.EndReconnect("trip", newer);
     }
 
     [TestMethod]
