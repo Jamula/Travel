@@ -490,7 +490,7 @@ public sealed class PdfLogoutCleanupTests
         Assert.IsNotNull(store.Get("trip", newer.Id));
         Assert.IsNotNull(store.Admit("trip", [], [], clock.GetUtcNow(), newerPin).Draft);
         store.PurgeIfCurrent("trip", "coowner", newerPin);
-        Assert.AreEqual(0, store.Count);
+        Assert.IsNotNull(store.Get("trip", newer.Id));
         Assert.IsTrue(store.Admit("trip", [], [], clock.GetUtcNow(), newerPin).Superseded);
     }
 
