@@ -747,6 +747,81 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(200)]
+    [DataRow(404)]
+    public async Task Trip_import_parent_removal_observes_a_later_sibling_404(int parent)
+    {
+        await using var host = new Host { TripRole = "owner" };
+        await host.Render<Trip>(("Id", "trip"));
+        var generation = host.Field<Trip, int>("importGeneration");
+        var history = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parentProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/history") && method == HttpMethod.Get && !history.Task.IsCompleted)
+            {
+                history.TrySetResult();
+                await release.Task;
+            }
+        };
+        var parents = 0;
+        host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" ? ++parents == 1 ? 404 : parent : null;
+        host.StatusFor = (path, method) => path.EndsWith("/itinerary") || path.EndsWith("/history") ? 404 : null;
+        host.BeforeRespond = (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" && parents >= 1) parentProbe.TrySetResult();
+            return Task.CompletedTask;
+        };
+        var pending = host.Invoke<Trip>("ApplyImport", new ApiResult<ImportDraft>(200, new ImportDraft("draft", "trip", 1, "committed"), null), "trip", "synthetic-user", generation, false);
+        await history.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        release.SetResult();
+        await parentProbe.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(parents >= 2);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Trip_opt_out_reports_failed_storage_only_for_the_current_page(bool navigate)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Runtime.ForgetSucceeds = false;
+        if (navigate) host.Set<Trip>("disposed", true);
+        await host.Invoke<Trip>("OptOut");
+        if (navigate) Assert.IsNull(host.Field<Trip, string>("notice"));
+        else Assert.Contains("could not be removed", host.Field<Trip, string>("notice"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Trip_opt_out_does_not_report_success_after_navigation_or_authorization_changes(bool authorization)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.offlineState" && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var optOut = host.Invoke<Trip>("OptOut");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (authorization) await host.Api.ClearPrivateAsync();
+        else host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        release.SetResult();
+        await optOut.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNull(host.Field<Trip, string>("notice"));
+    }
+
+    [TestMethod]
     [DataRow("gate")]
     [DataRow("session")]
     [DataRow("unavailable")]
@@ -6506,6 +6581,7 @@ public sealed class WebBehaviorTests
         public bool ThrowClose { get; set; }
         public string? SubmitError { get; set; }
         public bool EnqueueFails { get; set; }
+        public bool ForgetSucceeds { get; set; } = true;
         public HashSet<string> ThrowOn { get; } = new(StringComparer.Ordinal);
         public Func<string, Task>? Pause { get; set; }
         public QueuedMutation[] Queue { get; set; } = [];
@@ -6515,7 +6591,7 @@ public sealed class WebBehaviorTests
             Calls.Add((identifier, args ?? []));
             if (Pause is not null) await Pause(identifier);
             if (ThrowOn.Contains(identifier)) throw new JSException("Synthetic script failure");
-            if (identifier == "Travel.forgetTrip" && typeof(T) == typeof(bool)) return (T)(object)true;
+            if (identifier == "Travel.forgetTrip" && typeof(T) == typeof(bool)) return (T)(object)ForgetSucceeds;
             if (identifier == "Travel.enqueue" && EnqueueFails && typeof(T) == typeof(bool)) return (T)(object)true;
             if (identifier == "TravelFeedback.open" && ThrowOpen) throw new JSException("Synthetic open failure");
             if (identifier == "TravelFeedback.close" && ThrowClose) throw new JSException("Synthetic close failure");
