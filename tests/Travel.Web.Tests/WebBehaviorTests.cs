@@ -852,7 +852,7 @@ public sealed class WebBehaviorTests
         if (parent == 200 || parent == 503)
         {
             Assert.AreEqual("Synthetic mutation failure", host.Field<Trip, string>("itineraryError"));
-            if (parent == 200) Assert.IsNull(host.Field<Trip, string>("pendingItineraryKey"));
+            if (parent == 200) Assert.IsNotNull(host.Field<Trip, string>("pendingItineraryKey"));
             else Assert.IsNotNull(host.Field<Trip, string>("pendingItineraryKey"));
         }
         else Assert.AreEqual(parent, host.Field<Trip, int>("status"));
@@ -1568,6 +1568,33 @@ public sealed class WebBehaviorTests
         release.SetResult();
         await reconnect.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue((await refresh.WaitAsync(TimeSpan.FromSeconds(5))).IsSuccess);
+        Assert.IsTrue(host.Mutations.Any(item => item.Method == HttpMethod.Post && item.Path.EndsWith("/messages", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Trip_same_trip_parameter_reload_keeps_nonempty_reconnect_preflight()
+    {
+        await using var host = new Host();
+        host.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/auth/session" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var reconnect = host.Invoke<Trip>("Reconnect");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reload = host.Invoke<Trip>("OnParametersSetAsync");
+        await Task.Delay(100);
+        Assert.IsFalse(reload.IsCompleted);
+        release.SetResult();
+        await reconnect.WaitAsync(TimeSpan.FromSeconds(5));
+        await reload.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(host.Mutations.Any(item => item.Method == HttpMethod.Post && item.Path.EndsWith("/messages", StringComparison.Ordinal)));
     }
 
