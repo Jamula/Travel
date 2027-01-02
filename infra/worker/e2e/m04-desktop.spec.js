@@ -48,7 +48,11 @@ async function fixture(page) {
         : denied(state.session);
     }
     if (path === prefix && method === "GET") return state.access === 200 ? json(trip()) : denied(state.access);
-    if (path === `${prefix}/itinerary` && method === "GET") return state.access === 200 ? json({ itinerary }) : denied(state.access);
+    if (path === `${prefix}/itinerary` && method === "GET") {
+      if (state.itineraryReadsLeft === 0) return json(failure("unavailable", "Synthetic itinerary outage."), 500);
+      if (state.itineraryReadsLeft) state.itineraryReadsLeft--;
+      return state.access === 200 ? json({ itinerary }) : denied(state.access);
+    }
     if (path === `${prefix}/reservation-editor` && method === "GET") {
       return state.access === 200 ? json({ reservations: [], conflicts: [] }) : denied(state.access);
     }
@@ -183,6 +187,9 @@ test("desktop keyboard follows landmarks and exposes focus and live status", asy
   await visibleFocus(opt);
   await page.keyboard.press("Enter");
   await expectNotice(page, "Itinerary saved for offline use.");
+  await visibleFocus(page.getByRole("button", { name: "Remove offline data and queued changes" }));
+  await page.keyboard.press("Tab");
+  await visibleFocus(page.getByRole("button", { name: "Replay queued changes (0)" }));
   await expect(page.getByRole("region", { name: "Offline access" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Trip messages and suggestions" })).toBeVisible();
   const kind = page.getByLabel("Kind");
@@ -216,23 +223,93 @@ test("desktop keyboard follows landmarks and exposes focus and live status", asy
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
+test("desktop offline opt-out restores keyboard focus to opt-in", async ({ page }) => {
+  await fixture(page);
+  await openTrip(page);
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).focus();
+  await page.keyboard.press("Enter");
+  const remove = page.getByRole("button", { name: "Remove offline data and queued changes" });
+  await visibleFocus(remove);
+  await page.keyboard.press("Enter");
+  await expectNotice(page, "Offline data and queued changes were removed.");
+  await visibleFocus(page.getByRole("button", { name: "Save approved itinerary for offline use" }));
+  await expect.poll(() => offlineState(page)).toEqual({ enabled: false, pending: 0, conflict: false });
+});
+
+test("desktop opt-in keeps keyboard focus when the follow-up itinerary read fails", async ({ page }) => {
+  const state = await fixture(page);
+  await openTrip(page);
+  state.itineraryReadsLeft = 1;
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).focus();
+  await page.keyboard.press("Enter");
+  await expectNotice(page, "Offline storage is unavailable or the itinerary could not be loaded.");
+  await visibleFocus(page.getByRole("button", { name: "Remove offline data and queued changes" }));
+});
+
 test("desktop messages and suggestions are named and submit from the keyboard", async ({ page }) => {
   const state = await fixture(page);
+  state.messages.push(messageView("synthetic-long-desktop-message", "message", "A".repeat(80)));
   await openTrip(page);
   const region = page.getByRole("region", { name: "Trip messages and suggestions" });
   await expect(region.getByRole("listitem").filter({ hasText: existingMessage })).toContainText("message:");
   await expect(region.getByRole("listitem").filter({ hasText: existingSuggestion })).toContainText("suggestion:");
+  await expect(region.getByRole("listitem").filter({ hasText: "A".repeat(80) })
+    .getByRole("button", { name: `Edit message: ${"A".repeat(60)}…`, exact: true })).toBeVisible();
   for (const [kind, body] of [["message", "Synthetic new desktop message"], ["suggestion", "Synthetic new desktop suggestion"]]) {
     await page.getByLabel("Kind").selectOption(kind);
     await page.getByLabel("Message", { exact: true }).fill(body);
     await page.getByRole("button", { name: "Send", exact: true }).focus();
     await page.keyboard.press("Enter");
     await expect(region.getByRole("listitem").filter({ hasText: body })).toContainText(`${kind}: ${body}`);
+    await visibleFocus(page.getByLabel("Message", { exact: true }));
+    await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
   }
   await expectNotice(page, "Shared change saved.");
   expect(state.committed.map(item => [item.message.kind, item.message.body])).toEqual([
     ["message", "Synthetic new desktop message"], ["suggestion", "Synthetic new desktop suggestion"],
   ]);
+});
+
+test("desktop message editing focuses the field and restores the specific edit button", async ({ page }) => {
+  const state = await fixture(page);
+  await openTrip(page);
+  const region = page.getByRole("region", { name: "Trip messages and suggestions" });
+  const message = region.getByRole("listitem").filter({ hasText: existingMessage });
+  const suggestion = region.getByRole("listitem").filter({ hasText: existingSuggestion });
+  const input = page.getByLabel("Message", { exact: true });
+  const editMessage = message.getByRole("button", { name: "Edit message: Synthetic existing desktop message", exact: true });
+  const editSuggestion = suggestion.getByRole("button", { name: "Edit suggestion: Synthetic existing desktop suggestion", exact: true });
+  await editSuggestion.focus();
+  await page.keyboard.press("Enter");
+  await visibleFocus(input);
+  await expect(input).toHaveValue(existingSuggestion);
+  await input.fill("Synthetic canceled suggestion edit");
+  await page.keyboard.press("Tab");
+  await visibleFocus(page.getByRole("button", { name: "Save edit" }));
+  await page.keyboard.press("Tab");
+  await visibleFocus(page.getByRole("button", { name: "Cancel edit" }));
+  await page.keyboard.press("Enter");
+  await visibleFocus(editSuggestion);
+  await expect(input).toHaveValue("");
+  await expect(page.getByRole("button", { name: "Save edit" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cancel edit" })).toHaveCount(0);
+  await editMessage.focus();
+  await page.keyboard.press("Enter");
+  await visibleFocus(input);
+  await expect(input).toHaveValue(existingMessage);
+  await input.fill("Synthetic saved desktop message edit");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expectNotice(page, "Shared change saved.");
+  const saved = region.getByRole("listitem").filter({ hasText: "Synthetic saved desktop message edit" });
+  await visibleFocus(saved.getByRole("button", { name: "Edit message: Synthetic saved desktop message edit", exact: true }));
+  await expect(input).toHaveValue("");
+  await expect(page.getByRole("button", { name: "Save edit" })).toHaveCount(0);
+  expect(state.attempts.filter(item => item.method === "PATCH")).toEqual([{
+    path: `/api/v1/trips/${tripId}/messages/synthetic-desktop-message`,
+    method: "PATCH",
+    body: { body: "Synthetic saved desktop message edit", revision: 1, idempotencyKey: expect.any(String) },
+  }]);
 });
 
 test("desktop trip revision conflict keeps the winner and accepts an explicit fresh revision", async ({ page }) => {
@@ -372,5 +449,6 @@ for (const status of [401, 403, 404]) {
     else await expect(page.getByText("Your trip role: viewer")).toBeVisible();
     expect(state.committed).toHaveLength(0);
     expect(await queueState(page)).toEqual([]);
+    expect(state.attempts.filter(item => item.body.body === body)).toHaveLength(attempts.length);
   });
 }

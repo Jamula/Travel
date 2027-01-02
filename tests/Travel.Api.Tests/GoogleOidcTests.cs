@@ -36,6 +36,64 @@ public sealed class GoogleOidcTests
     private const string Subject = "100000000000000000001";
 
     [TestMethod]
+    public void Google_configuration_requires_explicit_identity_scopes_and_leaves_other_providers_opt_in()
+    {
+        var environment = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" }).Environment;
+        var validator = new TravelOptionsValidator(environment, new ConfigurationBuilder().Build());
+        var options = new TravelOptions { BootstrapSecret = "synthetic-bootstrap-secret-for-test-only-0001", AllowedOrigins = [Origin] };
+        var provider = new OidcProviderOptions { Authority = Authority, ClientId = Client, ClientSecret = Secret, RedirectUri = Api + CallbackPath };
+        options.Oidc = new() { Enabled = true, UiOrigin = Origin, Providers = new(StringComparer.Ordinal) { ["google"] = provider } };
+
+        string[] GoogleErrors() => validator.Validate(null, options).Failures?.Where(failure => failure.Contains("Google requires", StringComparison.Ordinal)).ToArray() ?? [];
+        Assert.HasCount(1, GoogleErrors());
+        provider.Scopes = ["openid"];
+        Assert.HasCount(1, GoogleErrors());
+        provider.Scopes = ["openid", "email"];
+        Assert.IsEmpty(GoogleErrors());
+        provider.Scopes = ["openid", "profile"];
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Scopes = ["openid", "email", "profile"];
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Scopes = ["openid", "Email"];
+        Assert.HasCount(1, GoogleErrors());
+
+        provider.Scopes = null;
+        provider.Issuer = Authority;
+        provider.Authority = "https://identity.travel.test";
+        Assert.HasCount(1, GoogleErrors());
+        provider.Issuer = null;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Authority = "https://accounts.google.com.travel.test";
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        provider.Authority = Authority;
+        options.Oidc.Providers.Remove("google");
+        options.Oidc.Providers["gmail"] = provider;
+        provider.RedirectUri = Api + OidcService.ProviderCallback("gmail");
+        Assert.HasCount(1, GoogleErrors());
+        options.Oidc.Providers.Remove("gmail");
+        options.Oidc.Providers["google"] = provider;
+        provider.RedirectUri = Api + CallbackPath;
+        provider.Enabled = false;
+        options.Oidc.Providers["other"] = new() { Authority = "https://identity.travel.test", ClientId = Client, ClientSecret = Secret,
+            RedirectUri = Api + OidcService.ProviderCallback("other") };
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+        options.Oidc.Providers.Remove("other");
+        options.Oidc.Enabled = false;
+        Assert.IsTrue(validator.Validate(null, options).Succeeded);
+    }
+
+    [TestMethod]
+    public async Task Google_profile_scope_is_supported_without_requesting_email()
+    {
+        await using var host = await Host.Start(["openid", "profile"]);
+        var signin = await host.Send("GET", "/api/v1/auth/oidc/signin/google");
+        Assert.AreEqual(HttpStatusCode.Redirect, signin.StatusCode);
+        var query = QueryHelpers.ParseQuery(signin.Headers.Location!.Query);
+        Assert.AreEqual("openid profile", query["scope"].ToString());
+        Assert.AreEqual("S256", query["code_challenge_method"].ToString());
+    }
+
+    [TestMethod]
     public async Task Google_discovery_and_callback_link_invited_viewer_and_preserve_stable_subject()
     {
         await using var host = await Host.Start();
@@ -242,7 +300,7 @@ public sealed class GoogleOidcTests
             return client;
         }
 
-        public static async Task<Host> Start()
+        public static async Task<Host> Start(string[]? scopes = null)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development", ApplicationName = typeof(Travel.Api.Api).Assembly.GetName().Name });
             builder.WebHost.UseTestServer();
@@ -253,8 +311,11 @@ public sealed class GoogleOidcTests
                 ["Travel:Oidc:Enabled"] = "true", ["Travel:Oidc:UiOrigin"] = Origin,
                 [prefix + "Authority"] = Authority, [prefix + "Issuer"] = Authority, [prefix + "DisplayName"] = "Google / Gmail",
                 [prefix + "ClientId"] = Client, [prefix + "ClientSecret"] = Secret, [prefix + "RedirectUri"] = Api + CallbackPath,
-                [prefix + "ClientAuthenticationMethod"] = "client_secret_post", [prefix + "Scopes:0"] = "openid", [prefix + "Scopes:1"] = "email"
+                [prefix + "ClientAuthenticationMethod"] = "client_secret_post"
             });
+            var selected = scopes ?? ["openid", "email"];
+            for (var index = 0; index < selected.Length; index++)
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { [prefix + "Scopes:" + index] = selected[index] });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             var google = new GoogleFixture();
             builder.Services.PostConfigure<OpenIdConnectOptions>(OidcRegistration.SchemeName("google"), oidc =>

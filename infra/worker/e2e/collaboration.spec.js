@@ -20,6 +20,7 @@ const memory = { id: "synthetic-memory", kind: "memory", title: "Synthetic archi
 const lesson = { id: "synthetic-lesson", kind: "lesson", title: "Synthetic archived lesson", body: "Synthetic archived lesson body" };
 
 const failure = (code, message) => ({ error: { code, message } });
+const editButton = (page, body) => page.getByRole("button", { name: `Edit message: ${body}`, exact: true });
 const messageView = (id, body, revision = 1) => ({
   id, tripId, authorId: user, kind: "message", body, revision, createdAt: timestamp, updatedAt: timestamp,
 });
@@ -289,7 +290,7 @@ async function assertSecondTrip(page, currentUser = user) {
 test("selecting an edit in one trip and navigating to another starts a new message without carrying over the old edit", async ({ page }) => {
   const state = await collaboration(page);
   await openArchive(page, state);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await editButton(page, sharedMessage).click();
   await expect(page.getByLabel("Message", { exact: true })).toHaveValue(sharedMessage);
   await navigateTrip(page);
   await seedSecondTrip(page);
@@ -308,7 +309,7 @@ test("a missing message edit preserves the trip and offline data after successfu
   const state = await collaboration(page);
   await openArchive(page, state);
   await optIn(page);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await editButton(page, sharedMessage).click();
   const previousTripReads = state.tripRequests;
   await page.getByRole("button", { name: "Save edit" }).click();
   await expect(page.getByText("This message is no longer available. Refresh before editing.")).toBeVisible();
@@ -328,7 +329,7 @@ test("a missing message edit in the current trip revalidates that trip without c
   await openArchive(page, state);
   await navigateTrip(page);
   await seedSecondTrip(page);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await editButton(page, "Synthetic second trip message").click();
   const previousTripReads = state.secondTripRequests;
   await page.getByRole("button", { name: "Save edit" }).click();
   await expect(page.getByText("This message is no longer available. Refresh before editing.")).toBeVisible();
@@ -341,7 +342,7 @@ test("a message-edit 404 clears the page and offline data when parent revalidati
   const state = await collaboration(page);
   await openArchive(page, state);
   await optIn(page);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await editButton(page, sharedMessage).click();
   state.mutationAccess = 404;
   state.access = 404;
   const previousTripReads = state.tripRequests;

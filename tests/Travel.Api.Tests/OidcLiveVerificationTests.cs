@@ -134,6 +134,160 @@ public sealed class OidcLiveVerificationTests
     }
 
     [TestMethod]
+    public async Task Invalid_callbacks_fail_without_reflecting_input_or_redeeming_tokens()
+    {
+        await using var host = await Host.Start();
+        foreach (var path in new[] { "/api/v1/auth/oidc/callback", OidcService.ProviderCallback("unknown"), OidcService.ProviderCallback("disabled"),
+            OidcService.ProviderCallback("google") })
+        {
+            foreach (var method in new[] { "GET", "POST" })
+            {
+                var response = await host.Send(method, path + "?state=synthetic-private-state&code=synthetic-private-code",
+                    body: method == "POST" ? new { error = "synthetic-private-error" } : null);
+                Assert.AreEqual(HttpStatusCode.Redirect, response.StatusCode, path);
+                Assert.AreEqual(Origin + "/login?oidc=failed", response.Headers.Location?.AbsoluteUri);
+                Assert.IsFalse(response.Headers.Contains("Set-Cookie"));
+                Assert.IsFalse((await response.Content.ReadAsStringAsync()).Contains("synthetic", StringComparison.Ordinal));
+            }
+        }
+        Assert.AreEqual(0, host.TokenCalls);
+        var availability = await Host.Body(await host.Send("GET", "/api/v1/auth/oidc"));
+        CollectionAssert.AreEqual(new[] { "google", "microsoft" }, availability.GetProperty("providers").EnumerateArray()
+            .Select(item => item.GetProperty("id").GetString()).ToArray());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Send("GET", "/api/v1/auth/oidc/signin/disabled")).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task A_browser_cannot_replay_a_consumed_signin_callback_after_correlation_is_cleared()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var member = await host.Invite(owner, "viewer");
+        var link = await host.StartFlow("google", true, member);
+        Assert.AreEqual("linked", await host.Complete(link, "google", Subject));
+        var signin = await host.StartFlow("google", false);
+        var callback = await host.Callback(signin, "google", Subject);
+        Assert.AreEqual(Origin + "/login?oidc=signed-in", callback.Headers.Location?.AbsoluteUri);
+        var calls = host.TokenCalls;
+        var cookies = callback.Headers.GetValues("Set-Cookie").ToArray();
+        var correlation = signin.Response.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(".Travel.Oidc.Correlation.google.", StringComparison.Ordinal));
+        var correlationName = correlation.Split('=')[0];
+        Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(correlationName + "=;", StringComparison.Ordinal)));
+        Assert.IsFalse(cookies.Any(cookie => cookie.StartsWith(correlationName + "=", StringComparison.Ordinal) &&
+            !cookie.StartsWith(correlationName + "=;", StringComparison.Ordinal)));
+        var nonce = signin.Response.Headers.GetValues("Set-Cookie").Single(cookie => cookie.StartsWith(".Travel.Oidc.Nonce.google.", StringComparison.Ordinal));
+        var nonceName = nonce.Split('=')[0];
+        Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(nonceName + "=;", StringComparison.Ordinal)));
+        var replay = await host.Callback(signin, "google", Subject, cookies: [nonce]);
+        Assert.AreEqual(Origin + "/login?oidc=failed", replay.Headers.Location?.AbsoluteUri);
+        Assert.IsFalse(Host.HasSessionCookie(replay));
+        Assert.AreEqual(calls, host.TokenCalls);
+    }
+
+    [TestMethod]
+    public async Task Invalid_callbacks_for_each_provider_never_link_or_issue_sessions()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var member = await host.Invite(owner, "viewer");
+        var providers = new[] { "google", "microsoft" };
+        foreach (var provider in providers)
+            Assert.AreEqual("linked", await host.Complete(await host.StartFlow(provider, true, member), provider, Subject));
+
+        foreach (var provider in providers)
+        {
+            foreach (var failure in new[] { "state", "correlation", "denied" })
+            {
+                foreach (var link in new[] { true, false })
+                {
+                    var calls = host.TokenCalls;
+                    var flow = await host.StartFlow(provider, link, link ? member : null);
+                    var callback = await host.Callback(flow, provider, link ? "fixture-invalid-subject" : Subject, failure);
+                    Assert.AreEqual(Origin + "/login?oidc=failed", callback.Headers.Location?.AbsoluteUri, provider + ":" + failure);
+                    Assert.IsFalse(Host.HasSessionCookie(callback), provider + ":" + failure);
+                    Assert.AreEqual(calls, host.TokenCalls, provider + ":" + failure);
+                }
+            }
+            var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
+            CollectionAssert.AreEqual(providers, identities.GetProperty("identities").EnumerateArray()
+                .Select(item => item.GetProperty("provider").GetString()).ToArray());
+            Assert.IsFalse(identities.GetRawText().Contains(Subject, StringComparison.Ordinal));
+            await host.Role(member, owner.Trip, "viewer");
+        }
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", "/api/v1/trips/" + owner.Trip)).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Consumed_callbacks_for_each_provider_cannot_replay_from_copied_cookies()
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var member = await host.Invite(owner, "viewer");
+        foreach (var provider in new[] { "google", "microsoft" })
+        {
+            var link = await host.StartFlow(provider, true, member);
+            Assert.AreEqual("linked", await host.Complete(link, provider, Subject));
+            var linkCalls = host.TokenCalls;
+            var repeatedLink = await host.Callback(link, provider, Subject);
+            Assert.AreEqual(Origin + "/login?oidc=failed", repeatedLink.Headers.Location?.AbsoluteUri);
+            Assert.IsFalse(Host.HasSessionCookie(repeatedLink));
+            Assert.AreEqual(linkCalls + 1, host.TokenCalls);
+            var linkWithoutCookies = await host.Callback(link, provider, Subject, "correlation");
+            Assert.AreEqual(Origin + "/login?oidc=failed", linkWithoutCookies.Headers.Location?.AbsoluteUri);
+            Assert.AreEqual(linkCalls + 1, host.TokenCalls);
+            await host.Role(member, owner.Trip, "viewer");
+
+            var signin = await host.StartFlow(provider, false);
+            Assert.AreEqual("signed-in", await host.Complete(signin, provider, Subject));
+            Assert.AreEqual(member.UserId, signin.Session!.UserId);
+            var signinCalls = host.TokenCalls;
+            var repeatedSignin = await host.Callback(signin, provider, Subject);
+            Assert.AreEqual(Origin + "/login?oidc=failed", repeatedSignin.Headers.Location?.AbsoluteUri);
+            Assert.IsFalse(Host.HasSessionCookie(repeatedSignin));
+            Assert.AreEqual(signinCalls + 1, host.TokenCalls);
+            var signinWithoutCookies = await host.Callback(signin, provider, Subject, "correlation");
+            Assert.AreEqual(Origin + "/login?oidc=failed", signinWithoutCookies.Headers.Location?.AbsoluteUri);
+            Assert.AreEqual(signinCalls + 1, host.TokenCalls);
+            await host.Role(signin.Session, owner.Trip, "viewer");
+        }
+        var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", member));
+        CollectionAssert.AreEqual(new[] { "google", "microsoft" }, identities.GetProperty("identities").EnumerateArray()
+            .Select(item => item.GetProperty("provider").GetString()).ToArray());
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", "/api/v1/trips/" + owner.Trip)).StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow("google")]
+    [DataRow("microsoft")]
+    public async Task Revoking_the_initiating_session_invalidates_cross_site_link_completion(string provider)
+    {
+        await using var host = await Host.Start();
+        var owner = await host.Bootstrap();
+        var member = await host.Invite(owner, "viewer");
+        var other = provider == "google" ? "microsoft" : "google";
+        Assert.AreEqual("linked", await host.Complete(await host.StartFlow(other, true, member), other, Subject));
+        var independent = await host.SignIn(other, Subject);
+        Assert.AreEqual(member.UserId, independent.UserId);
+        Assert.AreNotEqual(member.Token, independent.Token);
+        var flow = await host.StartFlow(provider, true, member);
+        var callback = await host.Callback(flow, provider, Subject);
+        var session = await Host.Body(await host.Send("GET", "/api/v1/auth/session", member));
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST",
+            $"/api/v1/trips/{owner.Trip}/sessions/{session.GetProperty("sessionId").GetString()}/revoke", owner)).StatusCode);
+
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Finish(callback, provider, member)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Finish(callback, provider, independent)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Send("GET", "/api/v1/trips/" + owner.Trip, member)).StatusCode);
+        var identities = await Host.Body(await host.Send("GET", "/api/v1/auth/external-identities", independent));
+        CollectionAssert.AreEqual(new[] { other }, identities.GetProperty("identities").EnumerateArray()
+            .Select(item => item.GetProperty("provider").GetString()).ToArray());
+        await host.Unlinked(provider, Subject);
+        await host.Role(await host.SignIn(other, Subject), owner.Trip, "viewer");
+        Assert.AreEqual("linked", await host.Complete(await host.StartFlow(provider, true, independent), provider, Subject));
+        await host.Role(await host.SignIn(provider, Subject), owner.Trip, "viewer");
+    }
+
+    [TestMethod]
     public async Task Subjects_are_stable_per_provider_and_cannot_be_reassigned_to_another_invited_account()
     {
         await using var host = await Host.Start();
@@ -261,6 +415,7 @@ public sealed class OidcLiveVerificationTests
                 settings[prefix + "ClientSecret"] = "synthetic-secret";
                 settings[prefix + "RedirectUri"] = Api + OidcService.ProviderCallback(provider);
             }
+            settings["Travel:Oidc:Providers:disabled:Enabled"] = "false";
             builder.Configuration.AddInMemoryCollection(settings);
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             var tokens = new ProviderTokens();
@@ -345,21 +500,26 @@ public sealed class OidcLiveVerificationTests
             return new Flow(response, QueryHelpers.ParseQuery(uri.Query), session);
         }
 
-        public async Task<HttpResponseMessage> Callback(Flow flow, string provider, string subject)
+        public async Task<HttpResponseMessage> Callback(Flow flow, string provider, string subject, string? failure = null, string[]? cookies = null)
         {
             tokens.IdToken = tokens.Token(provider, flow.Query["nonce"].ToString(), subject);
             using var request = new HttpRequestMessage(HttpMethod.Post, OidcService.ProviderCallback(provider));
             var cookieHeaders = flow.Response.Headers.GetValues("Set-Cookie").ToArray();
-            var cookies = cookieHeaders.Where(value => value.Contains("samesite=none", StringComparison.OrdinalIgnoreCase))
-                .Select(value => value.Split(';')[0]).ToList();
+            var sentCookies = cookies ?? cookieHeaders.Where(value => value.Contains("samesite=none", StringComparison.OrdinalIgnoreCase))
+                .Select(value => value.Split(';')[0])
+                .Where(value => failure != "correlation" || !value.StartsWith(".Travel.Oidc.Correlation.", StringComparison.Ordinal)).ToArray();
             var expectedProvider = flow.Query["redirect_uri"].ToString().Split('/')[^1];
-            Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Correlation." + expectedProvider + ".", StringComparison.Ordinal)));
-            Assert.IsTrue(cookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Nonce." + expectedProvider + ".", StringComparison.Ordinal)));
-            Assert.IsFalse(cookies.Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal) ||
+            if (cookies is null)
+                Assert.AreEqual(failure != "correlation", sentCookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Correlation." + expectedProvider + ".", StringComparison.Ordinal)));
+            Assert.IsTrue(sentCookies.Any(cookie => cookie.StartsWith(".Travel.Oidc.Nonce." + expectedProvider + ".", StringComparison.Ordinal)));
+            Assert.IsFalse(sentCookies.Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal) ||
                 cookie.StartsWith(Http.CsrfCookie + "=", StringComparison.Ordinal)));
-            request.Headers.Add("Cookie", string.Join("; ", cookies));
+            if (sentCookies.Length > 0) request.Headers.Add("Cookie", string.Join("; ", sentCookies.Select(cookie => cookie.Split(';')[0])));
             request.Headers.Add("Origin", Authority(provider));
-            request.Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["state"] = flow.Query["state"].ToString(), ["code"] = "synthetic-code" });
+            var fields = new Dictionary<string, string> { ["state"] = failure == "state" ? "invalid-state" : flow.Query["state"].ToString() };
+            if (failure == "denied") fields["error"] = "access_denied";
+            else fields["code"] = "synthetic-" + TokenService.Hash(flow.Query["state"].ToString());
+            request.Content = new FormUrlEncodedContent(fields);
             var response = await client.SendAsync(request);
             Assert.AreEqual(HttpStatusCode.Redirect, response.StatusCode, await response.Content.ReadAsStringAsync());
             return response;
@@ -412,6 +572,10 @@ public sealed class OidcLiveVerificationTests
         public static string PendingCookie(HttpResponseMessage callback, string provider) =>
             callback.Headers.GetValues("Set-Cookie").Single(cookie =>
                 cookie.StartsWith(".Travel.Oidc.Link." + provider + "." + FlowId(callback) + "=", StringComparison.Ordinal));
+
+        public static bool HasSessionCookie(HttpResponseMessage callback) =>
+            callback.Headers.TryGetValues("Set-Cookie", out var cookies) &&
+            cookies.Any(cookie => cookie.StartsWith(Http.SessionCookie + "=", StringComparison.Ordinal));
 
         public async Task<Session> SignIn(string provider, string subject)
         {
@@ -468,6 +632,7 @@ public sealed class OidcLiveVerificationTests
     private sealed class ProviderTokens : HttpMessageHandler
     {
         private readonly RSA signing = RSA.Create(2048);
+        private readonly HashSet<string> codes = new(StringComparer.Ordinal);
         public RSAParameters PublicKey => signing.ExportParameters(false);
         public string? IdToken { get; set; }
         public int Calls { get; private set; }
@@ -479,12 +644,17 @@ public sealed class OidcLiveVerificationTests
                 claims, DateTime.UtcNow.AddMinutes(-5), DateTime.UtcNow.AddMinutes(5),
                 new SigningCredentials(new RsaSecurityKey(signing.ExportParameters(true)) { KeyId = "synthetic" }, SecurityAlgorithms.RsaSha256)));
         }
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls++;
             Assert.IsTrue(request.RequestUri!.GetLeftPart(UriPartial.Path) is "https://google.travel.test/token" or "https://microsoft.travel.test/token");
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { id_token = IdToken, access_token = "synthetic-access",
-                token_type = "Bearer", expires_in = 300 }) });
+            var form = QueryHelpers.ParseQuery(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var code = form["code"].ToString();
+            Assert.IsFalse(string.IsNullOrWhiteSpace(code));
+            if (!codes.Add(request.RequestUri.Host + ":" + code))
+                return new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = JsonContent.Create(new { error = "invalid_grant" }) };
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { id_token = IdToken, access_token = "synthetic-access",
+                token_type = "Bearer", expires_in = 300 }) };
         }
         protected override void Dispose(bool disposing) { if (disposing) signing.Dispose(); base.Dispose(disposing); }
     }

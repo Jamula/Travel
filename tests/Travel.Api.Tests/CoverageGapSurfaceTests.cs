@@ -851,7 +851,7 @@ public sealed class CoverageGapSurfaceTests
         var gateway = new ScriptGateway();
         var clock = new TestClock();
         var oidc = new OidcService(Options.Create(new TravelOptions { Oidc = new() { Enabled = false, UiOrigin = Origin } }), gateway, clock, new EphemeralDataProtectionProvider());
-        Assert.AreEqual(503, await Status(oidc.Callback()));
+        Assert.AreEqual(503, await Status(oidc.Callback(new DefaultHttpContext())));
         Assert.AreEqual(503, await Status(await oidc.Start(new DefaultHttpContext(), false)));
         var enabled = new OidcService(Options.Create(new TravelOptions
         {

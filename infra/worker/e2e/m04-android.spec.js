@@ -53,6 +53,9 @@ async function fixture(context) {
     if (path === "/api/v1/auth/oidc") return json({ enabled: false });
     if (path === `/api/v1/trips/${trip}`) return json({ id: trip, slug: "synthetic-android", title: "Synthetic Android trip", revision: 1, role: "editor" });
     if (path === `/api/v1/trips/${trip}/itinerary`) return json({ itinerary });
+    if (path === `/api/v1/trips/${trip}/reservation-editor`) return json({ reservations: [], conflicts: [] });
+    if (path === `/api/v1/trips/${trip}/memories`) return json({ memories: [] });
+    if (path === `/api/v1/trips/${trip}/lessons`) return json({ lessons: [] });
     if (path === `/api/v1/trips/${trip}/readiness`) {
       state.readinessReads++;
       return json({ tripId: trip, entryRequirement: readiness, entryStatus: "unverified", entryEligibility: "unverified" });
@@ -139,6 +142,18 @@ async function publicCaches(page) {
   }, [title, shared, queued, document, readiness, trip, user]);
 }
 
+async function coldOfflineTrip(page, context, state) {
+  const tripUrl = page.url();
+  state.offline = true;
+  await context.setOffline(true);
+  await page.close();
+  expect(context.pages()).toHaveLength(0);
+  const reopened = await context.newPage();
+  await reopened.goto(tripUrl, { waitUntil: "domcontentloaded" });
+  await ready(reopened);
+  return reopened;
+}
+
 test("Android install metadata and service worker expose only a public shell", async ({ page, context, request }) => {
   await fixture(context);
   await page.goto("/");
@@ -185,6 +200,27 @@ test("Android install metadata and service worker expose only a public shell", a
   expect(cache.shell.join(" ")).not.toMatch(/Synthetic Android/);
 });
 
+test("Android cold offline reopen does not expose an unapproved itinerary", async ({ page, context }) => {
+  const state = await fixture(context);
+  await openTrip(page);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: false, pending: 0, conflict: false });
+  const stored = await privateContents(page);
+  expect(stored).toEqual({ state: [user], itineraries: [], queue: [] });
+
+  page = await coldOfflineTrip(page, context, state);
+  await expect(page.getByRole("alert")).toHaveText("Travel is unavailable. Please try again.");
+  await expect(page.getByRole("button", { name: "Retry trip" })).toBeVisible();
+  await expect(page.getByText(title, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(shared, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(document, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(readiness, { exact: false })).toHaveCount(0);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: false, pending: 0, conflict: false });
+  expect(await privateContents(page)).toEqual({ state: [user], itineraries: [], queue: [] });
+  const cache = await publicCaches(page);
+  expect(cache.privateMatches).toEqual([]);
+  expect(cache.names).toEqual(cache.publicNames);
+});
+
 test("Android offline reopen shows only an explicitly approved itinerary", async ({ page, context }) => {
   const state = await fixture(context);
   await openTrip(page);
@@ -225,14 +261,7 @@ test("Android offline reopen shows only an explicitly approved itinerary", async
     }, probe);
   }
 
-  const tripUrl = page.url();
-  state.offline = true;
-  await context.setOffline(true);
-  await page.close();
-  expect(context.pages()).toHaveLength(0);
-  page = await context.newPage();
-  await page.goto(tripUrl, { waitUntil: "domcontentloaded" });
-  await ready(page);
+  page = await coldOfflineTrip(page, context, state);
   await expect(page.getByText("You are offline. Only your opted-in itinerary is shown; shared messages and protected documents are not cached.")).toBeVisible();
   await expect(page.getByText(title, { exact: false })).toBeVisible();
   await expect(page.getByText(shared, { exact: false })).toHaveCount(0);
@@ -290,4 +319,18 @@ test("Android logout clears approved and queued private data before the request"
   await expect(page.getByText(shared, { exact: false })).toHaveCount(0);
   await expect(page.getByText(queued, { exact: false })).toHaveCount(0);
   await expect(page.getByText(document, { exact: false })).toHaveCount(0);
+
+  page = await coldOfflineTrip(page, context, state);
+  await expect(page.getByRole("alert")).toHaveText("Travel is unavailable. Please try again.");
+  await expect(page.getByRole("button", { name: "Retry trip" })).toBeVisible();
+  await expect(page.getByText(title, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(shared, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(queued, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(document, { exact: false })).toHaveCount(0);
+  await expect(page.getByText(readiness, { exact: false })).toHaveCount(0);
+  await expect.poll(() => page.evaluate(trip => window.Travel.offlineState(trip), trip)).toEqual({ enabled: false, pending: 0, conflict: false });
+  expect(await privateContents(page)).toEqual({ state: [], itineraries: [], queue: [] });
+  const offlineCache = await publicCaches(page);
+  expect(offlineCache.names).toEqual(offlineCache.publicNames);
+  expect(offlineCache.privateMatches).toEqual([]);
 });
