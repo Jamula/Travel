@@ -862,7 +862,9 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
-    public async Task Trip_reconnect_does_not_reload_when_page_ownership_changes_during_replay_cleanup()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Trip_reconnect_does_not_reload_when_page_ownership_changes_during_replay_cleanup(bool clearOwner)
     {
         await using var host = new Host();
         await host.Render<Trip>(("Id", "trip"));
@@ -879,11 +881,21 @@ public sealed class WebBehaviorTests
         };
         var reconnect = host.Result<Trip, bool>("ReconnectWithSequence", 42L);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        host.Set<Trip>("pageReconnect", ("trip", 43L));
+        if (clearOwner) host.Set<Trip>("pageReconnect", null);
+        else host.Set<Trip>("pageReconnect", ("trip", 43L));
         var parents = host.Requests.Count(path => path == "/api/v1/trips/trip");
         release.SetResult();
         Assert.IsTrue(await reconnect.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.AreEqual(parents, host.Requests.Count(path => path == "/api/v1/trips/trip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_core_accepts_an_unowned_page_when_no_reconnect_is_active()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        Assert.IsTrue(await host.Result<Trip, bool>("ReconnectCore", "trip"));
+        Assert.IsNull(host.Field<Trip, (string Trip, long Sequence)?>("pageReconnect"));
     }
 
     [TestMethod]
@@ -1270,6 +1282,8 @@ public sealed class WebBehaviorTests
     [TestMethod]
     [DataRow(401, 401)]
     [DataRow(401, 200)]
+    [DataRow(403, 403)]
+    [DataRow(403, 200)]
     [DataRow(404, 404)]
     [DataRow(404, 200)]
     public async Task Trip_refresh_rechecks_parent_when_manual_ownership_changes_during_404(int parent, int fresh)
@@ -1300,7 +1314,7 @@ public sealed class WebBehaviorTests
         Assert.AreEqual("stale", (await refresh.WaitAsync(TimeSpan.FromSeconds(5))).Code);
         Assert.IsTrue(parents >= 2);
         Assert.AreEqual(fresh == 401, host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
-        Assert.AreEqual(fresh == 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual(fresh is 403 or 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
     [TestMethod]
