@@ -343,6 +343,7 @@ internal static class CosmosCommands
                     ("archived_at", edit.Text("archived_at")))];
             case "change-member" or "remove-member":
                 var targetMember = await c.Member(S(a[2]), S(a[3]));
+                var oldRole = targetMember?.Text("role");
                 if (!await c.Owner(S(n == "change-member" ? a[6] : a[5]), S(n == "change-member" ? a[7] : a[6])) || targetMember is null ||
                     await c.Member(S(n == "change-member" ? a[8] : a[7]), S(n == "change-member" ? a[9] : a[8])) is null ||
                     n == "change-member" && S(a[10]) != "owner" && targetMember.Text("role") == "owner" && await c.Owners(S(a[13])!) <= 1 ||
@@ -358,7 +359,7 @@ internal static class CosmosCommands
                 }
                 else { await CosmosInvitations.Invalidate(c, S(a[2])!, S(a[3])!, S(a[0])!); c.Delete(targetMember); }
                 c.Audit(S(a[1])!, S(a[2]), n == "change-member" ? "member.role" : "member.remove", S(a[n == "change-member" ? 5 : 4])!);
-                return [n == "change-member" ? CosmosRow.Map(("user_id", a[3]), ("role", a[4])) : CosmosRow.Map(("user_id", a[3]))];
+                return [n == "change-member" ? CosmosRow.Map(("user_id", a[3]), ("role", a[4]), ("old_role", oldRole)) : CosmosRow.Map(("user_id", a[3]))];
             case "save-document":
                 var doc = await c.Read("document", S(a[0])!, S(a[1])!);
                 if ((await c.List("document")).Any(row => row.Text("object_key") == S(a[2]) &&

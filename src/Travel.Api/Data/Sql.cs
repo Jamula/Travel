@@ -113,7 +113,8 @@ public static class Sql
           AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?)
           AND (?='owner' OR NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
             OR (SELECT COUNT(*) FROM trip_members WHERE trip_id=? AND role='owner')>1)
-        RETURNING target_user_id AS user_id, role
+        RETURNING target_user_id AS user_id, role,
+          (SELECT role FROM trip_members WHERE trip_id=auth_commands.trip_id AND user_id=auth_commands.target_user_id) AS old_role
         """;
     public const string RemoveMember = """
         INSERT INTO auth_commands(id,kind,user_id,trip_id,target_user_id,created_at)
@@ -144,4 +145,6 @@ public static class RowExtensions
         JsonValueKind.False => false,
         _ => row.GetProperty(name).GetInt64() != 0
     };
+    public static bool RoleChanged(this JsonElement row, string? role) =>
+        !row.TryGetProperty("old_role", out var previous) || previous.ValueKind == JsonValueKind.Null || previous.GetString() != role;
 }

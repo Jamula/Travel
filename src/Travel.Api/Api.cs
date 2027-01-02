@@ -281,6 +281,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var drafts = context.RequestServices.GetRequiredService<PdfDraftStore>();
         var scope = drafts.StartLogout();
+        drafts.InvalidateSession(principal.SessionId);
         var result = await data.Query(Sql.RevokeSession, [Now, principal.UserId, principal.SessionId, principal.UserId], token);
         if (result.First is null) return Http.Error(Http.Unauthorized);
         drafts.MarkLogout(scope, principal.UserId);
@@ -292,8 +293,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var resolved = new HashSet<string>(StringComparer.Ordinal);
         void MarkUnread()
         {
-            foreach (var pending in trips)
-                if (!resolved.Contains(pending)) drafts.NoteLogoutReadFailed(scope, pending);
+            drafts.NoteLogoutUnresolved(scope, resolved);
         }
         try
         {
@@ -330,7 +330,11 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                 }
             }
         }
-        finally { drafts.CompleteLogout(scope, principal.UserId); }
+        finally
+        {
+            if (token.IsCancellationRequested || cleanup.IsCancellationRequested) MarkUnread();
+            drafts.CompleteLogout(scope, principal.UserId);
+        }
         Http.ClearCookies(context);
         return Http.Json(new { revoked = true });
     }
@@ -342,6 +346,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (access is null) return Http.Error(Http.NotFound);
         if (access != "owner") return Denied("revoke");
         var principal = Http.Principal(context);
+        context.RequestServices.GetRequiredService<PdfDraftStore>().InvalidateSession(sessionId);
         var result = await data.Query(Sql.RevokeMemberSession, [Now, principal.UserId, sessionId, tripId, principal.UserId, tripId], token);
         if (result.First is null) return Http.Error(Http.NotFound);
         context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
@@ -403,7 +408,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         var principal = Http.Principal(context);
         var result = await data.Query(Sql.ChangeMember, [TokenService.NewId(), principal.UserId, tripId, userId, body.Role, Now,
             tripId, principal.UserId, tripId, userId, body.Role, tripId, userId, tripId], token);
-        if (result.First is not null)
+        if (result.First is { } member && member.RoleChanged(body.Role))
         {
             context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
             if (body.Role != "owner")

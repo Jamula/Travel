@@ -322,6 +322,9 @@ public sealed class MultiTripTests
         Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("POST", $"/api/v1/trips/{second}/members", owner, new { userId = member.UserId, role = "viewer" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"/api/v1/trips/{second}/settings", member, new { revision = 1, budget = 1 })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", $"/api/v1/trips/{second}/members/{member.UserId}", owner, new { role = "editor" })).StatusCode);
+        var preserved = host.Store.Create(second, [], [], host.Clock.GetUtcNow())!;
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", $"/api/v1/trips/{second}/members/{member.UserId}", owner, new { role = "editor" })).StatusCode);
+        Assert.IsNotNull(host.Store.Get(second, preserved.Id));
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PATCH", $"/api/v1/trips/{second}/settings", member, new { revision = 1, budget = 1 })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("DELETE", $"/api/v1/trips/{second}/members/{owner.UserId}", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.Conflict, (await host.Send("PUT", $"/api/v1/trips/{second}/members/{owner.UserId}", owner, new { role = "viewer" })).StatusCode);
@@ -553,6 +556,7 @@ public sealed class MultiTripTests
         private readonly TestGateway? sqlite;
         public CosmosGatewayTests.FakeCosmosStore? Cosmos { get; }
         public TestClock Clock { get; }
+        public PdfDraftStore Store => app.Services.GetRequiredService<PdfDraftStore>();
         private Host(WebApplication app, TestGateway? sqlite, CosmosGatewayTests.FakeCosmosStore? cosmos, TestClock clock)
         { this.app = app; client = app.GetTestClient(); this.sqlite = sqlite; Cosmos = cosmos; Clock = clock; }
 

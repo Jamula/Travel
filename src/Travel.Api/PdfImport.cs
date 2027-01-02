@@ -235,6 +235,17 @@ public static class PdfImport
                     throw;
                 }
                 if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
+                if (mode == "azure" && !localPages.Select(page => page.Page).Order().SequenceEqual(pages.Select(page => page.Page).Order()))
+                    throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned mismatched pages.", 503);
+                if (pages.Length == 0) return Invalid("pdf_no_pages", "The PDF contains no supported pages.");
+                if (pages.Length > PdfImportPolicy.MaxPages) return Invalid("pdf_too_many_pages", "The PDF exceeds 25 pages.");
+                var candidates = PdfCandidates.Extract(pages, token);
+                if (candidates.Length > PdfImportPolicy.MaxCandidates) return Invalid("pdf_too_many_candidates", "The PDF exceeds 100 candidates.");
+                if (candidates.Length == 0)
+                {
+                    outcome = "pdf_no_supported_fields";
+                    return Http.Error(new ApiError(422, outcome, "No supported booking fields were found; scanned PDFs need an approved OCR path."));
+                }
                 string? currentAccess;
                 try { currentAccess = await Access(tripId, context, data, token); }
                 catch (Exception) when (token.IsCancellationRequested) { throw; }
@@ -249,17 +260,7 @@ public static class PdfImport
                     drafts.PurgeIfCurrent(tripId, user, generation);
                     return currentAccess is null ? NotFound() : Denied();
                 }
-                if (mode == "azure" && !localPages.Select(page => page.Page).Order().SequenceEqual(pages.Select(page => page.Page).Order()))
-                    throw new PdfImportException("pdf_provider_unavailable", "The approved Azure layout service returned mismatched pages.", 503);
-                if (pages.Length == 0) return Invalid("pdf_no_pages", "The PDF contains no supported pages.");
-                if (pages.Length > PdfImportPolicy.MaxPages) return Invalid("pdf_too_many_pages", "The PDF exceeds 25 pages.");
-                var candidates = PdfCandidates.Extract(pages, token);
-                if (candidates.Length > PdfImportPolicy.MaxCandidates) return Invalid("pdf_too_many_candidates", "The PDF exceeds 100 candidates.");
-                if (candidates.Length == 0)
-                {
-                    outcome = "pdf_no_supported_fields";
-                    return Http.Error(new ApiError(422, outcome, "No supported booking fields were found; scanned PDFs need an approved OCR path."));
-                }
+                if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
                 var warnings = Array.Empty<string>();
                 if (generation is not int uploadToken) return NotFound();
                 var admitted = drafts.Admit(tripId, candidates, warnings, clock.GetUtcNow(), uploadToken);
@@ -841,7 +842,25 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 if (raw.Length is 0 or > 512) continue;
                 var label = EmbeddedPrivateLabel(raw);
                 var value = EmbeddedPrivateValue(raw);
-                if (label is null || value is null || !IsKnownFormLabel(label) && KnownLabelPrefix(raw) is null) continue;
+                if (label is null)
+                {
+                    var separator = raw.IndexOfAny([':', '|', '\t']);
+                    if (separator > 0 && IsUnsupportedPairLabel(raw[..separator]))
+                    {
+                        label = raw[..separator].Trim();
+                        value = raw[(separator + 1)..].Trim() is { Length: > 0 } inline ? inline : null;
+                    }
+                    else if (IsKnownFormLabel(raw)) label = raw.Trim();
+                }
+                if (label is null) continue;
+                if (value is null && (IsKnownFormLabel(label) || IsUnsupportedPairLabel(label)) &&
+                    index + 1 < lines.Length && lines[index + 1].Text.Trim() is { Length: > 0 } split &&
+                    ContinuesPrivate(split, 0, lines[index], lines[index + 1]))
+                {
+                    value = split;
+                    index++;
+                }
+                if (value is null) continue;
                 var line = lines[index];
                 var placement = new PdfPlacement(page, line.Spans, line.Box);
                 exclusions.Embedded.Add(new(label, value, placement));
@@ -961,7 +980,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     {
         var normalized = NormalizeSpace(text);
         var separator = normalized.IndexOfAny([':', '|', '\t']);
-        if (separator > 0 && IsKnownFormLabel(normalized[..separator]))
+        if (separator > 0 && (IsKnownFormLabel(normalized[..separator]) || KnownLabelPrefix(normalized[..separator]) is not null))
             return normalized[(separator + 1)..].Trim() is { Length: > 0 } value ? value : null;
         var words = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         for (var index = 0; index < words.Length; index++)
@@ -979,7 +998,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         var normalized = NormalizeSpace(text);
         if (IsKnownFormLabel(normalized)) return normalized;
         var separator = normalized.IndexOfAny([':', '|', '\t']);
-        if (separator > 0 && IsKnownFormLabel(normalized[..separator])) return normalized[..separator];
+        if (separator > 0 && (IsKnownFormLabel(normalized[..separator]) || KnownLabelPrefix(normalized[..separator]) is not null))
+            return normalized[..separator];
         var words = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         for (var index = 0; index < words.Length; index++)
         {
@@ -1344,7 +1364,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     private static bool CrossesPair(AzureCell source, AzureCell value, AzureCell boundary, int page)
     {
         if (page > source.Page && page < value.Page) return true;
-        if (boundary.Spans.Length == 0 && boundary.Box is null) return false;
+        if (boundary.Spans.Length == 0 && boundary.Box is null)
+            return page == value.Page && value.Spans.Length == 0 && value.Box is null;
         if (page == value.Page)
         {
             if (value.Spans.Length != 0 && boundary.Spans.Length != 0) return boundary.Spans[0].Start < value.Spans[0].Start;
@@ -1389,7 +1410,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 var value = layout[index + 1].Text.Trim();
                 if (value.Length is > 0 and <= 180 && (PdfCandidates.TableLabel(value).Length == 0 || IsCategoryValue(value)))
                     yield return (index, value);
-                else if (PdfCandidates.TableLabel(value).Length != 0 || IsKnownFormLabel(value))
+                else if (value.Length == 0 || PdfCandidates.TableLabel(value).Length != 0 || IsKnownFormLabel(value))
                     yield return (index, "");
             }
             else if (PdfCandidates.TableLabel(text) == "category") yield return (index, "");
@@ -2417,7 +2438,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
 
     private static bool StructuredSplit(PlacedLine[] layout, int index)
     {
-        if (index == 0 || layout[index].Spans.Length == 0 && layout[index].Box is null || LineValue(layout[index].Text) is not null) return false;
+        if (index == 0 || layout[index].Spans.Length == 0 && layout[index].Box is null) return false;
         var previous = layout[index - 1];
         if (previous.Spans.Length == 0 && previous.Box is null || LineValue(previous.Text) is not null) return false;
         var field = PdfCandidates.TableLabel(previous.Text.Trim().TrimEnd(':'));
@@ -2513,7 +2534,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     internal static string? KnownLabelPrefix(string line)
     {
         var normalized = NormalizeSpace(line);
-        foreach (var label in new[] { "Booking reference", "Booking ref", "Booking number", "Confirmation number", "Passport number", "Passport", "Passenger name", "Guest name", "Passenger", "Guest", "PNR" })
+        foreach (var label in new[] { "Booking reference", "Booking ref", "Booking number", "Confirmation number", "Confirmation code", "Passport number", "Passport", "Passenger name", "Guest name", "Passenger", "Guest", "PNR" })
         {
             var words = label.Split(' ');
             if (words.Length == 1)
@@ -2525,7 +2546,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                     normalized.StartsWith("Guest House\t", StringComparison.OrdinalIgnoreCase))) continue;
                 if (normalized.StartsWith(words[0] + " ", StringComparison.OrdinalIgnoreCase))
                     return OccurrencePrefix(normalized, words[0], IsPassengerOccurrence(label) || IsReferenceLabel(label));
-                if (normalized.StartsWith(words[0] + "-", StringComparison.OrdinalIgnoreCase) && IsPassengerOccurrence(label))
+                if (normalized.StartsWith(words[0] + "-", StringComparison.OrdinalIgnoreCase) && (IsPassengerOccurrence(label) || IsReferenceLabel(label)))
                     return OccurrencePrefix(normalized, words[0], true);
                 if (normalized.Length > words[0].Length && normalized.StartsWith(words[0], StringComparison.OrdinalIgnoreCase) &&
                     normalized[words[0].Length] is ':' or '|' or '\t')
@@ -2552,9 +2573,20 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             if (normalized[position] == ' ') position++;
             if (position < normalized.Length && normalized[position] == '-') position++;
             if (position < normalized.Length && normalized[position] == ' ') position++;
+            if (position < normalized.Length && normalized[position] == '#')
+            {
+                position++;
+                if (position < normalized.Length && normalized[position] == ' ') position++;
+            }
             var start = position;
             while (position < normalized.Length && char.IsDigit(normalized[position])) position++;
-            if (position > start && position < normalized.Length && normalized[position] is ' ' or ':' or '|' or '\t') return normalized[..position];
+            if (position > start && position < normalized.Length && normalized[position] is ' ' or ':' or '|' or '\t')
+            {
+                if (IsReferenceLabel(label) && normalized[label.Length] == ' ' && normalized[position] == ' ' &&
+                    position + 1 < normalized.Length && normalized[(position + 1)..].Any(char.IsLetterOrDigit))
+                    return label;
+                return normalized[..position];
+            }
             return normalized.Length > label.Length && normalized[label.Length] == ' ' ? label : null;
         }
     }
@@ -2772,7 +2804,10 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     {
         var value = NormalizeSpace(NormalizeSpace(text.Trim().TrimEnd(':')).Replace('-', ' '));
         var suffix = value.LastIndexOf(' ');
-        if (suffix > 0 && suffix + 1 < value.Length && value[(suffix + 1)..].All(char.IsDigit) &&
+        if (suffix > 0 && suffix + 1 < value.Length && value[(suffix + 1)..].TrimStart('#').All(char.IsDigit) &&
+            (IsPassengerOccurrence(value[..suffix]) || IsReferenceLabel(value[..suffix])))
+            value = value[..suffix];
+        else if (suffix > 0 && value[(suffix + 1)..].Equals("#", StringComparison.Ordinal) &&
             (IsPassengerOccurrence(value[..suffix]) || IsReferenceLabel(value[..suffix])))
             value = value[..suffix];
         return value.Equals("Passenger", StringComparison.OrdinalIgnoreCase) ||
@@ -2789,6 +2824,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             value.Equals("Booking ref", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("Booking number", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("Confirmation number", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("Confirmation code", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("Passport number", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("Passport", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("PNR", StringComparison.OrdinalIgnoreCase);
@@ -2806,6 +2842,10 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             throw UnsupportedLayout();
         for (var index = 0; index < rowIndex; index++)
             if (rows[index].Any(cell => InlineCategory(cell) is not null || ClosingCategory(cell)))
+                throw UnsupportedLayout();
+        foreach (var field in fields.Where(field => field.Label != "category" && field.Cell.Column < categoryColumn))
+            if (field.Cell.Spans.Length != 0 && category.Spans.Length != 0 && field.Cell.Spans[0].Start < category.Spans[0].Start ||
+                field.Cell.Box is { } fieldBox && category.Box is { } categoryBox && fieldBox.Top > categoryBox.Top)
                 throw UnsupportedLayout();
     }
 
@@ -2935,7 +2975,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         return IsKnownFormLabel(value);
     }
 
-    private static bool IsUnsupportedPairLabel(string text)
+    internal static bool IsUnsupportedPairLabel(string text)
     {
         var value = text.Trim().TrimEnd(':');
         if (PdfCandidates.TableLabel(value).Length != 0 || IsCategoryValue(value)) return false;
@@ -3080,7 +3120,9 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         lock (gate)
         {
             if (pins.TryGetValue(tripId, out var tripPins) && tripPins.TryGetValue(token.Value, out var pin) &&
-                pin.User == user && !pin.Invalidated) pin.Invalidate();
+                pin.User == user && !pin.Invalidated)
+                foreach (var pending in tripPins.Values)
+                    if (pending.User == user) pending.Invalidate();
         }
     }
 
@@ -3261,6 +3303,17 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             scope.FailedReads.Add(trip);
             if (scope.Trips.ContainsKey(trip)) scope.Trips[trip] = null;
         }
+    }
+
+    internal void NoteLogoutUnresolved(LogoutScope scope, HashSet<string> resolved)
+    {
+        lock (gate)
+            foreach (var trip in scope.Trips.Keys)
+                if (!resolved.Contains(trip))
+                {
+                    scope.FailedReads.Add(trip);
+                    scope.Trips[trip] = null;
+                }
     }
 
     internal void CompleteLogout(LogoutScope scope, string user)
@@ -3625,18 +3678,20 @@ public static class PdfCandidates
                     }
                     if (parts.Count != 0) privateValues.Add(string.Join(' ', parts), embedded, placement);
                 }
-                if (AzurePdfLayoutProvider.IsKnownFormLabel(label) || !match.Success && AzurePdfLayoutProvider.KnownLabelPrefix(raw) is not null)
+                var privatePrefix = AzurePdfLayoutProvider.KnownLabelPrefix(raw);
+                if (AzurePdfLayoutProvider.IsKnownFormLabel(label) || privatePrefix is not null ||
+                    match.Success && AzurePdfLayoutProvider.IsUnsupportedPairLabel(label) && Normalize(label).Length == 0)
                 {
                     var parts = new List<string>();
                     if (match.Success && match.Groups["value"].Value.Trim() is { Length: > 0 } inline)
                         parts.Add(inline);
                     else if (!match.Success && !AzurePdfLayoutProvider.IsKnownFormLabel(raw) &&
-                        AzurePdfLayoutProvider.KnownLabelPrefix(raw) is { } prefix && raw.Trim().Length > prefix.Length)
+                        privatePrefix is { } prefix && raw.Trim().Length > prefix.Length)
                     {
                         var suffix = AzurePdfLayoutProvider.ValueAfter(raw, prefix);
                         if (suffix is not null) parts.Add(suffix);
                     }
-                    var privateLabel = match.Success ? label : AzurePdfLayoutProvider.KnownLabelPrefix(raw) ?? label;
+                    var privateLabel = match.Success ? label : privatePrefix ?? label;
                     if (parts.Count != 0) privateValues.Add(string.Join(' ', parts), privateLabel, placement);
                     var length = parts.Sum(part => part.Length) + Math.Max(0, parts.Count - 1);
                     for (var nextIndex = index + 1; nextIndex < page.Lines.Length; nextIndex++)
@@ -3987,7 +4042,7 @@ public static class PdfCandidates
             var value = AzurePdfLayoutProvider.NormalizeSpace(label.Trim().TrimEnd(':').Replace('-', ' '));
             var suffix = value.LastIndexOf(' ');
             if (suffix > 0 && suffix + 1 < value.Length && value[(suffix + 1)..].All(char.IsDigit)) value = value[..suffix];
-            return value.ToLowerInvariant() is "booking reference" or "booking ref" or "booking number" or "confirmation number" or "passport number" or "passport" or "pnr";
+            return value.ToLowerInvariant() is "booking reference" or "booking ref" or "booking number" or "confirmation number" or "confirmation code" or "passport number" or "passport" or "pnr";
         }
         private static string Canonical(string value) => string.Concat(value.Where(char.IsLetterOrDigit)).ToUpperInvariant();
         private static string[] Tokens(string value) => PrivateTokens(value);

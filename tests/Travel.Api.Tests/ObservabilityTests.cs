@@ -652,7 +652,7 @@ public sealed class ObservabilityTests
 
     private static void New_fixed_operations_and_outcomes_are_preserved()
     {
-        foreach (var operation in new[] { "document_exists", "identity.oidc.complete", "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import", "pdf_import.access", "pdf_import.sweep",
+        foreach (var operation in new[] { "document_exists", "identity.oidc.complete", "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import", "pdf_import.access", "pdf_import.sweep", "pdf_import.logout_cleanup",
                      "auth.session.trips", "trip.import.capability", "trip.itinerary.create", "trip.itinerary.read", "trip.itinerary.edit",
                      "trip.reservation.editor", "trip.reservation.create", "trip.reservation.edit", "trip.reservation.read" })
             Assert.IsTrue(Observability.AllowedTag("operation", operation), operation);

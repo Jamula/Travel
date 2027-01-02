@@ -203,7 +203,7 @@ public sealed class MultiTripService(IWorkerGateway data, TimeProvider clock)
         var result = await data.Query(M03Sql.Member, [TokenService.NewId(), operation == "change" ? "member_change" : "member_remove",
             Actor(context), tripId, userId, role, Now, tripId, Actor(context), userId, operation, tripId, userId, operation, tripId, userId,
             operation, role, tripId, userId, tripId], token);
-        if (result.First is not null && operation != "add")
+        if (result.First is { } member && member.RoleChanged(role) && operation != "add")
         {
             context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
             if (role != "owner")
@@ -417,7 +417,8 @@ internal static class M03Sql
           AND ((?='add' AND NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?))
             OR (? IN ('change','remove') AND EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=?)))
           AND (?='add' OR ?='owner' OR NOT EXISTS (SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
-            OR (SELECT COUNT(*) FROM trip_members WHERE trip_id=? AND role='owner')>1) RETURNING target_user_id
+            OR (SELECT COUNT(*) FROM trip_members WHERE trip_id=? AND role='owner')>1)
+        RETURNING target_user_id, (SELECT role FROM trip_members WHERE trip_id=m03_commands.trip_id AND user_id=m03_commands.target_user_id) AS old_role
         """;
     public const string Templates = "SELECT id,name,created_at,updated_at FROM trip_templates WHERE owner_id=? ORDER BY name,id";
     public const string Template = "SELECT id,name,created_at,updated_at FROM trip_templates WHERE id=? AND owner_id=?";

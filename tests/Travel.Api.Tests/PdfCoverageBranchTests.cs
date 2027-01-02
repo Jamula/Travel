@@ -252,10 +252,10 @@ public sealed class PdfCoverageBranchTests
     {
         var continued = PdfCandidates.Extract([
             new(1, ["Category: flight", "Origin: SIN", "Destination: JFK", "Category"]),
-            new(2, ["Notes"])
+            new(2, ["Category: lodging", "Property: Page Two Hotel"])
         ]);
-        Assert.IsNotEmpty(continued);
-        Assert.IsFalse(JsonSerializer.Serialize(continued).Contains("Notes", StringComparison.Ordinal) && continued[0].Type == "lodging");
+        Assert.HasCount(2, continued);
+        Assert.AreEqual("Page Two Hotel", continued[1].Fields.Single(field => field.Name == "property").Value);
 
         var closed = PdfCandidates.Extract([new(1, ["Category: flight", "Origin: SIN", "Category:"])]);
         Assert.AreEqual("flight", closed[0].Type);
