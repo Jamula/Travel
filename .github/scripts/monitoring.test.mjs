@@ -930,6 +930,7 @@ test("alert and tracking lookups paginate beyond 1,000 and legacy alert title is
       if (Number(params.get("page")) <= 10) return response(200, Array.from({ length: 100 }, () => ({ body: "unrelated", user: untrusted })));
       return response(200, [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }]);
     }
+    if (path.endsWith("/issues/333/comments") && init.method === "GET") return response(200, []);
     if (path.endsWith("/issues/333") && init.method === "PATCH") {
       assert.equal(JSON.parse(init.body).title, "Travel operational monitoring alert");
       return response(200, {});
@@ -1064,6 +1065,17 @@ test("alert retries reuse the recorded primary and never reopen retired duplicat
   issues.unshift(legacy);
   assert.deepEqual(await notify(visible, evidence), { action: "reopened", number: 219 });
   assert.equal(legacy.state, "closed");
+
+  issues.find(item => item.number === 219).state = "closed";
+  staleOpen = legacy.number;
+  assert.deepEqual(await notify(visible, evidence), { action: "reopened", number: 219 });
+  assert.equal(legacy.state, "closed");
+
+  staleOpen = undefined;
+  legacy.state = "open";
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 219 }), { action: "updated", number: 219 });
+  assert.equal(legacy.state, "closed");
+  assert.match(legacy.body, /travel-monitoring-alert-retired:v1/);
 });
 
 test("a stale issue list cannot replace the reopened primary or select a marked duplicate", async t => {
@@ -1076,6 +1088,7 @@ test("a stale issue list cannot replace the reopened primary or select a marked 
       if (init.method === "GET") {
         if (path.endsWith("/issues")) return response(200, listed);
         if (path.endsWith("/issues/219")) return response(200, primary);
+        if (path.endsWith("/comments")) return response(200, []);
       }
       if (init.method === "POST" && path.endsWith("/comments")) return response(201, {});
       if (init.method === "PATCH") {

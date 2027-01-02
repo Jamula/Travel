@@ -459,11 +459,22 @@ async function trustedAlerts(github, knownNumber = null) {
     } else if (eligible(direct)) matching[index] = direct;
     else matching.splice(index, 1);
   }
-  return matching;
+  const confirmed = await Promise.all(matching.map(async issue => {
+    if (issue.state !== "open" || !await hasLegacyRetirement(github, issue)) return issue;
+    // Older workflows posted the comment before closing, so confirm the close succeeded.
+    const direct = await github.request(`/issues/${issue.number}`, { allowNotFound: true });
+    return eligible(direct) && direct.state === "open" ? direct : null;
+  }));
+  return confirmed.filter(Boolean);
 }
 
 export async function openAlert(github, knownNumber = null) {
   return mergedIncident(await trustedAlerts(github, knownNumber), knownNumber).issue;
+}
+
+async function hasLegacyRetirement(github, issue) {
+  const comments = await github.pages(`/issues/${issue.number}/comments`, "comments", Infinity);
+  return comments.some(comment => botAuthored(comment) && legacyRetirement.test(comment.body));
 }
 
 async function reusableAlert(github, alerts, knownNumber) {
@@ -471,10 +482,7 @@ async function reusableAlert(github, alerts, knownNumber) {
   const known = reusable.findIndex(issue => issue.number === positive(knownNumber));
   if (known > 0) reusable.unshift(...reusable.splice(known, 1));
   for (const issue of reusable) {
-    if (issue.state_reason === "completed") {
-      const comments = await github.pages(`/issues/${issue.number}/comments`, "comments", Infinity);
-      if (comments.some(comment => botAuthored(comment) && legacyRetirement.test(comment.body))) continue;
-    }
+    if (issue.state_reason === "completed" && await hasLegacyRetirement(github, issue)) continue;
     return issue;
   }
   return null;
