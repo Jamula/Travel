@@ -261,6 +261,33 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Failing_old_scope_does_not_starve_a_new_scope()
+    {
+        var gateway = new Gateway();
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        for (var index = 0; index < PdfDraftStore.RetryCheckLimit; index++)
+        {
+            var trip = $"old-{index}";
+            store.Create(trip, [], [], clock.GetUtcNow());
+            gateway.FailTrips.Add(trip);
+        }
+        var old = store.BeginLogout("owner");
+        store.QueueLogoutCleanup("owner", old);
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        gateway.Roles["healthy:owner"] = "editor";
+        var fresh = store.StartLogout();
+        store.MarkLogout(fresh, "owner");
+        fresh.Trips.Add("healthy", null);
+        fresh.TripOrder.Add("healthy");
+        store.QueueLogoutCleanup("owner", fresh);
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.RetryCleanup(default));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.RetryCleanup(default));
+        Assert.IsTrue(gateway.CallsFor("owner", "healthy") >= 1);
+        Assert.IsNotNull(store.Get("healthy", healthy.Id));
+    }
+
+    [TestMethod]
     public async Task Wrapped_cleanup_caller_cancellation_is_not_recorded_as_failure()
     {
         var samples = new List<string>();

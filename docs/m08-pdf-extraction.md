@@ -49,7 +49,9 @@ fixed 1 MiB array allocated after the access and size checks and only after
 one of two upload slots is free, so growth and concurrent small uploads
 cannot leave an uncleared copy or reserve a buffer while waiting. That
 buffer, the read chunk, and the parsed copy are cleared on rejection,
-failure, and cancellation as well as success.
+failure, and cancellation as well as success. At most eight uploads wait for
+an active slot; additional requests return `503 pdf_capacity` without allocating
+a buffer or keeping a queued pin.
 
 Types are `flight`, `lodging` and `ground`. `category`, `origin`,
 `destination`, `flightNumber`, `startsAtUtc`, `endsAtUtc`, `timeZone`,

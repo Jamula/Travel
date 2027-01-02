@@ -26,6 +26,7 @@ public static class PdfImportPolicy
     public const int MaxCandidates = 100;
     public const int RetentionMinutes = 15;
     public const int MaxConcurrentUploads = 2;
+    public const int MaxQueuedUploads = 8;
     internal static Action<byte[]>? ObserveAllocated { get; set; }
 
     public static bool AllowsContentType(string? contentType) => contentType is not null &&
@@ -85,6 +86,7 @@ public static class PdfImport
     private static readonly Histogram<double> Duration = Observability.Meter.CreateHistogram<double>("travel.pdf_import.duration", "ms");
     private static readonly Regex DraftId = new(@"\A[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
     private static readonly SemaphoreSlim Uploads = new(PdfImportPolicy.MaxConcurrentUploads, PdfImportPolicy.MaxConcurrentUploads);
+    private static readonly SemaphoreSlim Queue = new(PdfImportPolicy.MaxQueuedUploads, PdfImportPolicy.MaxQueuedUploads);
 
     public static IServiceCollection AddPdfImport(this IServiceCollection services)
     {
@@ -127,6 +129,7 @@ public static class PdfImport
         byte[]? chunk = null;
         byte[]? content = null;
         var slot = false;
+        var queued = false;
         string? user = null;
         int? generation = null;
         try
@@ -156,12 +159,16 @@ public static class PdfImport
             if (mode == "local" && (approved.Length != 0 || classification.Length != 0))
                 return Invalid("invalid_pdf_mode", "Approval and data classification are only accepted in Azure mode.");
             if (context.Request.ContentLength is > PdfImportPolicy.MaxBytes) return Invalid("pdf_too_large", "The PDF exceeds the 1 MiB limit.");
+            if (!Queue.Wait(0)) { outcome = "pdf_capacity"; return Http.Error(new ApiError(503, outcome, "The PDF upload queue is temporarily full.")); }
+            queued = true;
             using var intake = user is null || generation is null
                 ? CancellationTokenSource.CreateLinkedTokenSource(token)
                 : CancellationTokenSource.CreateLinkedTokenSource(token, drafts.PinToken(tripId, user, generation));
             try { await Uploads.WaitAsync(intake.Token); }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { return Superseded(); }
             slot = true;
+            Queue.Release();
+            queued = false;
             if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
             using var buffer = PdfImportPolicy.CreateUploadBuffer(out var allocated);
             storage = allocated;
@@ -216,6 +223,7 @@ public static class PdfImport
                             catch (Exception) when (check.IsCancellationRequested || token.IsCancellationRequested) { throw; }
                             catch (DataUnavailableException)
                             {
+                                drafts.PurgeIfCurrent(tripId, user, generation);
                                 AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
                                 throw;
                             }
@@ -233,6 +241,7 @@ public static class PdfImport
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested) { return Superseded(); }
                 catch (Exception) when (token.IsCancellationRequested) { throw; }
+                catch (DataUnavailableException) { throw; }
                 catch
                 {
                     if (!drafts.IsCurrent(tripId, user, generation)) return Superseded();
@@ -312,6 +321,7 @@ public static class PdfImport
             if (chunk is not null) CryptographicOperations.ZeroMemory(chunk);
             if (content is not null) CryptographicOperations.ZeroMemory(content);
             if (slot) Uploads.Release();
+            if (queued) Queue.Release();
             Operations.Add(1, new KeyValuePair<string, object?>("operation", operation), new KeyValuePair<string, object?>("outcome", outcome));
             Duration.Record(timer.Elapsed.TotalMilliseconds, new("operation", operation), new("outcome", outcome));
         }
@@ -1549,10 +1559,30 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
         }
         foreach (var table in tables)
         {
+            var rows = table.Cells.GroupBy(cell => cell.Row).OrderBy(group => group.Key)
+                .Select(group => group.OrderBy(cell => cell.Column).ToArray()).ToArray();
+            var headers = new Dictionary<int, string>();
+            var headerActive = false;
+            var categoryColumns = new HashSet<int>();
+            for (var row = 0; row < rows.Length; row++)
+            {
+                var cells = rows[row];
+                if (IsHeader(cells, rows, row + 1, headerActive, headers) && !cells.Any(cell => InlineCategory(cell) is not null))
+                {
+                    headers = cells.ToDictionary(cell => cell.Column, cell => cell.Text);
+                    headerActive = true;
+                }
+                if (headerActive)
+                    foreach (var header in headers.Where(header => PdfCandidates.TableLabel(header.Value) == "category"))
+                        categoryColumns.Add(header.Key);
+            }
             for (var index = 0; index < table.Cells.Count; index++)
             {
                 var cell = table.Cells[index];
                 if (cell.Page != 0 && !layouts.ContainsKey(cell.Page)) throw InvalidTable();
+                if (cell.Page == 0 && categoryColumns.Contains(cell.Column) && cell.Text.Length != 0 &&
+                    PdfCandidates.TableLabel(cell.Text) != "category" && IsCategoryValue(cell.Text))
+                    throw UnsupportedLayout();
                 if (cell.Page == 0 && (ClosingCategory(cell) || IsCategoryBoundary(cell.Text)) && cell.Spans.Length == 0) throw UnsupportedLayout();
                 if (cell.Spans.Length != 0)
                 {
@@ -1683,6 +1713,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                 SuppressUnsupportedPairs(cells, pageNumber, layout, suppressed);
             if (IsKnownFormPair(cells))
             {
+                if (fields.Any(field => field.Label == "category")) throw UnsupportedLayout();
                 SuppressUnsupportedPairs(cells, pageNumber, layout, suppressed);
                 continue;
             }
@@ -2592,6 +2623,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
                     return label;
                 return normalized[..position];
             }
+            if (position == normalized.Length && position > start && IsReferenceLabel(label)) return label;
             return normalized.Length > label.Length && normalized[label.Length] == ' ' ? label : null;
         }
     }
@@ -3348,7 +3380,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
         {
             var previous = logoutCleanup.GetValueOrDefault(user);
             if (previous is null) logoutCleanup[user] = new([scope]);
-            else logoutCleanup[user] = new([.. previous.Scopes, scope]);
+            else logoutCleanup[user] = new([.. previous.Scopes, scope]) { LastScope = previous.LastScope };
         }
     }
 
@@ -3421,8 +3453,15 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
             {
                 if (BudgetExhausted()) break;
                 Exception? userFailure = null;
-                foreach (var scope in request.Scopes)
+                LogoutScope[] scopes;
+                lock (gate)
                 {
+                    var index = request.LastScope is null ? -1 : Array.IndexOf(request.Scopes, request.LastScope);
+                    scopes = index < 0 ? request.Scopes : [.. request.Scopes.Skip(index + 1), .. request.Scopes.Take(index + 1)];
+                }
+                foreach (var scope in scopes)
+                {
+                    lock (gate) request.LastScope = scope;
                     string[] trips;
                     lock (gate)
                     {
@@ -3595,6 +3634,7 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
     private sealed class LogoutRequest(LogoutScope[] scopes)
     {
         public LogoutScope[] Scopes { get; } = scopes;
+        public LogoutScope? LastScope { get; set; }
     }
     private sealed record RetryState(int Failures, DateTimeOffset Next);
 }
@@ -4051,7 +4091,7 @@ public static class PdfCandidates
         {
             var value = AzurePdfLayoutProvider.NormalizeSpace(label.Trim().TrimEnd(':').Replace('-', ' '));
             var suffix = value.LastIndexOf(' ');
-            if (suffix > 0 && suffix + 1 < value.Length && value[(suffix + 1)..].All(char.IsDigit)) value = value[..suffix];
+            if (suffix > 0 && suffix + 1 < value.Length && value[(suffix + 1)..].TrimStart('#').All(char.IsDigit)) value = value[..suffix];
             return value.ToLowerInvariant() is "booking reference" or "booking ref" or "booking number" or "confirmation number" or "confirmation code" or "passport number" or "passport" or "pnr";
         }
         private static string Canonical(string value) => string.Concat(value.Where(char.IsLetterOrDigit)).ToUpperInvariant();

@@ -50,6 +50,14 @@ public sealed class ApiTests
         var invite = await Invite(factory, ownerSession, trip, "editor");
         var editor = await Redeem(factory, invite.Get("token"), "Synthetic editor");
         var editorSession = Session(factory, editor);
+        var store = factory.Services.GetRequiredService<PdfDraftStore>();
+        var clock = factory.Services.GetRequiredService<TimeProvider>();
+        var unrelatedTrip = TokenService.NewId();
+        var unrelated = store.Pin(unrelatedTrip, "editor", editor.Get("sessionId"));
+        var wrong = await Send(factory, "POST", $"/api/v1/trips/{unrelatedTrip}/sessions/{editor.Get("sessionId")}/revoke", ownerSession, new { });
+        Assert.AreEqual(HttpStatusCode.NotFound, wrong.StatusCode);
+        Assert.IsFalse(store.Admit(unrelatedTrip, [], [], clock.GetUtcNow(), unrelated).Superseded);
+        var scoped = store.Pin(trip, "editor", editor.Get("sessionId"));
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "GET", $"/api/v1/trips/{trip}", editorSession)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "GET", $"/api/v1/trips/{trip}", editorSession)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "PATCH", $"/api/v1/trips/{trip}/content", editorSession, new { title = "Synthetic title", revision = 1 })).StatusCode);
@@ -59,6 +67,7 @@ public sealed class ApiTests
         Assert.AreEqual(HttpStatusCode.Forbidden, (await Send(factory, "PATCH", $"/api/v1/trips/{trip}/content", viewer, new { title = "Denied", revision = 2 })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await Send(factory, "POST", "/api/v1/auth/invites", viewer, new { tripId = trip, role = "viewer" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "POST", $"/api/v1/trips/{trip}/sessions/{editor.Get("sessionId")}/revoke", ownerSession, new { })).StatusCode);
+        Assert.IsTrue(store.Admit(trip, [], [], clock.GetUtcNow(), scoped).Superseded);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", $"/api/v1/trips/{trip}", editorSession)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await Send(factory, "POST", "/api/v1/auth/logout", viewer, new { })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Unauthorized, (await Send(factory, "GET", $"/api/v1/trips/{trip}", viewer)).StatusCode);

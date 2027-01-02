@@ -653,14 +653,18 @@ public sealed class PdfImportTests
 
         credential.Mode = "fail";
         await host.Gateway.Query("INSERT INTO trip_members(trip_id,user_id,role,created_at) SELECT t.id, s.user_id, 'owner', t.created_at FROM trips t JOIN sessions s ON s.revoked_at IS NULL WHERE NOT EXISTS (SELECT 1 FROM trip_members m WHERE m.trip_id=t.id AND m.user_id=s.user_id)", [], default);
+        var ownerUser = (await host.Gateway.Query("SELECT user_id FROM sessions WHERE revoked_at IS NULL", [], default)).First!.Value.Text("user_id");
+        var second = host.Store.Pin(owner.Trip, ownerUser, "other-session");
         var failed = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
             PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
         Assert.AreEqual(0, handler.Calls);
         StringAssert.Contains(await failed.Content.ReadAsStringAsync(), "unavailable");
         Assert.IsFalse((await failed.Content.ReadAsStringAsync()).Contains("pdf_provider_unavailable", StringComparison.Ordinal));
+        Assert.IsTrue(host.Store.Admit(owner.Trip, [], [], host.Clock.GetUtcNow(), second).Superseded);
 
         credential.Mode = "pin";
+        host.Store.Unpin(owner.Trip, ownerUser, second);
         var superseded = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
             PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
         Assert.AreEqual(HttpStatusCode.Conflict, superseded.StatusCode);
@@ -1211,6 +1215,25 @@ public sealed class PdfImportTests
         local.Release.TrySetResult(true);
         var responses = await Task.WhenAll(first, second, third);
         Assert.IsTrue(responses.All(response => response.StatusCode == HttpStatusCode.Created));
+    }
+
+    [TestMethod]
+    public async Task Upload_queue_rejects_when_full_and_releases_after_blocking()
+    {
+        var local = new BlockingLocal();
+        await using var host = await Host.Start(local: local);
+        var owner = await host.Bootstrap();
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
+        var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
+        var active = new[] { host.Send("POST", path, owner, pdf), host.Send("POST", path, owner, pdf) };
+        Assert.IsTrue(await local.BothEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        var queued = Enumerable.Range(0, PdfImportPolicy.MaxQueuedUploads).Select(_ => host.Send("POST", path, owner, pdf)).ToArray();
+        await Task.Delay(300);
+        var rejected = await host.Send("POST", path, owner, pdf);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
+        StringAssert.Contains(await rejected.Content.ReadAsStringAsync(), "pdf_capacity");
+        local.Release.TrySetResult(true);
+        await Task.WhenAll(active.Concat(queued));
     }
 
     [TestMethod]
@@ -5148,6 +5171,35 @@ public sealed class PdfImportTests
               {"rowIndex":0,"columnIndex":3,"content":"flight","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":50,"length":6}]}]}]}}
             """ }));
         Assert.AreEqual("pdf_unsupported_layout", positioned.Code);
+        var header = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[{"content":"Category: flight","spans":[{"offset":0,"length":16}]},
+              {"content":"Destination: LHR","spans":[{"offset":80,"length":16}]}]}],"tables":[{"cells":[
+              {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Destination","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":1,"columnIndex":0,"content":"ground"},
+              {"rowIndex":1,"columnIndex":1,"content":"LHR","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":80,"length":3}]}]}]}}
+            """ }));
+        Assert.AreEqual("pdf_unsupported_layout", header.Code);
+        var mixed = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],"tables":[{"cells":[
+              {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":0,"columnIndex":1,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":1,"columnIndex":0,"content":"Guest","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":1,"columnIndex":1,"content":"Category:","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":2,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":2,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]}]}]}}
+            """ }));
+        Assert.AreEqual("pdf_unsupported_layout", mixed.Code);
+        foreach (var label in new[] { "Passport-123456", "PNR-123456", "Booking reference-123456" })
+        {
+            var value = PdfCandidates.Extract([new(1, ["Category: lodging", label, "Property: 123456"])]);
+            Assert.IsFalse(value.Any(candidate => Leaks(candidate, "123456")), label);
+        }
+        foreach (var label in new[] { "Booking reference #1", "Passport #1", "PNR #1" })
+        {
+            var value = PdfCandidates.Extract([new(1, ["Category: flight", label + ": AB123", "Flight number: AB12"])]);
+            Assert.IsFalse(value.Any(candidate => Leaks(candidate, "AB12")), label);
+        }
     }
 
     [TestMethod]

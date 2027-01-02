@@ -346,7 +346,6 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (access is null) return Http.Error(Http.NotFound);
         if (access != "owner") return Denied("revoke");
         var principal = Http.Principal(context);
-        context.RequestServices.GetRequiredService<PdfDraftStore>().InvalidateSession(sessionId);
         var result = await data.Query(Sql.RevokeMemberSession, [Now, principal.UserId, sessionId, tripId, principal.UserId, tripId], token);
         if (result.First is null) return Http.Error(Http.NotFound);
         context.RequestServices.GetRequiredService<PdfDraftStore>().DeleteTrip(tripId);
