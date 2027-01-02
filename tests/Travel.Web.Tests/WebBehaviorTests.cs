@@ -757,6 +757,7 @@ public sealed class WebBehaviorTests
         await host.Render<Trip>(("Id", "trip"));
         var generation = host.Field<Trip, int>("importGeneration");
         var page = host.Field<Trip, int>("pageGeneration");
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
         if (change == "gate")
         {
             var reconnect = host.Api.BeginReconnect("trip");
@@ -802,6 +803,34 @@ public sealed class WebBehaviorTests
         await pending.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(host.Requests.Count(path => path == "/api/v1/auth/session") > sessions);
         host.Api.EndReconnect("trip", old);
+    }
+
+    [TestMethod]
+    public async Task Trip_import_stale_401_does_not_clear_a_newer_same_user_session()
+    {
+        await using var host = new Host { TripRole = "owner" };
+        await host.Render<Trip>(("Id", "trip"));
+        var generation = host.Field<Trip, int>("importGeneration");
+        var page = host.Field<Trip, int>("pageGeneration");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/auth/session" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var requests = 0;
+        host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/auth/session" ? ++requests == 1 ? 200 : 401 : null;
+        var pending = host.Invoke<Trip>("RevalidateImportAccess", "trip", generation, page);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await host.Api.SessionAsync(false);
+        release.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
     }
 
     [TestMethod]

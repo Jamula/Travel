@@ -1542,7 +1542,13 @@ else if (trip is not null)
             }
             if (!CurrentRequest(tripId, navigation, version, authorization))
             {
-                if (result.Status is 401 or 404) await AccessDenied(tripId, result.Status, navigation, false, version, authorization);
+                if (result.Status == 401)
+                {
+                    reconnectDenialProbe.Value = true;
+                    try { await AccessDenied(tripId, 401, navigation, false, version, authorization); }
+                    finally { reconnectDenialProbe.Value = false; }
+                }
+                else if (result.Status == 404) await AccessDenied(tripId, 404, navigation, false, version, authorization);
                 if (Current(tripId, navigation)) busy = false;
                 return;
             }
@@ -2057,7 +2063,7 @@ else if (trip is not null)
         while (Api.ReconnectWaitAsync(tripId) is { } gate) await gate;
         if (!Current()) return;
         var session = await Api.SessionAsync(false);
-        if (!Current()) return;
+        if (!Current() || session.Code == "stale") return;
         user = session.Value?.UserId;
         importUserId = user;
         if (session.Status == 401 || (session.IsSuccess && user is null))
