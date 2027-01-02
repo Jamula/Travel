@@ -2752,6 +2752,87 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 401)]
+    [DataRow(403, 403)]
+    [DataRow(403, 503)]
+    [DataRow(404, 200)]
+    [DataRow(404, 401)]
+    [DataRow(404, 404)]
+    [DataRow(404, 503)]
+    public async Task Readiness_stale_denial_waits_for_reconnect_after_same_user_session(int initial, int parent)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var readiness = 0;
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return Task.FromResult(JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""));
+            if (path.EndsWith("/readiness") && ++readiness == 1)
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            if (path.EndsWith("/readiness")) return Task.FromResult(JsonResponse("""{"tripId":"trip","entryRequirement":"fresh"}"""));
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)parent));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var reconnect = api.BeginReconnect("trip");
+        var result = api.ReadinessAsync("trip");
+        api.EndReconnect("trip", reconnect);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await api.SessionAsync(false);
+        var held = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
+        await Task.Delay(10);
+        Assert.IsFalse(result.IsCompleted);
+        api.EndReconnect("trip", held);
+        var final = await result.WaitAsync(TimeSpan.FromSeconds(5));
+        if (parent == 200) Assert.AreEqual("fresh", final.Value?.EntryRequirement);
+        else if (parent is 403 or 404) Assert.AreEqual(parent, final.AccessStatus);
+        else if (parent == 401) Assert.AreEqual(401, final.AccessStatus);
+        else Assert.AreEqual(parent, final.Status);
+        Assert.AreEqual(parent is 403 or 404, runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual(parent == 401, runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Readiness_denial_invalidated_at_parent_response_never_purges_private_state(bool staleSession)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var readiness = 0;
+        TravelApi? api = null;
+        api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return Task.FromResult(JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""));
+            if (path.EndsWith("/readiness") && ++readiness == 1)
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            api!.InvalidateReadiness();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var result = api.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (staleSession) await api.SessionAsync(false);
+        var reconnect = api.BeginReconnect("trip");
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        await Task.Delay(10);
+        api.EndReconnect("trip", reconnect);
+        Assert.AreEqual(0, (await result.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.forgetTrip" or "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Document_denial_hides_access_immediately_without_clearing_a_held_reconnect_queue()
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);

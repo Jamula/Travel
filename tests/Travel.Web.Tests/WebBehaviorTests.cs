@@ -715,6 +715,91 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(401, 401)]
+    [DataRow(401, 200)]
+    [DataRow(404, 404)]
+    [DataRow(404, 200)]
+    public async Task Trip_refresh_rechecks_parent_when_manual_ownership_changes_during_404(int parent, int fresh)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        host.Set<Trip>("latestManualRefresh", 1L);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parents = 0;
+        host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" ? ++parents == 1 ? parent : fresh : null;
+        host.ItineraryStatus = 404;
+        host.SessionStatus = fresh == 401 ? 401 : 200;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var refresh = host.Result<Trip, ApiResult<ItineraryResult>>("RefreshCoreOwned", "trip", navigation, version, host.Api.AuthorizationGeneration, 1L);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("latestManualRefresh", 2L);
+        release.SetResult();
+        Assert.AreEqual("stale", (await refresh.WaitAsync(TimeSpan.FromSeconds(5))).Code);
+        Assert.IsTrue(parents >= 2);
+        Assert.AreEqual(fresh == 401, host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+        Assert.AreEqual(fresh == 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_refresh_stops_when_manual_refresh_starts_during_itinerary_read()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/itinerary") && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var refresh = host.Result<Trip, ApiResult<ItineraryResult>>("RefreshCore", "trip", navigation, version, host.Api.AuthorizationGeneration);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("latestManualRefresh", host.Field<Trip, long>("latestManualRefresh") + 1);
+        release.SetResult();
+        Assert.AreEqual("stale", (await refresh.WaitAsync(TimeSpan.FromSeconds(5))).Code);
+    }
+
+    [TestMethod]
+    public async Task Trip_refresh_stops_when_cached_itinerary_read_loses_navigation()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var navigation = host.Field<Trip, int>("navigationVersion");
+        var version = host.Field<Trip, int>("refreshVersion");
+        host.ItineraryStatus = 0;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.itinerary" && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var refresh = host.Result<Trip, ApiResult<ItineraryResult>>("RefreshCore", "trip", navigation, version, host.Api.AuthorizationGeneration);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("navigationVersion", navigation + 1);
+        release.SetResult();
+        Assert.AreEqual(0, (await refresh.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+    }
+
+    [TestMethod]
     public async Task Trip_reconnect_parent_403_hides_immediately_but_keeps_the_held_queue()
     {
         await using var host = new Host();
