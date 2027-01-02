@@ -3374,6 +3374,35 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Replay_403_does_not_clear_queue_when_reconnect_changes_while_authorization_gate_is_held()
+    {
+        var runtime = new PrivateRuntime { Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)] };
+        var started = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        SemaphoreSlim? gate = null;
+        var api = new TravelApi(new HttpClient(new StubHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session") return JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""");
+            await gate!.WaitAsync();
+            started.TrySetResult(Task.CompletedTask);
+            await release.Task;
+            gate.Release();
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        gate = (SemaphoreSlim)typeof(TravelApi).GetField("authorizationGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(api)!;
+        await api.SessionAsync();
+        var old = api.BeginReconnect("trip");
+        var replay = api.ReplayAsync("synthetic-user", "trip", current: () => true);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var newer = api.BeginReconnect("trip");
+        release.SetResult();
+        Assert.AreEqual(401, await replay.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.clearQueue"));
+        api.EndReconnect("trip", old);
+        api.EndReconnect("trip", newer);
+    }
+
+    [TestMethod]
     public async Task Document_denial_revalidates_authorization_before_private_cleanup()
     {
         var runtime = new PrivateRuntime();
