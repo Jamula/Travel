@@ -45,6 +45,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     public event Action<string>? SessionUserChanged;
     public event Action<string, int>? TripAccessDenied;
     public event Action<string>? TripAccessRestored;
+    internal event Action<string>? ReconnectWaitEntered;
     public void NotifySessionRevoked() => SessionRevoked?.Invoke();
     private void NotifyTripAccessDenied(string trip, int status, int? authorization = null)
     {
@@ -201,6 +202,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (await SessionReplaced(generation, false, sessionSequence))
         {
             if (access != 401) return SuppressedDocuments();
+            await WaitForReconnect(trip);
             var session = await SessionAsync(false);
             if (session.Status != 401)
             {
@@ -303,9 +305,13 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (result.Status == 401)
             {
                 TripAccessDenied?.Invoke(trip, 401);
+                var reconnect = ReconnectSequence(trip);
+                await WaitForReconnect(trip, token);
+                if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
                 var session = await SessionAsync(false);
                 if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
                 if (session.Status == 401) return await ReadinessRevoked(result, authorization, Interlocked.Read(ref latestSessionRequest));
+                if (session.IsSuccess && reconnect == ReconnectSequence(trip)) TripAccessRestored?.Invoke(trip);
                 return session.IsSuccess ? new(0, null, null) : new(401, null, result.Error, 401);
             }
             if (result.Status is 403 or 404)
@@ -319,7 +325,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                     if (stale.Status is 403 or 404)
                     {
                         if (!CurrentSession(sessionSequence)) return new(0, null, null);
-                        await ForgetTripAsync(trip, authorization);
+                        await ForgetTripAsync(trip, authorization, current: () => ReadinessCurrent(token, generation, authorization));
                         return new(result.Status, null, result.Error, stale.Status);
                     }
                     return stale.IsSuccess ? await FreshReadiness(trip) : new(stale.Status, null, stale.Error);
@@ -332,7 +338,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 if (parent.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
                 if (parent.Status is 403 or 404)
                 {
-                    await ForgetTripAsync(trip, authorization);
+                    await ForgetTripAsync(trip, authorization, current: () => ReadinessCurrent(token, generation, authorization));
                     return new(result.Status, null, result.Error, parent.Status);
                 }
                 return parent.IsSuccess ? await FreshReadiness(trip) : new(parent.Status, null, parent.Error);
@@ -348,7 +354,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (direct.Status is 403 or 404)
             {
                 NotifyTripAccessDenied(trip, direct.Status, authorization);
-                await ForgetTripAsync(trip, authorization);
+                await ForgetTripAsync(trip, authorization, current: () => ReadinessCurrent(token, generation, authorization));
                 return new(result.Status, null, result.Error, direct.Status);
             }
             if (direct.IsSuccess) return result.Status == 403 ? new(0, null, null) : result with { AccessVerified = true };
@@ -384,7 +390,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (access.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
             if (access.Status is 403 or 404)
             {
-                await ForgetTripAsync(trip, authorization);
+                await ForgetTripAsync(trip, authorization, current: () => ReadinessCurrent(token, generation, authorization));
                 return new(result.Status, result.Value, result.Error, access.Status);
             }
             return result with { AccessVerified = access.IsSuccess };
@@ -501,7 +507,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         }
         finally { authorizationGate.Release(); }
     }
-    public async Task<bool> ForgetTripAsync(string trip, int? generation = null, string? user = null, bool explicitRemoval = false)
+    public async Task<bool> ForgetTripAsync(string trip, int? generation = null, string? user = null, bool explicitRemoval = false, Func<bool>? current = null)
     {
         var authorization = generation ?? AuthorizationGeneration;
         var reconnect = ReconnectSequence(trip);
@@ -510,15 +516,14 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         await authorizationGate.WaitAsync();
         try
         {
-            if (authorization != AuthorizationGeneration || user is not null && observedUser != user) return false;
+            if (authorization != AuthorizationGeneration || user is not null && observedUser != user || current?.Invoke() == false) return false;
             if (explicitRemoval)
             {
                 if (ReconnectOperationAsync(trip) is not null) SupersedeReconnect(trip);
             }
             else if (reconnect != ReconnectSequence(trip) || !active && ReconnectOperationAsync(trip) is not null) return false;
             tripWrites.AddOrUpdate(trip, 1, (_, value) => value + 1);
-            var removed = active && !explicitRemoval ? await PrivateAsync<object?>("forgetTrip", trip, reconnect) : await PrivateAsync<object?>("forgetTrip", trip);
-            return removed is not false;
+            return explicitRemoval ? await PrivateAsync<bool>("forgetTrip", trip) : await PrivateAsync<bool>("forgetTrip", trip, reconnect);
         }
         finally { authorizationGate.Release(); }
     }
@@ -632,6 +637,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         while (!token.IsCancellationRequested && ReconnectWait(trip) is { } pending)
         {
             waited = true;
+            ReconnectWaitEntered?.Invoke(trip);
             try { await pending.WaitAsync(token); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return waited; }
         }
@@ -722,7 +728,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         foreach (var mutation in queue)
         {
             if (!CurrentReplay()) return ReplayResult(0, start);
-            var reconnect = ReconnectOperationAsync(trip) is null ? 0 : ReconnectSequence(trip);
+            var reconnect = ReconnectSequence(trip);
             if (observedUser is null && !sessionDenied)
             {
                 var session = await SessionAsync(false);
@@ -797,8 +803,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         {
             if (!Authorized(user, authorization) || observedUser != user) return false;
             if (reconnect != 0 ? reconnect != ReconnectSequence(trip) : ReconnectOperationAsync(trip) is not null) return false;
-            if (key is null && reconnect != 0) await PrivateAsync<object?>(operation, user, trip, reconnect);
-            else if (key is null) await PrivateAsync<object?>(operation, user, trip);
+            if (key is null) await PrivateAsync<object?>(operation, user, trip, reconnect);
             else await PrivateAsync<object?>(operation, user, trip, key);
             return true;
         }

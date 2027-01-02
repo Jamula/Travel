@@ -110,7 +110,7 @@ test("private offline forgetTrip fences a newer reconnect before storage deletio
     assert.equal((await api.queue("owner", "trip")).length, 1);
     beforeCursor = () => { beforeCursor = null; handlers.get("online")(); };
     await api.forgetTrip("trip", 1);
-    assert.equal(await api.itinerary("trip"), undefined);
+    assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
     assert.equal((await api.queue("owner", "trip")).length, 1);
     await api.forgetTrip("trip", 2);
     assert.equal((await api.queue("owner", "trip")).length, 0);
@@ -123,11 +123,13 @@ test("private offline forgetTrip fences a newer reconnect before storage deletio
     assert.equal((await api.queue("owner", "trip")).length, 0);
     await api.enqueue("owner", "trip", "first", "message", { body: "Synthetic" });
     await api.enqueue("owner", "trip", "second", "message", { body: "Synthetic" });
+    await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
     api.setReconnectTrip("trip");
     let visits = 0;
     beforeCursor = () => { if (++visits === 2) handlers.get("online")(); };
     assert.equal(await api.forgetTrip("trip", 2), false);
     assert.equal((await api.queue("owner", "trip")).length, 2);
+    assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
   } finally {
     if (original) Object.defineProperty(globalThis, "indexedDB", original);
     else delete globalThis.indexedDB;
@@ -304,17 +306,22 @@ function fakeIndexedDB(beforeCursor) {
   const database = {
     objectStoreNames: { contains: name => stores.has(name) },
     createObjectStore(name) { stores.set(name, new Map()); },
-    transaction(name) {
-      const data = stores.get(name);
-      const snapshot = new Map(data);
+    transaction(names) {
+      const selected = typeof names === "string" ? [names] : names;
+      const snapshots = new Map(selected.map(name => [name, new Map(stores.get(name))]));
       let aborted = false;
       const transaction = { abort() {
         aborted = true;
-        data.clear();
-        for (const [key, value] of snapshot) data.set(key, value);
+        for (const [name, snapshot] of snapshots) {
+          const data = stores.get(name);
+          data.clear();
+          for (const [key, value] of snapshot) data.set(key, value);
+        }
         transaction.error = new Error("Synthetic abort");
         setImmediate(() => transaction.onabort?.());
-      }, objectStore: () => ({
+      }, objectStore: name => {
+        const data = stores.get(name);
+        return {
         transaction,
         get(key) { return operation(() => data.get(key)); },
         put(value, key) { return operation(() => data.set(key, value)); },
@@ -334,7 +341,8 @@ function fakeIndexedDB(beforeCursor) {
           queueMicrotask(advance);
           return request;
         }
-      }) };
+        };
+      } };
       setImmediate(() => { if (!aborted && transaction.oncomplete) transaction.oncomplete(); });
       return transaction;
     }

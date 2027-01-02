@@ -1284,6 +1284,18 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Trip_cleanup_rejects_an_obsolete_readiness_lifetime_and_reports_storage_failure()
+    {
+        var runtime = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK))) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        Assert.IsFalse(await api.ForgetTripAsync("trip", current: () => false));
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        runtime.ForgetSucceeds = false;
+        Assert.IsFalse(await api.ForgetTripAsync("trip"));
+        Assert.AreEqual(0L, runtime.Calls.Single(call => call.Identifier == "Travel.forgetTrip").Arguments[1]);
+    }
+
+    [TestMethod]
     public async Task Offline_replay_stops_before_a_mutation_when_the_reconnect_is_no_longer_current()
     {
         var js = new PrivateRuntime();
@@ -2520,6 +2532,13 @@ public sealed class TravelApiTests
 
     private static HttpResponseMessage JsonResponse(string body, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+    private static TaskCompletionSource GateEntry(TravelApi api)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        typeof(TravelApi).GetEvent("ReconnectWaitEntered", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetAddMethod(true)!.Invoke(api, [new Action<string>(_ => entered.TrySetResult())]);
+        return entered;
+    }
 
     private static Login LoginPage(TravelApi api, string token, string name, bool authenticated = false)
     {
@@ -2700,9 +2719,10 @@ public sealed class TravelApiTests
         })) { BaseAddress = new Uri("https://travel.test/") }, js);
         var readiness = api.ReadinessAsync("trip");
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var gate = GateEntry(api);
         var reconnect = api.BeginReconnect("trip");
         pending.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
-        await Task.Delay(100);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsFalse(readiness.IsCompleted);
         api.EndReconnect("trip", reconnect);
         var result = await readiness.WaitAsync(TimeSpan.FromSeconds(5));
@@ -2922,9 +2942,10 @@ public sealed class TravelApiTests
         })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
         var documents = api.DocumentsAsync("trip");
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var gate = GateEntry(api);
         var reconnect = api.BeginReconnect("trip");
         pending.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
-        await Task.Delay(100);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(5));
         api.EndReconnect("trip", reconnect);
         var result = await documents.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(parent == 200 ? initial == 403 ? 0 : initial : parent, result.Status);
@@ -3928,12 +3949,14 @@ public sealed class TravelApiTests
         public List<(string Identifier, object?[] Arguments)> Calls { get; } = [];
         public QueuedMutation[] Queue { get; set; } = [];
         public OfflineItinerary? CachedItinerary { get; set; }
+        public bool ForgetSucceeds { get; set; } = true;
         public Func<string, Task>? Pause { get; set; }
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
         public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
             Calls.Add((identifier, args ?? []));
             if (Pause is not null) await Pause(identifier);
+            if (identifier == "Travel.forgetTrip" && typeof(TValue) == typeof(bool)) return (TValue)(object)ForgetSucceeds;
             if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return (TValue)(object)Queue;
             if (identifier == "Travel.itinerary" && CachedItinerary is not null && typeof(TValue) == typeof(OfflineItinerary)) return (TValue)(object)CachedItinerary;
             return default!;

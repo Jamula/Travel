@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.JSInterop;
@@ -130,9 +131,10 @@ public sealed class ManualReservationClientTests
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
         var list = api.ReservationsAsync("trip");
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var gate = GateEntry(api);
         var reconnect = api.BeginReconnect("trip");
         pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-        await Task.Delay(150);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsFalse(list.IsCompleted);
         api.EndReconnect("trip", reconnect);
         var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
@@ -158,9 +160,10 @@ public sealed class ManualReservationClientTests
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, runtime);
         var list = api.ReservationsAsync("trip");
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var gate = GateEntry(api);
         var reconnect = api.BeginReconnect("trip");
         pending.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-        await Task.Delay(150);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsFalse(list.IsCompleted);
         api.EndReconnect("trip", reconnect);
         var result = await list.WaitAsync(TimeSpan.FromSeconds(5));
@@ -489,6 +492,13 @@ public sealed class ManualReservationClientTests
     }
 
     private static HttpResponseMessage JsonResponse(string value) => new(HttpStatusCode.OK) { Content = new StringContent(value, Encoding.UTF8, "application/json") };
+    private static TaskCompletionSource GateEntry(TravelApi api)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        typeof(TravelApi).GetEvent("ReconnectWaitEntered", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetAddMethod(true)!.Invoke(api, [new Action<string>(_ => entered.TrySetResult())]);
+        return entered;
+    }
 
     private sealed class Runtime : IJSRuntime
     {

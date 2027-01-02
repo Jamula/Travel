@@ -611,6 +611,20 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_inconclusive_reconnect_offers_an_explicit_retry()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        host.SessionStatus = 503;
+        await host.Invoke<Trip>("ReconnectWithSequence", 42L);
+        Assert.Contains("Retry reconnect", await host.Html<Trip>());
+        await host.Invoke<Trip>("RetryReconnect");
+        Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == "Travel.retryReconnect"));
+        host.Api.EndReconnect("trip", 42);
+    }
+
+    [TestMethod]
     public async Task Trip_reconnect_releases_obsolete_navigation_and_signed_out_success_without_replay()
     {
         await using var host = new Host();
@@ -6472,6 +6486,7 @@ public sealed class WebBehaviorTests
             Calls.Add((identifier, args ?? []));
             if (Pause is not null) await Pause(identifier);
             if (ThrowOn.Contains(identifier)) throw new JSException("Synthetic script failure");
+            if (identifier == "Travel.forgetTrip" && typeof(T) == typeof(bool)) return (T)(object)true;
             if (identifier == "Travel.enqueue" && EnqueueFails && typeof(T) == typeof(bool)) return (T)(object)true;
             if (identifier == "TravelFeedback.open" && ThrowOpen) throw new JSException("Synthetic open failure");
             if (identifier == "TravelFeedback.close" && ThrowClose) throw new JSException("Synthetic close failure");

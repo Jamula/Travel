@@ -38,6 +38,11 @@ else if (message is not null)
     <p role="alert">@message</p>
     @if (trip is null && status == 0) { <button type="button" @onclick="ReloadTrip">Retry trip</button> }
 }
+@if (reconnectRetry)
+{
+    <p role="alert">Travel could not reconnect. Retry to replay queued changes.</p>
+    <button type="button" @onclick="RetryReconnect">Retry reconnect</button>
+}
 else if (trip is not null)
 {
     @if (trip.Slug is not null) { <p>@trip.Slug</p> }
@@ -345,6 +350,9 @@ else if (trip is not null)
     private long editRevision;
     private bool busy;
     private bool readinessUnavailable;
+    private bool reconnectRetry;
+    private readonly AsyncLocal<bool> reconnectSessionProbe = new();
+    private readonly AsyncLocal<bool> reconnectDenialProbe = new();
     private int readinessGeneration;
     private string? titleTrip, titleBase;
     private long? titleRevision;
@@ -589,6 +597,10 @@ else if (trip is not null)
         return await ReconnectCoreSequence(sequence);
     }
     private Task<bool> Reconnect(long? sequence) => ReconnectCoreSequence(sequence);
+    private async Task RetryReconnect()
+    {
+        try { await JS.InvokeVoidAsync("Travel.retryReconnect"); } catch (JSException) { }
+    }
     private async Task<bool> ReconnectCoreSequence(long? sequence)
     {
         if (Id.Length == 0 || disposed) return true;
@@ -722,18 +734,25 @@ else if (trip is not null)
         var session = await Api.SessionAsync(false);
         if (session.Status == 401)
         {
-            if (session.Code != "stale" && CurrentRequest(tripId, navigation, version, authorization) && await Api.ClearPrivateAsync(authorization))
-                await AccessDenied(tripId, 401, navigation, true, version, authorization + 1);
-            else
-                await AccessDenied(tripId, 401, navigation, false, version, authorization);
+            reconnectRetry = false;
+            reconnectSessionProbe.Value = true;
+            try
+            {
+                if (session.Code != "stale" && CurrentRequest(tripId, navigation, version, authorization) && await Api.ClearPrivateAsync(authorization))
+                    await AccessDenied(tripId, 401, navigation, true, version, authorization + 1);
+                else await AccessDenied(tripId, 401, navigation, false, version, authorization);
+            }
+            finally { reconnectSessionProbe.Value = false; }
             if (Current(tripId, navigation)) StateHasChanged();
             return true;
         }
         if (!CurrentRequest(tripId, navigation, version, authorization) || !session.IsSuccess)
         {
-            if (Current(tripId, navigation)) StateHasChanged();
-            return !Current(tripId, navigation) || (await Api.OfflineStateAsync(tripId)).Pending == 0;
+            var release = !Current(tripId, navigation) || (await Api.OfflineStateAsync(tripId)).Pending == 0;
+            if (Current(tripId, navigation)) { reconnectRetry = !release; StateHasChanged(); }
+            return release;
         }
+        reconnectRetry = false;
         user = session.Value?.UserId;
         if (user is null)
         {
@@ -769,16 +788,17 @@ else if (trip is not null)
         var outcome = notice;
         var reconnect = pageReconnect;
         var reconnectSequence = Api.ReconnectSequence(tripId);
+        var superseded = false;
         if (Api.ReconnectReplayAsync(tripId) is { IsCompleted: false } replay) await replay;
         else if (reconnect is { } current && current.Trip == tripId)
         {
             var queued = await Api.OfflineStateAsync(tripId);
             if (!CurrentRequest(tripId, navigation, null, authorization) || pageReconnect != reconnect) return;
             if (queued.Pending > 0 && Api.ReconnectWaitAsync(tripId) is { } gate) await gate;
-            else if (queued.Pending == 0) await SupersedePageReconnect(tripId);
+            else if (queued.Pending == 0) { await SupersedePageReconnect(tripId); superseded = true; }
         }
         if (!CurrentRequest(tripId, navigation, null, authorization)) return;
-        if (reconnect is { } captured && pageReconnect != reconnect && Api.ReconnectSequence(tripId) != captured.Sequence) return;
+        if (!superseded && reconnect is { } captured && pageReconnect != reconnect && Api.ReconnectSequence(tripId) != captured.Sequence) return;
         if (Api.ReconnectReplayAsync(tripId) is { IsCompleted: false } remaining) await remaining;
         if (!CurrentRequest(tripId, navigation, null, authorization)) return;
         if (reconnectSequence != Api.ReconnectSequence(tripId) || reconnect is { } owner && pageReconnect != owner) return;
@@ -819,9 +839,12 @@ else if (trip is not null)
         message = access == 403 ? "You do not have permission to view this trip." : null;
         user = null;
         if (access is 403 or 404) await Api.ForgetTripAsync(Id, Api.AuthorizationGeneration);
-        offline = new(false, 0, false);
-        loading = false;
-        StateHasChanged();
+        if (Current(id, navigation))
+        {
+            offline = new(false, 0, false);
+            loading = false;
+            StateHasChanged();
+        }
     }
     private async Task ReadinessRevoked(string id, int navigation, int version, int authorization)
     {
@@ -884,7 +907,9 @@ else if (trip is not null)
         if (!CurrentRequest(id, navigation, version, authorization)) return;
         if (access == 401)
         {
-            await AccessDenied(id, 401, navigation, false, version, authorization);
+            reconnectDenialProbe.Value = true;
+            try { await AccessDenied(id, 401, navigation, false, version, authorization); }
+            finally { reconnectDenialProbe.Value = false; }
             if (Current(id, navigation)) StateHasChanged();
             return;
         }
@@ -1223,6 +1248,8 @@ else if (trip is not null)
         {
             if (authorization is not null && !cleaned && Current(tripId, navigation))
             {
+                if (reconnectDenialProbe.Value && !reconnectSessionProbe.Value)
+                    while (Api.ReconnectWaitAsync(tripId) is { } gateToDispatch) await gateToDispatch;
                 var probeRefresh = refreshVersion;
                 var probeAuthorization = Api.AuthorizationGeneration;
                 var currentSession = await ConfirmedSessionAsync();
@@ -1534,7 +1561,9 @@ else if (trip is not null)
             }
             if (result.Status == 401)
             {
-                await AccessDenied(tripId, 401, navigation, false, version, authorization);
+                reconnectDenialProbe.Value = true;
+                try { await AccessDenied(tripId, 401, navigation, false, version, authorization); }
+                finally { reconnectDenialProbe.Value = false; }
                 if (CurrentRequest(tripId, navigation, version, authorization) && trip is not null) itineraryError = result.Error ?? "The itinerary could not be saved. Please try again.";
                 if (Current(tripId, navigation)) busy = false;
                 return;
@@ -1913,6 +1942,7 @@ else if (trip is not null)
                         if (Api.ReconnectWaitAsync(tripId) is { } gate) await gate;
                         if (!CurrentImport(tripId, owner, generation)) await AccessDenied(tripId, 401, navigation, false, version, authorization);
                         if (CurrentImport(tripId, owner, generation)) await HandleImportAuthorization(401, tripId);
+                        _ = ObserveRemaining();
                         return;
                     }
                     if (access == 404)
@@ -1945,6 +1975,11 @@ else if (trip is not null)
                         await task;
                         var status = task == itineraryTask ? itineraryTask.Result.Status : historyTask.Result.Status;
                         if (status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
+                        else if (status == 404)
+                        {
+                            var parent = await Api.RecheckedTripAccess(tripId);
+                            if (parent.Status is 401 or 404) await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
+                        }
                     }
                 }
                 async Task<bool> HandleImportParent()
@@ -2028,6 +2063,7 @@ else if (trip is not null)
         if (session.Status == 401 || (session.IsSuccess && user is null))
         {
             if (session.Status == 401) await AccessDenied(tripId, 401, navigationVersion, false);
+            if (!Current()) return;
             status = 401;
             offline = new(false, 0, false);
             trip = null;
@@ -2035,6 +2071,7 @@ else if (trip is not null)
         var result = await Api.TripAsync(tripId, false);
         if (!Current()) return;
         if (result.Status is 401 or 404) await AccessDenied(tripId, result.Status, navigationVersion, false);
+        if (!Current()) return;
         if (session.Status == 401 || (session.IsSuccess && user is null)) return;
         if (!session.IsSuccess)
         {
