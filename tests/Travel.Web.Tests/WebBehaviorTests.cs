@@ -625,6 +625,19 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_unavailable_offline_storage_keeps_reconnect_retry_gated()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Runtime.OfflineUnavailable = true;
+        host.SessionStatus = 503;
+        Assert.IsFalse(await host.Result<Trip, bool>("ReconnectWithSequence", 42L));
+        Assert.IsTrue(host.Field<Trip, bool>("reconnectRetry"));
+        Assert.IsNotNull(host.Api.ReconnectWaitAsync("trip"));
+        host.Api.EndReconnect("trip", 42);
+    }
+
+    [TestMethod]
     public async Task Trip_reconnect_retry_prompt_preserves_the_loading_and_trip_render_chain()
     {
         await using var host = new Host();
@@ -643,7 +656,7 @@ public sealed class WebBehaviorTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public async Task Trip_readiness_checklist_403_preserves_page_unless_reconnect_confirms_denial(bool reconnecting)
+    public async Task Trip_readiness_checklist_403_forwards_denial_with_or_without_reconnect(bool reconnecting)
     {
         await using var host = new Host();
         await host.Render<Trip>(("Id", "trip"));
@@ -652,7 +665,7 @@ public sealed class WebBehaviorTests
         var pending = host.Invoke<Trip>("ReadinessChecklistDenied", "trip", 403);
         if (reconnecting) host.Api.EndReconnect("trip", reconnect);
         await pending.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.AreEqual(!reconnecting, host.Field<Trip, TripSummary>("trip") is not null);
+        Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
     }
 
     [TestMethod]
@@ -772,6 +785,31 @@ public sealed class WebBehaviorTests
         Assert.IsNull(host.Field<Trip, TripSummary>("trip"));
         release.SetResult();
         await check.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task Trip_reopened_same_trip_preserves_restored_parent_after_a_stale_404()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parents = 0;
+        host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" ? ++parents == 1 ? 404 : 200 : null;
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var check = host.Invoke<Trip>("CheckReconnectAccess");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        release.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
     }
 
     [TestMethod]
@@ -6821,6 +6859,7 @@ public sealed class WebBehaviorTests
         public object Feedback { get; set; } = new { enabled = true };
         public string FeedbackUrl { get; set; } = "https://github.com/Jamula/Travel/issues/123";
         public bool OfflineEnabled { get; set; }
+        public bool OfflineUnavailable { get; set; }
         public OfflineItinerary? CachedItinerary { get; set; }
         public bool ThrowOpen { get; set; }
         public bool ThrowClose { get; set; }
@@ -6844,6 +6883,7 @@ public sealed class WebBehaviorTests
             if (identifier == "TravelFeedback.open") return JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(Feedback), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
             if (identifier == "TravelFeedback.submit") return (T)(object)FeedbackUrl;
             if (identifier == "Travel.queue" && typeof(T) == typeof(QueuedMutation[])) return (T)(object)Queue;
+            if (identifier == "Travel.offlineState" && OfflineUnavailable) return default!;
             if (identifier == "Travel.itinerary" && typeof(T) == typeof(OfflineItinerary)) return (T)(object)CachedItinerary!;
             if (identifier == "Travel.dequeue") Queue = Queue.Where(item => item.Key != (string)args![2]!).ToArray();
             if (identifier == "Travel.offlineState" && typeof(T) == typeof(OfflineState)) return (T)(object)new OfflineState(OfflineEnabled, Queue.Length, Queue.Any(item => item.Conflict));

@@ -3641,6 +3641,15 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Replay_unavailable_private_queue_is_not_treated_as_empty()
+    {
+        var runtime = new PrivateRuntime { QueueUnavailable = true };
+        var api = new TravelApi(new HttpClient(new StubHandler((_, _) => JsonResponse("{}"))) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        Assert.AreEqual(-1, await api.ReplayAsync("synthetic-user", "trip", current: () => true));
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.reconnectReadinessReady"));
+    }
+
+    [TestMethod]
     public async Task Replay_obsolete_403_never_clears_a_newer_reconnect_queue()
     {
         var runtime = new PrivateRuntime { Queue = [new("queued", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)] };
@@ -3950,6 +3959,7 @@ public sealed class TravelApiTests
         public QueuedMutation[] Queue { get; set; } = [];
         public OfflineItinerary? CachedItinerary { get; set; }
         public bool ForgetSucceeds { get; set; } = true;
+        public bool QueueUnavailable { get; set; }
         public Func<string, Task>? Pause { get; set; }
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
         public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
@@ -3957,6 +3967,7 @@ public sealed class TravelApiTests
             Calls.Add((identifier, args ?? []));
             if (Pause is not null) await Pause(identifier);
             if (identifier == "Travel.forgetTrip" && typeof(TValue) == typeof(bool)) return (TValue)(object)ForgetSucceeds;
+            if (identifier == "Travel.queue" && QueueUnavailable) return default!;
             if (identifier == "Travel.queue" && typeof(TValue) == typeof(QueuedMutation[])) return (TValue)(object)Queue;
             if (identifier == "Travel.itinerary" && CachedItinerary is not null && typeof(TValue) == typeof(OfflineItinerary)) return (TValue)(object)CachedItinerary;
             return default!;

@@ -535,7 +535,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (status == 401) await ClearPrivateAsync();
         else if (status == 404) await ForgetTripAsync(trip);
     }
-    public async Task<OfflineState> OfflineStateAsync(string trip) => await PrivateAsync<OfflineState>("offlineState", trip) ?? new OfflineState(false, 0, false);
+    public Task<OfflineState?> OfflineStateKnownAsync(string trip) => PrivateAsync<OfflineState>("offlineState", trip);
+    public async Task<OfflineState> OfflineStateAsync(string trip) => await OfflineStateKnownAsync(trip) ?? new OfflineState(false, 0, false);
     public Task<bool> ClearPrivateAsync(int? generation = null)
     {
         if (generation is not null && generation != AuthorizationGeneration) return Task.FromResult(false);
@@ -724,7 +725,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         if (js is null || !CurrentReplay()) return 0;
         if (current is null && ReconnectOperationAsync(trip) is not null) return 0;
         var start = Stopwatch.GetTimestamp();
-        var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
+        var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip);
+        if (queue is null) return ReplayResult(-1, start);
         if (current is null && !CurrentReplay()) return ReplayResult(0, start);
         if (!queue.Any(mutation => mutation.Operation is "message" or "trip.edit" or "message.edit")) ReconnectReady(trip, current);
         var done = 0;
