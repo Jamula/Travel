@@ -762,7 +762,7 @@ else if (trip is not null)
             return release;
         }
         if (Current(tripId, navigation) && Owned()) reconnectRetry = false;
-        user = session.Value?.UserId;
+        user = session.Value!.UserId;
         if (user is null)
         {
             if (Current(tripId, navigation)) StateHasChanged();
@@ -772,8 +772,8 @@ else if (trip is not null)
         var replay = ReplayQueued(() => CurrentRequest(tripId, navigation, version, authorization));
         if (pageReconnect is { } current && current.Trip == tripId) Api.TrackReconnectReplay(tripId, current.Sequence, replay);
         await replay;
-        if (!Current(tripId, navigation) || authorization != Api.AuthorizationGeneration ||
-            owned is not null && pageReconnect != owned) return true;
+        if (!Current(tripId, navigation) || authorization != Api.AuthorizationGeneration) return true;
+        if (owned is not null && pageReconnect != owned) return true;
         var outcome = notice;
         await LoadParameters(preserveReconnect: true);
         if (outcome is not null && Current(tripId, navigation)) notice = outcome;

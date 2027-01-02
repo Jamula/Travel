@@ -720,6 +720,38 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_title_edit_handles_missing_offline_state_and_stale_401()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("offline", null);
+        host.Set<Trip>("title", "Synthetic title");
+        await host.Invoke<Trip>("EditTrip");
+        Assert.AreEqual("Trip title saved.", host.Field<Trip, string>("notice"));
+
+        await using var stale = new Host();
+        await stale.Render<Trip>(("Id", "trip"));
+        stale.Set<Trip>("title", "Synthetic title");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        stale.PauseRequest = async (path, method) =>
+        {
+            if (path.EndsWith("/collaboration") && method == HttpMethod.Patch && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        stale.MutationStatus = 401;
+        var edit = stale.Invoke<Trip>("EditTrip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        stale.Set<Trip>("navigationVersion", stale.Field<Trip, int>("navigationVersion") + 1);
+        release.SetResult();
+        await edit.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(stale.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Trip_confirmed_parent_404_hides_before_storage_cleanup_completes()
     {
         await using var host = new Host();
