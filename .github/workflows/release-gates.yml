@@ -2,6 +2,8 @@ name: Release gates
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -17,6 +19,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   release-gates:
     name: release-gates
@@ -28,7 +34,7 @@ jobs:
         id: checkout
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_SHA: ${{ github.sha }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           REQUESTED_REF: ${{ inputs.ref }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -92,8 +98,6 @@ jobs:
       - name: Install Playwright Chromium
         working-directory: infra/worker
         run: npx playwright install --with-deps chromium
-      - name: First-run browser workflow
-        run: npm --prefix infra/worker run test:e2e -- --grep "first owner can bootstrap"
       - name: Browser, MCP compatibility and performance gates
         run: npm --prefix infra/worker run test:release
       - name: Validate Wrangler configuration

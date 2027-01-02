@@ -128,6 +128,30 @@ public sealed class ComponentBaselineCoverageTests
     }
 
     [TestMethod]
+    public void Reservation_editor_successful_edit_refreshes_list_and_resets_the_editable_status()
+    {
+        using var fixture = new Fixture();
+        fixture.Reservations = [Reservation("editable") with { Status = "optional" }];
+        var component = fixture.Context.Render<ReservationEditor>(parameters => parameters.Add(p => p.Trip, "trip").Add(p => p.Role, "editor"));
+        component.Find("li button").Click();
+        Assert.AreEqual("optional", component.Find("#reservation-status").GetAttribute("value") ?? component.Find("#reservation-status option[value='optional']").GetAttribute("value"));
+        component.Find("#reservation-title").Change("Updated reservation");
+        component.Find("#reservation-status").Change("unverified");
+        fixture.ReservationMutation = (200, JsonSerializer.Serialize(Reservation("editable") with { Title = "Updated reservation", Revision = 8 }, Json));
+        fixture.Reservations = [Reservation("editable") with { Title = "Updated reservation", Revision = 8 }];
+        component.Find("form").Submit();
+        var edit = fixture.Requests.Single(request => request.Method == HttpMethod.Patch);
+        Assert.AreEqual("/api/v1/trips/trip/reservations/editable", edit.Path);
+        Assert.AreEqual(7, edit.Body!.Value.GetProperty("revision").GetInt64());
+        Assert.AreEqual("unverified", edit.Body.Value.GetProperty("status").GetString());
+        Assert.IsTrue(component.Markup.Contains("Updated reservation"));
+        Assert.IsTrue(component.Markup.Contains("Reservation metadata saved; the external booking was not changed."));
+        Assert.AreEqual("", component.Find("#reservation-title").GetAttribute("value") ?? "");
+        Assert.AreEqual("unverified", component.Find("#reservation-status").GetAttribute("value") ?? component.Find("#reservation-status option[value='unverified']").GetAttribute("value"));
+        Assert.AreEqual("Add reservation", component.Find("button[type='submit']").TextContent);
+    }
+
+    [TestMethod]
     public async Task Reservation_editor_refresh_discards_superseded_responses_and_denies_only_current_access()
     {
         using var fixture = new Fixture();
@@ -442,8 +466,18 @@ public sealed class ComponentBaselineCoverageTests
         var component = owner.Context.Render<Help>();
         component.Find("form").Submit();
         Assert.AreEqual("synthetic-token", component.Find("#mcp-token").GetAttribute("value"));
+        Assert.AreEqual("Revoke this token", component.FindAll("button")[1].TextContent);
         component.FindAll("button")[1].Click();
         Assert.AreEqual(0, owner.Requests.Count(request => request.Method == HttpMethod.Delete));
+        Assert.AreEqual("synthetic-token", component.Find("#mcp-token").GetAttribute("value"));
+
+        owner.Grant = (200, """{"id":"grant","token":"synthetic-token"}""");
+        component.Find("form").Submit();
+        component.FindAll("button")[1].Click();
+        var revocation = owner.Requests.Single(request => request.Method == HttpMethod.Delete);
+        Assert.AreEqual("/api/v1/mcp/authorizations/grant", revocation.Path);
+        Assert.AreEqual(0, component.FindAll("#mcp-token").Count);
+        Assert.IsTrue(component.Markup.Contains("MCP token revoked."));
     }
 
     [TestMethod]
