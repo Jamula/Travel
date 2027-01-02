@@ -911,6 +911,12 @@ else if (trip is not null)
                 var queued = await Api.OfflineStateAsync(tripId);
                 bool Owned() => pageReconnect == reconnect || pageReconnect is null && Api.ReconnectSequence(tripId) == current.Sequence;
                 if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned()) return RefreshStale(manual);
+                if (Api.ReconnectReplayAsync(tripId) is { IsCompleted: false } tracked)
+                {
+                    await tracked;
+                    if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned() || manual is not null && manual != latestManualRefresh) return RefreshStale(manual);
+                    return await RefreshCoreOwned(tripId, navigation, refreshVersion, authorization, manual ?? automatic);
+                }
                 if (queued.Pending > 0 && Api.ReconnectWaitAsync(tripId) is { } gate)
                 {
                     await gate;
@@ -919,8 +925,11 @@ else if (trip is not null)
                     if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned() || manual is not null && manual != latestManualRefresh) return new(0, null, null, Code: "stale");
                     return await RefreshCoreOwned(tripId, navigation, refreshVersion, authorization, manual ?? automatic);
                 }
-                await SupersedePageReconnect(tripId);
-                if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned()) return RefreshStale(manual);
+                if (queued.Pending == 0)
+                {
+                    await SupersedePageReconnect(tripId);
+                    if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned()) return RefreshStale(manual);
+                }
             }
             if (manual is not null && manual != latestManualRefresh) return new(0, null, null, Code: "stale");
             return await RefreshCoreOwned(tripId, navigation, preserveReconnect ? refreshVersion : ++refreshVersion, authorization, manual ?? automatic);
@@ -2010,7 +2019,7 @@ else if (trip is not null)
     private async Task RevalidateImportAccess(string tripId, int generation, int page)
     {
         bool Current() => generation == importGeneration && page == pageGeneration && Id == tripId && importTripId == tripId;
-        if (Api.ReconnectWaitAsync(tripId) is { } gate) await gate;
+        while (Api.ReconnectWaitAsync(tripId) is { } gate) await gate;
         if (!Current()) return;
         var session = await Api.SessionAsync(false);
         if (!Current()) return;

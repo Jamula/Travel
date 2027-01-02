@@ -67,23 +67,33 @@ async function clearPrivate() {
 async function activeUser() { return await privateOperation("state", "readonly", store => store.get("active")); }
 async function clearQueue(user, trip, sequence) {
   if (!user) user = await activeUser();
-  if (!user || await activeUser() !== user || !reconnectOwned(trip, sequence)) return;
-  await privateOperation("queue", "readwrite", store => {
-    const request = store.openCursor();
-    request.onsuccess = () => {
-      if (!reconnectOwned(trip, sequence)) return;
-      const cursor = request.result;
-      if (cursor) { if (cursor.value.user === user && cursor.value.trip === trip) cursor.delete(); cursor.continue(); }
-    };
-  });
+  if (!user || await activeUser() !== user || !reconnectOwned(trip, sequence)) return false;
+  try {
+    await privateOperation("queue", "readwrite", store => {
+      const request = store.openCursor();
+      request.onsuccess = () => {
+        if (!reconnectOwned(trip, sequence)) {
+          const transaction = request.transaction ?? store.transaction;
+          if (transaction?.abort) transaction.abort();
+          return;
+        }
+        const cursor = request.result;
+        if (cursor) { if (cursor.value.user === user && cursor.value.trip === trip) cursor.delete(); cursor.continue(); }
+      };
+    });
+    return true;
+  } catch (error) {
+    if (!reconnectOwned(trip, sequence)) return false;
+    throw error;
+  }
 }
 async function forgetTrip(user, trip, sequence) {
   if (!user) user = await activeUser();
-  if (!user || !reconnectOwned(trip, sequence)) return;
+  if (!user || !reconnectOwned(trip, sequence)) return false;
   await privateOperation("itineraries", "readwrite", store => {
     if (reconnectOwned(trip, sequence)) store.delete(tripKey(user, trip));
   });
-  await clearQueue(user, trip, sequence);
+  return await clearQueue(user, trip, sequence);
 }
 globalThis.Travel = {
   invitationToken() { try { return sessionStorage.getItem("travel.invitation"); } catch { return null; } },
@@ -101,7 +111,7 @@ globalThis.Travel = {
     if (active !== user) await privateOperation("state", "readwrite", store => store.put(user, "active"));
   },
   async clearPrivate() { await clearPrivate(); },
-  async forgetTrip(trip, sequence) { await forgetTrip(null, trip, sequence); },
+  async forgetTrip(trip, sequence) { return await forgetTrip(null, trip, sequence); },
   async saveItinerary(user, trip, entries) {
     await this.setUser(user);
     await privateOperation("state", "readwrite", store => store.put(user, "active"));

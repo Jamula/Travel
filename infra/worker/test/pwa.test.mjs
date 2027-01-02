@@ -121,6 +121,13 @@ test("private offline forgetTrip fences a newer reconnect before storage deletio
     await api.forgetTrip("trip", 2);
     assert.equal(await api.itinerary("trip"), undefined);
     assert.equal((await api.queue("owner", "trip")).length, 0);
+    await api.enqueue("owner", "trip", "first", "message", { body: "Synthetic" });
+    await api.enqueue("owner", "trip", "second", "message", { body: "Synthetic" });
+    api.setReconnectTrip("trip");
+    let visits = 0;
+    beforeCursor = () => { if (++visits === 2) handlers.get("online")(); };
+    assert.equal(await api.forgetTrip("trip", 2), false);
+    assert.equal((await api.queue("owner", "trip")).length, 2);
   } finally {
     if (original) Object.defineProperty(globalThis, "indexedDB", original);
     else delete globalThis.indexedDB;
@@ -299,7 +306,16 @@ function fakeIndexedDB(beforeCursor) {
     createObjectStore(name) { stores.set(name, new Map()); },
     transaction(name) {
       const data = stores.get(name);
-      const transaction = { objectStore: () => ({
+      const snapshot = new Map(data);
+      let aborted = false;
+      const transaction = { abort() {
+        aborted = true;
+        data.clear();
+        for (const [key, value] of snapshot) data.set(key, value);
+        transaction.error = new Error("Synthetic abort");
+        setImmediate(() => transaction.onabort?.());
+      }, objectStore: () => ({
+        transaction,
         get(key) { return operation(() => data.get(key)); },
         put(value, key) { return operation(() => data.set(key, value)); },
         delete(key) { return operation(() => data.delete(key)); },
@@ -310,7 +326,7 @@ function fakeIndexedDB(beforeCursor) {
           const keys = [...data.keys()];
           let index = 0;
           const advance = () => {
-            if (index === 0) beforeCursor?.();
+            beforeCursor?.();
             const key = keys[index++];
             request.result = key === undefined ? null : { value: data.get(key), delete: () => data.delete(key), continue: () => queueMicrotask(advance) };
             if (request.onsuccess) request.onsuccess();
@@ -319,7 +335,7 @@ function fakeIndexedDB(beforeCursor) {
           return request;
         }
       }) };
-      setImmediate(() => { if (transaction.oncomplete) transaction.oncomplete(); });
+      setImmediate(() => { if (!aborted && transaction.oncomplete) transaction.oncomplete(); });
       return transaction;
     }
   };

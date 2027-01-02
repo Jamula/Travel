@@ -517,9 +517,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             }
             else if (reconnect != ReconnectSequence(trip) || !active && ReconnectOperationAsync(trip) is not null) return false;
             tripWrites.AddOrUpdate(trip, 1, (_, value) => value + 1);
-            if (active && !explicitRemoval) await PrivateAsync<object?>("forgetTrip", trip, reconnect);
-            else await PrivateAsync<object?>("forgetTrip", trip);
-            return true;
+            var removed = active && !explicitRemoval ? await PrivateAsync<object?>("forgetTrip", trip, reconnect) : await PrivateAsync<object?>("forgetTrip", trip);
+            return removed is not false;
         }
         finally { authorizationGate.Release(); }
     }
