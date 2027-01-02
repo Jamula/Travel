@@ -773,6 +773,8 @@ public sealed class WebBehaviorTests
     [TestMethod]
     [DataRow(403, false)]
     [DataRow(403, true)]
+    [DataRow(401, false)]
+    [DataRow(404, false)]
     [DataRow(200, false)]
     [DataRow(503, true)]
     public async Task Trip_stale_reconnect_403_rechecks_current_parent_after_a_page_generation_change(int fresh, bool navigate)
@@ -783,6 +785,7 @@ public sealed class WebBehaviorTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var parents = 0;
         host.StatusOverride = request => request.RequestUri!.AbsolutePath == "/api/v1/trips/trip" ? ++parents <= 2 ? 403 : fresh : null;
+        host.SessionStatus = fresh == 401 ? 401 : 200;
         host.PauseRequest = async (path, method) =>
         {
             if (path == "/api/v1/trips/trip" && method == HttpMethod.Get && !started.Task.IsCompleted)
@@ -797,7 +800,8 @@ public sealed class WebBehaviorTests
         else host.Set<Trip>("pageVersion", host.Field<Trip, int>("pageVersion") + 1);
         release.SetResult();
         await check.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.AreEqual(fresh == 403, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual(fresh is 403 or 404, host.Runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual(fresh == 401, host.Runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
     }
 
     [TestMethod]

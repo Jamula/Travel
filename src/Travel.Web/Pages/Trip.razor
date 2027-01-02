@@ -732,7 +732,7 @@ else if (trip is not null)
         if (!CurrentRequest(tripId, navigation, version, authorization) || !session.IsSuccess)
         {
             if (Current(tripId, navigation)) StateHasChanged();
-            return !Current(tripId, navigation) || session.IsSuccess || (await Api.OfflineStateAsync(tripId)).Pending == 0;
+            return !Current(tripId, navigation) || (await Api.OfflineStateAsync(tripId)).Pending == 0;
         }
         user = session.Value?.UserId;
         if (user is null)
