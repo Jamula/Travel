@@ -93,32 +93,37 @@ test("private offline data is opt-in, isolated across users, and purged with rev
 });
 
 test("private offline forgetTrip fences a newer reconnect before storage deletion and cursor cleanup", async () => {
-  const source = await readFile(new URL("../../../src/Travel.Web/wwwroot/app.js", import.meta.url), "utf8");
-  const handlers = new Map();
+  const { api, handlers, restore } = await reconnectHarness();
   let beforeCursor;
   const indexedDB = fakeIndexedDB(() => beforeCursor?.());
-  const global = { indexedDB, navigator: {}, addEventListener(name, callback) { handlers.set(name, callback); }, location: { protocol: "http:", hostname: "travel.test" }, Blazor: { start() {} } };
-  vm.runInNewContext(source, { globalThis: global, indexedDB, location: global.location, Blazor: global.Blazor, Date, Set, Promise, Error });
-  const api = global.Travel;
-  api.listenReconnect({ invokeMethodAsync() { return Promise.resolve(); } });
-  await api.setUser("owner");
-  await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
-  await api.enqueue("owner", "trip", "key", "message", { body: "Synthetic" });
-  handlers.get("online")();
-  await api.forgetTrip("trip", 0);
-  assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
-  assert.equal((await api.queue("owner", "trip")).length, 1);
-  beforeCursor = () => { beforeCursor = null; handlers.get("online")(); };
-  await api.forgetTrip("trip", 1);
-  assert.equal(await api.itinerary("trip"), undefined);
-  assert.equal((await api.queue("owner", "trip")).length, 1);
-  await api.forgetTrip("trip", 2);
-  assert.equal((await api.queue("owner", "trip")).length, 0);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", { configurable: true, writable: true, value: indexedDB });
+  try {
+    api.listenReconnect({ invokeMethodAsync() { return Promise.resolve(); } });
+    await api.setUser("owner");
+    await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
+    await api.enqueue("owner", "trip", "key", "message", { body: "Synthetic" });
+    handlers.get("online")();
+    await api.forgetTrip("trip", 0);
+    assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
+    assert.equal((await api.queue("owner", "trip")).length, 1);
+    beforeCursor = () => { beforeCursor = null; handlers.get("online")(); };
+    await api.forgetTrip("trip", 1);
+    assert.equal(await api.itinerary("trip"), undefined);
+    assert.equal((await api.queue("owner", "trip")).length, 1);
+    await api.forgetTrip("trip", 2);
+    assert.equal((await api.queue("owner", "trip")).length, 0);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else delete globalThis.indexedDB;
+    api.stopReconnect();
+    restore();
+  }
 });
 
 let savedHarness;
 async function reconnectHarness() {
-  const handlers = new Map(), documentHandlers = new Map(), timers = new Map();
+  const { handlers, documentHandlers, timers } = savedHarness ?? { handlers: new Map(), documentHandlers: new Map(), timers: new Map() };
   const document = { hidden: false, addEventListener(name, callback) { documentHandlers.set(name, callback); } };
   const originals = new Map();
   const replace = (name, value) => {
@@ -289,7 +294,7 @@ function fakeIndexedDB(beforeCursor) {
           return request;
         }
       }) };
-      setTimeout(() => { if (transaction.oncomplete) transaction.oncomplete(); }, 0);
+      setImmediate(() => { if (transaction.oncomplete) transaction.oncomplete(); });
       return transaction;
     }
   };

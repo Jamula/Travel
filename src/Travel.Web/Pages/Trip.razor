@@ -631,12 +631,6 @@ else if (trip is not null)
                 if (captured.Status is 401 or 404) await AccessDenied(tripId, captured.Status, navigation, false, version, authorization);
                 else if (captured.Status == 403 && authorization == Api.AuthorizationGeneration) await Api.ForgetTripAsync(tripId, authorization);
             }
-            else if (parent.Status == 403)
-            {
-                var captured = await Api.RecheckedTripAccess(tripId);
-                if (captured.Status is 401 or 404) await AccessDenied(tripId, captured.Status, navigation, false, version, authorization);
-                else if (captured.Status == 403 && authorization == Api.AuthorizationGeneration) await Api.ForgetTripAsync(tripId, authorization);
-            }
             return;
         }
         if (!CurrentRequest(tripId, navigation, version, authorization) || page != pageVersion)
@@ -959,12 +953,7 @@ else if (trip is not null)
         if (manual is null && latestManualRefresh != manualAtStart) return new(0, null, null, Code: "stale");
         if (ObsoleteManual())
         {
-            if (itineraryResult.Status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
-            else if (itineraryResult.Status == 404)
-            {
-                var access = await Api.RecheckedTripAccess(tripId);
-                if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
-            }
+            await RecheckObsoleteChild(itineraryResult.Status);
             return new(0, null, null, Code: "stale");
         }
         if (itineraryResult.Status == 0)
@@ -1006,25 +995,6 @@ else if (trip is not null)
         }
         else if (itineraryResult.Status == 401 && await AccessDenied(tripId, itineraryResult.Status, navigation, false, version, authorization)) return itineraryResult;
         if (!CurrentRefresh()) return itineraryResult;
-        if (itineraryResult.Status == 401)
-        {
-            status = itineraryResult.Status;
-            trip = null;
-            itineraryOwner = null;
-            message = null;
-            notice = null;
-            itinerary = null;
-            itineraryDetails = null;
-            offline = new(false, 0, false);
-            messages = null;
-            history = null;
-            conflicts = null;
-            title = null;
-            CancelEdit();
-            editRevision = 0;
-            ResetItinerary();
-            return itineraryResult;
-        }
         if (itineraryResult.IsSuccess && itineraryResult.Value is not null)
         {
             itineraryDetails = itineraryResult.Value.Itinerary;
@@ -1034,15 +1004,7 @@ else if (trip is not null)
         var messageResult = await Api.MessagesAsync(tripId, false);
         if (ObsoleteManual())
         {
-            if (messageResult.Status is 401 or 404)
-            {
-                if (messageResult.Status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
-                else
-                {
-                    var access = await Api.RecheckedTripAccess(tripId);
-                    if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
-                }
-            }
+            await RecheckObsoleteChild(messageResult.Status);
             return new(0, null, null, Code: "stale");
         }
         if (await AccessDenied(tripId, messageResult.Status, navigation, false, version, authorization)) return itineraryResult;
@@ -1051,15 +1013,7 @@ else if (trip is not null)
         var historyResult = await Api.HistoryAsync(tripId, false);
         if (ObsoleteManual())
         {
-            if (historyResult.Status is 401 or 404)
-            {
-                if (historyResult.Status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
-                else
-                {
-                    var access = await Api.RecheckedTripAccess(tripId);
-                    if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
-                }
-            }
+            await RecheckObsoleteChild(historyResult.Status);
             return new(0, null, null, Code: "stale");
         }
         if (await AccessDenied(tripId, historyResult.Status, navigation, false, version, authorization)) return itineraryResult;
@@ -1068,21 +1022,23 @@ else if (trip is not null)
         var conflictResult = await Api.ConflictsAsync(tripId, false);
         if (ObsoleteManual())
         {
-            if (conflictResult.Status is 401 or 404)
-            {
-                if (conflictResult.Status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
-                else
-                {
-                    var access = await Api.RecheckedTripAccess(tripId);
-                    if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
-                }
-            }
+            await RecheckObsoleteChild(conflictResult.Status);
             return new(0, null, null, Code: "stale");
         }
         if (await AccessDenied(tripId, conflictResult.Status, navigation, false, version, authorization)) return itineraryResult;
         if (!CurrentRefresh()) return itineraryResult;
         conflicts = conflictResult.Value;
         return itineraryResult;
+
+        async Task RecheckObsoleteChild(int status)
+        {
+            if (status == 401) await AccessDenied(tripId, 401, navigation, false, version, authorization);
+            else if (status == 404)
+            {
+                var access = await Api.RecheckedTripAccess(tripId);
+                if (access.Status is 401 or 404) await AccessDenied(tripId, access.Status, navigation, false, version, authorization);
+            }
+        }
     }
     private Task<bool> RefreshArchiveEntries(string tripId, int version) => RefreshArchiveEntriesOwned(tripId, version, null);
     private async Task<bool> RefreshArchiveEntriesOwned(string tripId, int version, long? manual)
