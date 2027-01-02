@@ -646,7 +646,7 @@ else if (trip is not null)
                     if (Current(tripId, navigation)) StateHasChanged();
                     return;
                 }
-                if (current.Status == 403 && CurrentRequest(tripId, navigation, probeVersion, probeAuthorization))
+                if (current.Status == 403 && page == pageVersion && CurrentRequest(tripId, navigation, probeVersion, probeAuthorization))
                 {
                     OnTripAccessDenied(tripId, 403);
                     if (Api.ReconnectWaitAsync(tripId) is null) await Api.ForgetTripAsync(tripId, probeAuthorization);

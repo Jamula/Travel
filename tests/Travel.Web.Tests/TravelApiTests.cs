@@ -2710,6 +2710,48 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(403, 200)]
+    [DataRow(403, 403)]
+    [DataRow(403, 404)]
+    [DataRow(403, 503)]
+    [DataRow(404, 200)]
+    [DataRow(404, 401)]
+    [DataRow(404, 403)]
+    [DataRow(404, 404)]
+    [DataRow(404, 503)]
+    public async Task Readiness_stale_denial_rechecks_parent_after_same_user_session(int initial, int parent)
+    {
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new PrivateRuntime();
+        var readiness = 0;
+        var api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return Task.FromResult(JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}"""));
+            if (path.EndsWith("/readiness") && ++readiness == 1)
+            {
+                started.TrySetResult();
+                return pending.Task;
+            }
+            if (path.EndsWith("/readiness")) return Task.FromResult(JsonResponse("""{"tripId":"trip","entryRequirement":"fresh"}"""));
+            return Task.FromResult(JsonResponse("""{"id":"trip","title":"Synthetic"}""", (HttpStatusCode)parent));
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var result = api.ReadinessAsync("trip");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await api.SessionAsync(false);
+        pending.SetResult(new HttpResponseMessage((HttpStatusCode)initial));
+        var final = await result.WaitAsync(TimeSpan.FromSeconds(5));
+        if (parent == 200) Assert.AreEqual("fresh", final.Value?.EntryRequirement);
+        else if (parent is 403 or 404) Assert.AreEqual(parent, final.AccessStatus);
+        else if (parent == 401) { Assert.AreEqual(401, final.AccessStatus); Assert.AreEqual("revoked", final.Code); }
+        else Assert.AreEqual(parent, final.Status);
+        Assert.AreEqual(parent is 403 or 404, runtime.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.AreEqual(parent == 401, runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
     public async Task Document_denial_hides_access_immediately_without_clearing_a_held_reconnect_queue()
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
