@@ -800,6 +800,55 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow("trip", 401, "revoked", true)]
+    [DataRow("other", 401, "revoked", false)]
+    [DataRow("other", 403, "revoked", false)]
+    public async Task Trip_readiness_revocation_code_only_clears_the_current_page(string id, int access, string code, bool cleared)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        await host.Invoke<Trip>("ReadinessAccessDenied", id, access, code);
+        Assert.AreEqual(cleared, host.Field<Trip, TripSummary>("trip") is null);
+        if (cleared)
+        {
+            Assert.AreEqual(401, host.Field<Trip, int>("status"));
+            Assert.IsNull(host.Field<Trip, string>("user"));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Trip_reload_stops_when_reconnect_ownership_changes_during_queue_lookup(bool replace)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var reconnect = host.Api.BeginReconnect("trip");
+        host.Set<Trip>("pageReconnect", ("trip", reconnect));
+        var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.offlineState" && !queued.Task.IsCompleted)
+            {
+                queued.TrySetResult();
+                await release.Task;
+            }
+        };
+        var reload = host.Invoke<Trip>("ReloadTrip");
+        await queued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (replace)
+        {
+            var newer = host.Api.BeginReconnect("trip");
+            host.Set<Trip>("pageReconnect", ("trip", newer));
+        }
+        else host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        release.SetResult();
+        await reload.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(host.Field<Trip, TripSummary>("trip"));
+    }
+
+    [TestMethod]
     public async Task Trip_reconnect_parent_403_hides_immediately_but_keeps_the_held_queue()
     {
         await using var host = new Host();
