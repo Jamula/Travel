@@ -611,6 +611,44 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    public async Task Trip_reconnect_releases_obsolete_navigation_and_signed_out_success_without_replay()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PauseRequest = async (path, method) =>
+        {
+            if (path == "/api/v1/auth/session" && method == HttpMethod.Get && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var reconnect = host.Result<Trip, bool>("ReconnectWithSequence", 42L);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        release.SetResult();
+        Assert.IsTrue(await reconnect.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        await using var signedOut = new Host();
+        await signedOut.Render<Trip>(("Id", "trip"));
+        signedOut.SessionUser = null;
+        Assert.IsTrue(await signedOut.Result<Trip, bool>("ReconnectWithSequence", 43L));
+        Assert.IsNull(signedOut.Field<Trip, string>("user"));
+    }
+
+    [TestMethod]
+    public async Task Trip_reconnect_rejects_an_unowned_page_operation_after_session()
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Set<Trip>("pageReconnect", ("trip", 99L));
+        Assert.IsTrue(await host.Result<Trip, bool>("ReconnectCore", "trip"));
+        Assert.IsFalse(host.Mutations.Any(item => item.Method == HttpMethod.Post));
+    }
+
+    [TestMethod]
     [DataRow(0)]
     [DataRow(503)]
     public async Task Trip_hidden_reconnect_denial_offers_retry_when_parent_is_unverified(int parent)
