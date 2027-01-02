@@ -491,7 +491,6 @@ else if (trip is not null)
         archiveLessons = null;
         archiveError = null;
         ClearTrip(0);
-        if (preserveReconnect) refreshVersion--;
         if (!preserveReconnect) await SupersedePageReconnect(tripId);
         _ = SetReconnectTrip(tripId);
         var version = refreshVersion;
@@ -759,7 +758,7 @@ else if (trip is not null)
         notice = null;
         message = access == 403 ? "You do not have permission to view this trip." : null;
         user = null;
-        if (access == 403) await Api.ForgetTripAsync(Id, Api.AuthorizationGeneration);
+        if (access is 403 or 404) await Api.ForgetTripAsync(Id, Api.AuthorizationGeneration);
         offline = new(false, 0, false);
         loading = false;
         StateHasChanged();
@@ -822,12 +821,14 @@ else if (trip is not null)
                 {
                     await gate;
                     if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned()) return new(0, null, null);
+                    if (Api.ReconnectReplayAsync(tripId) is { } replay) await replay;
+                    if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned() || manual is not null && manual != latestManualRefresh) return new(0, null, null, Code: "stale");
                     return await RefreshCoreOwned(tripId, navigation, refreshVersion, authorization, manual);
                 }
                 await SupersedePageReconnect(tripId);
                 if (!CurrentRequest(tripId, navigation, null, authorization) || !Owned()) return new(0, null, null);
             }
-            if (manual is not null && manual != latestManualRefresh) return new(0, null, null);
+            if (manual is not null && manual != latestManualRefresh) return new(0, null, null, Code: "stale");
             return await RefreshCoreOwned(tripId, navigation, preserveReconnect ? refreshVersion : ++refreshVersion, authorization, manual);
         }
         if (pageReconnect is { } owner && owner.Trip == tripId)
@@ -850,7 +851,8 @@ else if (trip is not null)
             await replay!;
         }
         if (!CurrentRequest(tripId, navigation, null, authorization) || reconnect != pageReconnect && (pageReconnect is not null || sequence != Api.ReconnectSequence(tripId))) return new(0, null, null);
-        if (manual is not null && manual != latestManualRefresh) return new(0, null, null);
+        if (manual is not null && manual != latestManualRefresh) return new(0, null, null, Code: "stale");
+        if (manual is not null && pageReconnect is { } active && active.Trip == tripId) version = refreshVersion;
         if (!preserveReconnect && (waited && pageReconnect is { } owner && owner.Trip == tripId && !(loading && trip is null) || version == refreshVersion && pageReconnect is null)) version = ++refreshVersion;
         if (!CurrentRequest(tripId, navigation, version, authorization)) return new(0, null, null);
         return await RefreshCoreOwned(tripId, navigation, version, authorization, manual);
@@ -865,7 +867,7 @@ else if (trip is not null)
         if (!CurrentRefresh()) return new(0, null, null);
         offline = currentOffline;
         var itineraryResult = await Api.ItineraryDetailsAsync(tripId, false);
-        if (ObsoleteManual()) return new(0, null, null);
+        if (ObsoleteManual()) return new(0, null, null, Code: "stale");
         if (itineraryResult.Status == 0)
         {
             var cached = await Api.ItineraryAsync(tripId, false);
@@ -883,6 +885,12 @@ else if (trip is not null)
             var parent = await Api.TripAsync(tripId, false);
             var parentVersion = version;
             var parentAuthorization = authorization;
+            if (ObsoleteManual() && parent.Status is 401 or 404)
+            {
+                var current = await Api.RecheckedTripAccess(tripId);
+                if (current.Status is 401 or 404) await AccessDenied(tripId, current.Status, navigation, false, parentVersion, parentAuthorization);
+                return new(0, null, null, Code: "stale");
+            }
             if (parent.Status == 403 && !CurrentRequest(tripId, navigation, version, authorization) && Current(tripId, navigation))
             {
                 parentVersion = refreshVersion;
@@ -925,17 +933,17 @@ else if (trip is not null)
         }
         if (!await RefreshArchiveEntriesOwned(tripId, version, manual) || !CurrentRefresh()) return itineraryResult;
         var messageResult = await Api.MessagesAsync(tripId, false);
-        if (ObsoleteManual()) return new(0, null, null);
+        if (ObsoleteManual()) return new(0, null, null, Code: "stale");
         if (await AccessDenied(tripId, messageResult.Status, navigation, false, version, authorization)) return itineraryResult;
         if (!CurrentRefresh()) return itineraryResult;
         messages = messageResult.Value;
         var historyResult = await Api.HistoryAsync(tripId, false);
-        if (ObsoleteManual()) return new(0, null, null);
+        if (ObsoleteManual()) return new(0, null, null, Code: "stale");
         if (await AccessDenied(tripId, historyResult.Status, navigation, false, version, authorization)) return itineraryResult;
         if (!CurrentRefresh()) return itineraryResult;
         history = historyResult.Value;
         var conflictResult = await Api.ConflictsAsync(tripId, false);
-        if (ObsoleteManual()) return new(0, null, null);
+        if (ObsoleteManual()) return new(0, null, null, Code: "stale");
         if (await AccessDenied(tripId, conflictResult.Status, navigation, false, version, authorization)) return itineraryResult;
         if (!CurrentRefresh()) return itineraryResult;
         conflicts = conflictResult.Value;
@@ -1236,22 +1244,20 @@ else if (trip is not null)
         }
         else if (!cleaned)
         {
+            if (await Api.DelayedDenial(tripId, result) is { } cleanup)
+            {
+                if (cleanup.IsSuccess || cleanup.Status is not (401 or 403 or 404)) return true;
+                if (cleanup.Status == 401) return await AccessDenied(tripId, 401, navigation, false, refresh, authorization);
+            }
             await gate.WaitAsync();
-            var sessionDenied = false;
             try
             {
                 if (CurrentRequest(tripId, navigation, refresh, authorization) || !Current(tripId, navigation))
                 {
-                    if (await Api.DelayedDenial(tripId, result) is { } cleanup)
-                    {
-                        if (cleanup.IsSuccess || cleanup.Status is not (401 or 403 or 404)) return true;
-                        if (cleanup.Status == 401) sessionDenied = true;
-                    }
-                    if (!sessionDenied) await Api.ForgetTripAsync(tripId, authorization);
+                    await Api.ForgetTripAsync(tripId, authorization);
                 }
             }
             finally { gate.Release(); }
-            if (sessionDenied) return await AccessDenied(tripId, 401, navigation, false, refresh, authorization);
         }
         if (!CurrentRequest(tripId, navigation, refresh, authorization)) return true;
         ClearTrip(result);
@@ -1345,6 +1351,7 @@ else if (trip is not null)
     private async Task RefreshItinerary()
     {
         var result = await Refresh();
+        if (result.Code == "stale") return;
         if (result.IsSuccess && result.Value is not null) { ResetItinerary(); notice = "Itinerary refreshed. Select an entry to edit its latest revision."; }
         else if (result.Status is not (401 or 404)) itineraryError = "Itinerary could not be refreshed. Your draft was kept; reconnect and try again.";
     }
@@ -1438,7 +1445,7 @@ else if (trip is not null)
                         try { await JS.InvokeVoidAsync("Travel.saveItinerary", user, Id, itinerary.Entries); } catch (JSException) { }
                     }
                 }
-                else if (refreshed.Status is not (401 or 404)) itineraryError = "Itinerary change saved, but the itinerary could not be refreshed. Try again.";
+                else if (refreshed.Code != "stale" && refreshed.Status is not (401 or 404)) itineraryError = "Itinerary change saved, but the itinerary could not be refreshed. Try again.";
             }
         }
         busy = false;

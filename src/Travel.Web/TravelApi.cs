@@ -615,6 +615,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         {
             var session = Interlocked.Read(ref latestSessionRequest);
             var reconnect = ReconnectSequence(trip);
+            var authorization = AuthorizationGeneration;
             var access = await SendAsync<TripSummary>(HttpMethod.Get, $"api/v1/trips/{Uri.EscapeDataString(trip)}", token: token);
             if (token.IsCancellationRequested) return new(0, null, null, Code: "stale");
             if (access.Status is 401 or 403 or 404)
@@ -628,7 +629,11 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                     }
                     continue;
                 }
-                if (!CurrentSession(session)) return new(0, null, null, Code: "stale");
+                if (!CurrentSession(session))
+                {
+                    if (authorization == AuthorizationGeneration) continue;
+                    return new(0, null, null, Code: "stale");
+                }
             }
             return access;
         }
