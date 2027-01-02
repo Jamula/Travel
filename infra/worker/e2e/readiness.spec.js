@@ -180,7 +180,7 @@ test("readiness and documents render independently when either request stalls", 
   state.holdReadiness = false;
   await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
   state.holdDocuments = true;
-  state.expiresIn = 1000;
+  state.expiresIn = 3000;
   state.entry.sourceType = "synthetic-research";
   state.entry.sourceUrl = "https://example.test/entry";
   state.entry.officialLink = { url: state.entry.sourceUrl, status: "unverified", confirmed: false, provenance: "unverified" };
@@ -196,7 +196,7 @@ test("readiness and documents render independently when either request stalls", 
   await expect(checklist.getByText("Confirmed", { exact: true })).toBeVisible();
   const documentReads = state.documentReads;
   const readinessReads = state.readinessReads;
-  await page.waitForTimeout(2200);
+  await page.waitForTimeout(4000);
   expect(state.documentReads).toBe(documentReads);
   expect(state.readinessReads).toBe(readinessReads);
   await expect(checklist.getByText("Confirmed", { exact: true })).toHaveCount(0);

@@ -60,6 +60,10 @@ test("private offline data is opt-in, isolated across users, and purged with rev
   await api.setUser("owner");
   assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), false);
   assert.equal((await api.queue("owner", "trip")).length, 1);
+  await api.dequeue("owner", "trip", "key", 999);
+  await api.markConflict("owner", "trip", "key", 999);
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  assert.equal((await api.queue("owner", "trip"))[0].conflict, false);
   assert.equal(await api.enqueue("owner", "trip", "key", "message", { body: "private" }), false);
   assert.equal((await api.queue("owner", "trip")).length, 1);
   assert.equal(await api.itinerary("trip"), undefined);
@@ -74,6 +78,8 @@ test("private offline data is opt-in, isolated across users, and purged with rev
   await api.dequeue("guest", "trip", "key");
   await api.markConflict("guest", "trip", "key");
   await api.clearQueue("guest", "trip");
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  await api.clearQueue("owner", "trip", 999);
   assert.equal((await api.queue("owner", "trip")).length, 1);
   await api.setUser("guest");
   assert.deepEqual(plain(await api.queue("owner", "trip")), []);
@@ -90,14 +96,237 @@ test("private offline data is opt-in, isolated across users, and purged with rev
   assert.deepEqual(plain(await api.queue("guest", "trip")), []);
 });
 
-function fakeIndexedDB() {
+test("private offline forgetTrip fences a newer reconnect before storage deletion and cursor cleanup", async () => {
+  const { api, handlers, restore } = await reconnectHarness();
+  let beforeCursor;
+  const indexedDB = fakeIndexedDB(() => beforeCursor?.());
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", { configurable: true, writable: true, value: indexedDB });
+  try {
+    api.setReconnectTrip("trip");
+    api.listenReconnect({ invokeMethodAsync() { return Promise.resolve(); } });
+    await api.setUser("owner");
+    await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
+    await api.enqueue("owner", "trip", "key", "message", { body: "Synthetic" });
+    handlers.get("online")();
+    await api.forgetTrip("trip", 0);
+    assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
+    assert.equal((await api.queue("owner", "trip")).length, 1);
+    beforeCursor = () => { beforeCursor = null; handlers.get("online")(); };
+    await api.forgetTrip("trip", 1);
+    assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
+    assert.equal((await api.queue("owner", "trip")).length, 1);
+    await api.forgetTrip("trip", 2);
+    assert.equal((await api.queue("owner", "trip")).length, 0);
+    await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
+    await api.enqueue("owner", "trip", "key", "message", { body: "Synthetic" });
+    api.setReconnectTrip("other");
+    handlers.get("online")();
+    await api.forgetTrip("trip", 2);
+    assert.equal(await api.itinerary("trip"), undefined);
+    assert.equal((await api.queue("owner", "trip")).length, 0);
+    await api.enqueue("owner", "trip", "first", "message", { body: "Synthetic" });
+    await api.enqueue("owner", "trip", "second", "message", { body: "Synthetic" });
+    await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
+    api.setReconnectTrip("trip");
+    let visits = 0;
+    beforeCursor = () => { if (++visits === 2) handlers.get("online")(); };
+    assert.equal(await api.forgetTrip("trip", 2), false);
+    assert.equal((await api.queue("owner", "trip")).length, 2);
+    assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else delete globalThis.indexedDB;
+    api.stopReconnect();
+    restore();
+  }
+});
+
+let savedHarness;
+async function reconnectHarness() {
+  const { handlers, documentHandlers, timers } = savedHarness ?? { handlers: new Map(), documentHandlers: new Map(), timers: new Map() };
+  const document = { hidden: false, addEventListener(name, callback) { documentHandlers.set(name, callback); } };
+  const originals = new Map();
+  const replace = (name, value) => {
+    originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+    replace("navigator", {});
+    replace("location", { protocol: "http:", hostname: "travel.test" });
+    replace("document", document);
+    replace("addEventListener", (name, callback) => handlers.set(name, callback));
+    replace("Blazor", { start() {} });
+    replace("Travel", undefined);
+    replace("setTimeout", (callback, delay) => { timers.set(delay, callback); return delay; });
+    replace("clearTimeout", delay => timers.delete(delay));
+    if (!savedHarness) {
+      await import("../../../src/Travel.Web/wwwroot/app.js");
+      savedHarness = { api: globalThis.Travel, handlers, documentHandlers, timers };
+    }
+    return { ...savedHarness, document, restore() {
+      for (const [name, descriptor] of originals) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else delete globalThis[name];
+      }
+    } };
+}
+test("readiness gates all triggers for the latest reconnect and releases at dispatch", async () => {
+  const { api, handlers, documentHandlers, timers, document, restore } = await reconnectHarness();
+  const calls = [];
+  try {
+    const pending = [], sequences = [];
+    const reconnect = { invokeMethodAsync(method, sequence) {
+      if (method === "CheckReconnectAccess") { calls.push("access"); return Promise.resolve(); }
+      assert.equal(method, "ReconnectWithSequence");
+      assert.equal(typeof sequence, "number");
+      sequences.push(sequence);
+      calls.push("reconnect");
+      return new Promise(resolve => pending.push(resolve));
+    } };
+    const readiness = { invokeMethodAsync(method) { assert.ok(["Revalidate", "Expire"].includes(method)); calls.push(method === "Expire" ? "expiry" : "readiness"); return Promise.resolve(); } };
+    api.setReconnectTrip("A");
+    api.listenReconnect(reconnect);
+    api.watchReadiness(readiness, 100);
+    const triggers = () => { handlers.get("focus")(); documentHandlers.get("visibilitychange")(); };
+    handlers.get("online")();
+    triggers();
+    assert.deepEqual(calls, ["expiry", "reconnect", "expiry", "expiry"]);
+    document.hidden = true;
+    timers.get(100)();
+    assert.deepEqual(calls, ["expiry", "reconnect", "expiry", "expiry", "expiry"]);
+    document.hidden = false;
+    handlers.get("online")();
+    pending[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    triggers();
+    assert.deepEqual(calls, ["expiry", "reconnect", "expiry", "expiry", "expiry", "expiry", "reconnect", "expiry", "expiry"]);
+    api.reconnectReadinessReady("A");
+    assert.deepEqual(calls.slice(-2), ["access", "readiness"]);
+    triggers();
+    assert.deepEqual(calls.slice(-2), ["readiness", "readiness"]);
+    handlers.get("online")();
+    triggers();
+    const duringLatest = calls.length;
+    pending[1]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, duringLatest);
+    pending[2]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, duringLatest + 2);
+    assert.deepEqual(calls.slice(-2), ["access", "readiness"]);
+    assert.ok(sequences[0] > 0);
+    assert.deepEqual(sequences, [sequences[0], sequences[0] + 1, sequences[0] + 2]);
+    handlers.get("online")();
+    api.setReconnectTrip("B");
+    triggers();
+    assert.deepEqual(calls.slice(-3), ["reconnect", "readiness", "readiness"]);
+    const afterNavigation = calls.length;
+    api.reconnectReadinessReady("A");
+    pending[3]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, afterNavigation);
+  } finally {
+    restore();
+  }
+});
+
+test("reconnect dispatch checks access independently of an older pending checklist refresh", async () => {
+  const { api, handlers, document, restore } = await reconnectHarness();
+  const calls = [];
+  try {
+    let reconnectDone, accessDone, finishOlderRefresh, sequence;
+    let refreshPending = true, initialRevalidation = true;
+    const olderRefresh = new Promise(resolve => { finishOlderRefresh = resolve; });
+    const reconnect = { invokeMethodAsync(method, currentSequence) {
+      calls.push(method);
+      if (method === "ReconnectWithSequence") { assert.ok(currentSequence > 0); sequence = currentSequence; return new Promise(resolve => { reconnectDone = resolve; }); }
+      assert.equal(method, "CheckReconnectAccess");
+      return new Promise(resolve => { accessDone = resolve; });
+    } };
+    const readiness = { invokeMethodAsync(method) {
+      if (method === "Expire") return Promise.resolve();
+      assert.equal(method, "Revalidate");
+      if (initialRevalidation) {
+        initialRevalidation = false;
+        calls.push("refresh-start");
+        return olderRefresh;
+      }
+      calls.push(refreshPending ? "normalize" : "refresh");
+      return Promise.resolve();
+    } };
+    api.stopReconnect();
+    api.setReconnectTrip("A");
+    api.listenReconnect(reconnect);
+    api.watchReadiness(readiness, 100);
+    api.reconnectReadinessReady("A");
+    assert.deepEqual(calls, []);
+    handlers.get("focus")();
+    assert.deepEqual(calls, ["refresh-start"]);
+    handlers.get("online")();
+    handlers.get("focus")();
+    api.reconnectReadinessReady("B");
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence"]);
+    api.reconnectReadinessReady("A", 0);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence"]);
+    api.reconnectReadinessReady("A", sequence);
+    api.reconnectReadinessReady("A", sequence);
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize"]);
+    assert.equal(typeof accessDone, "function");
+    finishOlderRefresh();
+    await olderRefresh;
+    refreshPending = false;
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize"]);
+    reconnectDone();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize"]);
+    handlers.get("focus")();
+    assert.deepEqual(calls, ["refresh-start", "ReconnectWithSequence", "CheckReconnectAccess", "normalize", "refresh"]);
+    accessDone();
+    api.stopReadiness(readiness);
+  } finally {
+    restore();
+  }
+});
+
+test("inconclusive reconnect preflight leaves readiness gated until a later retry", async () => {
+  const { api, handlers, restore } = await reconnectHarness();
+  const calls = [];
+  let result = false;
+  try {
+    api.setReconnectTrip("held");
+    api.listenReconnect({ invokeMethodAsync(method) { calls.push(method); return Promise.resolve(result); } });
+    handlers.get("online")();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ["ReconnectWithSequence"]);
+    result = true;
+    handlers.get("online")();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ["ReconnectWithSequence", "ReconnectWithSequence", "CheckReconnectAccess"]);
+  } finally { api.stopReconnect(); restore(); }
+});
+
+function fakeIndexedDB(beforeCursor) {
   const stores = new Map();
   const database = {
     objectStoreNames: { contains: name => stores.has(name) },
     createObjectStore(name) { stores.set(name, new Map()); },
-    transaction(name) {
-      const data = stores.get(name);
-      const transaction = { objectStore: () => ({
+    transaction(names) {
+      const selected = typeof names === "string" ? [names] : names;
+      const snapshots = new Map(selected.map(name => [name, new Map(stores.get(name))]));
+      let aborted = false;
+      const transaction = { abort() {
+        aborted = true;
+        for (const [name, snapshot] of snapshots) {
+          const data = stores.get(name);
+          data.clear();
+          for (const [key, value] of snapshot) data.set(key, value);
+        }
+        transaction.error = new Error("Synthetic abort");
+        setImmediate(() => transaction.onabort?.());
+      }, objectStore: name => {
+        const data = stores.get(name);
+        return {
+        transaction,
         get(key) { return operation(() => data.get(key)); },
         put(value, key) { return operation(() => data.set(key, value)); },
         delete(key) { return operation(() => data.delete(key)); },
@@ -108,6 +337,7 @@ function fakeIndexedDB() {
           const keys = [...data.keys()];
           let index = 0;
           const advance = () => {
+            beforeCursor?.();
             const key = keys[index++];
             request.result = key === undefined ? null : { value: data.get(key), delete: () => data.delete(key), continue: () => queueMicrotask(advance) };
             if (request.onsuccess) request.onsuccess();
@@ -115,8 +345,9 @@ function fakeIndexedDB() {
           queueMicrotask(advance);
           return request;
         }
-      }) };
-      setTimeout(() => { if (transaction.oncomplete) transaction.oncomplete(); }, 0);
+        };
+      } };
+      setImmediate(() => { if (!aborted && transaction.oncomplete) transaction.oncomplete(); });
       return transaction;
     }
   };
