@@ -899,6 +899,36 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Trip_reconnect_stops_after_replay_when_navigation_or_authorization_changes(bool authorization)
+    {
+        await using var host = new Host();
+        await host.Render<Trip>(("Id", "trip"));
+        host.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime.Pause = async identifier =>
+        {
+            if (identifier == "Travel.dequeue" && !started.Task.IsCompleted)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+        };
+        var reconnect = host.Result<Trip, bool>("ReconnectWithSequence", 42L);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (authorization)
+        {
+            var field = typeof(TravelApi).GetField("authorizationGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            field.SetValue(host.Api, (int)field.GetValue(host.Api)! + 1);
+        }
+        else host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        release.SetResult();
+        Assert.IsTrue(await reconnect.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [TestMethod]
     [DataRow(0)]
     [DataRow(503)]
     public async Task Trip_hidden_reconnect_denial_offers_retry_when_parent_is_unverified(int parent)
