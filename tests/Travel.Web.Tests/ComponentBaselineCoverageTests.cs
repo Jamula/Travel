@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using AngleSharp.Html.Dom;
 using Bunit;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
@@ -134,7 +135,7 @@ public sealed class ComponentBaselineCoverageTests
         fixture.Reservations = [Reservation("editable") with { Status = "optional" }];
         var component = fixture.Context.Render<ReservationEditor>(parameters => parameters.Add(p => p.Trip, "trip").Add(p => p.Role, "editor"));
         component.Find("li button").Click();
-        Assert.AreEqual("optional", component.Find("#reservation-status").GetAttribute("value") ?? component.Find("#reservation-status option[value='optional']").GetAttribute("value"));
+        Assert.AreEqual("optional", ((IHtmlSelectElement)component.Find("#reservation-status")).Value);
         component.Find("#reservation-title").Change("Updated reservation");
         component.Find("#reservation-status").Change("unverified");
         fixture.ReservationMutation = (200, JsonSerializer.Serialize(Reservation("editable") with { Title = "Updated reservation", Revision = 8 }, Json));
@@ -147,7 +148,7 @@ public sealed class ComponentBaselineCoverageTests
         Assert.IsTrue(component.Markup.Contains("Updated reservation"));
         Assert.IsTrue(component.Markup.Contains("Reservation metadata saved; the external booking was not changed."));
         Assert.AreEqual("", component.Find("#reservation-title").GetAttribute("value") ?? "");
-        Assert.AreEqual("unverified", component.Find("#reservation-status").GetAttribute("value") ?? component.Find("#reservation-status option[value='unverified']").GetAttribute("value"));
+        Assert.AreEqual("unverified", ((IHtmlSelectElement)component.Find("#reservation-status")).Value);
         Assert.AreEqual("Add reservation", component.Find("button[type='submit']").TextContent);
     }
 
