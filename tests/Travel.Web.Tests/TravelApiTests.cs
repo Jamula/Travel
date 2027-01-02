@@ -1254,6 +1254,33 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    public async Task Trip_cleanup_waiting_for_authorization_does_not_purge_a_newer_reconnect()
+    {
+        var js = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK))) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var gate = (SemaphoreSlim)typeof(TravelApi).GetField("authorizationGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(api)!;
+        await gate.WaitAsync();
+        var cleanup = api.ForgetTripAsync("trip");
+        var reconnect = api.BeginReconnect("trip");
+        gate.Release();
+        await cleanup.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        api.EndReconnect("trip", reconnect);
+    }
+
+    [TestMethod]
+    public async Task Trip_cleanup_fences_storage_for_an_active_reconnect()
+    {
+        var js = new PrivateRuntime();
+        var api = new TravelApi(new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK))) { BaseAddress = new Uri("https://travel.test/") }, js);
+        var reconnect = api.BeginReconnect("trip");
+        await api.ForgetTripAsync("trip");
+        var call = js.Calls.Single(call => call.Identifier == "Travel.forgetTrip");
+        Assert.AreEqual(reconnect, call.Arguments[1]);
+        api.EndReconnect("trip", reconnect);
+    }
+
+    [TestMethod]
     public async Task Offline_replay_stops_before_a_mutation_when_the_reconnect_is_no_longer_current()
     {
         var js = new PrivateRuntime();
@@ -3352,6 +3379,32 @@ public sealed class TravelApiTests
         Assert.AreEqual(401, await api.ReplayAsync("synthetic-user", "trip"));
         Assert.IsFalse(runtime.Calls.Any(call => call.Identifier == "Travel.dequeue"));
         Assert.IsTrue(runtime.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
+    }
+
+    [TestMethod]
+    [DataRow(200)]
+    [DataRow(409)]
+    [DataRow(404)]
+    public async Task Replay_newer_reconnect_returns_stale_when_private_cleanup_loses_ownership(int status)
+    {
+        var runtime = new PrivateRuntime { Queue = [new("queued", "message.edit", JsonSerializer.SerializeToElement(new { message = "message", body = "Synthetic", revision = 1 }), false)] };
+        TravelApi? api = null;
+        api = new TravelApi(new HttpClient(new StubHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/auth/session") return JsonResponse("""{"userId":"synthetic-user","csrfToken":"synthetic-csrf"}""");
+            if (path.EndsWith("/messages/message"))
+            {
+                api!.BeginReconnect("trip");
+                return JsonResponse("{}", (HttpStatusCode)status);
+            }
+            return JsonResponse("""{"id":"trip","title":"Synthetic","revision":1}""");
+        })) { BaseAddress = new Uri("https://travel.test/") }, runtime);
+        await api.SessionAsync();
+        var reconnect = api.BeginReconnect("trip");
+        Assert.AreEqual(0, await api.ReplayAsync("synthetic-user", "trip", current: () => true));
+        Assert.IsFalse(runtime.Calls.Any(call => call.Identifier is "Travel.dequeue" or "Travel.markConflict" or "Travel.clearQueue" or "Travel.clearPrivate"));
+        api.EndReconnect("trip", reconnect);
     }
 
     [TestMethod]

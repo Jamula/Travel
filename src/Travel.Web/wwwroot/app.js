@@ -75,11 +75,13 @@ async function clearQueue(user, trip, sequence) {
     };
   });
 }
-async function forgetTrip(user, trip) {
+async function forgetTrip(user, trip, sequence) {
   if (!user) user = await activeUser();
-  if (!user) return;
-  await privateOperation("itineraries", "readwrite", store => store.delete(tripKey(user, trip)));
-  await clearQueue(user, trip);
+  if (!user || sequence !== undefined && sequence !== reconnectSequence) return;
+  await privateOperation("itineraries", "readwrite", store => {
+    if (sequence === undefined || sequence === reconnectSequence) store.delete(tripKey(user, trip));
+  });
+  await clearQueue(user, trip, sequence);
 }
 globalThis.Travel = {
   invitationToken() { try { return sessionStorage.getItem("travel.invitation"); } catch { return null; } },
@@ -97,7 +99,7 @@ globalThis.Travel = {
     if (active !== user) await privateOperation("state", "readwrite", store => store.put(user, "active"));
   },
   async clearPrivate() { await clearPrivate(); },
-  async forgetTrip(trip) { await forgetTrip(null, trip); },
+  async forgetTrip(trip, sequence) { await forgetTrip(null, trip, sequence); },
   async saveItinerary(user, trip, entries) {
     await this.setUser(user);
     await privateOperation("state", "readwrite", store => store.put(user, "active"));

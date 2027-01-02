@@ -486,12 +486,16 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     public async Task ForgetTripAsync(string trip, int? generation = null, string? user = null)
     {
         var authorization = generation ?? AuthorizationGeneration;
+        var reconnect = ReconnectSequence(trip);
+        var active = ReconnectOperationAsync(trip) is not null;
         await authorizationGate.WaitAsync();
         try
         {
             if (authorization != AuthorizationGeneration || user is not null && observedUser != user) return;
+            if (reconnect != ReconnectSequence(trip) || !active && ReconnectOperationAsync(trip) is not null) return;
             tripWrites.AddOrUpdate(trip, 1, (_, value) => value + 1);
-            await PrivateAsync<object?>("forgetTrip", trip);
+            if (active) await PrivateAsync<object?>("forgetTrip", trip, reconnect);
+            else await PrivateAsync<object?>("forgetTrip", trip);
         }
         finally { authorizationGate.Release(); }
     }
@@ -707,7 +711,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (!CurrentReplay()) return ReplayResult(0, start);
             if (mutation.Conflict) { ReconnectReady(trip, current); return ReplayResult(409, start); }
             var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
-            if (operation is null) { if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue", reconnect)) return ReplayResult(401, start); continue; }
+            if (operation is null) { if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue", reconnect)) return ReplayResult(ReplayPrivateStatus(trip, reconnect), start); continue; }
             Action? dispatched = current is null ? null : () => ReconnectReady(trip, current);
             var result = operation switch
             {
@@ -718,12 +722,12 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
             if (result.Status is >= 200 and < 300)
             {
-                if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue", reconnect)) return ReplayResult(401, start);
+                if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue", reconnect)) return ReplayResult(ReplayPrivateStatus(trip, reconnect), start);
                 done++; continue;
             }
             if (result.Status == 409)
             {
-                if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "markConflict", reconnect)) return ReplayResult(401, start);
+                if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "markConflict", reconnect)) return ReplayResult(ReplayPrivateStatus(trip, reconnect), start);
                 return ReplayResult(409, start);
             }
             if (result.Status is 401 or 403 or 404)
@@ -732,7 +736,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                 {
                     if (!CurrentReplay()) return ReplayResult(0, start);
                     if (!await ReplayPrivate(user, trip, null, authorization, "clearQueue", reconnect))
-                        return ReplayResult(reconnect != 0 && reconnect != ReconnectSequence(trip) ? 0 : 401, start);
+                        return ReplayResult(ReplayPrivateStatus(trip, reconnect), start);
                 }
                 else if (result.Status == 404 && operation == "message.edit")
                 {
@@ -740,7 +744,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                     if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
                     if (parent.IsSuccess)
                     {
-                        if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue", reconnect)) return ReplayResult(401, start);
+                        if (!await ReplayPrivate(user, trip, mutation.Key, authorization, "dequeue", reconnect)) return ReplayResult(ReplayPrivateStatus(trip, reconnect), start);
                         return ReplayResult(410, start);
                     }
                     if (clearDenied) await ReplayDenied(trip, parent.Status, authorization);
@@ -754,6 +758,8 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
         return done > 0 ? ReplayResult(200, start) : 0;
     }
     private static (int Status, string? Error) Outcome<T>(ApiResult<T> result) => (result.Status, result.Error);
+    private int ReplayPrivateStatus(string trip, long reconnect) =>
+        reconnect != 0 ? reconnect != ReconnectSequence(trip) ? 0 : 401 : ReconnectOperationAsync(trip) is not null ? 0 : 401;
     private async Task<bool> ReplayAuthorized(string user, int authorization)
     {
         await authorizationGate.WaitAsync();

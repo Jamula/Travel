@@ -92,6 +92,30 @@ test("private offline data is opt-in, isolated across users, and purged with rev
   assert.deepEqual(plain(await api.queue("guest", "trip")), []);
 });
 
+test("private offline forgetTrip fences a newer reconnect before storage deletion and cursor cleanup", async () => {
+  const source = await readFile(new URL("../../../src/Travel.Web/wwwroot/app.js", import.meta.url), "utf8");
+  const handlers = new Map();
+  let beforeCursor;
+  const indexedDB = fakeIndexedDB(() => beforeCursor?.());
+  const global = { indexedDB, navigator: {}, addEventListener(name, callback) { handlers.set(name, callback); }, location: { protocol: "http:", hostname: "travel.test" }, Blazor: { start() {} } };
+  vm.runInNewContext(source, { globalThis: global, indexedDB, location: global.location, Blazor: global.Blazor, Date, Set, Promise, Error });
+  const api = global.Travel;
+  api.listenReconnect({ invokeMethodAsync() { return Promise.resolve(); } });
+  await api.setUser("owner");
+  await api.saveItinerary("owner", "trip", [{ title: "Synthetic" }]);
+  await api.enqueue("owner", "trip", "key", "message", { body: "Synthetic" });
+  handlers.get("online")();
+  await api.forgetTrip("trip", 0);
+  assert.equal((await api.itinerary("trip")).entries[0].title, "Synthetic");
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  beforeCursor = () => { beforeCursor = null; handlers.get("online")(); };
+  await api.forgetTrip("trip", 1);
+  assert.equal(await api.itinerary("trip"), undefined);
+  assert.equal((await api.queue("owner", "trip")).length, 1);
+  await api.forgetTrip("trip", 2);
+  assert.equal((await api.queue("owner", "trip")).length, 0);
+});
+
 let savedHarness;
 async function reconnectHarness() {
   const handlers = new Map(), documentHandlers = new Map(), timers = new Map();
@@ -238,7 +262,7 @@ test("reconnect dispatch checks access independently of an older pending checkli
   }
 });
 
-function fakeIndexedDB() {
+function fakeIndexedDB(beforeCursor) {
   const stores = new Map();
   const database = {
     objectStoreNames: { contains: name => stores.has(name) },
@@ -256,6 +280,7 @@ function fakeIndexedDB() {
           const keys = [...data.keys()];
           let index = 0;
           const advance = () => {
+            if (index === 0) beforeCursor?.();
             const key = keys[index++];
             request.result = key === undefined ? null : { value: data.get(key), delete: () => data.delete(key), continue: () => queueMicrotask(advance) };
             if (request.onsuccess) request.onsuccess();
