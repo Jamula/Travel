@@ -214,7 +214,7 @@ public sealed class TravelApiTests
 
     [TestMethod]
     [DataRow(404, 200, null)]
-    [DataRow(404, 403, 403)]
+    [DataRow(404, 403, null)]
     [DataRow(404, 503, null)]
     [DataRow(404, 401, 401)]
     [DataRow(404, 404, 404)]
@@ -259,7 +259,7 @@ public sealed class TravelApiTests
             Assert.AreEqual(expectedAccess is not null, renderer.HasText(page, accessMessage));
             Assert.AreEqual(readinessStatus != 404 && expectedAccess is null, renderer.HasText(page, errorMessage));
             Assert.AreEqual(readinessStatus == 404 && tripStatus == 200, renderer.HasText(page, unchangedMessage));
-            Assert.AreEqual(readinessStatus == 404 && tripStatus == 503, renderer.HasText(page, unverifiedMessage));
+            Assert.AreEqual(readinessStatus == 404 && tripStatus is 403 or 503, renderer.HasText(page, unverifiedMessage));
             Assert.AreEqual(expectedAccess is null, renderer.HasText(page, retry));
             if (expectedAccess is { } access) CollectionAssert.AreEqual(new[] { ("trip", access) }, accessDenied);
             else Assert.AreEqual(0, accessDenied.Count);
@@ -299,9 +299,9 @@ public sealed class TravelApiTests
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") }, js);
         var result = await api.ReadinessAsync("trip");
         Assert.AreEqual(404, result.Status);
-        Assert.AreEqual(access == 403 ? 403 : null, result.AccessStatus);
+        Assert.IsNull(result.AccessStatus);
         Assert.IsFalse(result.AccessVerified);
-        Assert.AreEqual(access == 403, js.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.forgetTrip"));
         Assert.IsFalse(js.Calls.Any(call => call.Identifier == "Travel.clearPrivate"));
     }
 

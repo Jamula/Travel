@@ -235,7 +235,7 @@ else if (trip is not null)
         else { <button type="button" @onclick="OptIn" disabled="@busy">Save approved itinerary for offline use</button> }
         @Itinerary
     </section>
-    <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessAccessDenied" Revoked="ReadinessRevocation" />
+    <ReadinessChecklist Trip="@trip" AccessDenied="ReadinessChecklistDenied" Revoked="ReadinessRevocation" />
     @if (trip.Role is "owner" or "editor" && itineraryDetails is not null)
     {
         <section aria-labelledby="itinerary-editor-heading">
@@ -317,7 +317,7 @@ else if (trip is not null)
         @if (history is not null) { <ul>@foreach (var item in history.History) { <li>@item.CreatedAt — @item.Action @(item.Revision is { } revision ? $"(revision {revision})" : "")</li> }</ul> }
         @if (conflicts is not null) { <ul>@foreach (var item in conflicts.Conflicts) { <li>Conflict: @item.Operation, expected @item.ExpectedRevision, current @item.CurrentRevision</li> }</ul> }
     </details>
-    <DietaryTransferReadiness @key="Id" TripId="@Id" RefreshGeneration="@readinessGeneration" Unavailable="@readinessUnavailable" RetryTrip="ReloadTrip" AccessDenied="ReadinessAccessDenied" />
+    <DietaryTransferReadiness @key="Id" TripId="@Id" RefreshGeneration="@readinessGeneration" Unavailable="@readinessUnavailable" RetryTrip="ReloadTrip" AccessDenied="ReadinessChecklistDenied" />
 }
 @if (!loading && trip is null && status == 0)
 {
@@ -645,6 +645,7 @@ else if (trip is not null)
         }
         if (!CurrentRequest(tripId, navigation, version, authorization) || page != pageVersion)
         {
+            if (parent.Status == 401 && !Current(tripId, navigation) && !disposed) await ConfirmedSessionAsync();
             if (parent.Status == 403)
             {
                 var probeVersion = refreshVersion;
@@ -690,6 +691,8 @@ else if (trip is not null)
                 else await AccessDenied(tripId, parent.Status, navigation, false, version, authorization);
                 if (Current(tripId, navigation)) StateHasChanged();
             }
+            if (parent.Status == 404 && !Current(tripId, navigation) && !disposed)
+                await Api.ForgetTripAsync(tripId, authorization);
             if (hiddenDeniedTrip == tripId && Current(tripId, navigation) && (parent.Status == 0 || parent.Status >= 500))
             {
                 status = 0; loading = false; message = "Travel could not verify access. Please try again."; StateHasChanged();
@@ -848,6 +851,9 @@ else if (trip is not null)
             StateHasChanged();
         }
     }
+    private Task ReadinessChecklistDenied(string id, int access) =>
+        access == 403 && Api.ReconnectOperationAsync(id) is null ? Task.CompletedTask : ReadinessAccessDenied(id, access);
+    private Task ReadinessChecklistDenied(int access) => ReadinessChecklistDenied(Id, access);
     private async Task ReadinessRevoked(string id, int navigation, int version, int authorization)
     {
         var reconnect = Api.ReconnectSequence(id);
@@ -1307,6 +1313,11 @@ else if (trip is not null)
             }
             if (!CurrentRequest(tripId, navigation, refresh, authorization))
             {
+                if (Id != tripId && !disposed && user is not null && authorization is not null)
+                {
+                    var currentSession = await ConfirmedSessionAsync();
+                    if (currentSession.Status != 401 && (currentSession.Value?.UserId is null || currentSession.Value.UserId == user)) return true;
+                }
                 if (Current(tripId, navigation) && refresh == refreshVersion && authorization is not null &&
                     authorization != Api.AuthorizationGeneration)
                 {
@@ -1648,6 +1659,11 @@ else if (trip is not null)
         busy = true;
         var key = Guid.NewGuid().ToString("D");
         var result = messageId is null ? await Api.MessageAsync(tripId, messageKind, messageBody, key) : await Api.EditMessageAsync(tripId, messageId, messageBody, revision, key);
+        if (messageId is null && result.Status == 404 && !Current(tripId, navigation))
+        {
+            await Api.ForgetTripAsync(tripId, authorization);
+            return;
+        }
         if (messageId is not null && result.Status == 404)
         {
             var parent = await Api.TripAsync(tripId, false);
@@ -1702,6 +1718,11 @@ else if (trip is not null)
         busy = true;
         var key = Guid.NewGuid().ToString("D");
         var result = await Api.EditTripAsync(tripId, input, revision, key);
+        if (result.Status == 404 && !Current(tripId, navigation))
+        {
+            await Api.ForgetTripAsync(tripId, authorization);
+            return;
+        }
         if (await AccessDenied(tripId, result.Status, navigation, false, version, authorization)) { if (Current(tripId, navigation)) busy = false; return; }
         if (result.Status == 0 && optedIn && currentUser is not null)
         {

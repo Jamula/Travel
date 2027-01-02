@@ -373,8 +373,10 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             var access = await RecheckTripAccess(trip, token);
             if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
             if (access.Code == "stale") return new(0, null, null);
+            var parentSessionChanged = false;
             if (access.Status is 403 or 404 && !CurrentSession(sessionSequence))
             {
+                parentSessionChanged = true;
                 NotifyTripAccessDenied(trip, access.Status, authorization);
                 sessionSequence = Interlocked.Read(ref latestSessionRequest);
                 if (await DelayedDenial(trip, access.Status, token, authorization, sessionSequence) is { } stale) access = stale;
@@ -388,6 +390,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
             }
             if (!ReadinessCurrent(token, generation, authorization)) return new(0, null, null);
             if (access.Status == 401) return await ReadinessRevoked(result, authorization, sessionSequence);
+            if (access.Status == 403 && result.Status == 404 && !parentSessionChanged) return result with { AccessStatus = null, AccessVerified = false };
             if (access.Status is 403 or 404)
             {
                 await ForgetTripAsync(trip, authorization, current: () => ReadinessCurrent(token, generation, authorization));
