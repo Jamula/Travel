@@ -850,11 +850,23 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             var label = KnownLabelPrefix(string.Join(' ', words.Skip(index)));
             if (label is null || label.Equals("Guest", StringComparison.OrdinalIgnoreCase) &&
                 index + 1 < words.Length && words[index + 1].Equals("House", StringComparison.OrdinalIgnoreCase)) continue;
-            var offset = index + label.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
-            if (IsPassengerOccurrence(label) && offset + 1 < words.Length && words[offset].All(char.IsDigit)) offset++;
-            if (offset < words.Length) return string.Join(' ', words.Skip(offset));
+            var suffix = PrivateSuffix(string.Join(' ', words.Skip(index)), label);
+            if (suffix.Length != 0) return suffix;
         }
         return null;
+    }
+
+    private static string PrivateSuffix(string text, string label)
+    {
+        var suffix = text[label.Length..].TrimStart(' ', ':', '|', '\t');
+        if (IsPassengerOccurrence(label))
+        {
+            var end = 0;
+            while (end < suffix.Length && char.IsDigit(suffix[end])) end++;
+            if (end > 0 && end < suffix.Length && suffix[end] is ' ' or ':' or '|' or '\t')
+                suffix = suffix[end..].TrimStart(' ', ':', '|', '\t');
+        }
+        return suffix;
     }
 
     internal static string? EmbeddedPrivateLabel(string text)
@@ -2285,9 +2297,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             if (label is null) continue;
             if (label.Equals("Guest", StringComparison.OrdinalIgnoreCase) &&
                 index + 1 < words.Length && words[index + 1].Equals("House", StringComparison.OrdinalIgnoreCase)) continue;
-            var labelWords = label.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
-            if (IsPassengerOccurrence(label) && index + labelWords + 1 < words.Length && words[index + labelWords].All(char.IsDigit)) labelWords++;
-            var suffix = string.Join(' ', words.Skip(index + labelWords));
+            var suffix = PrivateSuffix(string.Join(' ', words.Skip(index)), label);
             if (text is null ? suffix.Length != 0 : suffix.Equals(text, StringComparison.OrdinalIgnoreCase)) return true;
         }
         return false;
@@ -2335,6 +2345,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             {
                 if (label == "Guest" && normalized.Equals("Guest House", StringComparison.OrdinalIgnoreCase) ||
                     label == "Guest" && normalized.StartsWith("Guest House ", StringComparison.OrdinalIgnoreCase)) continue;
+                if (normalized.StartsWith(words[0] + ":", StringComparison.OrdinalIgnoreCase) ||
+                    normalized.StartsWith(words[0] + "|", StringComparison.OrdinalIgnoreCase)) return words[0];
                 if (normalized.StartsWith(words[0] + " ", StringComparison.OrdinalIgnoreCase))
                     return OccurrencePrefix(normalized, words[0], IsPassengerOccurrence(label));
                 if (normalized.StartsWith(words[0] + "-", StringComparison.OrdinalIgnoreCase) && IsPassengerOccurrence(label))
@@ -2348,6 +2360,7 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             if (position < normalized.Length && normalized[position] == ' ') position++;
             if (position == words[0].Length || !normalized.AsSpan(position).StartsWith(words[1], StringComparison.OrdinalIgnoreCase)) continue;
             position += words[1].Length;
+            if (position < normalized.Length && normalized[position] is ':' or '|') return normalized[..position];
             if (position < normalized.Length && normalized[position] is ' ' or '-' && IsPassengerOccurrence(label))
                 return OccurrencePrefix(normalized, normalized[..position], true);
             if (position < normalized.Length && normalized[position] == ' ') return normalized[..position];
@@ -2363,8 +2376,8 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
             if (position < normalized.Length && normalized[position] == ' ') position++;
             var start = position;
             while (position < normalized.Length && char.IsDigit(normalized[position])) position++;
-            if (position > start && position < normalized.Length && normalized[position] == ' ') return normalized[..position];
-            return normalized.Length > label.Length && normalized[label.Length] == ' ' ? label : null;
+            if (position > start && position < normalized.Length && normalized[position] is ' ' or ':' or '|') return normalized[..position];
+            return normalized.Length > label.Length && normalized[label.Length] is ' ' or ':' or '|' ? label : null;
         }
     }
 

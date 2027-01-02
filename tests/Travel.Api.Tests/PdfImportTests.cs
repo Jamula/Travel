@@ -4790,6 +4790,60 @@ public sealed class PdfImportTests
         Assert.AreEqual("SIN", PdfCandidates.Extract(samePage).Single().Fields.Single(field => field.Name == "origin").Value);
         var reference = await ReadLayout(new FakeHandler { Layout = positioned.Replace("Passenger: SIN", "Booking reference: SIN", StringComparison.Ordinal) });
         Assert.AreEqual("SIN", PdfCandidates.Extract(reference).Single().Fields.Single(field => field.Name == "origin").Value);
+        foreach (var delimiter in new[] { ":", "|", "\t" })
+        {
+            var punctuated = PdfCandidates.Extract([new(1, ["Category: flight", $"Notes: Hilton Booking reference{delimiter}XY123", "Flight number: XY123"])]);
+            Assert.IsFalse(punctuated.Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null), delimiter);
+        }
+    }
+
+    [TestMethod]
+    public async Task Split_booking_and_header_hotspots_keep_ambiguous_rows_fail_closed()
+    {
+        const string split = """
+            {"status":"succeeded","analyzeResult":{"pages":[
+              {"pageNumber":1,"lines":[]},{"pageNumber":2,"lines":[]},{"pageNumber":3,"lines":[]}],
+              "tables":[
+                {"cells":[
+                  {"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Category","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":0,"columnIndex":1,"kind":"columnHeader","content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":1,"columnIndex":0,"content":"flight","boundingRegions":[{"pageNumber":1}]},
+                  {"rowIndex":1,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":3}]}
+                ]},
+                {"cells":[{"rowIndex":0,"columnIndex":0,"content":"Category: ground","boundingRegions":[{"pageNumber":2}],"spans":[{"offset":50,"length":16}]}]}
+              ]}}
+            """;
+        var middle = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = split }));
+        Assert.AreEqual("pdf_unsupported_layout", middle.Code);
+        const string reversed = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]},{"pageNumber":2,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"SIN","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":2,"content":"Category: flight","boundingRegions":[{"pageNumber":2}]}
+              ]}]}}
+            """;
+        var earlier = await Assert.ThrowsExactlyAsync<PdfImportException>(() => ReadLayout(new FakeHandler { Layout = reversed }));
+        Assert.AreEqual("pdf_unsupported_layout", earlier.Code);
+        const string headers = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],
+              "tables":[{"cells":[
+                {"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":0,"columnIndex":1,"content":"Destination","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":0,"content":"Notes","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":1,"columnIndex":2,"content":"Synthetic","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":0,"content":"Status","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":2,"content":"Other","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":2,"columnIndex":3,"content":"Extra","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":3,"columnIndex":0,"content":"SIN","boundingRegions":[{"pageNumber":1}]},
+                {"rowIndex":3,"columnIndex":1,"content":"JFK","boundingRegions":[{"pageNumber":1}]}
+              ]}]}}
+            """;
+        var mapped = await ReadLayout(new FakeHandler { Layout = headers });
+        var flight = PdfCandidates.Extract([new(1, ["Category: flight"]), .. mapped]).Single(item => item.Type == "flight");
+        Assert.IsNull(flight.Fields.Single(field => field.Name == "origin").Value);
+        Assert.AreEqual("JFK", flight.Fields.Single(field => field.Name == "destination").Value);
+        Assert.IsFalse(JsonSerializer.Serialize(flight).Contains("Synthetic", StringComparison.Ordinal));
     }
 
     [TestMethod]
