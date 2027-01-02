@@ -214,6 +214,11 @@ public static class PdfImport
                             string? role;
                             try { role = await Access(tripId, context, data, check); }
                             catch (Exception) when (check.IsCancellationRequested || token.IsCancellationRequested) { throw; }
+                            catch (DataUnavailableException)
+                            {
+                                AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
+                                throw;
+                            }
                             catch
                             {
                                 AccessChecks.Add(1, new KeyValuePair<string, object?>("operation", "pdf_import.access"), new KeyValuePair<string, object?>("outcome", "failed"));
@@ -3451,6 +3456,11 @@ public sealed class PdfDraftStore(TimeProvider clock, IWorkerGateway? data = nul
                             catch (OperationCanceledException exception) when (budget.IsCancellationRequested) { exhausted = true; userFailure ??= exception; lock (gate) scope.FailedReads.Add(trip); break; }
                             catch (Exception exception)
                             {
+                                if (token.IsCancellationRequested)
+                                {
+                                    RecordRetryFailure(user, "cancelled");
+                                    throw new OperationCanceledException(token);
+                                }
                                 if (budget.IsCancellationRequested && !token.IsCancellationRequested)
                                 {
                                     exhausted = true;

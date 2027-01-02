@@ -657,6 +657,8 @@ public sealed class PdfImportTests
             PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
         Assert.AreEqual(0, handler.Calls);
+        StringAssert.Contains(await failed.Content.ReadAsStringAsync(), "unavailable");
+        Assert.IsFalse((await failed.Content.ReadAsStringAsync()).Contains("pdf_provider_unavailable", StringComparison.Ordinal));
 
         credential.Mode = "pin";
         var superseded = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,

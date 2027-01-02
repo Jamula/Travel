@@ -261,6 +261,35 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Wrapped_cleanup_caller_cancellation_is_not_recorded_as_failure()
+    {
+        var samples = new List<string>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Name == "travel.pdf_import.access.count") meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+            samples.Add(string.Join(" ", tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}"))));
+        listener.Start();
+        var gateway = new Gateway { WrapCancellation = true };
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        store.Create("trip", [], [], clock.GetUtcNow());
+        store.QueueLogoutCleanup("owner");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, release);
+        using var cancellation = new CancellationTokenSource();
+        var retry = store.RetryCleanup(cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => retry);
+        Assert.IsTrue(samples.Any(sample => sample.Contains("operation=pdf_import.sweep", StringComparison.Ordinal) && sample.Contains("outcome=cancelled", StringComparison.Ordinal)));
+        Assert.IsFalse(samples.Any(sample => sample.Contains("outcome=failed", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public async Task Failed_cutoff_read_rechecks_current_role_instead_of_purging_cached_owner()
     {
         var samples = new List<string>();
@@ -648,6 +677,7 @@ public sealed class PdfLogoutCleanupTests
         public HashSet<string> FailUsers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> FailTrips { get; } = new(StringComparer.Ordinal);
         public bool FailMember { get; set; }
+        public bool WrapCancellation { get; set; }
         public bool Revoked { get; private set; }
         public int MemberCalls { get; private set; }
         public bool MembersAfterRevocation { get; private set; } = true;
@@ -672,7 +702,8 @@ public sealed class PdfLogoutCleanupTests
                 {
                     Block = null;
                     block.Entered.SetResult();
-                    await block.Release.Task.WaitAsync(token);
+                    try { await block.Release.Task.WaitAsync(token); }
+                    catch (OperationCanceledException) when (WrapCancellation && token.IsCancellationRequested) { throw new DataUnavailableException(); }
                 }
                 if (FailMember || FailUsers.Contains(user) || FailTrips.Contains(trip)) throw new DataUnavailableException();
                 return Roles.TryGetValue($"{trip}:{user}", out var role) ? new([JsonSerializer.SerializeToElement(new { role })]) : new([]);
