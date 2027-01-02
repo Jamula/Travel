@@ -745,7 +745,7 @@ else if (trip is not null)
         if (pageReconnect is { } current && current.Trip == tripId) Api.TrackReconnectReplay(tripId, current.Sequence, replay);
         await replay;
         if (!Current(tripId, navigation) || authorization != Api.AuthorizationGeneration ||
-            owned is not null && (pageReconnect is not { } active || active.Trip != tripId || active.Sequence != owned.Value.Sequence)) return true;
+            owned is not null && pageReconnect != owned) return true;
         var outcome = notice;
         await LoadParameters(preserveReconnect: true);
         if (outcome is not null && Current(tripId, navigation)) notice = outcome;
