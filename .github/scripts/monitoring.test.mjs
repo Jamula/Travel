@@ -830,6 +830,7 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
       if (path.endsWith("/issues") && method === "POST") {
         state.issue = { ...JSON.parse(options.body), number: 333, state: "open", user: { login: "github-actions[bot]", type: "Bot" } }; save(); return respond(state.issue, 201);
       }
+      if (path.endsWith("/issues/333") && method === "GET") return state.issue ? respond(state.issue) : respond({}, 404);
       if (path.endsWith("/issues/333") && method === "PATCH") {
         state.issue = { ...state.issue, ...JSON.parse(options.body) }; save(); return respond(state.issue);
       }
@@ -863,6 +864,22 @@ test("check and notify CLI preserve failure and coordinate tracking before nativ
   await rm(evidence);
   assert.equal(cli("notify").status, 1);
   assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+  await t.test("ordinary recovery waits for the final artifact", async () => {
+    const healthy = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+    healthy.checks.report = { status: "passed", reason: "report finalized" };
+    await writeFile(evidence, JSON.stringify({ ...healthy, finalized: true }));
+    const prefinal = cli("notify", { ARTIFACT_OUTCOME: "success", FINALIZE_RECOVERY: "false" });
+    assert.equal(prefinal.status, 0, prefinal.stderr);
+    assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+    assert.deepEqual(JSON.parse(await readFile(state, "utf8")).events, []);
+    const artifactFailure = cli("notify", { ARTIFACT_OUTCOME: "failure" });
+    assert.equal(artifactFailure.status, 1, artifactFailure.stderr);
+    assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "open");
+    assert.equal(JSON.parse(await readFile(json, "utf8")).alert.number, 333);
+    const final = cli("notify", { ARTIFACT_OUTCOME: "success" });
+    assert.equal(final.status, 0, final.stderr);
+    assert.equal(JSON.parse(await readFile(state, "utf8")).issue.state, "closed");
+  });
   const prior = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
   const recovered = { ...await collectEvidence({ ...options, runAttempt: 2, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
   await writeFile(state, JSON.stringify({ issue: { number: 333, state: "open", title: "Travel operational monitoring alert", body: `<!-- travel-monitoring-alert:v1 -->\nFailed checks: synthetic.\n<!-- travel-monitoring-synthetic -->\n<!-- travel-monitoring-synthetic-run:123 -->\n<!-- travel-monitoring-tracking:123 -->`, user: bot }, comments: [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }], events: [] }));
@@ -914,6 +931,7 @@ test("alert and tracking lookups paginate beyond 1,000 and legacy alert title is
       if (Number(params.get("page")) <= 10) return response(200, Array.from({ length: 100 }, () => ({ body: "unrelated", user: untrusted })));
       return response(200, [{ body: "<!-- travel-monitoring-synthetic-run:123:failure -->", user: bot }]);
     }
+    if (path.endsWith("/issues/333/comments") && init.method === "GET") return response(200, []);
     if (path.endsWith("/issues/333") && init.method === "PATCH") {
       assert.equal(JSON.parse(init.body).title, "Travel operational monitoring alert");
       return response(200, {});
@@ -962,7 +980,7 @@ test("native owner alert is created, retained for repeated failures and closed o
   assert.match(mutations.filter(item => item.path.endsWith("/comments")).at(-1).body.body, /@cyrusjamula/);
 });
 
-test("stale alert lookup reuses the recorded issue and closes only trusted duplicates", async () => {
+test("alert retries reuse the recorded primary and never reopen retired duplicates", async () => {
   const marker = "<!-- travel-monitoring-alert:v1 -->";
   const issues = [
     { number: 1, title: "Travel operational monitoring alert", state: "open", body: marker, user: untrusted },
@@ -993,8 +1011,16 @@ test("stale alert lookup reuses the recorded issue and closes only trusted dupli
   assert.equal(issues.find(item => item.number === 1).state, "open");
   assert.equal(mutations.some(item => item.path.endsWith("/issues/1")), false);
 
+  const legacyClosure = "Duplicate monitoring alert closed. The owner-visible incident remains #219. No credentials or trip data are included.";
+  let staleOpen;
   const visible = githubMock(async (path, init) => {
-    if (!init.method || init.method === "GET") return response(200, path.endsWith("/issues") ? issues : []);
+    if (!init.method || init.method === "GET") {
+      if (path.endsWith("/issues/223/comments")) return response(200, [{ user: bot, body: legacyClosure }]);
+      if (path.endsWith("/issues/219/comments")) return response(200, [{ user: untrusted, body: legacyClosure }]);
+      const direct = issues.find(item => path.endsWith(`/issues/${item.number}`));
+      if (direct) return response(200, direct);
+      return response(200, path.endsWith("/issues") ? issues.map(item => item.number === staleOpen ? { ...item, state: "open" } : item) : []);
+    }
     const body = JSON.parse(init.body);
     const match = path.match(/\/issues\/(\d+)$/);
     if (match && init.method === "PATCH") {
@@ -1008,11 +1034,79 @@ test("stale alert lookup reuses the recorded issue and closes only trusted dupli
   assert.equal(issues.find(item => item.number === 220).state, "closed");
   assert.equal(issues.find(item => item.number === 220).state_reason, "completed");
   assert.equal(issues.find(item => item.number === 1).state, "open");
+
+  const older = { number: 218, title: "Travel operational monitoring alert", state: "closed", body: marker, user: bot };
+  issues.push(older);
+  staleOpen = older.number;
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 219 }), { action: "updated", number: 219 });
+  assert.equal(issues.find(item => item.number === 219).state, "open");
+  assert.equal(older.state, "closed");
+  staleOpen = undefined;
+  issues.pop();
+
   const recovered = await collectEvidence({ ...options, syntheticFailure: true, runAttempt: 2, fetchImpl: fixture().fetchImpl });
   issues.push({ number: 221, title: "Travel operational monitoring alert", state: "open", body: marker, user: bot });
   assert.deepEqual(await notify(visible, { ...recovered, trackingDeliveredRuns: [recovered.runId] }, { owner: "cyrusjamula" }), { action: "closed", number: 219 });
   assert.equal(issues.filter(item => item.user === bot).every(item => item.state === "closed"), true);
   assert.equal(issues.find(item => item.number === 1).state, "open");
+
+  issues.unshift({ number: 222, title: "Travel operational monitoring alert", state: "closed", body: marker, user: bot });
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 219 }), { action: "reopened", number: 219 });
+  assert.equal(issues.find(item => item.number === 222).state, "closed");
+
+  issues[0].state_reason = "duplicate";
+  issues.find(item => item.number === 219).state = "closed";
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 220 }), { action: "reopened", number: 219 });
+  assert.equal(issues.find(item => item.number === 220).state, "closed");
+  assert.equal(issues.find(item => item.number === 221).state, "closed");
+  assert.equal(issues[0].state, "closed");
+
+  issues.find(item => item.number === 219).state = "closed";
+  const legacy = { number: 223, title: "Travel operational monitoring alert", state: "closed", state_reason: "completed", body: marker, user: bot };
+  issues.unshift(legacy);
+  assert.deepEqual(await notify(visible, evidence), { action: "reopened", number: 219 });
+  assert.equal(legacy.state, "closed");
+
+  issues.find(item => item.number === 219).state = "closed";
+  staleOpen = legacy.number;
+  assert.deepEqual(await notify(visible, evidence), { action: "reopened", number: 219 });
+  assert.equal(legacy.state, "closed");
+
+  staleOpen = undefined;
+  legacy.state = "open";
+  assert.deepEqual(await notify(visible, evidence, { knownNumber: 219 }), { action: "updated", number: 219 });
+  assert.equal(legacy.state, "closed");
+  assert.match(legacy.body, /travel-monitoring-alert-retired:v1/);
+});
+
+test("a stale issue list cannot replace the reopened primary or select a marked duplicate", async t => {
+  const marker = "<!-- travel-monitoring-alert:v1 -->";
+  const alert = (number, body = marker) => ({ number, title: "Travel operational monitoring alert", state: "open", body, user: bot });
+  const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  const checkPrimary = async (listed, knownNumber) => {
+    const primary = alert(219);
+    const github = githubMock(async (path, init) => {
+      if (init.method === "GET") {
+        if (path.endsWith("/issues")) return response(200, listed);
+        if (path.endsWith("/issues/219")) return response(200, primary);
+        if (path.endsWith("/comments")) return response(200, []);
+      }
+      if (init.method === "POST" && path.endsWith("/comments")) return response(201, {});
+      if (init.method === "PATCH") {
+        if (path.endsWith("/issues/219")) Object.assign(primary, JSON.parse(init.body));
+        return response(200, {});
+      }
+      throw new Error("Unexpected " + init.method + " " + path);
+    });
+    assert.deepEqual(await notify(github, structuredClone(evidence), { knownNumber }), { action: "updated", number: 219 });
+    assert.equal(primary.state, "open");
+  };
+  await t.test("refreshes a recorded primary listed as closed", async () => {
+    await checkPrimary([alert(220), { ...alert(219), state: "closed" }], 219);
+  });
+  await t.test("ignores a marked duplicate still listed as open", async () => {
+    await checkPrimary([alert(219), alert(218, `${marker}\n<!-- travel-monitoring-alert-retired:v1 -->`)], null);
+  });
 });
 
 test("duplicate alerts keep every requirement and synthetic run on the retained incident", async () => {
@@ -1046,6 +1140,70 @@ test("duplicate alerts keep every requirement and synthetic run on the retained 
   assert.match(issues.find(item => item.number === 219).body, /456/);
   assert.equal(issues.find(item => item.number === 219).state, "open");
   assert.equal(issues.find(item => item.number === 220).state, "closed");
+});
+
+test("alert recovery keeps an open incident when GitHub state or cleanup fails", async t => {
+  const alert = (number, state = "open") => ({
+    number, state, title: "Travel operational monitoring alert", user: bot,
+    body: "<!-- travel-monitoring-alert:v1 -->",
+  });
+  const githubFor = ({ issues, list, failDuplicateClose = () => false }) => {
+    const comments = new Map();
+    return githubMock(async (path, init) => {
+      if (path.endsWith("/issues") && init.method === "GET") return response(200, list());
+      const match = path.match(/\/issues\/(\d+)(\/comments)?$/);
+      const issue = match && issues.find(item => item.number === Number(match[1]));
+      if (!issue) throw new Error("Unexpected " + path);
+      if (match[2]) {
+        if (init.method === "GET") return response(200, comments.get(issue.number) ?? []);
+        if (init.method === "POST") {
+          comments.set(issue.number, [...(comments.get(issue.number) ?? []), { user: bot, ...JSON.parse(init.body) }]);
+          return response(201, {});
+        }
+      }
+      if (init.method === "GET") return response(200, issue);
+      if (init.method === "PATCH") {
+        const body = JSON.parse(init.body);
+        if (issue.number === 220 && body.state === "closed" && failDuplicateClose()) return response(503, {});
+        Object.assign(issue, body);
+        return response(200, issue);
+      }
+      throw new Error("Unexpected " + init.method + " " + path);
+    });
+  };
+
+  await t.test("a recorded primary listed as open cannot displace a truly open alert", async () => {
+    const closed = alert(219, "closed");
+    const active = alert(220);
+    const github = githubFor({ issues: [closed, active], list: () => [{ ...closed, state: "open" }, active] });
+    const failure = await collectEvidence({ ...options, fetchImpl: fixture({ apiBuild: otherRevision }).fetchImpl });
+    assert.deepEqual(await notify(github, failure, { knownNumber: 219 }), { action: "updated", number: 220 });
+    assert.deepEqual(closed, alert(219, "closed"));
+    assert.equal(active.state, "open");
+  });
+
+  await t.test("failed duplicate cleanup leaves the primary open for recovery retry", async () => {
+    const primary = alert(219);
+    const duplicate = alert(220);
+    let fail = true;
+    let knownNumber = 219;
+    const github = githubFor({ issues: [primary, duplicate], list: () => fail ? [duplicate, primary] : [duplicate],
+      failDuplicateClose: () => fail });
+    const recover = async () => notify(github, await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl }), {
+      knownNumber, recordAlert: number => { knownNumber = number; },
+    });
+    await assert.rejects(recover(), /GitHub API HTTP 503/);
+    assert.equal(primary.state, "open");
+    assert.equal(duplicate.state, "open");
+    assert.equal(knownNumber, 219);
+
+    fail = false;
+    assert.deepEqual(await recover(), { action: "closed", number: 219 });
+    assert.equal(knownNumber, 219);
+    assert.equal(primary.state, "closed");
+    assert.equal(duplicate.state, "closed");
+    assert.match(duplicate.body, /travel-monitoring-alert-retired:v1/);
+  });
 });
 
 test("native alert ignores spoofed issue markers and never mutates an untrusted issue", async () => {
@@ -1109,46 +1267,200 @@ test("workflow keeps native Actions, evidence and alerts scoped to main live run
   assert.doesNotMatch(workflow, /azure\/login|OTEL_EXPORTER|monitoring\.azure|application-insights/);
 });
 
-test("repeated notify reuses the recorded alert when the issue list is stale", async t => {
+test("notification retry reuses the alert when the report is missing and the issue list is stale", async t => {
   const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-cli-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const evidencePath = join(directory, "monitoring-evidence.json");
+  const dashboardPath = join(directory, "monitoring-report.md");
   const reportPath = join(directory, "monitoring-report.json");
   const statePath = join(directory, "github-state.json");
   const preload = `
-    import { readFileSync, writeFileSync } from "node:fs";
+    import fs, { readFileSync, writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.promises.writeFile;
+    fs.promises.writeFile = async (path, ...args) => {
+      if ((process.env.MOCK_REPORT_WRITE_FAILURE === "true" && path === process.env.REPORT_JSON) ||
+          (process.env.MOCK_DASHBOARD_WRITE_FAILURE === "true" && path === process.env.REPORT_FILE))
+        throw Object.assign(new Error("fixture write failure"), { code: "ENOSPC" });
+      return write(path, ...args);
+    };
+    syncBuiltinESMExports();
+    let listed = false;
     globalThis.fetch = async (url, options = {}) => {
       const path = new URL(url).pathname, method = options.method ?? "GET";
       const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
       const save = () => writeFileSync(process.env.MOCK_STATE, JSON.stringify(state));
       const respond = value => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (path.endsWith("/issues/333") && method === "GET") return respond(state.issue);
-      if (path.endsWith("/issues") && method === "GET") return respond([]);
-      if (path.endsWith("/comments") && method === "GET") return respond([]);
+      const alerts = [state.otherIssue, state.issue].filter(Boolean);
+      const alert = alerts.find(issue => path.endsWith("/issues/" + issue.number));
+      if (alert && method === "GET") return respond(alert);
+      if (path.includes("/actions/workflows/") && path.endsWith("/runs") && method === "GET") return respond([]);
+      if (path.endsWith("/issues") && method === "GET") {
+        if (process.env.MOCK_ALERT_LIST === "unavailable") return new Response("unavailable", { status: 503 });
+        const visible = process.env.MOCK_ALERT_LIST === "current" ||
+          (process.env.MOCK_ALERT_LIST === "once" && !listed);
+        listed = true;
+        return respond(visible ? alerts : []);
+      }
+      if (path.endsWith("/comments") && method === "GET") {
+        if (path.endsWith("/issues/" + process.env.MOCK_COMMENTS_FAILURE + "/comments"))
+          return new Response("unavailable", { status: 503 });
+        if (path.endsWith("/issues/" + state.legacyIssueNumber + "/comments")) return respond([{
+          user: { login: "github-actions[bot]", type: "Bot" },
+          body: "Duplicate monitoring alert closed. The owner-visible incident remains #333. No credentials or trip data are included.",
+        }]);
+        return respond([]);
+      }
       if (path.endsWith("/issues") && method === "POST") {
         state.created += 1;
         state.issue = { ...JSON.parse(options.body), number: 333, state: "open", user: { login: "github-actions[bot]", type: "Bot" } };
         save();
         return respond(state.issue);
       }
+      if (method === "PATCH" && process.env.MOCK_PATCH_FAILURE === "true") return new Response("unavailable", { status: 503 });
+      if (alert && method === "PATCH") Object.assign(alert, JSON.parse(options.body));
       if (method === "PATCH" || method === "POST") { save(); return respond({}); }
       throw new Error("Unexpected " + method + " " + path);
     };
   `;
   const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
-  const evidence = { ...await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl }), finalized: true };
-  await writeFile(evidencePath, JSON.stringify(evidence));
-  await writeFile(reportPath, "{}\n");
   await writeFile(statePath, JSON.stringify({ issue: null, created: 0 }));
-  const cli = () => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "notify"], {
+  const cli = (extra = {}, mode = "notify") => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, mode], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidencePath, REPORT_JSON: reportPath,
-      REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath }, encoding: "utf8",
+      REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath, ...extra }, encoding: "utf8",
   });
+  const alert = (number, state = "open") => ({
+    number, title: "Travel operational monitoring alert", state, user: bot,
+    body: "<!-- travel-monitoring-alert:v1 -->",
+    ...(state === "closed" ? { state_reason: "completed" } : {}),
+  });
+  const reportEnv = { REPORT_FILE: dashboardPath, CHECKS_OUTCOME: "success", TESTS_OUTCOME: "success" };
   const first = cli();
-  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.status, 1, first.stderr);
+  assert.match(first.stdout, /Monitoring owner alert: created #333/);
   const second = cli();
-  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.status, 1, second.stderr);
+  assert.match(second.stdout, /Monitoring owner alert: updated #333/);
   assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
   assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
+
+  await t.test("an API error cannot discard the selected primary", async () => {
+    await rm(reportPath);
+    const patchFailure = cli({ MOCK_ALERT_LIST: "current", MOCK_PATCH_FAILURE: "true" });
+    assert.equal(patchFailure.status, 1);
+    assert.match(patchFailure.stderr, /Native alert: GitHub API HTTP 503/);
+    assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
+    const listFailure = cli({ MOCK_ALERT_LIST: "unavailable" });
+    assert.equal(listFailure.status, 1);
+    assert.match(listFailure.stderr, /Native alert: GitHub API HTTP 503/);
+    assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
+    assert.match(cli().stdout, /Monitoring owner alert: updated #333/);
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
+  });
+
+  await t.test("recovery retains a primary missing from the second listing", async () => {
+    await rm(reportPath);
+    const healthy = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+    healthy.checks.report = { status: "passed", reason: "report finalized" };
+    await writeFile(evidencePath, JSON.stringify({ ...healthy, finalized: true }));
+    const cliResult = cli({ MOCK_ALERT_LIST: "once" });
+    assert.equal(cliResult.status, 0, cliResult.stderr);
+    assert.match(cliResult.stdout, /Monitoring owner alert: closed #333/);
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).issue.state, "closed");
+    assert.deepEqual(JSON.parse(await readFile(reportPath, "utf8")).alert, { number: 333, state: "closed" });
+  });
+
+  await t.test("a report write failure still reopens the native owner alert", async () => {
+    await rm(reportPath);
+    const mismatch = await collectEvidence({ ...options, fetchImpl: fixture({ apiBuild: otherRevision }).fetchImpl });
+    await writeFile(evidencePath, JSON.stringify({ ...mismatch, finalized: true }));
+    const cliResult = cli({ ARTIFACT_OUTCOME: "success", MOCK_ALERT_LIST: "current", MOCK_REPORT_WRITE_FAILURE: "true" });
+    assert.equal(cliResult.status, 1, cliResult.stderr);
+    assert.match(cliResult.stdout, /Monitoring owner alert: reopened #333/);
+    assert.match(cliResult.stderr, /Monitoring report: could not persist sanitized report/);
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    assert.equal(state.issue.state, "open");
+    assert.equal(state.created, 1);
+    await assert.rejects(readFile(reportPath), { code: "ENOENT" });
+  });
+
+  for (const [name, stage] of [
+    ["failure notification retries unverified candidates after a comment lookup fails", "notify"],
+    ["recovery retries unverified candidates after a comment lookup fails", "recover"],
+    ["notification reuses candidates from a failed dashboard lookup", "report"],
+  ]) {
+    await t.test(name, async () => {
+      const recovery = stage === "recover";
+      await rm(reportPath, { force: true });
+      const evidence = await collectEvidence({ ...options, fetchImpl: fixture(recovery ? {} : { apiBuild: otherRevision }).fetchImpl });
+      await writeFile(evidencePath, JSON.stringify({ ...evidence, finalized: true }));
+      const initial = { created: 2, issue: alert(333), otherIssue: alert(334) };
+      await writeFile(statePath, JSON.stringify(initial));
+      const failure = cli({ MOCK_ALERT_LIST: "current", MOCK_COMMENTS_FAILURE: "333", ...(stage === "report" ? reportEnv : {}) },
+        stage === "report" ? "report" : "notify");
+      assert.equal(failure.status, 1);
+      const failedReport = JSON.parse(await readFile(reportPath, "utf8"));
+      assert.equal(failedReport.alert?.number, undefined);
+      if (stage === "report") assert.deepEqual(failedReport.warnings, ["owner alert lookup unavailable"]);
+      else assert.match(failure.stderr, /Native alert: GitHub API HTTP 503/);
+
+      if (recovery) {
+        initial.otherIssue.state = "closed";
+        initial.otherIssue.body += "\n<!-- travel-monitoring-alert-retired:v1 -->";
+        await writeFile(statePath, JSON.stringify(initial));
+      }
+      const retry = cli();
+      assert.equal(retry.status, 0, retry.stderr);
+      assert.match(retry.stdout, recovery ? /Monitoring owner alert: closed #333/ : /Monitoring owner alert: updated #333/);
+      const state = JSON.parse(await readFile(statePath, "utf8"));
+      assert.equal(state.created, 2);
+      assert.equal(state.issue.state, recovery ? "closed" : "open");
+      assert.equal(state.otherIssue.state, "closed");
+      assert.match(state.otherIssue.body, /travel-monitoring-alert-retired:v1/);
+      if (recovery) assert.deepEqual(state.otherIssue, initial.otherIssue);
+    });
+  }
+
+  await t.test("notification reopens the reusable alert after a closed candidate comment lookup fails", async () => {
+    await rm(reportPath, { force: true });
+    const evidence = await collectEvidence({ ...options, fetchImpl: fixture({ apiBuild: otherRevision }).fetchImpl });
+    await writeFile(evidencePath, JSON.stringify({ ...evidence, finalized: true }));
+    const retired = alert(334, "closed");
+    await writeFile(statePath, JSON.stringify({ created: 2, issue: alert(333, "closed"), otherIssue: retired, legacyIssueNumber: 334 }));
+
+    const failure = cli({ MOCK_ALERT_LIST: "current", MOCK_COMMENTS_FAILURE: "334" });
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /Native alert: GitHub API HTTP 503/);
+    assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert?.number, undefined);
+
+    const retry = cli();
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.match(retry.stdout, /Monitoring owner alert: reopened #333/);
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    assert.equal(state.created, 2);
+    assert.equal(state.issue.state, "open");
+    assert.deepEqual(state.otherIssue, retired);
+  });
+
+  await t.test("notification retains the alert when only the Markdown report write fails", async () => {
+    await rm(reportPath, { force: true });
+    await rm(dashboardPath, { force: true });
+    const evidence = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+    await writeFile(evidencePath, JSON.stringify(evidence));
+    await writeFile(statePath, JSON.stringify({ created: 1, issue: alert(333) }));
+
+    const failure = cli({ ...reportEnv, MOCK_ALERT_LIST: "current", MOCK_DASHBOARD_WRITE_FAILURE: "true" }, "report");
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /fixture write failure/);
+    await assert.rejects(readFile(dashboardPath), { code: "ENOENT" });
+
+    const retry = cli();
+    assert.equal(retry.status, 1, retry.stderr);
+    assert.match(retry.stdout, /Monitoring owner alert: updated #333/);
+    const report = JSON.parse(await readFile(reportPath, "utf8"));
+    assert.equal(report.evidence.checks.report.status, "failed");
+    assert.deepEqual(report.alert, { number: 333, state: "open" });
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
+  });
 });
