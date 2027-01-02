@@ -672,6 +672,29 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Internal_pre_send_timeout_fences_other_uploads()
+    {
+        var handler = new FakeHandler();
+        var credential = new FakeCredential();
+        var provider = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions
+        {
+            PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
+        }), credential);
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: provider);
+        var owner = await host.Bootstrap();
+        var user = (await host.Gateway.Query("SELECT user_id FROM sessions WHERE revoked_at IS NULL", [], default)).First!.Value.Text("user_id");
+        var second = host.Store.Pin(owner.Trip, user, "other");
+        var failed = await Assert.ThrowsExactlyAsync<PdfImportException>(() => provider.Read([1], default, token =>
+        {
+            host.Store.PurgeIfCurrent(owner.Trip, user, second);
+            throw new OperationCanceledException(token);
+        }));
+        Assert.AreEqual("pdf_provider_unavailable", failed.Code);
+        host.Store.PurgeIfCurrent(owner.Trip, user, second);
+        Assert.IsTrue(host.Store.Admit(owner.Trip, [], [], host.Clock.GetUtcNow(), second).Superseded);
+    }
+
+    [TestMethod]
     public async Task Azure_cell_spanning_pages_is_rejected()
     {
         var handler = new FakeHandler
@@ -1226,14 +1249,24 @@ public sealed class PdfImportTests
         var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
         var path = $"/api/v1/trips/{owner.Trip}/imports/pdf";
         var active = new[] { host.Send("POST", path, owner, pdf), host.Send("POST", path, owner, pdf) };
-        Assert.IsTrue(await local.BothEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
-        var queued = Enumerable.Range(0, PdfImportPolicy.MaxQueuedUploads).Select(_ => host.Send("POST", path, owner, pdf)).ToArray();
-        await Task.Delay(300);
-        var rejected = await host.Send("POST", path, owner, pdf);
-        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
-        StringAssert.Contains(await rejected.Content.ReadAsStringAsync(), "pdf_capacity");
-        local.Release.TrySetResult(true);
-        await Task.WhenAll(active.Concat(queued));
+        Task<HttpResponseMessage>[] queued = [];
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            Assert.IsTrue(await local.BothEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            PdfImportPolicy.ObserveQueue = depth => { if (depth == PdfImportPolicy.MaxQueuedUploads) observed.TrySetResult(); };
+            queued = Enumerable.Range(0, PdfImportPolicy.MaxQueuedUploads).Select(_ => host.Send("POST", path, owner, pdf)).ToArray();
+            await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var rejected = await host.Send("POST", path, owner, pdf).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
+            StringAssert.Contains(await rejected.Content.ReadAsStringAsync(), "pdf_capacity");
+        }
+        finally
+        {
+            PdfImportPolicy.ObserveQueue = null;
+            local.Release.TrySetResult(true);
+            await Task.WhenAll(active.Concat(queued));
+        }
     }
 
     [TestMethod]
@@ -5200,6 +5233,31 @@ public sealed class PdfImportTests
             var value = PdfCandidates.Extract([new(1, ["Category: flight", label + ": AB123", "Flight number: AB12"])]);
             Assert.IsFalse(value.Any(candidate => Leaks(candidate, "AB12")), label);
         }
+        var adjacent = await ReadLayout(new FakeHandler { Layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: lodging","spans":[{"offset":0,"length":17}]},
+              {"content":"Passenger","spans":[{"offset":20,"length":9}]},
+              {"content":"Alice Smith","spans":[{"offset":30,"length":11}]},
+              {"content":"Property: Alice Smith","spans":[{"offset":30,"length":21}]}]}],
+              "tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"kind":"columnHeader","content":"Passenger","boundingRegions":[{"pageNumber":1}],"spans":[{"offset":20,"length":9}]}]}]}}
+            """ });
+        Assert.IsFalse(PdfCandidates.Extract(adjacent).Any(candidate => Leaks(candidate, "Alice Smith")));
+        var compound = PdfCandidates.Extract([new(1, ["Category: flight", "Notes: Passenger: Alice Smith | Booking reference: AB12345", "Flight number: AB123"])]);
+        Assert.IsFalse(compound.Any(candidate => Leaks(candidate, "AB123")));
+        var guest = await ReadLayout(new FakeHandler { Layout = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[]}],"tables":[{"cells":[
+              {"rowIndex":0,"columnIndex":0,"content":"Category","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":0,"columnIndex":1,"content":"lodging","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":1,"columnIndex":0,"content":"Guest # 1","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":1,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":2,"columnIndex":0,"content":"Property","boundingRegions":[{"pageNumber":1}]},
+              {"rowIndex":2,"columnIndex":1,"content":"Alice Smith","boundingRegions":[{"pageNumber":1}]}]}]}}
+            """ });
+        Assert.IsFalse(PdfCandidates.Extract(guest).Any(candidate => Leaks(candidate, "Alice Smith")));
+        var splitName = PdfCandidates.Extract([new(1, ["Category: lodging", "Name", "Alice Smith", "Property: Alice Smith"])]);
+        Assert.IsFalse(splitName.Any(candidate => Leaks(candidate, "Alice Smith")));
+        var dotted = PdfCandidates.Extract([new(1, ["Category: flight", "Booking ref.: XY123", "Flight number: XY123"])]);
+        Assert.IsFalse(dotted.Any(candidate => Leaks(candidate, "XY123")));
     }
 
     [TestMethod]
