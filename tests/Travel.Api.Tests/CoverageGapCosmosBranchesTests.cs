@@ -951,6 +951,7 @@ public sealed class CoverageGapCosmosBranchesTests
         public Exception? Fault { get; set; }
 
         public Task<bool> Health(CancellationToken token) => Task.FromResult(true);
+        public Task<CosmosItem?> GetStrong(string id, CancellationToken token) => Get(id, token);
         public Task<CosmosItem?> Get(string id, CancellationToken token)
         {
             if (Fault is { } fault) { Fault = null; throw fault; }

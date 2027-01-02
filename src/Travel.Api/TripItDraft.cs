@@ -64,8 +64,7 @@ public static class TripItDrafts
 
     public static TripItDraft Map(string tripId, JsonElement root, DateTimeOffset now)
     {
-        var trip = Values(root, "Trip").SingleOrDefault(value => Text(value, "id") == tripId);
-        if (trip.ValueKind != JsonValueKind.Object) throw new TripItException(System.Net.HttpStatusCode.NotFound, "tripit_not_found", "The selected TripIt trip was not returned.");
+        var trip = SelectedTrip(root, tripId);
         var warnings = new List<string>();
         var items = new List<TripItItem>();
         var tripTitle = Text(trip, "display_name") ?? Text(trip, "primary_location");
@@ -94,8 +93,8 @@ public static class TripItDrafts
                 var id = Text(value, "id");
                 if (id is null || id.Length > 64 || !id.All(c => c is >= '0' and <= '9'))
                 { warnings.Add("missing_object_id:" + providerType); continue; }
-                if (Text(value, "trip_id") is { } parent && parent != tripId)
-                { warnings.Add("trip_mismatch:" + providerType); continue; }
+                if (ObjectTripWarning(pair.Name, value, tripId) is { } mismatch)
+                { warnings.Add(mismatch); continue; }
                 var title = Text(value, "display_name") ?? Text(value, "name");
                 if (title is null) warnings.Add("missing_object_title:" + providerType);
                 var cancelled = ParentCancelled(value) == true;
@@ -153,6 +152,21 @@ public static class TripItDrafts
             warnings.Add("duplicate_object_reference");
         return new(new("TripItApi", tripId, Http.Stamp(now)), items.DistinctBy(item => item.Key, StringComparer.Ordinal).ToArray(), warnings.Distinct().ToArray());
     }
+
+    internal static JsonElement SelectedTrip(JsonElement root, string tripId)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("Trip", out var field) ||
+            field.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array))
+            throw new TripItException(System.Net.HttpStatusCode.NotFound, "tripit_not_found", "The selected TripIt trip was not returned.");
+        var matches = Values(root, "Trip").Where(value => Text(value, "id") == tripId).Take(2).ToArray();
+        if (matches.Length == 0) throw new TripItException(System.Net.HttpStatusCode.NotFound, "tripit_not_found", "The selected TripIt trip was not returned.");
+        if (matches.Length > 1) throw InvalidResponse();
+        return matches[0];
+    }
+
+    internal static string? ObjectTripWarning(string type, JsonElement value, string tripId) =>
+        Types.ContainsKey(type) && Text(value, "trip_id") is { } parent && parent != tripId ?
+            "trip_mismatch:" + type[..^"Object".Length].ToLowerInvariant() : null;
 
     public static string Key(string reference)
     {

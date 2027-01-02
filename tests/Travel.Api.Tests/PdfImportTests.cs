@@ -477,6 +477,53 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Calendar_and_pdf_defaults_and_unapproved_opt_in_make_no_provider_calls()
+    {
+        const string calendar = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//Synthetic Travel Import Gate//EN
+            BEGIN:VEVENT
+            UID:synthetic-import-gate
+            DTSTAMP:20270401T120000Z
+            DTSTART:20270402T093000Z
+            SUMMARY:Synthetic arrival
+            X-TRIPIT-TYPE:activity
+            END:VEVENT
+            END:VCALENDAR
+            """;
+        var pdfHandler = new FakeHandler();
+        var tripItHandler = new FakeHandler();
+        using var pdfClient = new HttpClient(pdfHandler);
+        var provider = new AzurePdfLayoutProvider(pdfClient, Options.Create(new TravelOptions
+        {
+            PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test" }
+        }), new FakeCredential());
+        await using var host = await Host.Start(provider: provider, tripItHandler: tripItHandler);
+        var owner = await host.Bootstrap();
+        var path = $"/api/v1/trips/{owner.Trip}";
+        var preview = await host.Send("POST", $"{path}/imports/icalendar/preview", owner, new StringContent(calendar, Encoding.UTF8, "text/calendar"));
+        Assert.AreEqual(HttpStatusCode.OK, preview.StatusCode);
+        Assert.AreEqual(1, (await Body(preview)).GetProperty("items").GetArrayLength());
+        var pdf = PdfFixtures.Document([["Category: flight", "Origin: SIN"]]);
+        var extracted = await host.Send("POST", $"{path}/imports/pdf", owner, pdf);
+        Assert.AreEqual(HttpStatusCode.Created, extracted.StatusCode);
+        Assert.AreEqual("flight", (await Body(extracted)).GetProperty("candidates")[0].Get("type"));
+
+        var tripIt = await host.Send("POST", $"{path}/integrations/tripit/authorization", owner);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, tripIt.StatusCode);
+        Assert.AreEqual("tripit_unconfigured", (await Body(tripIt)).GetProperty("error").Get("code"));
+        await using var enabledWithoutApproval = await Host.Start(azure: true, provider: provider);
+        var otherOwner = await enabledWithoutApproval.Bootstrap();
+        var denied = await enabledWithoutApproval.Send("POST",
+            $"/api/v1/trips/{otherOwner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", otherOwner, pdf);
+        Assert.AreEqual(HttpStatusCode.BadRequest, denied.StatusCode);
+        Assert.AreEqual("pdf_provider_disabled", (await Body(denied)).GetProperty("error").Get("code"));
+        Assert.AreEqual(0, pdfHandler.Calls);
+        Assert.AreEqual(0, tripItHandler.Calls);
+    }
+
+    [TestMethod]
     public async Task Azure_endpoint_requires_server_gate_and_maps_provider_failures()
     {
         var handler = new FakeHandler();
@@ -537,7 +584,8 @@ public sealed class PdfImportTests
         public TestClock Clock { get; } = clock;
         public PdfDraftStore Store => app.Services.GetRequiredService<PdfDraftStore>();
 
-        public static async Task<Host> Start(bool azure = false, bool real = false, AzurePdfLayoutProvider? provider = null, List<string>? logs = null)
+        public static async Task<Host> Start(bool azure = false, bool real = false, AzurePdfLayoutProvider? provider = null, List<string>? logs = null,
+            HttpMessageHandler? tripItHandler = null)
         {
             var gateway = new TestGateway();
             var clock = new TestClock();
@@ -556,6 +604,8 @@ public sealed class PdfImportTests
             });
             builder.Services.AddTravelApi(builder.Configuration, builder.Environment);
             if (provider is not null) { builder.Services.RemoveAll<AzurePdfLayoutProvider>(); builder.Services.AddSingleton(provider); }
+            if (tripItHandler is not null)
+                builder.Services.AddHttpClient<TripItClient>().ConfigurePrimaryHttpMessageHandler(() => tripItHandler);
             builder.Services.RemoveAll<IWorkerGateway>();
             builder.Services.AddSingleton<IWorkerGateway>(gateway);
             builder.Services.RemoveAll<TimeProvider>();

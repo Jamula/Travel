@@ -832,6 +832,7 @@ public sealed class FreshnessVerificationTests
         public ConcurrentQueue<string> Gets { get; } = new();
         public Task<bool> Health(CancellationToken token) => inner.Health(token);
         public Task<CosmosItem?> Get(string id, CancellationToken token) { Gets.Enqueue(id); return inner.Get(id, token); }
+        public Task<CosmosItem?> GetStrong(string id, CancellationToken token) { Gets.Enqueue(id); return inner.GetStrong(id, token); }
         public Task<bool> Exists(string id, CancellationToken token) => inner.Exists(id, token);
         public Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token) => inner.List(type, tripId, token);
         public Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token) => inner.Memberships(user, token);

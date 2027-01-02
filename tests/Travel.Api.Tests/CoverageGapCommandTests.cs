@@ -214,7 +214,7 @@ public sealed class CoverageGapCommandTests
         Assert.AreEqual("failed", store.Snapshot().Single(item => item.Data.OptionalText("id") == interrupted).Data.Text("state"));
 
         Assert.AreEqual(1, await Count(gateway, TripIt("SaveState"), Pad(16, "state-id", trip, other, "access", "token", "secret", Future, Now, 0L)));
-        Assert.AreEqual(1, await Count(gateway, TripIt("SaveDraft"), [Id(), trip, other, "100", "{}", Now, Now, 0L, trip, other, trip, other, 0]));
+        Assert.AreEqual(1, await Count(gateway, TripIt("SaveDraft"), [Id(), trip, other, "100", "{}", Now, Now, 0L, trip, other, trip, other, 0, "state-id", "token"]));
         Assert.AreEqual(1, await Count(gateway, TripIt("DeleteDraft"), [trip, other, "100", 0L, trip, other, trip, other, 0]));
         Assert.AreEqual(1, await Count(gateway, TripIt("DeleteState"), ["state-id"]));
         Assert.AreEqual(0, await Count(gateway, TripIt("FinishRevocation"), [Id()]));

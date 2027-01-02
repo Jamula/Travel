@@ -335,7 +335,7 @@ public sealed class CosmosIndexingTests
     {
         var contextType = typeof(CosmosGateway).Assembly.GetType("Travel.Api.Data.CosmosContext")!;
         var rowType = typeof(CosmosGateway).Assembly.GetType("Travel.Api.Data.CosmosRow")!;
-        var context = Activator.CreateInstance(contextType, new CosmosGatewayTests.FakeCosmosStore(), default(CancellationToken))!;
+        var context = Activator.CreateInstance(contextType, new CosmosGatewayTests.FakeCosmosStore(), default(CancellationToken), false)!;
         var row = Activator.CreateInstance(rowType, "physical", "collaboration", "trip",
             new Dictionary<string, object?> { ["id"] = "command", ["actor_id"] = "actor", ["key"] = "private-key", ["body"] = "private-body" }, "etag")!;
         contextType.GetMethod("Tombstone")!.Invoke(context, [row, "hash"]);

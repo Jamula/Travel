@@ -40,6 +40,9 @@ async function fixture(page, context) {
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
+    if (path.endsWith("/reservation-editor")) return json({ reservations: [], conflicts: [] });
+    if (path.endsWith("/memories")) return json({ memories: [] });
+    if (path.endsWith("/lessons")) return json({ lessons: [] });
     if (path.endsWith("/readiness")) {
       state.readinessReads++;
       if (state.holdReadiness) await new Promise(resolve => { state.releaseReadiness = resolve; });
@@ -80,6 +83,8 @@ for (const role of ["owner", "editor", "viewer"]) {
     const source = checklist.getByRole("link", { name: "Official entry guidance" });
     await expect(source).toHaveAttribute("href", official);
     await expect(source).toHaveAttribute("rel", "noopener noreferrer");
+    await expect(checklist.getByText("Official link: Unverified (provenance: official domain).")).toBeVisible();
+    await expect(checklist.getByText("Official link: Unverified (provenance: unverified).")).toBeVisible();
     const protectedLink = checklist.getByRole("link", { name: "Synthetic travel document" });
     await expect(protectedLink).toHaveAttribute("href", `${state.origin}/api/v1/trips/${tripId}/documents/synthetic-document`);
     await expect(checklist.getByRole("link", { name: "Document source" })).toHaveCount(0);
@@ -105,6 +110,42 @@ test("readiness does not label an unverified lookalike URL as official", async (
   const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
   await expect(checklist.getByRole("link", { name: "Entry guidance" })).toHaveAttribute("href", lookalike);
   await expect(checklist.getByRole("link", { name: "Official entry guidance" })).toHaveCount(0);
+  await expect(checklist.getByText("Official link: Unverified (provenance: unverified).")).toHaveCount(2);
+});
+
+test("readiness and documents show distinct official-link status and provenance at expiry", async ({ page, context }) => {
+  const state = await fixture(page, context);
+  state.entry.sourceStatus = "confirmed";
+  state.entry.entryEligibility = "confirmed";
+  state.entry.officialLink = { url: official, status: "confirmed", confirmed: true, provenance: "official-domain" };
+  state.expiresIn = 4500;
+  state.documentsData = [{
+    ...document, sourceUrl: official, sourceStatus: "confirmed",
+    officialLink: { url: official, status: "confirmed", confirmed: true, provenance: "official-domain" },
+  }];
+  await open(page);
+  const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
+  await expect(checklist.getByText("Official link: Confirmed (provenance: official domain).")).toHaveCount(2);
+  await expect(checklist.getByRole("link", { name: "Official document source" })).toHaveAttribute("href", official);
+  state.holdReadiness = true;
+  state.holdDocuments = true;
+  await expect(checklist.getByText("Official link: Stale (provenance: official domain).")).toHaveCount(1, { timeout: 10_000 });
+  await expect(checklist.getByText("Official link: Confirmed (provenance: official domain).")).toHaveCount(1);
+  await expect.poll(() => typeof state.releaseReadiness === "function" && typeof state.releaseDocuments === "function").toBe(true);
+  state.entry.sourceStatus = "stale";
+  state.entry.entryEligibility = "unverified";
+  state.entry.officialLink = { url: official, status: "stale", confirmed: false, provenance: "official-domain" };
+  state.expiresIn = null;
+  state.documentsData = [{
+    ...document, sourceUrl: official, sourceStatus: "stale",
+    officialLink: { url: official, status: "stale", confirmed: false, provenance: "official-domain" },
+  }];
+  state.holdReadiness = false;
+  state.holdDocuments = false;
+  state.releaseReadiness();
+  state.releaseDocuments();
+  await expect(checklist.getByText("Official link: Stale (provenance: official domain).")).toHaveCount(2);
+  await expect(checklist.getByText("Official link: Confirmed (provenance: official domain).")).toHaveCount(0);
 });
 
 test("readiness shows absent evidence as unverified and never caches protected data", async ({ page, context }) => {
@@ -161,8 +202,7 @@ test("readiness distinguishes failed loads and keeps document evidence independe
   await expect(checklist.getByRole("link", { name: "Official document source" })).toHaveCount(0);
   state.readiness = 200;
   state.documents = 503;
-  await page.reload();
-  await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(checklist.getByRole("alert")).toHaveText("Documents temporarily unavailable.");
   await expect(checklist.getByText("Confirmed", { exact: true })).toBeVisible();
   await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toHaveCount(0);

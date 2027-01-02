@@ -41,6 +41,86 @@ public sealed class TripItDraftApiBatchTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Nonselected_trip_stops_before_object_listing_and_is_never_saved(bool select)
+    {
+        foreach (var response in new[] { """{"Trip":{"id":"200","display_name":"private-provider-sentinel"}}""",
+                     """{"Trip":[{"id":"200","display_name":"private-provider-sentinel"},{"id":"300"}]}""",
+                     """{"Trip":[]}""", """{"Trip":null}""", """{"NoteObject":{"id":"110","trip_id":"100"}}""" })
+        {
+            using var fixture = new Fixture(_ => """{"NoteObject":{"id":"110","trip_id":"200"}}""", response);
+            var result = await fixture.Invoke(service => select ? service.Select(Trip, User, "100", default) : service.Preview(Trip, User, "100", default));
+            Assert.AreEqual(404, result.Status, result.Raw);
+            Assert.AreEqual("tripit_not_found", result.Body.GetProperty("error").Get("code"));
+            Assert.IsFalse(result.Raw.Contains(Sentinel, StringComparison.Ordinal));
+            Assert.IsEmpty(fixture.Handler.Pages);
+            Assert.AreEqual(0, fixture.Gateway.SaveAttempts);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Ambiguous_selected_trip_is_a_sanitized_provider_error_before_object_listing(bool select)
+    {
+        using var fixture = new Fixture(_ => """{"NoteObject":{"id":"110","trip_id":"100"}}""",
+            """{"Trip":[{"id":"100","display_name":"private-provider-sentinel"},{"id":"100"}]}""");
+        var result = await fixture.Invoke(service => select ? service.Select(Trip, User, "100", default) : service.Preview(Trip, User, "100", default));
+        Assert.AreEqual(502, result.Status, result.Raw);
+        Assert.AreEqual("tripit_invalid_response", result.Body.GetProperty("error").Get("code"));
+        Assert.IsFalse(result.Raw.Contains(Sentinel, StringComparison.Ordinal));
+        Assert.IsEmpty(fixture.Handler.Pages);
+        Assert.AreEqual(0, fixture.Gateway.SaveAttempts);
+    }
+
+    [TestMethod]
+    public async Task Selection_keeps_only_the_selected_trip_and_excludes_nonselected_objects()
+    {
+        const string trip = """{"Trip":[{"id":"200","display_name":"private-provider-sentinel"},{"id":"100","display_name":"Synthetic selected"}],"NoteObject":{"id":"110","trip_id":"200","display_name":"private-provider-sentinel"}}""";
+        const string page = """{"NoteObject":[{"id":"111","trip_id":"100","display_name":"Synthetic selected note"},{"id":"112","trip_id":"200","display_name":"private-provider-sentinel"}]}""";
+        using var fixture = new Fixture(_ => page, trip);
+        var result = await fixture.Invoke(service => service.Select(Trip, User, "100", default));
+        Assert.AreEqual(201, result.Status, result.Raw);
+        var draft = result.Body.GetProperty("draft");
+        Assert.AreEqual("100", draft.GetProperty("source").Get("reference"));
+        var items = draft.GetProperty("items").EnumerateArray().ToArray();
+        Assert.HasCount(2, items);
+        Assert.AreEqual("Synthetic selected", items[0].GetProperty("title").Get("value"));
+        Assert.AreEqual("111", items[1].GetProperty("reference").Get("value"));
+        CollectionAssert.Contains(draft.GetProperty("warnings").EnumerateArray().Select(warning => warning.GetString()).ToArray(), "trip_mismatch:note");
+        Assert.IsFalse(result.Raw.Contains(Sentinel, StringComparison.Ordinal));
+        Assert.IsFalse(result.Body.GetProperty("committed").GetBoolean());
+        Assert.AreEqual(1, fixture.Gateway.SaveAttempts);
+        Assert.IsFalse(fixture.Gateway.Payload!.Contains(Sentinel, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Nonselected_objects_with_reused_ids_cannot_change_the_selected_object(bool reverse)
+    {
+        const string selected = """{"id":"111","trip_id":"100","display_name":"Synthetic selected note"}""";
+        const string other = """{"id":"111","trip_id":"200","display_name":"private-provider-sentinel"}""";
+        var trip = """{"Trip":{"id":"100"},"NoteObject":""" + (reverse ? selected : other) + "}";
+        var page = """{"NoteObject":""" + (reverse ? other : selected) + "}";
+        using var fixture = new Fixture(_ => page, trip);
+        var result = await fixture.Invoke(service => service.Select(Trip, User, "100", default));
+        Assert.AreEqual(201, result.Status, result.Raw);
+        var draft = result.Body.GetProperty("draft");
+        var items = draft.GetProperty("items").EnumerateArray().ToArray();
+        Assert.HasCount(2, items);
+        Assert.AreEqual("Synthetic selected note", items[1].GetProperty("title").Get("value"));
+        CollectionAssert.Contains(draft.GetProperty("warnings").EnumerateArray().Select(warning => warning.GetString()).ToArray(), "trip_mismatch:note");
+        Assert.IsFalse(result.Raw.Contains(Sentinel, StringComparison.Ordinal));
+        Assert.IsFalse(fixture.Gateway.Payload!.Contains(Sentinel, StringComparison.Ordinal));
+        var direct = TripItDrafts.Map("100", JsonSerializer.Deserialize<JsonElement>(
+            """{"Trip":{"id":"100"},"NoteObject":[{"id":"112","trip_id":"200"},""" + selected + "]}"), DateTimeOffset.UnixEpoch);
+        Assert.AreEqual("Synthetic selected note", direct.Items.Single(item => item.Kind == "Unknown").Title.Value);
+        CollectionAssert.Contains(direct.Warnings.ToArray(), "trip_mismatch:note");
+    }
+
+    [TestMethod]
     [DataRow(101)]
     [DataRow(10000)]
     public async Task Excessive_page_metadata_rejects_after_the_first_page(int maximum)
@@ -194,9 +274,9 @@ public sealed class TripItDraftApiBatchTests
         public Gateway Gateway { get; } = new();
         public Handler Handler { get; }
 
-        public Fixture(Func<int, string> pages)
+        public Fixture(Func<int, string> pages, string trip = Root)
         {
-            Handler = new(pages);
+            Handler = new(pages, trip);
             http = new(Handler) { Timeout = TimeSpan.FromSeconds(15) };
         }
 
@@ -216,14 +296,14 @@ public sealed class TripItDraftApiBatchTests
         public void Dispose() { http.Dispose(); services.Dispose(); }
     }
 
-    private sealed class Handler(Func<int, string> pages) : HttpMessageHandler
+    private sealed class Handler(Func<int, string> pages, string trip) : HttpMessageHandler
     {
         public List<int> Pages { get; } = [];
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var path = request.RequestUri!.AbsolutePath;
-            if (path.StartsWith("/v1/get/trip/", StringComparison.Ordinal)) return Task.FromResult(Text(Root));
+            if (path.StartsWith("/v1/get/trip/", StringComparison.Ordinal)) return Task.FromResult(Text(trip));
             if (path.StartsWith("/v1/get/note/", StringComparison.Ordinal)) return Task.FromResult(Text(pages(0)));
             var page = int.Parse(path.Split("/page_num/", StringSplitOptions.None)[1].Split('/')[0]);
             Pages.Add(page);
@@ -244,7 +324,7 @@ public sealed class TripItDraftApiBatchTests
                 return Task.FromResult(new QueryResult([JsonSerializer.SerializeToElement(new { role = "owner" })]));
             if (sql.Contains("tripit_generation", StringComparison.Ordinal) && sql.StartsWith("SELECT", StringComparison.Ordinal))
                 return Task.FromResult(new QueryResult([JsonSerializer.SerializeToElement(new { generation = 0 })]));
-            if (sql.Contains("FROM tripit_state", StringComparison.Ordinal))
+            if (sql.Contains("FROM tripit_state", StringComparison.Ordinal) && !sql.Contains("INSERT INTO tripit_drafts", StringComparison.Ordinal))
             {
                 var id = (string)args[0]!;
                 return Task.FromResult(new QueryResult([JsonSerializer.SerializeToElement(new

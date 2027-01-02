@@ -326,6 +326,43 @@ public sealed class TravelApiTests
     }
 
     [TestMethod]
+    [DataRow(401)]
+    [DataRow(404)]
+    public async Task Late_readiness_access_probe_does_not_clear_current_private_state(int accessStatus)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probe = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new PrivateRuntime();
+        var reads = 0;
+        var handler = new AsyncStubHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal))
+                return Task.FromResult(Interlocked.Increment(ref reads) == 1
+                    ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                    : JsonResponse(ConfirmedReadiness()));
+            entered.SetResult();
+            return probe.Task;
+        });
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") };
+        var api = new TravelApi(client, js);
+        var previous = api.ReadinessAsync("trip");
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            api.InvalidateReadiness();
+            Assert.IsTrue((await api.ReadinessAsync("trip").WaitAsync(TimeSpan.FromSeconds(5))).IsSuccess);
+        }
+        finally
+        {
+            probe.SetResult(new HttpResponseMessage((HttpStatusCode)accessStatus));
+        }
+        var stale = await previous.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, stale.Status);
+        Assert.IsNull(stale.AccessStatus);
+        Assert.IsFalse(js.Calls.Any(call => call.Identifier is "Travel.clearPrivate" or "Travel.forgetTrip"));
+    }
+
+    [TestMethod]
     public async Task Dietary_transfer_refresh_keeps_deadline_and_clears_confirmation_while_pending()
     {
         var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -806,6 +843,10 @@ public sealed class TravelApiTests
         Assert.IsNull(ReadinessEvidence.SafeSourceUrl("javascript:alert(1)"));
         Assert.IsNull(ReadinessEvidence.SafeSourceUrl("http://www.ica.gov.sg/"));
         Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://user@www.ica.gov.sg/"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://www.ica.gov.sg/path?ref=synthetic"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://www.ica.gov.sg/path#synthetic"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl("https://www.ica.gov.sg:444/path"));
+        Assert.IsNull(ReadinessEvidence.SafeSourceUrl(" https://www.ica.gov.sg/path"));
         Assert.IsFalse(ReadinessEvidence.Official("synthetic-confirmation"));
         Assert.IsTrue(ReadinessEvidence.Official("synthetic-official-link"));
         Assert.AreEqual("confirmed", ReadinessEvidence.DocumentStatus(document with { SourceStatus = "confirmed" }));
@@ -856,6 +897,32 @@ public sealed class TravelApiTests
         Assert.IsFalse(ReadinessEvidence.Official(official, "https://www.ica.gov.sg.example.test/path"));
         Assert.IsFalse(ReadinessEvidence.Official(new(url, "unverified", false, "unverified"), url));
         Assert.IsFalse(ReadinessEvidence.Official(null, url));
+        Assert.AreEqual("Official link: Unverified (provenance: official domain).",
+            ReadinessEvidence.LinkLabel(official with { Status = "confirmed" }));
+        Assert.AreEqual("Official link: Unverified (provenance: unverified).", ReadinessEvidence.LinkLabel(null));
+    }
+
+    [TestMethod]
+    [DataRow("confirmed", "confirmed", true, null, "confirmed")]
+    [DataRow("confirmed", "confirmed", true, "2000-01-01T00:00:00Z", "stale")]
+    [DataRow("confirmed", "confirmed", false, null, "unverified")]
+    [DataRow("confirmed", "stale", false, null, "stale")]
+    [DataRow("suggested", "confirmed", true, null, "unverified")]
+    public void Official_links_reflect_current_source_and_link_evidence(string source, string linkStatus, bool linkConfirmed, string? expires, string expected)
+    {
+        const string url = "https://www.ica.gov.sg/enter-transit-depart/entering-singapore";
+        var link = new OfficialLink(url, linkStatus, linkConfirmed, "official-domain");
+        var readiness = new TripReadiness("trip", "synthetic", "confirmed", "confirmed", "source", "reference", url, source, null, expires, OfficialLink: link);
+        var document = new TravelDocument("id", "key", "Synthetic", null, "confirmed", "source", "reference", source, url, SourceExpiresAt: expires, OfficialLink: link);
+        foreach (var normalized in new[] { ReadinessEvidence.Normalize(readiness).OfficialLink, ReadinessEvidence.Normalize(document).OfficialLink })
+        {
+            Assert.AreEqual(new OfficialLink(url, expected, expected == "confirmed", "official-domain"), normalized);
+            Assert.IsTrue(ReadinessEvidence.Official(normalized, url));
+            Assert.AreEqual($"Official link: {ReadinessEvidence.Label(expected)} (provenance: official domain).", ReadinessEvidence.LinkLabel(normalized));
+        }
+        var unverified = ReadinessEvidence.Normalize(readiness with { OfficialLink = link with { Provenance = "unverified" } });
+        Assert.AreEqual("Official link: Unverified (provenance: unverified).", ReadinessEvidence.LinkLabel(unverified.OfficialLink));
+        Assert.IsNull(ReadinessEvidence.Normalize(document with { OfficialLink = link with { Url = "https://example.test/" } }).OfficialLink);
     }
 
     [TestMethod]

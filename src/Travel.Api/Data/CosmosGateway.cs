@@ -24,6 +24,7 @@ public interface ICosmosStore
 {
     Task<bool> Health(CancellationToken token);
     Task<CosmosItem?> Get(string id, CancellationToken token);
+    Task<CosmosItem?> GetStrong(string id, CancellationToken token) => throw new DataUnavailableException();
     async Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token)
     {
         var items = new List<CosmosItem>();
@@ -40,6 +41,7 @@ public interface ICosmosStore
     }
     Task<bool> Exists(string id, CancellationToken token);
     Task<IReadOnlyList<CosmosItem>> List(string type, string? tripId, CancellationToken token);
+    Task<IReadOnlyList<CosmosItem>> SubjectGrants(CancellationToken token) => List("grant", null, token);
     Task<IReadOnlyList<CosmosItem>> Memberships(string user, CancellationToken token);
     async Task<CosmosItem?> LegacyInvite(string trip, string id, CancellationToken token)
     {
@@ -143,14 +145,20 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
         catch (TaskCanceledException) when (!token.IsCancellationRequested) { return false; }
     }
 
-    public async Task<CosmosItem?> Get(string id, CancellationToken token)
+    public Task<CosmosItem?> Get(string id, CancellationToken token) => Get(id, null, token);
+
+    public Task<CosmosItem?> GetStrong(string id, CancellationToken token) =>
+        Get(id, new ItemRequestOptions { ConsistencyLevel = ConsistencyLevel.Strong }, token);
+
+    private async Task<CosmosItem?> Get(string id, ItemRequestOptions? options, CancellationToken token)
     {
         try
         {
-            var result = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, cancellationToken: token);
+            var result = await container.ReadItemAsync<Dictionary<string, string>>(id, Key, options, token);
             return Decode(result.Resource, result.ETag);
         }
         catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound) { return null; }
+        catch (ArgumentException) when (options?.ConsistencyLevel == ConsistencyLevel.Strong) { throw new DataUnavailableException(); }
     }
 
     public Task<IReadOnlyList<CosmosItem>> Etags(IReadOnlyList<string> ids, CancellationToken token) => Etags(ids, null, token);
@@ -195,6 +203,16 @@ public sealed class CosmosStore(Container container, ILogger<CosmosStore>? logge
             var page = await iterator.ReadNextAsync(token);
             foreach (var item in page) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
         }
+        return result;
+    }
+
+    public async Task<IReadOnlyList<CosmosItem>> SubjectGrants(CancellationToken token)
+    {
+        using var iterator = container.GetItemQueryIterator<Dictionary<string, string>>(new QueryDefinition("SELECT * FROM c WHERE c.type = @type")
+            .WithParameter("@type", "grant"), requestOptions: new QueryRequestOptions { PartitionKey = Key, MaxItemCount = 100, ConsistencyLevel = ConsistencyLevel.Strong });
+        var result = new List<CosmosItem>();
+        while (iterator.HasMoreResults)
+            foreach (var item in await iterator.ReadNextAsync(token)) result.Add(Decode(item, item.GetValueOrDefault("_etag")));
         return result;
     }
 
@@ -1297,7 +1315,8 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
     private async Task<QueryResult> Read(CosmosCommand command, object?[] args, CancellationToken token)
     {
         if (command.Name == "health") return await store.Health(token) ? CosmosRow.Result(CosmosRow.Map(("ok", 1))) : new([]);
-        var context = new CosmosContext(store, token);
+        var context = new CosmosContext(store, token, command.Name is "mcp-authenticate" or "mcp-external-authenticate" or "mcp-bound-grant" or
+            "tripit-owner-role" or "tripit-state" or "tripit-generation");
         return CosmosRow.Result(await CosmosCommands.Read(command, args, context));
     }
 
@@ -1305,7 +1324,8 @@ public sealed class CosmosGateway(ICosmosStore store) : IWorkerGateway
     {
         for (var attempt = 0; attempt < 10; attempt++)
         {
-            var context = new CosmosContext(store, token);
+            var context = new CosmosContext(store, token, command.Name is "grant-bound" or "mcp-bind" or "mcp-unbind" or "mcp-revoke" or
+                "tripit-save-draft" or "tripit-delete-draft");
             var coordinator = await context.Read("coordinator", "global");
             if (coordinator is null)
             {
@@ -1367,7 +1387,7 @@ internal sealed class CosmosRow(string id, string type, string? tripId, Dictiona
     public static string[] Keys(params string?[] keys) => keys.Select(key => key ?? "").ToArray();
 }
 
-internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
+internal sealed class CosmosContext(ICosmosStore store, CancellationToken token, bool strong = false)
 {
     private readonly Dictionary<string, CosmosRow?> items = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CosmosWrite> writes = new(StringComparer.Ordinal);
@@ -1378,7 +1398,19 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
     {
         var id = CosmosRow.Id(type, keys);
         if (items.TryGetValue(id, out var cached)) return cached;
-        var item = await store.Get(id, token);
+        return await PointRead(id);
+    }
+
+    public async Task<CosmosRow?> Fresh(string type, params string[] keys)
+    {
+        var id = CosmosRow.Id(type, keys);
+        if (writes.TryGetValue(id, out var change)) return change.Delete ? null : items[id];
+        return await PointRead(id);
+    }
+
+    private async Task<CosmosRow?> PointRead(string id)
+    {
+        var item = strong ? await store.GetStrong(id, token) : await store.Get(id, token);
         var row = item is null ? null : new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag);
         items[id] = row;
         return row;
@@ -1393,6 +1425,15 @@ internal sealed class CosmosContext(ICosmosStore store, CancellationToken token)
             if (result.All(row => row.Key != change.Item.Id))
                 result.Add(items[change.Item.Id]!);
         return result.Where(row => !writes.TryGetValue(row.Key, out var change) || !change.Delete).ToArray();
+    }
+
+    // Select candidates from the Strong query, not grant rows cached by a Session list earlier in the command.
+    public async Task<IReadOnlyList<CosmosRow>> SubjectGrants()
+    {
+        IReadOnlyList<CosmosItem> candidates;
+        try { candidates = await store.SubjectGrants(token); }
+        catch (ArgumentException) { throw new DataUnavailableException(); }
+        return candidates.Select(item => new CosmosRow(item.Id, item.Type, item.TripId, CosmosRow.ValuesOf(item.Data), item.ETag)).ToArray();
     }
 
     public async Task<IReadOnlyList<CosmosRow>> TripItOlder(string type, string trip, string owner, long generation, int limit)

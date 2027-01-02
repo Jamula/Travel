@@ -113,7 +113,7 @@ public sealed class TravelApiPipeline : IAsyncDisposable
             }
         }
     }
-    private ReminderScheduler Scheduler => app.Services.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
+    private ReminderScheduler Scheduler => app.Services.GetRequiredService<ReminderScheduler>();
     private TripItCleanupService Cleanup => app.Services.GetRequiredService<TripItCleanupService>();
 
     internal async Task StartCollaborationIndexAsync(CancellationToken token)
@@ -177,8 +177,12 @@ public sealed class TravelApiPipeline : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try { await StopCollaborationIndexAsync(CancellationToken.None); }
-        finally { await app.DisposeAsync(); }
+        try { await StopBackgroundServicesAsync(CancellationToken.None); }
+        finally
+        {
+            try { await StopCollaborationIndexAsync(CancellationToken.None); }
+            finally { await app.DisposeAsync(); }
+        }
     }
 
     private sealed class EndpointFeature : IEndpointFeature

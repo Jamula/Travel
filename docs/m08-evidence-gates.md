@@ -23,17 +23,14 @@ evidence.
 | M08-I01 | Preview, confirm, commit, replay, conflict selection and rollback | `TripImportReviewTests.Preview_is_owner_only_and_commit_requires_exact_confirmation_and_conflict_selection`; `TripImportReviewTests.Rollback_is_atomic_and_preserves_membership_and_preexisting_imports`; `TripImportReviewTests.Data_failure_after_partial_inserts_rolls_back_the_entire_command`; `ExistingTripImportE2ETests.Persistence_failure_after_partial_writes_rolls_back_and_allows_retry` |
 | M08-S01 | Denied editor, viewer and cross-trip access; redacted sentinels | `ExistingTripImportE2ETests.Calendar_preview_and_commit_never_cross_trip_boundaries`; `PdfImportTests.Owner_only_drafts_and_deletion_are_scoped_expiring_and_never_store_raw_pdf`; `PdfImportPrivacyTests.Only_the_trip_owner_can_read_or_delete_import_artifacts`; `PdfImportTests.Pdf_metrics_are_allowlisted_and_never_include_document_or_candidate_content` |
 | M08-E01 | No-credential end-to-end import and replay | `ExistingTripImportE2ETests.Calendar_source_requires_owner_approval_and_replays_without_duplicate_records` |
+| M08-P01 | Default calendar and PDF imports make no provider calls; enabling Azure without server-side approval still denies requests | `PdfImportTests.Calendar_and_pdf_defaults_and_unapproved_opt_in_make_no_provider_calls` |
 
-## Not locally complete
-
-M08-P01 is not locally complete. The catalog requires one spy that exercises
-the synthetic calendar and PDF paths together, makes zero paid provider calls,
-and fails visibly when a metered processor is enabled without verified $0
-eligibility. PDF closed-by-default tests do not cover the calendar path and do
-not satisfy that combined spy. Open
-[PR #218](https://github.com/Jamula/Travel/pull/218) proposes the spy. This
-index does not duplicate it and does not treat an unmerged proposal as
-evidence. Configured Azure cost remains the separate M08-P02 live gate.
+The M08-P01 regression exercises both synthetic imports with transport spies.
+It confirms visible denial before any provider traffic when Azure is configured
+but server-side approval is absent, even if the request claims approval. It
+does not check a configured resource's price or quotas. Configured Azure cost
+remains the separate M08-P02 live gate; actual $0 eligibility is required
+before settings may be approved for real import.
 
 ## Live gates
 

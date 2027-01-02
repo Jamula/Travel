@@ -143,6 +143,29 @@ public sealed class TravelReminderSchedulerTests
         }
     }
 
+    [TestMethod]
+    public async Task Functions_pipeline_disposal_waits_for_an_in_flight_scheduled_dispatch_to_stop()
+    {
+        var gateway = new SchedulerGateway { WaitForReminderCancellation = true };
+        using var host = SchedulerHost(gateway, "true", TravelOptions.AzureFunctionsSchedulingHost);
+        await host.StartAsync();
+        try
+        {
+            await gateway.Dispatched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsFalse(gateway.ReceivedHttpRequest);
+            var disposal = host.Services.GetRequiredService<TravelApiPipeline>().DisposeAsync().AsTask();
+            await gateway.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsFalse(disposal.IsCompleted);
+            gateway.Release.TrySetResult();
+            await disposal.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            gateway.Release.TrySetResult();
+            await host.StopAsync();
+        }
+    }
+
     private static IHost SchedulerHost(SchedulerGateway gateway, string? enabled, string? host, string seconds = "1")
     {
         var builder = Host.CreateApplicationBuilder();
@@ -167,17 +190,32 @@ public sealed class TravelReminderSchedulerTests
     {
         private int queries;
         private int healthCalls;
+        public bool WaitForReminderCancellation { get; init; }
         public TaskCompletionSource Dispatched { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool ReceivedHttpRequest { get; private set; }
         public int Queries => Volatile.Read(ref queries);
         public int HealthCalls => Volatile.Read(ref healthCalls);
-        public Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
+        public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref queries);
             if (sql == Sql.Health) ReceivedHttpRequest = true;
             if (sql.Contains("m07_reminders", StringComparison.Ordinal) && sql.Contains("ORDER BY r.due_at", StringComparison.Ordinal))
+            {
                 Dispatched.TrySetResult();
-            return Task.FromResult(sql == Sql.Health ? new QueryResult([JsonSerializer.SerializeToElement(new { ok = 1 })]) : new QueryResult([]));
+                if (WaitForReminderCancellation)
+                {
+                    try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken); }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        Cancelled.TrySetResult();
+                        await Release.Task;
+                        throw;
+                    }
+                }
+            }
+            return sql == Sql.Health ? new QueryResult([JsonSerializer.SerializeToElement(new { ok = 1 })]) : new QueryResult([]);
         }
         public Task<bool> Health(CancellationToken cancellationToken)
         {

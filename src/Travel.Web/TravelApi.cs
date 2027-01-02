@@ -603,15 +603,42 @@ public static class ReadinessEvidence
     public static string EntryEligibility(TripReadiness readiness) => readiness.EntryEligibility == "confirmed" && Freshness(readiness.SourceStatus, readiness.SourceExpiresAt) == "confirmed" ? "confirmed" : "unverified";
     public static TripReadiness Normalize(TripReadiness readiness) => readiness with
     {
-        SourceStatus = Freshness(readiness.SourceStatus, readiness.SourceExpiresAt), EntryEligibility = EntryEligibility(readiness)
+        SourceStatus = Freshness(readiness.SourceStatus, readiness.SourceExpiresAt), EntryEligibility = EntryEligibility(readiness),
+        OfficialLink = NormalizeLink(readiness.OfficialLink, readiness.SourceUrl, Freshness(readiness.SourceStatus, readiness.SourceExpiresAt))
     };
-    public static TravelDocument Normalize(TravelDocument document) => document with { SourceStatus = Freshness(document.SourceStatus, document.SourceExpiresAt) };
+    public static TravelDocument Normalize(TravelDocument document) => document with
+    {
+        SourceStatus = Freshness(document.SourceStatus, document.SourceExpiresAt),
+        OfficialLink = NormalizeLink(document.OfficialLink, document.SourceUrl, Freshness(document.SourceStatus, document.SourceExpiresAt))
+    };
     public static bool Official(string? type) => type is "official" or "synthetic-official-link";
     public static bool Official(OfficialLink? link, string? sourceUrl) => link?.Provenance == "official-domain" &&
-        link.Url is not null && string.Equals(link.Url, sourceUrl, StringComparison.Ordinal);
+        SafeSourceUrl(sourceUrl) is { } safe && SafeSourceUrl(link.Url) is { } url && string.Equals(url, safe, StringComparison.Ordinal);
+    public static string LinkLabel(OfficialLink? link)
+    {
+        var recognized = link?.Provenance == "official-domain";
+        var status = recognized && link?.Status == "stale" ? "stale" :
+            recognized && link?.Status == "confirmed" && link.Confirmed ? "confirmed" : "unverified";
+        return $"Official link: {Label(status)} (provenance: {(recognized ? "official domain" : "unverified")}).";
+    }
+    private static OfficialLink? NormalizeLink(OfficialLink? link, string? sourceUrl, string? sourceStatus)
+    {
+        if (link is null || SafeSourceUrl(sourceUrl) is not { } safe || SafeSourceUrl(link.Url) is not { } url || !string.Equals(url, safe, StringComparison.Ordinal))
+            return null;
+        if (link.Provenance != "official-domain") return new(url, "unverified", false, "unverified");
+        var status = sourceStatus switch
+        {
+            "stale" => "stale",
+            "confirmed" when link.Status == "stale" => "stale",
+            "confirmed" when link.Status == "confirmed" && link.Confirmed => "confirmed",
+            _ => "unverified"
+        };
+        return new(url, status, status == "confirmed", "official-domain");
+    }
     public static string? SafeSourceUrl(string? value) =>
-        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType is UriHostNameType.Dns &&
-        string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
+        value is not null && value.Length <= 2048 && !value.Any(char.IsWhiteSpace) && Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType is UriHostNameType.Dns && uri.UserInfo.Length == 0 &&
+        uri.IsDefaultPort && uri.Query.Length == 0 && uri.Fragment.Length == 0 ? uri.AbsoluteUri : null;
 }
 
 public sealed record ErrorEnvelope(string? Message, ErrorDetail? Error);

@@ -208,8 +208,8 @@ public static class TripItCalendarParser
         if (kind == ImportItemKind.Unknown) warnings.Add("unknown-event-type");
         var unknown = component.Properties.Where(p => !StandardEventFields.Contains(p.Name)).GroupBy(p => p.Name, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Select(p => Unescape(p.Value)).ToArray(), StringComparer.Ordinal);
-        if (type is not null && kind == ImportItemKind.Unknown) unknown[type.Name] = [type.Value];
-        if (unknownStatus) unknown["STATUS"] = [statusProperty!.Value];
+        if (type is not null && kind == ImportItemKind.Unknown) unknown[type.Name] = [Unescape(type.Value)];
+        if (unknownStatus) unknown["STATUS"] = [Unescape(statusProperty!.Value)];
         if (unknown.Count > 0) warnings.Add("unknown-event-fields");
         if (component.Children.Count > 0) warnings.Add("unsupported-component");
         var title = Text(component, "SUMMARY");
@@ -344,6 +344,12 @@ public static class TripItCalendarParser
             to = AddDuration(from, duration.Value, zones);
             if (from.AllDay && to.Local is not null && to.Local.Value.TimeOfDay != TimeSpan.Zero) throw Invalid("invalid_event_duration");
         }
+        var inferredEnd = end is null && duration is null && from.AllDay;
+        if (inferredEnd)
+        {
+            if (from.Local is null || from.Local.Value.Date == System.DateTime.MaxValue.Date) throw Invalid("invalid_event_time");
+            to = new(from.Local.Value.AddDays(1), null, null, true, false);
+        }
         if (to is not null && from.Utc is not null && to.Utc is not null && to.Utc <= from.Utc) throw Invalid("invalid_event_range");
         if (to is not null && from.Utc is null && to.Utc is null && from.Local is not null && to.Local is not null && to.Local <= from.Local)
             throw Invalid("invalid_event_range");
@@ -351,7 +357,8 @@ public static class TripItCalendarParser
             !string.Equals(to.Zone, from.Zone, StringComparison.OrdinalIgnoreCase)))
             warnings.Add("end-timezone-differs");
         return new(from.AllDay ? from.Local?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null, from.Utc, to?.Utc,
-            from.Zone, from.AllDay, from.Floating, Local(from), Local(to), to?.Zone);
+            from.Zone, from.AllDay, from.Floating, Local(from), Local(to), to?.Zone,
+            LocalEndConfidence: inferredEnd ? ImportFieldStatus.Suggested : null);
     }
 
     private static string? Local(ParsedTime? value) => value?.AllDay == true ? value.Local?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) :

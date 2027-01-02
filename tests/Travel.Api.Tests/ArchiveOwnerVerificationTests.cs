@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
@@ -237,10 +238,74 @@ public sealed class ArchiveOwnerVerificationTests
         Assert.IsTrue(host.Logs.Any(log => log.Contains("archive.restore", StringComparison.Ordinal) && log.Contains("conflict", StringComparison.Ordinal)));
         Assert.IsTrue(measurements.Any(item => item.Name == "travel.archive.count" && item.Tags.Contains("operation=export") && item.Tags.Contains("outcome=ok")));
         Assert.IsTrue(measurements.Any(item => item.Name == "travel.archive.count" && item.Tags.Contains("operation=restore") && item.Tags.Contains("outcome=conflict")));
+        Assert.IsTrue(measurements.Any(item => item.Name == "travel.archive.count" && item.Tags.Contains("operation=restore") && item.Tags.Contains("outcome=invalid")));
         Assert.IsTrue(measurements.Any(item => item.Name == "travel.request.count" && item.Tags.Contains("operation=archive.export") && item.Tags.Contains("outcome=not_found")));
         Assert.IsTrue(activities.Any(item => item.Name == "reliability.operation" && item.Tags.Contains("operation=restore") && item.Tags.Contains("outcome=conflict")));
         Assert.IsTrue(measurements.Where(item => item.Name is "travel.archive.count" or "travel.request.count" or "travel.auth.denied")
             .All(item => item.Tags.All(tag => tag.StartsWith("operation=", StringComparison.Ordinal) || tag.StartsWith("outcome=", StringComparison.Ordinal))));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Lifecycle_requests_reject_untrusted_fields_and_malformed_json_without_changing_either_trip(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var other = await host.Create(owner, "other");
+        var viewer = await host.User(owner, owner.Trip, "viewer");
+        var otherOwner = await host.User(owner, other, "owner");
+        var path = $"/api/v1/trips/{owner.Trip}";
+        var malformed = "{\"revision\":1,\"private\":\"" + QuerySecret + "\"";
+        var untrusted = new Dictionary<string, object>
+        {
+            ["revision"] = 1, ["tripId"] = other, ["memories"] = new[] { new { title = QuerySecret } }
+        };
+
+        foreach (var suffix in new[] { "/archive", "/restore", "/archive/restore" })
+        {
+            await Error(host, HttpStatusCode.Forbidden, "forbidden", "POST", path + suffix, viewer, malformed);
+            await Error(host, HttpStatusCode.NotFound, "not_found", "POST", path + suffix, otherOwner, malformed);
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, malformed);
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, "null");
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, new StringContent(malformed));
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, new ByteArrayContent(Encoding.UTF8.GetBytes(malformed)));
+            await Error(host, HttpStatusCode.Forbidden, "forbidden", "POST", path + suffix, viewer, untrusted);
+            await Error(host, HttpStatusCode.NotFound, "not_found", "POST", path + suffix, otherOwner, untrusted);
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, untrusted);
+        }
+        var initial = await host.Body(await host.Send("GET", path, owner));
+        Assert.AreEqual("unscheduled", initial.GetProperty("state").GetString());
+        Assert.AreEqual(1L, initial.GetProperty("revision").GetInt64());
+        var unchanged = await host.Body(await host.Send("GET", $"/api/v1/trips/{other}", otherOwner));
+        Assert.AreEqual("unscheduled", unchanged.GetProperty("state").GetString());
+        Assert.AreEqual(1L, unchanged.GetProperty("revision").GetInt64());
+
+        var archived = await host.Body(await host.Send("POST", path + "/archive", owner, new { revision = 1 }));
+        Assert.AreEqual("archived", archived.GetProperty("state").GetString());
+        foreach (var suffix in new[] { "/restore", "/archive/restore" })
+        {
+            untrusted["revision"] = 2;
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, untrusted);
+            await Error(host, HttpStatusCode.BadRequest, "invalid_request", "POST", path + suffix, owner, malformed);
+            await Error(host, HttpStatusCode.Forbidden, "forbidden", "POST", path + suffix, viewer, malformed);
+            await Error(host, HttpStatusCode.NotFound, "not_found", "POST", path + suffix, otherOwner, malformed);
+            var stillArchived = await host.Body(await host.Send("GET", path, owner));
+            Assert.AreEqual("archived", stillArchived.GetProperty("state").GetString());
+            Assert.AreEqual(2L, stillArchived.GetProperty("revision").GetInt64());
+        }
+        var restored = await host.Body(await host.Send("POST", path + "/archive/restore", owner, new { revision = 2 }));
+        Assert.AreEqual("unscheduled", restored.GetProperty("state").GetString());
+        Assert.AreEqual(3L, restored.GetProperty("revision").GetInt64());
+        var rearchived = await host.Body(await host.Send("POST", path + "/archive", owner, new { }));
+        Assert.AreEqual("archived", rearchived.GetProperty("state").GetString());
+        restored = await host.Body(await host.Send("POST", path + "/restore", owner, new { }));
+        Assert.AreEqual("unscheduled", restored.GetProperty("state").GetString());
+        Assert.AreEqual(5L, restored.GetProperty("revision").GetInt64());
+        var otherAfter = await host.Body(await host.Send("GET", $"/api/v1/trips/{other}", otherOwner));
+        Assert.AreEqual("unscheduled", otherAfter.GetProperty("state").GetString());
+        Assert.AreEqual(1L, otherAfter.GetProperty("revision").GetInt64());
+        Assert.IsFalse(host.Logs.Any(log => log.Contains(QuerySecret, StringComparison.Ordinal) || log.Contains(other, StringComparison.Ordinal)));
     }
 
     private static async Task Error(Host host, HttpStatusCode status, string code, string method, string path, Session? session = null, object? body = null)
@@ -338,7 +403,9 @@ public sealed class ArchiveOwnerVerificationTests
         public async Task<HttpResponseMessage> Send(string method, string path, Session? session = null, object? body = null, bool bootstrap = false)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
-            if (body is not null) request.Content = JsonContent.Create(body);
+            if (body is HttpContent content) request.Content = content;
+            else if (body is string json) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            else if (body is not null) request.Content = JsonContent.Create(body);
             if (session is not null)
             {
                 request.Headers.Add("Cookie", $"{Http.SessionCookie}={session.Token}; {Http.CsrfCookie}={session.Csrf}");

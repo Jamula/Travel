@@ -2,6 +2,7 @@ namespace Travel.Api.Data;
 
 internal static class TripItSql
 {
+    internal const string OwnerRole = "SELECT m.role FROM trip_members m WHERE m.trip_id=? AND m.user_id=?";
     internal const string State = """
         WITH target AS (SELECT ? AS id)
         SELECT s.trip_id,s.owner_id,s.kind,s.token,s.secret,s.expires_at,s.generation,s.binding,s.session_id,NULL AS credential_id
@@ -99,6 +100,7 @@ internal static class TripItSql
         INSERT INTO tripit_drafts(id,trip_id,owner_id,provider_trip_id,payload,created_at,updated_at,generation)
         SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trip_members WHERE trip_id=? AND user_id=? AND role='owner')
         AND COALESCE((SELECT generation FROM tripit_generation WHERE trip_id=? AND owner_id=?),0)=?
+        AND EXISTS(SELECT 1 FROM tripit_state WHERE id=? AND kind='access' AND token=?)
         ON CONFLICT(trip_id,owner_id,provider_trip_id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at,generation=excluded.generation
         RETURNING id
         """;

@@ -366,7 +366,8 @@ public sealed class CoverageGapCalendarTests
         var date = ParseItem("DTSTART;VALUE=DATE:20270402");
         Assert.IsTrue(date.Time!.AllDay);
         Assert.AreEqual("2027-04-02", date.Time.LocalDate);
-        Assert.IsNull(date.Time.LocalEnd);
+        Assert.AreEqual("2027-04-03", date.Time.LocalEnd);
+        Assert.AreEqual(ImportFieldStatus.Suggested, date.Time.LocalEndConfidence);
         var quoted = ParseItem("DTSTART;TZID=\"Asia/Singapore\":20270401T090000");
         Assert.AreEqual("2027-04-01T01:00:00Z", TripImport.UtcText(quoted.Time!.StartsAtUtc!.Value));
     }

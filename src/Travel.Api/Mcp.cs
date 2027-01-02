@@ -452,6 +452,9 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                         atomic = page[0].TryGetProperty("atomic_snapshot", out var atomicValue) &&
                             (atomicValue.ValueKind == JsonValueKind.True || atomicValue.ValueKind == JsonValueKind.Number && atomicValue.GetInt32() == 1);
                         if (version is null) return new(null, "not_found", new(-32004, "The trip was not found.", 404));
+                        // The D1 compound snapshot does not guarantee row order; sort the bounded page before choosing a cursor.
+                        if (page.Count > 1) page = page.OrderBy(item => item.Number("position"))
+                            .ThenBy(item => item.Text("key"), StringComparer.Ordinal).ToArray();
                     }
                     foreach (var item in page)
                         if (item.OptionalText("title") is { } suggestionTitle && MatchesSuggestion(suggestionTitle, matching))
@@ -465,7 +468,7 @@ public sealed class McpService(IWorkerGateway data, TimeProvider clock, IOptions
                 }
                 if ((!atomic || position is not null) && (await data.Query(McpSql.SuggestionVersion, [trip], token)).First?.Text("version") != version)
                 {
-                    SuggestionRetries.Add(1, new KeyValuePair<string, object?>("outcome", "retry"));
+                    if (attempt < 2) SuggestionRetries.Add(1, new KeyValuePair<string, object?>("outcome", "retry"));
                     continue;
                 }
                 var suggestions = items.Select(item => new { title = item.Text("title"), sourceId = item.Text("source_id"),

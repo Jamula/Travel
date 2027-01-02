@@ -165,6 +165,56 @@ public sealed class ReminderSchedulerTests
     }
 
     [TestMethod]
+    public async Task Functions_scheduler_itself_remains_disabled_unless_both_enablement_and_host_are_explicit()
+    {
+        foreach (var (enabled, host, seconds) in new (bool?, string?, int)[]
+        {
+            (null, null, 1), (null, TravelOptions.AzureFunctionsSchedulingHost, 1),
+            (false, TravelOptions.AzureFunctionsSchedulingHost, 1), (true, null, 1),
+            (true, TravelOptions.StandaloneSchedulingHost, 1), (true, TravelOptions.AzureFunctionsSchedulingHost, 0)
+        })
+        {
+            var clock = new ManualClock();
+            var gateway = new SchedulerGateway();
+            var logger = new SchedulerLogger();
+            using var provider = Services(gateway, clock);
+            using var scheduler = new ReminderScheduler(provider.GetRequiredService<IServiceScopeFactory>(),
+                Options.Create(new TravelOptions { ReminderSchedulingSeconds = seconds, UnattendedRemindersEnabled = enabled,
+                    ReminderSchedulingHost = host }), logger, clock, azureFunctions: true);
+            await scheduler.StartAsync(default);
+            await scheduler.ExecuteTask!;
+            Assert.IsTrue(scheduler.ExecuteTask.IsCompletedSuccessfully);
+            Assert.IsFalse(clock.Created.IsCompleted);
+            Assert.IsFalse(gateway.Due.Task.IsCompleted);
+            Assert.IsTrue(logger.Entries.IsEmpty);
+        }
+    }
+
+    [TestMethod]
+    public async Task Functions_scheduler_registration_applies_the_adapter_gate_when_resolved_directly()
+    {
+        foreach (var host in new string?[] { null, TravelOptions.AzureFunctionsSchedulingHost })
+        {
+            var clock = new ManualClock();
+            var builder = Host.CreateApplicationBuilder();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Travel:BootstrapSecret"] = "synthetic-bootstrap-secret-for-test-only-0001",
+                ["Travel:ReminderSchedulingSeconds"] = "1",
+                ["Travel:ReminderSchedulingHost"] = host
+            });
+            builder.Services.AddTravelApi(builder.Configuration, builder.Environment, azureFunctions: true);
+            builder.Services.AddSingleton<TimeProvider>(clock);
+            using var provider = builder.Services.BuildServiceProvider();
+            var scheduler = provider.GetServices<IHostedService>().OfType<ReminderScheduler>().Single();
+            await scheduler.StartAsync(default);
+            await scheduler.ExecuteTask!;
+            Assert.IsTrue(scheduler.ExecuteTask.IsCompletedSuccessfully);
+            Assert.IsFalse(clock.Created.IsCompleted);
+        }
+    }
+
+    [TestMethod]
     public async Task Scheduler_fixture_dispatches_only_due_reminders_once_across_restarts_with_stable_keys()
     {
         var clock = new ManualClock();

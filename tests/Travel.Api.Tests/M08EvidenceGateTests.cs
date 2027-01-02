@@ -24,7 +24,8 @@ public sealed class M08EvidenceGateTests
         ("M08-S01", "PdfImportTests", "Owner_only_drafts_and_deletion_are_scoped_expiring_and_never_store_raw_pdf"),
         ("M08-S01", "PdfImportPrivacyTests", "Only_the_trip_owner_can_read_or_delete_import_artifacts"),
         ("M08-S01", "PdfImportTests", "Pdf_metrics_are_allowlisted_and_never_include_document_or_candidate_content"),
-        ("M08-E01", "ExistingTripImportE2ETests", "Calendar_source_requires_owner_approval_and_replays_without_duplicate_records")
+        ("M08-E01", "ExistingTripImportE2ETests", "Calendar_source_requires_owner_approval_and_replays_without_duplicate_records"),
+        ("M08-P01", "PdfImportTests", "Calendar_and_pdf_defaults_and_unapproved_opt_in_make_no_provider_calls")
     ];
 
     [TestMethod]
@@ -39,14 +40,12 @@ public sealed class M08EvidenceGateTests
         foreach (var issue in new[] { 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 95, 99, 111, 197 })
             StringAssert.Contains(catalog, "issues/" + issue + ")", issue.ToString());
         StringAssert.Contains(catalog, "m08-evidence-gates.md");
-        StringAssert.Contains(catalog, "M08-P01 remains incomplete");
+        StringAssert.Contains(catalog, "it does not verify configured cost");
         Assert.IsFalse(catalog.Contains("M08 P00 local cases pass", StringComparison.Ordinal));
         StringAssert.Contains(gates, "does not prove live provider access");
-        StringAssert.Contains(gates, "does not duplicate");
 
-        var local = Section(gates, "## What can pass locally", "## Not locally complete");
+        var local = Section(gates, "## What can pass locally", "## Live gates");
         var rows = local.Split('\n').Select(line => line.TrimEnd('\r')).Where(line => line.StartsWith("| M08-", StringComparison.Ordinal)).ToArray();
-        Assert.IsFalse(rows.Any(line => line.StartsWith("| M08-P01 ", StringComparison.Ordinal)), "M08-P01 must not be listed as locally complete.");
         foreach (var evidence in LocalEvidence)
         {
             var row = rows.Single(line => line.StartsWith("| " + evidence.CaseId + " ", StringComparison.Ordinal));
@@ -56,9 +55,7 @@ public sealed class M08EvidenceGateTests
             StringAssert.Contains(source, evidence.Method + "(");
         }
 
-        var incomplete = Section(gates, "## Not locally complete", "## Live gates");
-        StringAssert.Contains(incomplete, "M08-P01 is not locally complete");
-        StringAssert.Contains(incomplete, "not satisfy that combined spy");
+        StringAssert.Contains(Normalize(local), "does not check a configured resource's price or quotas");
 
         var live = Section(gates, "## Live gates", "## Issue map");
         foreach (var gate in new[] { "M08-L01", "M08-L02", "M08-L03", "M08-P02" })

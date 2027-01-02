@@ -109,6 +109,11 @@ public static class TripImportReview
         if (row is null) return Http.Error(Http.NotFound);
         var view = await View(row.Value, data, token);
         if (await Owner(tripId, context, data, token) is { } denied) return denied;
+        if (status == 201)
+        {
+            if (view.Duplicates > 0) Duplicates.Add(view.Duplicates, new KeyValuePair<string, object?>("outcome", "visible"));
+            if (view.Conflicts.Length > 0) Conflicts.Add(view.Conflicts.Length, new KeyValuePair<string, object?>("outcome", "visible"));
+        }
         return Http.Json(view, status);
     }
 
@@ -351,11 +356,6 @@ public static class TripImportReview
                 ? group.FirstOrDefault(candidate => candidate.CandidateId == selection.CandidateId) : group.First();
             return chosen?.ReviewOnly != true;
         });
-        if (state == "draft")
-        {
-            if (count > 0) Duplicates.Add(count, new KeyValuePair<string, object?>("outcome", "visible"));
-            if (conflicts.Count > 0) Conflicts.Add(conflicts.Count, new KeyValuePair<string, object?>("outcome", "visible"));
-        }
         return new(row.Text("id"), trip, row.Number("revision"), state, row.OptionalText("import_id"), imported, count, sources, sources.FirstOrDefault(), changes.ToArray(),
             conflicts.ToArray(), duplicates, warnings, new(sources.Length, changes.Count(item => item.Kind == "reservations"), changes.Count(item => item.Kind == "itinerary"),
                 changes.Count(item => item.Kind == "documents"), conflicts.Count, count), candidates,
