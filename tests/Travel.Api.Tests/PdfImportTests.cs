@@ -624,6 +624,48 @@ public sealed class PdfImportTests
     }
 
     [TestMethod]
+    public async Task Pre_send_authorization_rejects_without_posting_the_document()
+    {
+        var handler = new FakeHandler();
+        TestGateway? gateway = null;
+        PdfDraftStore? store = null;
+        var credential = new DemotingCredential(() => gateway!, () => store!, "viewer");
+        var provider = new AzurePdfLayoutProvider(new HttpClient(handler), Options.Create(new TravelOptions
+        {
+            PdfImport = new() { AzureEnabled = true, AzureEndpoint = "https://pdf.test", AzureRetentionApproved = true }
+        }), credential);
+        await using var host = await Host.Start(azure: true, real: true, retention: true, provider: provider);
+        gateway = host.Gateway;
+        store = host.Store;
+        var owner = await host.Bootstrap();
+        var denied = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+        Assert.IsFalse((await denied.Content.ReadAsStringAsync()).Contains("SIN", StringComparison.Ordinal));
+
+        credential.Mode = "missing";
+        await host.Gateway.Query("UPDATE trip_members SET role='owner' WHERE role='viewer'", [], default);
+        var missing = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+
+        credential.Mode = "fail";
+        await host.Gateway.Query("INSERT INTO trip_members(trip_id,user_id,role,created_at) SELECT t.id, s.user_id, 'owner', t.created_at FROM trips t JOIN sessions s ON s.revoked_at IS NULL WHERE NOT EXISTS (SELECT 1 FROM trip_members m WHERE m.trip_id=t.id AND m.user_id=s.user_id)", [], default);
+        var failed = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+
+        credential.Mode = "pin";
+        var superseded = await host.Send("POST", $"/api/v1/trips/{owner.Trip}/imports/pdf?mode=azure&ownerApproved=true&dataClassification=synthetic", owner,
+            PdfFixtures.Document([["Category: flight", "Origin: SIN"]]));
+        Assert.AreEqual(HttpStatusCode.Conflict, superseded.StatusCode);
+        Assert.AreEqual(0, handler.Calls);
+    }
+
+    [TestMethod]
     public async Task Azure_cell_spanning_pages_is_rejected()
     {
         var handler = new FakeHandler
@@ -5362,6 +5404,32 @@ public sealed class PdfImportTests
         {
             public static readonly NullScope Instance = new();
             public void Dispose() { }
+        }
+    }
+
+    private sealed class DemotingCredential(Func<TestGateway> gateway, Func<PdfDraftStore> store, string mode) : TokenCredential
+    {
+        public string Mode { get; set; } = mode;
+
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            GetTokenAsync(requestContext, cancellationToken).AsTask().GetAwaiter().GetResult();
+
+        public override async ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            var data = gateway();
+            if (Mode == "viewer")
+                await data.Query("UPDATE trip_members SET role='viewer' WHERE role='owner'", [], cancellationToken);
+            else if (Mode == "missing")
+                await data.Query("DELETE FROM trip_members", [], cancellationToken);
+            else if (Mode == "fail")
+                data.FailNextQueries = 1;
+            else if (Mode == "pin")
+            {
+                var user = (await data.Query("SELECT user_id FROM sessions WHERE revoked_at IS NULL", [], cancellationToken)).First?.Text("user_id");
+                var trip = (await data.Query("SELECT id FROM trips", [], cancellationToken)).First?.Text("id");
+                if (user is not null && trip is not null) store().Unpin(trip, user);
+            }
+            return new AccessToken("fixture-token", DateTimeOffset.UtcNow.AddMinutes(5));
         }
     }
 
