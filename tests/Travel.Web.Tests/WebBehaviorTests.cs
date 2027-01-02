@@ -756,7 +756,11 @@ public sealed class WebBehaviorTests
     }
 
     [TestMethod]
-    public async Task Trip_refresh_waits_for_replay_that_starts_during_queue_lookup()
+    [DataRow("current")]
+    [DataRow("navigate")]
+    [DataRow("owner")]
+    [DataRow("manual")]
+    public async Task Trip_refresh_waits_for_replay_that_starts_during_queue_lookup(string change)
     {
         await using var host = new Host();
         host.Runtime.Queue = [new("key", "message", JsonSerializer.SerializeToElement(new { kind = "message", body = "Synthetic" }), false)];
@@ -781,8 +785,13 @@ public sealed class WebBehaviorTests
         await Task.Delay(10);
         Assert.IsFalse(refresh.IsCompleted);
         Assert.IsNotNull(host.Api.ReconnectWaitAsync("trip"));
+        if (change == "navigate") host.Set<Trip>("navigationVersion", host.Field<Trip, int>("navigationVersion") + 1);
+        if (change == "owner") host.Set<Trip>("pageReconnect", ("trip", reconnect + 1));
+        if (change == "manual") host.Set<Trip>("latestManualRefresh", host.Field<Trip, long>("latestManualRefresh") + 1);
         replay.SetResult();
-        Assert.IsTrue((await refresh.WaitAsync(TimeSpan.FromSeconds(5))).IsSuccess);
+        var result = await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        if (change == "current") Assert.IsTrue(result.IsSuccess);
+        else Assert.AreEqual("stale", result.Code);
         host.Api.EndReconnect("trip", reconnect);
     }
 
