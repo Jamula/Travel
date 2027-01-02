@@ -154,7 +154,11 @@
             readiness = result.Value;
             error = null;
             received = Stopwatch.GetTimestamp();
-            serverAtReceipt = Deadline(readiness.ServerTime) ?? DateTimeOffset.UtcNow;
+            // Count time in transit so evidence that expired on the way is never shown as current.
+            var server = Deadline(readiness.ServerTime);
+            serverAtReceipt = server is { } time && readiness.RequestStarted is { } started
+                ? time + Stopwatch.GetElapsedTime(started, received)
+                : server ?? DateTimeOffset.UtcNow;
         }
         else error = result.Error ?? "Dietary and transfer options could not be loaded. Try again.";
         loading = false;

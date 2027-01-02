@@ -104,6 +104,114 @@ public sealed class MultiTripTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task Distinct_trip_owners_keep_dashboard_aliases_and_protected_summaries_isolated(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var setup = await host.Bootstrap();
+        var tripA = await host.Create(setup, "m03-synthetic-a");
+        var tripB = await host.Create(setup, "m03-synthetic-b");
+        var ownerA = await host.User("Synthetic Owner A", "owner", setup, tripA);
+        var ownerB = await host.User("Synthetic Owner B", "owner", setup, tripB);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{tripA}/members/{setup.UserId}", ownerA)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{tripB}/members/{setup.UserId}", ownerB)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"/api/v1/trips/{tripB}/archive", ownerB, new { revision = 1 })).StatusCode);
+        var unknown = Guid.NewGuid().ToString();
+        foreach (var (owner, target, foreign, group) in new[] {
+            (ownerA, tripA, tripB, "unscheduled"), (ownerB, tripB, tripA, "archived") })
+        {
+            var path = $"/api/v1/trips/{target}";
+            var detail = await host.Body(await host.Send("GET", path, owner));
+            Assert.AreEqual(target, detail.GetProperty("id").GetString());
+            Assert.AreEqual("owner", detail.GetProperty("role").GetString());
+            Assert.AreEqual(group, detail.GetProperty("state").GetString());
+            Assert.AreEqual(group, detail.GetProperty("status").GetString());
+            var alias = await host.Body(await host.Send("GET", $"{path}/details", owner));
+            CollectionAssert.AreEquivalent(detail.EnumerateObject().Select(property => property.Name).ToArray(),
+                alias.EnumerateObject().Select(property => property.Name).ToArray());
+            foreach (var property in detail.EnumerateObject())
+                Assert.AreEqual(property.Value.ToString(), alias.GetProperty(property.Name).ToString(), property.Name);
+            foreach (var dashboardPath in new[] { "/api/v1/trips", "/api/v1/trips/dashboard", "/api/v1/dashboard" })
+            {
+                var dashboard = await host.Body(await host.Send("GET", dashboardPath, owner));
+                var listed = dashboard.GetProperty("trips").EnumerateArray().Single();
+                Assert.AreEqual(target, listed.GetProperty("id").GetString());
+                foreach (var property in detail.EnumerateObject())
+                    Assert.AreEqual(property.Value.ToString(), listed.GetProperty(property.Name).ToString(), property.Name);
+                foreach (var name in new[] { "upcoming", "active", "archived", "unscheduled", "past" })
+                {
+                    var rows = dashboard.GetProperty(name).EnumerateArray().ToArray();
+                    if (name == group)
+                        Assert.AreEqual(target, rows.Single().GetProperty("id").GetString());
+                    else
+                        Assert.AreEqual(0, rows.Length);
+                }
+                var raw = dashboard.GetRawText();
+                Assert.IsFalse(raw.Contains(foreign, StringComparison.Ordinal));
+                Assert.IsFalse(raw.Contains(foreign == tripA ? "m03-synthetic-a" : "m03-synthetic-b", StringComparison.Ordinal));
+            }
+            foreach (var suffix in new[] { "", "/details" })
+                await AssertSameNotFound(await host.Send("GET", $"/api/v1/trips/{foreign}{suffix}", owner),
+                    await host.Send("GET", $"/api/v1/trips/{unknown}{suffix}", owner));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Dashboard_creation_archive_restore_and_empty_groups_do_not_disclose_another_account(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var outsider = await host.User("Other", "viewer", owner, owner.Trip);
+        var trip = await host.Create(owner, "dashboard-private");
+        var path = $"/api/v1/trips/{trip}";
+        var unknown = $"/api/v1/trips/{Guid.NewGuid()}";
+
+        async Task<JsonElement> Dashboard(Session session) => await host.Body(await host.Send("GET", "/api/v1/trips/dashboard", session));
+        string[] Ids(JsonElement dashboard, string group) => dashboard.GetProperty(group).EnumerateArray().Select(row => row.GetProperty("id").GetString()!).ToArray();
+        void AssertOnly(JsonElement dashboard, string group, params string[] ids)
+        {
+            foreach (var name in new[] { "upcoming", "active", "archived", "unscheduled", "past" })
+                CollectionAssert.AreEquivalent(name == group ? ids : [], Ids(dashboard, name));
+        }
+
+        var initial = await Dashboard(outsider);
+        CollectionAssert.AreEquivalent(new[] { owner.Trip }, Ids(initial, "trips"));
+        AssertOnly(initial, "unscheduled", owner.Trip);
+        Assert.IsFalse(initial.GetRawText().Contains("dashboard-private", StringComparison.Ordinal));
+        await AssertSameNotFound(await host.Send("GET", path, outsider), await host.Send("GET", unknown, outsider));
+        await AssertSameNotFound(await host.Send("GET", $"{path}/details", outsider), await host.Send("GET", $"{unknown}/details", outsider));
+        var scheduled = await host.Create(owner, "dashboard-scheduled", "2026-12-22", "2026-12-23");
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{path}/archive", owner, new { revision = 1 })).StatusCode);
+        var ownerDashboard = await Dashboard(owner);
+        CollectionAssert.AreEquivalent(new[] { owner.Trip, trip, scheduled }, Ids(ownerDashboard, "trips"));
+        CollectionAssert.AreEquivalent(new[] { trip }, Ids(ownerDashboard, "archived"));
+        CollectionAssert.AreEquivalent(new[] { scheduled }, Ids(ownerDashboard, "upcoming"));
+        CollectionAssert.AreEquivalent(new[] { owner.Trip }, Ids(ownerDashboard, "unscheduled"));
+        var outsiderDashboard = await Dashboard(outsider);
+        CollectionAssert.AreEquivalent(new[] { owner.Trip }, Ids(outsiderDashboard, "trips"));
+        AssertOnly(outsiderDashboard, "unscheduled", owner.Trip);
+        Assert.IsFalse(outsiderDashboard.GetRawText().Contains("dashboard-private", StringComparison.Ordinal));
+        Assert.IsFalse(outsiderDashboard.GetRawText().Contains("dashboard-scheduled", StringComparison.Ordinal));
+        await AssertSameNotFound(await host.Send("GET", path, outsider), await host.Send("GET", unknown, outsider));
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("POST", $"{path}/restore", owner, new { revision = 2 })).StatusCode);
+        var restored = await Dashboard(owner);
+        CollectionAssert.AreEquivalent(new[] { owner.Trip, trip }, Ids(restored, "unscheduled"));
+        Assert.AreEqual(0, Ids(restored, "archived").Length);
+        var restoredTrip = restored.GetProperty("trips").EnumerateArray().Single(row => row.GetProperty("id").GetString() == trip);
+        Assert.AreEqual("unscheduled", restoredTrip.GetProperty("state").GetString());
+        Assert.AreEqual(JsonValueKind.Null, restoredTrip.GetProperty("startDate").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, restoredTrip.GetProperty("endDate").ValueKind);
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{owner.Trip}/members/{outsider.UserId}", owner)).StatusCode);
+        var empty = await Dashboard(outsider);
+        Assert.AreEqual(0, Ids(empty, "trips").Length);
+        AssertOnly(empty, "");
+        await AssertSameNotFound(await host.Send("GET", path, outsider), await host.Send("GET", unknown, outsider));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Trip_memberships_expose_only_own_trip_ids_and_roles(bool cosmos)
     {
         await using var host = await Host.Start(cosmos);
@@ -190,6 +298,55 @@ public sealed class MultiTripTests
             new { title = "Denied", slug = "denied" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/templates/{template}", owner)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("GET", $"/api/v1/trips/{two}", owner)).StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Template_clone_itinerary_edits_preserve_original_snapshot_and_sibling(bool cosmos)
+    {
+        await using var host = await Host.Start(cosmos);
+        var owner = await host.Bootstrap();
+        var template = await host.Body(await host.Send("POST", "/api/v1/templates", owner, new { name = "Reusable",
+            entries = new[] { new { title = "Museum", dayOffset = 1, sortOrder = 1 } } }));
+        var templateId = template.GetProperty("id").GetString()!;
+        var original = await host.Body(await host.Send("GET", $"/api/v1/templates/{templateId}", owner));
+        async Task<string> Clone(string slug)
+        {
+            var response = await host.Send("POST", $"/api/v1/templates/{templateId}/trips", owner,
+                new { title = slug, slug, startDate = "2099-06-10", endDate = "2099-06-12" });
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode, await response.Content.ReadAsStringAsync());
+            return (await host.Body(response)).GetProperty("id").GetString()!;
+        }
+        async Task<JsonElement> Itinerary(string trip) =>
+            (await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}/itinerary", owner))).GetProperty("itinerary")[0];
+        async Task<JsonElement> Entries(string trip) =>
+            (await host.Body(await host.Send("GET", $"/api/v1/trips/{trip}/template-entries", owner))).GetProperty("entries")[0];
+        var one = await Clone("one");
+        var two = await Clone("two");
+        var first = await Itinerary(one);
+        var sibling = await Itinerary(two);
+        var firstEntries = await Entries(one);
+        var siblingEntries = await Entries(two);
+        Assert.AreNotEqual(first.GetProperty("id").GetString(), sibling.GetProperty("id").GetString());
+        Assert.AreNotEqual(first.GetProperty("sourceId").GetString(), sibling.GetProperty("sourceId").GetString());
+        var snapshot = await host.Body(await host.Send("POST", $"/api/v1/trips/{two}/template", owner, new { name = "Snapshot" }));
+        var snapshotId = snapshot.GetProperty("id").GetString()!;
+        var snapshotBefore = await host.Body(await host.Send("GET", $"/api/v1/templates/{snapshotId}", owner));
+        var response = await host.Send("PATCH", $"/api/v1/trips/{one}/itinerary/{first.GetProperty("id").GetString()}", owner,
+            new { title = "Only this itinerary", revision = first.GetProperty("revision").GetInt64() });
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+        var edited = await host.Body(response);
+        Assert.AreEqual(first.GetProperty("id").GetString(), edited.GetProperty("id").GetString());
+        Assert.AreEqual(first.GetProperty("revision").GetInt64() + 1, edited.GetProperty("revision").GetInt64());
+        Assert.AreEqual("Only this itinerary", edited.GetProperty("title").GetString());
+        var reread = await Itinerary(one);
+        Assert.AreEqual(edited.GetRawText(), reread.GetRawText());
+        Assert.AreEqual(sibling.GetRawText(), (await Itinerary(two)).GetRawText());
+        Assert.AreEqual(firstEntries.GetRawText(), (await Entries(one)).GetRawText());
+        Assert.AreEqual(siblingEntries.GetRawText(), (await Entries(two)).GetRawText());
+        Assert.AreEqual(original.GetRawText(), (await host.Body(await host.Send("GET", $"/api/v1/templates/{templateId}", owner))).GetRawText());
+        Assert.AreEqual(snapshotBefore.GetRawText(), (await host.Body(await host.Send("GET", $"/api/v1/templates/{snapshotId}", owner))).GetRawText());
     }
 
     [TestMethod]
@@ -450,12 +607,24 @@ public sealed class MultiTripTests
         var pathA = $"/api/v1/trips/{tripA}";
         var pathB = $"/api/v1/trips/{tripB}";
         var unknown = $"/api/v1/trips/{Guid.NewGuid()}";
+        async Task AssertSession(string? role)
+        {
+            var session = await host.Body(await host.Send("GET", "/api/v1/auth/session/trips", ownerB));
+            CollectionAssert.AreEqual(new[] { "trips" }, session.EnumerateObject().Select(property => property.Name).ToArray());
+            var rows = session.GetProperty("trips").EnumerateArray().ToArray();
+            Assert.IsTrue(rows.All(row => row.EnumerateObject().Select(property => property.Name).Order().SequenceEqual(new[] { "id", "role" })));
+            Assert.AreEqual("owner", rows.Single(row => row.GetProperty("id").GetString() == tripB).GetProperty("role").GetString());
+            var selected = rows.Where(row => row.GetProperty("id").GetString() == tripA).ToArray();
+            if (role is null) Assert.AreEqual(0, selected.Length);
+            else Assert.AreEqual(role, selected.Single().GetProperty("role").GetString());
+        }
 
         await host.Add(ownerB, ownerA, tripB, "owner");
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", $"/api/v1/trips/{tripB}/members/{ownerA.UserId}", ownerA)).StatusCode);
         Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathB, ownerB))).GetProperty("role").GetString());
         await AssertSameNotFound(await host.Send("GET", pathA, ownerB), await host.Send("GET", unknown, ownerB));
         await AssertSameNotFound(await host.Send("GET", pathB, ownerA), await host.Send("GET", unknown, ownerA));
+        await AssertSession(null);
         var dashboardA = await host.Body(await host.Send("GET", "/api/v1/trips", ownerA));
         var dashboardB = await host.Body(await host.Send("GET", "/api/v1/trips", ownerB));
         var idsA = dashboardA.GetProperty("trips").EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToArray();
@@ -469,32 +638,46 @@ public sealed class MultiTripTests
         await host.Add(ownerB, ownerA, tripA, "viewer");
         var viewer = await host.Body(await host.Send("GET", pathA, ownerB));
         Assert.AreEqual("viewer", viewer.GetProperty("role").GetString());
+        await AssertSession("viewer");
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"{pathA}/settings", ownerB,
             new { revision = 1, budget = 1 })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("POST", $"{pathA}/archive", ownerB, new { })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", $"/api/v1/trips/{tripA}/members", ownerB)).StatusCode);
 
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", member, ownerA, new { role = "editor" })).StatusCode);
+        await AssertSession("editor");
         var edited = await host.Send("PATCH", $"{pathA}/settings", ownerB, new { revision = 1, budget = 15 });
         Assert.AreEqual(HttpStatusCode.OK, edited.StatusCode, await edited.Content.ReadAsStringAsync());
         Assert.AreEqual(15m, (await host.Body(edited)).GetProperty("budget").GetDecimal());
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", $"/api/v1/trips/{tripA}/members", ownerB)).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", member, ownerA, new { role = "owner" })).StatusCode);
         Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathA, ownerB))).GetProperty("role").GetString());
+        await AssertSession("owner");
         var members = await host.Body(await host.Send("GET", $"/api/v1/trips/{tripA}/members", ownerB));
         Assert.AreEqual("owner", members.GetProperty("members").EnumerateArray().Single(row =>
             row.GetProperty("userId").GetString() == ownerB.UserId).GetProperty("role").GetString());
+        Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", member, ownerB, new { role = "editor" })).StatusCode);
+        await AssertSession("editor");
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PUT", $"{pathA}/members/{ownerA.UserId}", ownerB,
+            new { role = "viewer" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("PUT", member, ownerA, new { role = "viewer" })).StatusCode);
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("PATCH", $"{pathA}/settings", ownerB,
             new { revision = 2, budget = 20 })).StatusCode);
         Assert.AreEqual("viewer", (await host.Body(await host.Send("GET", pathA, ownerB))).GetProperty("role").GetString());
+        await AssertSession("viewer");
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Send("GET", $"{pathA}/members", ownerB)).StatusCode);
         Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathB, ownerB))).GetProperty("role").GetString());
         Assert.AreEqual(HttpStatusCode.OK, (await host.Send("DELETE", member, ownerA)).StatusCode);
         await AssertSameNotFound(await host.Send("GET", pathA, ownerB), await host.Send("GET", unknown, ownerB));
+        await AssertSameNotFound(await host.Send("GET", $"{pathA}/details", ownerB), await host.Send("GET", $"{unknown}/details", ownerB));
+        await AssertSession(null);
         await AssertSameNotFound(await host.Send("PATCH", $"{pathA}/settings", ownerB, new { revision = 2, budget = 20 }),
             await host.Send("PATCH", $"{unknown}/settings", ownerB, new { revision = 2, budget = 20 }));
         await AssertSameNotFound(await host.Send("GET", $"{pathA}/members", ownerB), await host.Send("GET", $"{unknown}/members", ownerB));
+        await AssertSameNotFound(await host.Send("PUT", $"{pathA}/members/{ownerA.UserId}", ownerB, new { role = "viewer" }),
+            await host.Send("PUT", $"{unknown}/members/{ownerA.UserId}", ownerB, new { role = "viewer" }));
+        await AssertSameNotFound(await host.Send("DELETE", $"{pathA}/members/{ownerA.UserId}", ownerB),
+            await host.Send("DELETE", $"{unknown}/members/{ownerA.UserId}", ownerB));
         Assert.AreEqual("owner", (await host.Body(await host.Send("GET", pathB, ownerB))).GetProperty("role").GetString());
         await AssertSameNotFound(await host.Send("GET", pathB, ownerA), await host.Send("GET", unknown, ownerA));
         var after = await host.Body(await host.Send("GET", "/api/v1/trips", ownerB));

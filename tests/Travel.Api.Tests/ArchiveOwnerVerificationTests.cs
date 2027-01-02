@@ -121,6 +121,10 @@ public sealed class ArchiveOwnerVerificationTests
         Assert.AreEqual("archived", archived.GetProperty("state").GetString());
         var snapshot = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/archive", owner));
         var export = await host.Body(await host.Send("GET", $"/api/v1/trips/{owner.Trip}/archive/export", owner));
+        CollectionAssert.AreEquivalent(new[] { "id", "tripId", "slug", "title", "startDate", "endDate", "archivedAt", "memories", "lessons", "itinerary", "reservations", "sources" },
+            snapshot.EnumerateObject().Select(item => item.Name).ToArray());
+        Assert.AreEqual(owner.Trip, snapshot.GetProperty("id").GetString());
+        Assert.AreEqual(owner.Trip, snapshot.GetProperty("tripId").GetString());
         CollectionAssert.AreEquivalent(new[] { "format", "version", "tripId", "slug", "title", "startDate", "endDate", "archivedAt", "memories", "lessons", "itinerary", "reservations", "sources" },
             export.EnumerateObject().Select(item => item.Name).ToArray());
         Assert.AreEqual("travel-trip-archive", export.GetProperty("format").GetString());

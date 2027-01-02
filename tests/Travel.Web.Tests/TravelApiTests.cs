@@ -776,6 +776,50 @@ public sealed class TravelApiTests
         """;
 
     [TestMethod]
+    public async Task Dietary_transfer_shared_request_expired_in_transit_never_displays_confirmation()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new AsyncStubHandler(async (_, _) =>
+        {
+            var server = DateTimeOffset.UtcNow;
+            var expiry = server.AddSeconds(2).ToString("O");
+            var body = JsonSerializer.Serialize(new
+            {
+                tripId = "trip", serverTime = server.ToString("O"), dietaryStatus = "confirmed", dietaryEvidenceStatus = "confirmed",
+                dietaryExpiresAt = expiry, suitableOptions = new[] { "Synthetic option" }, transferStatus = "confirmed",
+                transferBuffers = new[] { new { id = "leg", key = "leg", title = "Synthetic transfer", status = "confirmed",
+                    evidenceStatus = "confirmed", verificationStatus = "confirmed", bufferStatus = "sufficient",
+                    bookingConfirmed = true, expiresAt = expiry } }
+            });
+            entered.TrySetResult();
+            await release.Task;
+            return JsonResponse(body);
+        });
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var shared = api.ReadinessAsync("trip");
+        await entered.Task;
+        await using var services = new ServiceCollection().AddLogging().AddSingleton(api).BuildServiceProvider();
+        await using var renderer = new ReadinessRenderer(services);
+        var rendering = renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var page = renderer.Mount();
+            await renderer.Render(page, (_, _) => Task.CompletedTask);
+            return page;
+        });
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        release.SetResult();
+        var page = await rendering;
+        await shared;
+        await renderer.Dispatcher.InvokeAsync(() =>
+        {
+            Assert.IsFalse(renderer.HasText(page, "Synthetic option"));
+            Assert.IsTrue(renderer.HasText(page, "Synthetic transfer"));
+            Assert.IsFalse(renderer.Text(page).Contains("Booking: confirmed.", StringComparison.Ordinal));
+        });
+    }
+
+    [TestMethod]
     public async Task Readiness_and_document_contracts_preserve_evidence_and_encode_protected_links()
     {
         var requests = new List<string>();

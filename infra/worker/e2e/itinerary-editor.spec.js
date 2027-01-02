@@ -65,7 +65,7 @@ async function setup(page, role = "editor") {
 test("editor can add and edit safe itinerary fields and explicitly recover from revision conflicts", async ({ page }) => {
   const state = await setup(page);
   await expect(page.getByText("Source: suggested")).toBeVisible();
-  await expect(page.getByLabel("Kind", { exact: true })).toHaveCount(1);
+  await expect(page.getByLabel("Itinerary type", { exact: true })).toHaveCount(1);
   await page.getByLabel("Itinerary title").fill("Synthetic added walk");
   await page.getByLabel("Itinerary type").fill("walk");
   await page.getByLabel("Local date").fill("2027-04-03");

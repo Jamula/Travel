@@ -419,6 +419,90 @@ public sealed class TripImportTests
     }
 
     [TestMethod]
+    public async Task Dietary_options_require_nonblank_provenance_and_a_verified_timestamp()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var viewer = await factory.Member(owner, "viewer");
+        var path = $"/api/v1/trips/{trip}/readiness";
+        Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        await factory.Gateway.Query("UPDATE sources SET reference='   ' WHERE trip_id=? AND key='dietary'", [trip], default);
+        var missing = await Body(await factory.Send("GET", path, viewer));
+        Assert.AreEqual("suggested", missing.Get("dietaryEvidenceStatus"));
+        Assert.AreEqual("unverified", missing.Get("dietaryStatus"));
+        Assert.AreEqual("unverified", missing.Get("dietaryEligibility"));
+        Assert.AreEqual(0, missing.GetProperty("suitableOptions").GetArrayLength());
+        Assert.IsNull(missing.Get("dietarySourceReference"));
+
+        await factory.Gateway.Query("UPDATE sources SET reference='SG-TEST:dietary',type='template',checked_at=NULL WHERE trip_id=? AND key='dietary'", [trip], default);
+        var uncheckedSource = await Body(await factory.Send("GET", path, viewer));
+        Assert.AreEqual("unverified", uncheckedSource.Get("dietaryEvidenceStatus"));
+        Assert.AreEqual("unverified", uncheckedSource.Get("dietaryStatus"));
+        Assert.AreEqual("unverified", uncheckedSource.Get("dietaryEligibility"));
+        Assert.AreEqual(0, uncheckedSource.GetProperty("suitableOptions").GetArrayLength());
+
+        await factory.Gateway.Query("UPDATE sources SET checked_at='2026-12-21T12:00:01Z' WHERE trip_id=? AND key='dietary'", [trip], default);
+        var future = await Body(await factory.Send("GET", path, viewer));
+        Assert.AreEqual("unverified", future.Get("dietaryEvidenceStatus"));
+        Assert.AreEqual("unverified", future.Get("dietaryStatus"));
+        Assert.AreEqual(0, future.GetProperty("suitableOptions").GetArrayLength());
+
+        await factory.Gateway.Query("UPDATE sources SET type='synthetic',checked_at='2026-12-21T00:00:00Z' WHERE trip_id=? AND key='dietary'", [trip], default);
+        var restored = await Body(await factory.Send("GET", path, viewer));
+        Assert.AreEqual("suggested", restored.Get("dietaryStatus"));
+        Assert.AreEqual("unverified", restored.Get("dietaryEligibility"));
+        Assert.AreEqual("SG-TEST:dietary", restored.Get("dietarySourceReference"));
+        Assert.AreEqual(2, restored.GetProperty("suitableOptions").GetArrayLength());
+    }
+
+    [TestMethod]
+    public async Task Readiness_server_time_preserves_subsecond_precision_for_expiry()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        factory.Clock.Advance(TimeSpan.FromMilliseconds(125));
+        var readiness = await Body(await factory.Send("GET", $"/api/v1/trips/{owner.Trip}/readiness", owner));
+        Assert.AreEqual("2026-12-21T12:00:00.1250000Z", readiness.Get("serverTime"));
+    }
+
+    [TestMethod]
+    public async Task Transfer_buffers_require_nonblank_matching_provenance_before_confirmation()
+    {
+        await using var factory = await Factory.Start();
+        var owner = await factory.Bootstrap();
+        var trip = owner.Trip;
+        var viewer = await factory.Member(owner, "viewer");
+        var path = $"/api/v1/trips/{trip}/readiness";
+        Assert.AreEqual(HttpStatusCode.Created, (await factory.Send("POST", $"/api/v1/trips/{trip}/import", owner, new { fixture = "SG-TEST" })).StatusCode);
+        await factory.Gateway.Query("UPDATE transportation_legs SET reservation_id=NULL,status='confirmed',source_reference='   ' WHERE trip_id=?", [trip], default);
+        await factory.Gateway.Query("UPDATE sources SET reference='   ' WHERE trip_id=? AND key='hotel'", [trip], default);
+        var missing = await Body(await factory.Send("GET", path, viewer));
+        var transfer = missing.GetProperty("transferBuffers")[0];
+        Assert.AreEqual("confirmed", transfer.Get("evidenceStatus"));
+        Assert.AreEqual("unverified", transfer.Get("verificationStatus"));
+        Assert.AreEqual("unverified", transfer.Get("bufferStatus"));
+        Assert.AreEqual("unverified", missing.Get("transferStatus"));
+        Assert.IsNull(transfer.Get("sourceReference"));
+        Assert.IsFalse(transfer.GetProperty("bookingConfirmed").GetBoolean());
+        Assert.AreEqual(30, transfer.GetProperty("bufferMinutes").GetInt32());
+        Assert.AreEqual(90, transfer.GetProperty("requiredBufferMinutes").GetInt32());
+
+        await factory.Gateway.Query("UPDATE sources SET reference='SG-TEST:hotel' WHERE trip_id=? AND key='hotel'", [trip], default);
+        transfer = (await Body(await factory.Send("GET", path, viewer))).GetProperty("transferBuffers")[0];
+        Assert.AreEqual("unverified", transfer.Get("verificationStatus"));
+        Assert.IsFalse(transfer.GetProperty("bookingConfirmed").GetBoolean());
+        await factory.Gateway.Query("UPDATE transportation_legs SET source_reference='SG-TEST:hotel' WHERE trip_id=?", [trip], default);
+        var restored = await Body(await factory.Send("GET", path, viewer));
+        transfer = restored.GetProperty("transferBuffers")[0];
+        Assert.AreEqual("confirmed", transfer.Get("verificationStatus"));
+        Assert.AreEqual("insufficient", transfer.Get("bufferStatus"));
+        Assert.AreEqual("confirmed", restored.Get("transferStatus"));
+        Assert.AreEqual("SG-TEST:hotel", transfer.Get("sourceReference"));
+        Assert.IsTrue(transfer.GetProperty("bookingConfirmed").GetBoolean());
+    }
+
+    [TestMethod]
     public async Task Dietary_and_transfer_freshness_and_booking_never_follow_a_suggestion()
     {
         await using var factory = await Factory.Start();

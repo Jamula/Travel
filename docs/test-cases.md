@@ -73,6 +73,8 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M02-O01 | P01 / observability | Import the synthetic fixture once, repeat it, then inject a conflict. | OTel records import count, duplicate count and conflict outcome without source contents or booking references. | M02-02, M02-05 |
 | M02-S02 | P00 / security | Owner imports synthetic data; editor/viewer attempt import or source management; a revoked member requests a document. | Only owner imports/manages sources; editor/viewer denied; revoked member receives no document. | M02-06 |
 
+For the manual `M02-M01` gate, use the [Singapore source inventory and owner approval checklist](m02-singapore-inventory.md#6-completion-evidence-and-owner-handoff). It separates protected owner decisions from the public evidence allowed in [#55](https://github.com/Jamula/Travel/issues/55); `pending`/`withheld` are not approval or zero. The owner must approve the real inventory and protected recovery procedure before transfer; #39 reconciliation and #72 import remain separate gates. No real data belongs in a test, log, issue or PR.
+
 ### M03: Multi-trip dashboard and lifecycle
 
 | ID | Priority / layer | Setup and action | Pass condition | Design |
@@ -81,10 +83,11 @@ Shared fixture proposals: `GROUP-A` with `OWNER-A`, `EDITOR-A`, `VIEWER-A`; `GRO
 | M03-I01 | P00 / integration | Seed three trips for `GROUP-A` and one for `GROUP-B`; request lists as each owner. | Each sees only authorized trips in the correct lists; no other traveler group's trip IDs/data returned. | M03-01 |
 | M03-I02 | P00 / integration | Create two trips from the same template; mutate one; include a PII/booking/document sentinel in template input. | New independent IDs/data; mutations do not affect template or sibling; sentinel data is excluded. | M03-03, M03-04 |
 | M03-E01 | P01 / E2E | Owner archives and restores a trip; viewer attempts archive; perform an invalid transition. | Records survive archive/restore; viewer is denied; invalid transition is rejected without loss. | M03-04 |
-| M03-C01 | P01 / contract | Request dashboard with no trips and an inaccessible trip ID. | Empty list is explicit, not a failure; inaccessible trip returns the same `404` as unknown. | M03-01 |
+| M03-C01 | P01 / contract | Request dashboard with no trips and an inaccessible trip ID; create an unscheduled trip and archive/restore it. | Empty list is explicit, not a failure; inaccessible trip returns the same `404` as unknown; unscheduled and archived filtering follows lifecycle state. | M03-01 |
+| M03-E02 | P01 / E2E | Revoke the synthetic session during creation (session preflight or mutation), and delay a previous selection until a dashboard refresh denies access. | The sign-in state clears trip links and selected/member data; a late successful selection cannot repopulate a denied dashboard. | M03-01, M03-04 |
 | M03-C02 | P01 / contract | Editor updates budget, zone and non-sensitive traveler preferences; viewer attempts to edit; another traveler group requests data. | Editor change persists, viewer is denied, and another traveler group cannot disclose the trip's data. | M03-05 |
 | M03-O01 | P01 / observability | Exercise dashboard, template creation and archive/restore with synthetic trips. | OTel records each operation/outcome in aggregate without trip IDs, names, budgets or private preferences. | M03-01, M03-03, M03-04 |
-| M03-S01 | P00 / security | Owner adds/removes a member and changes roles; attempt last-owner removal; inspect access to another trip. | Next protected request reflects removal/role change; last owner cannot be removed; another trip is unaffected. | M03-06 |
+| M03-S01 | P00 / security | Owner adds/removes a member and changes roles; promoted owner self-demotes while another owner remains; attempt last-owner removal; inspect minimal session membership and access to another trip. | Next protected request and session membership reflect removal/role change; only current owners can manage membership; last owner cannot be removed; another trip is unaffected. | M03-06 |
 
 ### M04: Installable PWA and trip collaboration
 

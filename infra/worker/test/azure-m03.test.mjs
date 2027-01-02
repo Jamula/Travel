@@ -78,6 +78,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   const invitations = new Map();
   const c = trip(tripC, "m03-synthetic-c", "M03 synthetic C");
   c.members.set(userA, "viewer");
+  if (fault === "multi-title-shared") c.title = b.title;
   if (fault?.startsWith("multi-")) {
     c.timeZone = fault === "multi-unknown" ? "UTC" : "Europe/Rome";
     c.currency = "USD";
@@ -92,7 +93,7 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
     id: randomUUID(), key, reference, type, status, checkedAt, url, freshness: status,
     confirmed: status === "confirmed", stale: false, lastVerifiedAt: checkedAt, officialLink: null,
   });
-  const archive = item => ({ tripId: item.id, slug: item.slug, title: item.title, startDate: item.startDate, endDate: item.endDate,
+  const archive = item => ({ id: item.id, tripId: item.id, slug: item.slug, title: item.title, startDate: item.startDate, endDate: item.endDate,
     archivedAt: item.archivedAt, memories: item.memories, lessons: item.lessons, itinerary: item.itinerary.map(row => ({
       id: row.id, key: row.key, title: row.title, kind: row.kind, status: row.status, sourceReference: row.sourceReference, position: row.position,
       localDate: row.dateOnly ? row.day : null, startsAtUtc: row.startsAtUtc, endsAtUtc: row.endsAtUtc, timeZone: row.timeZone, dateOnly: row.dateOnly
@@ -103,10 +104,11 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
   const entries = values => values.map(row => ({ id: randomUUID(), title: row.title, dayOffset: row.dayOffset ?? 0, sortOrder: row.sortOrder ?? 0 }));
   const itinerary = values => values.map((row, index) => ({ id: randomUUID(), key: `template-${index + 1}`, title: row.title, kind: "activity",
     day: row.dayOffset === 1 ? "2099-06-11" : "2099-06-10", sourceId: undefined, position: row.sortOrder,
-    status: "optional", sourceReference: "template", dateOnly: true, reservationId: null, startsAtUtc: null, endsAtUtc: null, timeZone: null }));
+    status: "optional", sourceReference: "template", dateOnly: true, reservationId: null, startsAtUtc: null, endsAtUtc: null, timeZone: null, revision: 1 }));
   let readFailures = 0;
   let ambiguous = false;
   let cloneRevocationFault = false;
+  let memberRevocationFault = false;
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname; const method = options.method;
     if (fault === "slug" && path === `/api/v1/trips/${tripA}`) a.slug = "real-trip";
@@ -122,6 +124,22 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
     if (path === "/api/live") result = ok({ status: "alive", buildId: fault === "wrong-build" ? "b".repeat(64) : sha.toUpperCase() });
     else if (path === "/api/v1/health") result = fault === "health" ? { status: 503, body: { error: "private-diagnostic" } } : ok({ status: "ok" });
     else if (path === "/api/v1/auth/session") result = ok(session && fault === "global-owner" && user === userA ? { ...session, isOwner: true } : session);
+    else if (path === "/api/v1/auth/session/trips") {
+      const rows = [...trips.values()].filter(item => role(item, user) && !(fault === "multi-denied" && item.id === tripC))
+        .map(item => ({ id: item.id, role: role(item, user) }));
+      if (user === userB) {
+        if (fault === "session-extra") rows.find(row => row.id === tripB).title = b.title;
+        if (fault === "session-duplicate") rows.push({ ...rows.find(row => row.id === tripB) });
+        if (fault === "session-foreign") rows.push({ id: tripA, role: "viewer" });
+        if (fault === "session-unauthorized-extra") rows.push({ id: "00000000-0000-4000-8000-000000000999", role: "viewer" });
+        if (fault === "session-stale-role" && a.members.get(userB) === "editor") rows.find(row => row.id === tripA).role = "viewer";
+        if (fault === "session-stale-revocation" && !a.members.has(userB) && calls.some(call =>
+          call.path === `/api/v1/trips/${tripA}/members/${userB}` && call.method === "DELETE")) rows.push({ id: tripA, role: "viewer" });
+        if (fault === "session-other-role" && calls.some(call =>
+          call.path === `/api/v1/trips/${tripA}/members/${userB}` && call.method === "DELETE")) rows.find(row => row.id === tripB).role = "editor";
+      }
+      result = ok(fault === "session-missing" ? {} : { trips: rows });
+    }
     else if (path === "/api/v1/auth/accept-invite" && method === "POST") {
       const invitation = invitations.get(data.token);
       if (!invitation || user !== invitation.user || options.headers["X-Travel-CSRF"] !== accountB.csrf || data.consent !== true) result = forbidden();
@@ -191,6 +209,22 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       if (fault === "date-free-text" && user === userA) dashboard.upcoming[0].reference = a.startDate;
       if (fault === "date-unknown" && user === userA) dashboard.upcoming[0].startDate = "2099-06-10";
       if (fault === "date-archive-nested" && user === userA) dashboard[a.state][0].metadata = { archivedAt: a.archivedAt };
+      if (fault === "consistency-optional-null" && user === userA) {
+        dashboard.upcoming[0].budget = null; dashboard.upcoming[0].currency = null; dashboard.upcoming[0].timeZone = null;
+      }
+      if (fault === "consistency-canonical-title" && user === userA) dashboard.trips[0].title = "Different summary";
+      if (fault === "consistency-group-title" && user === userA) dashboard.upcoming[0].title = "Different summary";
+      if (fault === "consistency-alias-title" && path === "/api/v1/trips/dashboard" && user === userA)
+        dashboard.upcoming[0].title = "Different summary";
+      if (fault === "consistency-public-title" && path === "/api/v1/dashboard" && user === userA)
+        dashboard.trips[0].title = "Different summary";
+      if (fault === "consistency-revision" && user === userA) dashboard.upcoming[0].revision = 2;
+      if (fault === "consistency-role" && user === userA) dashboard.upcoming[0].role = "viewer";
+      if (fault === "consistency-status" && user === userA) dashboard.upcoming[0].status = "archived";
+      if (fault === "consistency-state" && user === userA) dashboard.upcoming[0].state = "active";
+      if (fault === "consistency-budget" && user === userA) dashboard.upcoming[0].budget = 10;
+      if (fault === "consistency-preferences" && user === userA) dashboard.upcoming[0].preferences = { pace: "relaxed" };
+      if (fault === "consistency-dates" && user === userA) dashboard.upcoming[0].startDate = "2099-06-11";
       if (fault?.startsWith("multi-") && user === userA) {
         const row = dashboard.upcoming.find(item => item.id === tripC);
         if (fault === "multi-nested") row.metadata = { timeZone: c.timeZone };
@@ -198,6 +232,11 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
         if (fault === "multi-foreign") row.timeZone = b.slug;
         if (fault === "multi-key") row.metadata = { Rome: true };
         if (fault === "multi-foreign-title") row.title = b.title;
+        if (fault === "multi-consistency-title") row.title = "Different summary";
+        if (fault === "multi-consistency-duplicate") dashboard.trips.push(view(c, user));
+        if (fault === "multi-consistency-group-duplicate") dashboard.active.push(view(c, user));
+        if (fault === "multi-consistency-group-missing") dashboard.upcoming = dashboard.upcoming.filter(item => item.id !== tripC);
+        if (fault === "multi-consistency-canonical-missing") dashboard.trips = dashboard.trips.filter(item => item.id !== tripC);
       }
       result = ok(dashboard);
     } else if (path === "/api/v1/templates" && method === "GET") {
@@ -237,6 +276,15 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
         return new Response(JSON.stringify(notFound().body), { status: 404 });
       } else if (!access) {
         result = fault === "cross-trip" && target === b && user === userA ? ok({ secret: privateValues[0] }) : notFound();
+        if (fault === "member-revoked-details" && target === a && user === userB && pathParts[4] === "details" &&
+          calls.some(call => call.path === `/api/v1/trips/${tripA}/members/${userB}` && call.method === "DELETE"))
+          result = ok(view(a, user));
+        if (fault === "member-revoked-change" && target === a && user === userB && pathParts[4] === "members" && method === "PUT" &&
+          calls.some(call => call.path === `/api/v1/trips/${tripA}/members/${userB}` && call.method === "DELETE"))
+          result = forbidden();
+        if (fault === "member-revoked-remove" && target === a && user === userB && pathParts[4] === "members" && method === "DELETE" &&
+          calls.some(call => call.path === `/api/v1/trips/${tripA}/members/${userB}` && call.method === "DELETE" && call.headers.Cookie?.includes(accountA.session)))
+          result = forbidden();
         if (fault === "denied-extra" && target === a && user === userB) result.body.trip = view(a, user);
         if (fault === "denied-unknown-extra" && !target && user === userB) result.body.details = { id: pathParts[3] };
         if (fault === "denied-message" && target === a && user === userB) result.body.error.message = "Synthetic account B cannot access this trip.";
@@ -253,6 +301,8 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
           summary.metadata = { timeZone: a.timeZone };
         if (fault === "short-title-details-free-text" && target === a && user === userA && pathParts[4] === "details")
           summary.reference = a.timeZone;
+        if (fault === "consistency-details-title" && target === a && user === userA && pathParts[4] === "details")
+          summary.title = "Different details";
         if (fault === "property-summary" && target === a && user === userA) summary.metadata = { [b.title]: true };
         if (fault === "property-summary-details" && target === a && user === userA && pathParts[4] === "details")
           summary.metadata = { [b.title]: true };
@@ -276,6 +326,8 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       } else if (pathParts[4] === "members" && pathParts[5]) {
         const member = pathParts[5];
         if (access !== "owner") result = forbidden();
+        else if (fault === "member-owner-self" && target === a && user === userB && member === userB &&
+          method === "PUT" && data.role === "editor") result = forbidden();
         else if (member === userA && target.members.get(member) === "owner" &&
           (method === "DELETE" || data.role !== "owner")) result = conflict();
         else if (method === "PUT") { target.members.set(member, data.role); result = ok({ userId: member, role: data.role }); }
@@ -292,13 +344,20 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
           target.revision++; result = ok(view(target, user));
         }
       } else if (pathParts[4] === "template-entries" && method === "GET") result = ok({ entries: target.entries });
+      else if (pathParts[4] === "itinerary" && pathParts[5] && method === "PATCH") {
+        const row = target.itinerary.find(item => item.id === pathParts[5]);
+        if (access === "viewer") result = forbidden();
+        else if (!row) result = notFound();
+        else if (row.revision !== data.revision) result = conflict();
+        else { row.title = data.title; row.revision++; result = ok({ ...row }); }
+      }
       else if (pathParts[4] === "itinerary" && method === "GET") result = ok({ itinerary: target.itinerary });
       else if (pathParts[4] === "import" && method === "POST") {
         if (target.itinerary.length === 2) {
           target.itinerary.push(...["arrival", "optional", "research"].map((key, index) => ({
             id: randomUUID(), key, title: `Imported ${key}`, kind: "activity", position: index + 1, day: "2027-04-02",
             localDate: null, startsAtUtc: "2027-04-02T01:30:00Z", endsAtUtc: null, timeZone: "Asia/Singapore",
-            dateOnly: false, status: "optional", sourceReference: "SG-TEST:hotel", reservationId: null
+            dateOnly: false, status: "optional", sourceReference: "SG-TEST:hotel", reservationId: null, revision: 1
           })));
           target.reservations = [{ id: randomUUID(), key: "hotel", title: "Hotel", category: "hotel", status: "confirmed",
             reference: "SG-TEST-R1", sourceId: randomUUID(), sourceReference: "SG-TEST:hotel", sourceStatus: "confirmed",
@@ -393,13 +452,43 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       } else if (pathParts[4] === "archive" && method === "GET") {
         if (pathParts[5] === "export" && access !== "owner") result = fault === "viewer-export" ? ok(archive(target)) : forbidden();
         else if (target.state !== "archived") result = conflict();
-        else if (pathParts[5] === "export") result = ok({ format: "travel-trip-archive", version: 1, ...archive(target) });
+        else if (pathParts[5] === "export") {
+          const { id, ...snapshot } = archive(target);
+          result = ok({ format: "travel-trip-archive", version: 1, ...snapshot });
+        }
         else result = ok(archive(target));
       } else if (["archive", "restore"].includes(pathParts[4]) && method === "POST") {
         if (access !== "owner") result = forbidden();
         else if (fault === "archive-once" && !archiveFailed && pathParts[4] === "archive") { archiveFailed = true; result = { status: 503, body: { error: privateValues[0] } }; }
         else if (target.revision !== data.revision || (pathParts[4] === "archive" ? target.state === "archived" : target.state !== "archived")) result = conflict();
-        else { target.state = pathParts[4] === "archive" ? "archived" : "upcoming"; target.archivedAt = target.state === "archived" ? "2099-06-10T00:00:00Z" : null; target.revision++; result = ok(view(target, user)); }
+        else {
+          target.state = pathParts[4] === "archive" ? "archived" : "upcoming";
+          target.archivedAt = target.state === "archived" ? "2099-06-10T00:00:00Z" : null;
+          target.revision++;
+          if (fault === "canonical-restore-state" && pathParts[4] === "restore" && target.slug.endsWith("-two")) target.state = "archived";
+          if (fault === "canonical-restore-memory" && pathParts[4] === "restore" && target.slug.endsWith("-two")) target.memories = [];
+          result = ok(view(target, user));
+        }
+      }
+    }
+    if (fault === "revoked-canonical" && pathParts[4] === "restore" && method === "POST" && user === userB &&
+      trips.get(pathParts[3])?.slug.endsWith("-one") && !trips.get(pathParts[3]).members.has(user)) result = ok({});
+    if (fault?.startsWith("archive-") && pathParts[4] === "archive" && method === "GET" && result?.status === 200) {
+      const [, actor, key, field] = fault.split("-");
+      if (actor === "viewer" && !pathParts[5] && user === userB || actor === "owner" && pathParts[5] === "export" && user === userA) {
+        if (key === "root" && field === "extra") result.body.credential = "private";
+        if (key === "root" && field === "missing") delete result.body.slug;
+        if (key === "root" && field === "id") result.body.id = actor === "viewer" ? randomUUID() : trips.get(pathParts[3]).id;
+        if (key === "metadata" && field === "slug") result.body.slug = "changed";
+        if (key === "metadata" && field === "title") result.body.title = "Changed";
+        if (key === "metadata" && field === "start") result.body.startDate = "2099-06-11";
+        if (key === "metadata" && field === "end") result.body.endDate = "2099-06-11";
+        if (key === "metadata" && field === "archived") result.body.archivedAt = "2099-06-11T00:00:00Z";
+        if (key === "metadata" && field === "foreign")
+          result.body.memories[0].body = [...trips.values()].find(item => item.slug.endsWith("-two")).slug;
+        if (key === "nested" && field === "itinerary") result.body.itinerary[0].reservationId = "private";
+        if (key === "nested" && field === "reservations") result.body.reservations[0].sourceId = "private";
+        if (key === "nested" && field === "sources") result.body.sources[0].officialLink = "private";
       }
     }
     if (fault === "unsafe-export" && pathParts[4] === "archive" && pathParts[5] === "export" && result?.status === 200) {
@@ -466,6 +555,12 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       const target = trips.get(pathParts[3]); if (target) target.members.set(pathParts[5], "viewer");
       result = ok({ removed: true });
     }
+    if (fault === "member-revoked-next" && path === `/api/v1/trips/${tripA}/members/${userB}` &&
+      user === userA && method === "DELETE" && !memberRevocationFault) {
+      memberRevocationFault = true;
+      a.members.set(userB, "viewer");
+      result = ok({ removed: true });
+    }
     if (fault === "cross-export" && pathParts[4] === "archive" && pathParts[5] === "export" && !trips.get(pathParts[3])?.members.has(user)) {
       result = ok(archive(trips.get(pathParts[3])));
     }
@@ -489,10 +584,26 @@ function mock(fault, { aState = "upcoming", bState = "upcoming" } = {}) {
       call.data.title === "M03 synthetic changed");
     const editedTemplate = () => calls.some(call => call.method === "PATCH" && call.path.startsWith("/api/v1/templates/") &&
       call.data.name === "M03 synthetic updated");
+    const editedCloneItinerary = () => calls.some(call => call.method === "PATCH" && call.path.includes("/itinerary/") &&
+      call.data.title === "Synthetic museum edited");
     if (pathParts[4] === "settings" && method === "PATCH" && cloneTrip?.slug.endsWith("-one") &&
       data.title === "M03 synthetic changed") {
       if (fault === "clone-template-mutation") [...templates.values()][0].entries[0].title = "Changed through clone";
       if (fault === "clone-sibling-mutation") [...trips.values()].find(item => item.slug.endsWith("-two")).preferences = { dietary: "changed" };
+    }
+    if (pathParts[4] === "itinerary" && pathParts[5] && method === "PATCH" && cloneTrip?.slug.endsWith("-one") &&
+      data.title === "Synthetic museum edited") {
+      if (fault === "clone-itinerary-template-mutation") [...templates.values()][0].entries[0].title = "Changed through itinerary";
+      if (fault === "clone-itinerary-snapshot-mutation") [...templates.values()].find(item => item.name.startsWith("M03 synthetic snapshot"))
+        .entries[0].title = "Changed through itinerary";
+      if (fault === "clone-itinerary-sibling-mutation") [...trips.values()].find(item => item.slug.endsWith("-two")).itinerary[0].title = "Changed through itinerary";
+      if (fault === "unsafe-clone-itinerary-edit") result.body.privateDocument = privateValues[1];
+      if (fault === "clone-itinerary-edit-id") result.body.id = randomUUID();
+      if (fault === "clone-itinerary-edit-revision") result.body.revision--;
+    }
+    if (pathParts[4] === "itinerary" && !pathParts[5] && method === "GET" && cloneTrip?.slug.endsWith("-one") && editedCloneItinerary()) {
+      if (fault === "clone-itinerary-first-read-mutation") result.body.itinerary[0].title = "Changed on read";
+      if (fault === "unsafe-clone-itinerary-read") result.body.itinerary[0].privateDocument = privateValues[1];
     }
     if (fault === "clone-first-read-mutation" && !pathParts[4] && method === "GET" &&
       cloneTrip?.slug.endsWith("-one") && editedClone()) result.body.title = "M03 synthetic clone";
@@ -538,7 +649,7 @@ test("M03 read-only verifies deployed revision, Cosmos readiness and distinct sy
   const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
   assert.equal(result.mode, "read-only");
   assert.equal(result.revision, sha);
-  assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+  assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group session memberships, dashboards and equivalent 404s"]);
   assert.ok(fixture.calls.every(call => call.method === "GET"));
   assert.ok(fixture.calls.every(call => call.options.redirect === "manual" && call.options.signal instanceof AbortSignal));
   assert.equal(fixture.calls[0].headers.Cookie, undefined);
@@ -551,9 +662,11 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   const fixture = mock();
   const result = await verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl });
   assert.equal(result.mode, "synthetic-mutations");
-  assert.equal(result.evidence.length, 6);
+  assert.equal(result.evidence.length, 7);
+  assert.equal(result.evidence[3], "viewer/editor/owner changes, owner-only management, last-owner protection and next-request session revocation");
   assert.match(result.evidence[4], /revisions 3->4->5; data retained; owner-only selected export/);
   assert.match(result.evidence[5], /editor budget\/timezone\/preferences, invalid states and sibling\/account isolation/);
+  assert.equal(result.evidence[6], "clone itinerary edit is isolated from original template, snapshot and sibling");
   assert.equal(fixture.templates.size, 0);
   assert.equal(fixture.trips.size, 4);
   const synthetic = [...fixture.trips.values()];
@@ -590,6 +703,14 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.ok(fixture.calls.some(call => call.path.endsWith("/settings") && call.data?.timeZone === "America/New_York" && call.headers["X-Travel-CSRF"] === accountB.csrf));
   const first = [...fixture.trips.values()].find(row => row.slug.endsWith("-one"));
   const restore = fixture.calls.findIndex(call => call.path === `/api/v1/trips/${first.id}/archive/restore` && call.method === "POST");
+  const sibling = [...fixture.trips.values()].find(row => row.slug.endsWith("-two"));
+  const canonical = fixture.calls.findIndex(call => call.path === `/api/v1/trips/${sibling.id}/restore` && call.method === "POST" &&
+    call.headers.Cookie?.includes(accountA.session));
+  assert.ok(canonical > restore);
+  assert.equal(fixture.calls[canonical].headers["X-Travel-CSRF"], accountA.csrf);
+  assert.equal(fixture.calls[canonical].data.revision, 2);
+  assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${sibling.id}/memories` && call.method === "GET"));
+  assert.match(result.evidence[4], /both restore routes verified/);
   const upload = fixture.calls.findIndex(call => call.path === `/api/v1/trips/${first.id}/documents/sg-test-itinerary` && call.method === "PUT");
   const documentMetadata = fixture.calls.map((call, index) => ({ call, index }))
     .filter(({ call }) => call.path === `/api/v1/trips/${first.id}/documents` && call.method === "GET");
@@ -599,6 +720,37 @@ test("M03 opt-in covers independent templates and itineraries, membership revoca
   assert.equal(first.rawDocument, privateValues[1]);
   for (const path of ["reservations", "sources", "documents", "documents/sg-test-itinerary"])
     assert.equal(fixture.calls.slice(restore + 1).filter(call => call.path === `/api/v1/trips/${first.id}/${path}` && call.method === "GET").length, 1);
+});
+
+test("M03 checks minimal session membership and next-request owner authorization and revocation for B without affecting B's trip", async () => {
+  for (const [fault, label] of [
+    ["session-missing", /A session trips: expected only a trips array/],
+    ["session-extra", /B session trips: expected distinct trip IDs and roles without extra data/],
+    ["session-duplicate", /B session trips: expected distinct trip IDs and roles without extra data/],
+    ["session-foreign", /B session trips foreign: unexpected session trip role/],
+    ["session-unauthorized-extra", /B session trips: advertised membership is not authorized/],
+    ["session-stale-role", /B editor session: unexpected session trip role/],
+    ["session-stale-revocation", /B revoked session: unexpected session trip role/],
+    ["session-other-role", /B revoked session other trip: unexpected session trip role/],
+    ["member-owner-self", /B owner demotes self to editor: expected HTTP 200, got 403/],
+    ["member-revoked-next", /B revoked from A: expected HTTP 404, got 200/],
+    ["member-revoked-details", /B revoked from A details: expected HTTP 404, got 200/],
+    ["member-revoked-change", /B revoked cannot change A roles: expected HTTP 404, got 403/],
+    ["member-revoked-remove", /B revoked cannot remove A: expected HTTP 404, got 403/],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+      assert.match(error.message, label);
+      assert.doesNotMatch(error.message, new RegExp(`${accountA.session}|${accountB.session}|${tripA}|${tripB}|${privateValues.join("|")}`));
+      return true;
+    });
+    assert.equal(fixture.trips.get(tripA).members.has(fixture.userB), false);
+    assert.equal(fixture.trips.get(tripB).members.get(fixture.userB), "owner");
+    if (fault === "member-revoked-next") {
+      assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${tripA}/members/${fixture.userB}` &&
+        call.method === "DELETE" && call.headers.Cookie?.includes(accountA.session)).length, 2);
+    }
+  }
 });
 
 test("M03 re-reads the template and both clones around clone-specific and template edits", async () => {
@@ -622,12 +774,12 @@ test("M03 re-reads the template and both clones around clone-specific and templa
   assert.ok(between(templatePath, edit, templateUpdate));
   assert.ok(last(templatePath) > templateUpdate);
   assert.equal(fixture.calls.filter(call => call.path === templatePath && call.method === "GET" &&
-    call.headers.Cookie?.includes(accountA.session)).length, 3);
+    call.headers.Cookie?.includes(accountA.session)).length, 4);
   assert.ok(between(`/api/v1/trips/${first}`, edit, templateUpdate));
   assert.ok(at(`/api/v1/trips/${second}`) < edit);
   assert.ok(between(`/api/v1/trips/${second}`, edit, templateUpdate));
   for (const id of [first, second]) {
-    assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${id}/template-entries`).length, 3);
+    assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${id}/template-entries`).length, 4);
     assert.ok(fixture.calls.filter(call => call.path === `/api/v1/trips/${id}/itinerary`).length >= 3);
     assert.ok(between(`/api/v1/trips/${id}/template-entries`, edit, templateUpdate));
     assert.ok(between(`/api/v1/trips/${id}/itinerary`, edit, templateUpdate));
@@ -637,6 +789,32 @@ test("M03 re-reads the template and both clones around clone-specific and templa
   }
   assert.equal(fixture.trips.get(first).title, "M03 synthetic changed");
   assert.equal(fixture.trips.get(second).title, "M03 synthetic clone");
+});
+
+test("M03 edits a template-created itinerary entry and re-reads it, the original template, snapshot and sibling independently", async () => {
+  const fixture = mock();
+  const result = await verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl });
+  assert.ok(result.evidence.includes("clone itinerary edit is isolated from original template, snapshot and sibling"));
+  const first = [...fixture.trips.values()].find(row => row.slug.endsWith("-one"));
+  const second = [...fixture.trips.values()].find(row => row.slug.endsWith("-two"));
+  const templateRead = fixture.calls.find(call => call.path.startsWith("/api/v1/templates/") && call.path.split("/").length === 5 && call.method === "GET");
+  const snapshotRead = fixture.calls.find(call => call.path.startsWith("/api/v1/templates/") && call.path.split("/").length === 5 &&
+    call.path !== templateRead.path && call.method === "GET");
+  const editIndex = fixture.calls.findIndex(call => call.path === `/api/v1/trips/${first.id}/itinerary/${first.itinerary[0].id}` && call.method === "PATCH");
+  assert.ok(editIndex >= 0);
+  assert.deepEqual(fixture.calls[editIndex].data, { title: "Synthetic museum edited", revision: 1 });
+  assert.ok(fixture.calls.slice(editIndex + 1).some(call => call.path === `/api/v1/trips/${first.id}/itinerary` && call.method === "GET"));
+  assert.ok(fixture.calls.slice(editIndex + 1).some(call => call.path === `/api/v1/trips/${first.id}/template-entries` && call.method === "GET"));
+  assert.ok(fixture.calls.slice(editIndex + 1).some(call => call.path === `/api/v1/trips/${second.id}/itinerary` && call.method === "GET"));
+  assert.ok(fixture.calls.slice(editIndex + 1).some(call => call.path === `/api/v1/trips/${second.id}/template-entries` && call.method === "GET"));
+  for (const read of [templateRead, snapshotRead])
+    assert.ok(fixture.calls.slice(editIndex + 1).some(call => call.path === read.path && call.method === "GET"));
+  assert.equal(first.itinerary[0].title, "Synthetic museum edited");
+  assert.equal(first.itinerary[0].revision, 2);
+  assert.equal(first.entries[0].title, "Synthetic museum");
+  assert.equal(second.itinerary[0].title, "Synthetic museum");
+  assert.equal(second.entries[0].title, "Synthetic museum");
+  assert.equal(fixture.templates.size, 0);
 });
 
 test("M03 rejects clone and template mutations that leak into each other or expose private fields", async () => {
@@ -662,6 +840,14 @@ test("M03 rejects clone and template mutations that leak into each other or expo
     ["snapshot-entry-source-id-collision", /Snapshot template IDs: expected distinct UUIDs/],
     ["duplicate-itinerary-trip", /Template, trip, entry, itinerary and source IDs: expected distinct UUIDs/],
     ["duplicate-itinerary-sibling", /Itinerary IDs: expected distinct UUIDs/],
+    ["clone-itinerary-template-mutation", /Template after clone itinerary edit: original template changed/],
+    ["clone-itinerary-snapshot-mutation", /Snapshot after clone itinerary edit: snapshot changed/],
+    ["clone-itinerary-sibling-mutation", /Sibling after clone itinerary edit: itinerary changed/],
+    ["clone-itinerary-first-read-mutation", /First clone after itinerary edit: records changed/],
+    ["unsafe-clone-itinerary-edit", /Clone itinerary edit: private sentinel leaked/],
+    ["unsafe-clone-itinerary-read", /First clone after itinerary edit: private sentinel leaked/],
+    ["clone-itinerary-edit-id", /Clone itinerary edit: unexpected identifier/],
+    ["clone-itinerary-edit-revision", /Clone itinerary edit: title or revision did not advance/],
   ]) {
     const fixture = mock(fault);
     await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
@@ -787,7 +973,7 @@ test("M03 read-only isolates archived and unscheduled dashboard summaries and co
   for (const states of [{ aState: "archived", bState: "unscheduled" }, { aState: "unscheduled", bState: "archived" }]) {
     const fixture = mock(undefined, states);
     const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
-    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group session memberships, dashboards and equivalent 404s"]);
     assert.ok(fixture.calls.every(call => call.method === "GET"));
     const unknown = fixture.calls.filter(call => /^\/api\/v1\/trips\/[0-9a-f-]{36}$/.test(call.path) &&
       ![tripA, tripB, tripC].some(id => call.path.endsWith(id)));
@@ -814,13 +1000,13 @@ test("M03 read-only isolates archived and unscheduled dashboard summaries and co
     "cross-dashboard-short-title-boundary", "cross-dashboard-short-title-own"]) {
     const fixture = mock(fault);
     const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
-    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group session memberships, dashboards and equivalent 404s"]);
     assert.ok(fixture.calls.every(call => call.method === "GET"));
   }
   for (const aState of ["upcoming", "archived"]) {
     const fixture = mock("cross-dashboard-title-schema", { aState });
     const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
-    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group session memberships, dashboards and equivalent 404s"]);
   }
 });
 
@@ -854,7 +1040,7 @@ test("M03 exempts only known authorized slug and time zone values at actual summ
   for (const fault of ["short-title-own-slug", "short-title-own-time-zone", "short-title-reverse-slug", "short-title-reverse-time-zone"]) {
     const fixture = mock(fault);
     const result = await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
-    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group dashboards and equivalent 404s"]);
+    assert.deepEqual(result.evidence, ["deployed revision matches", "cross-group session memberships, dashboards and equivalent 404s"]);
     assert.ok(fixture.calls.every(call => call.method === "GET"));
   }
   for (const [fault, label] of [
@@ -913,8 +1099,10 @@ test("M03 distinguishes authorized currency and schema keys from foreign titles 
 test("M03 authorizes and applies per-trip summary exemptions without hiding leaks from additional dashboard trips", async () => {
   const fixture = mock("multi-own");
   await verifyM03({ ...base, fetchImpl: fixture.fetchImpl });
-  assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${tripC}` && call.method === "GET").length, 1);
+  // One read authorizes the advertised session membership and one the dashboard row.
+  assert.equal(fixture.calls.filter(call => call.path === `/api/v1/trips/${tripC}` && call.method === "GET").length, 2);
   assert.ok(fixture.calls.some(call => call.path === `/api/v1/trips/${tripC}` && call.headers.Cookie.includes(accountA.session)));
+  await verifyM03({ ...base, fetchImpl: mock("multi-title-shared").fetchImpl });
   for (const [fault, label] of [
     ["multi-nested", "A dashboard: inaccessible trip disclosed"],
     ["multi-unknown", "A dashboard: inaccessible trip disclosed"],
@@ -928,6 +1116,37 @@ test("M03 authorizes and applies per-trip summary exemptions without hiding leak
       assert.equal(error.message, label);
       return true;
     });
+  }
+});
+
+test("M03 binds dashboard summaries and both protected trip routes to the same authorized data", async () => {
+  await verifyM03({ ...base, fetchImpl: mock("consistency-optional-null").fetchImpl });
+  for (const [fault, label] of [
+    ["consistency-canonical-title", "A dashboard: summary title differs from protected trip"],
+    ["consistency-group-title", "A dashboard: summary title differs from protected trip"],
+    ["consistency-alias-title", "A dashboard /api/v1/trips/dashboard: summary title differs from protected trip"],
+    ["consistency-public-title", "A dashboard /api/v1/dashboard: summary title differs from protected trip"],
+    ["consistency-details-title", "Synthetic trip A details: summary title differs from protected trip"],
+    ["consistency-revision", "A dashboard: summary revision differs from protected trip"],
+    ["consistency-role", "A dashboard: summary role differs from protected trip"],
+    ["consistency-status", "A dashboard: summary status differs from protected trip"],
+    ["consistency-state", "A dashboard: summary state differs from protected trip"],
+    ["consistency-budget", "A dashboard: summary budget differs from protected trip"],
+    ["consistency-preferences", "A dashboard: summary preferences differs from protected trip"],
+    ["consistency-dates", "A dashboard: summary startDate differs from protected trip"],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, fetchImpl: fixture.fetchImpl }), { message: label });
+    assert.ok(fixture.calls.every(call => call.method === "GET"));
+  }
+  for (const [fault, label] of [
+    ["multi-consistency-title", "A dashboard: summary title differs from protected trip"],
+    ["multi-consistency-duplicate", "A dashboard: dashboard trip duplicated in trips"],
+    ["multi-consistency-group-duplicate", "A dashboard: dashboard trip missing or duplicated in group active"],
+    ["multi-consistency-group-missing", "A dashboard: dashboard trip missing or duplicated in group upcoming"],
+    ["multi-consistency-canonical-missing", "A dashboard: dashboard trip missing from trips"],
+  ]) {
+    await assert.rejects(verifyM03({ ...base, fetchImpl: mock(fault).fetchImpl }), { message: label });
   }
 });
 
@@ -1195,6 +1414,45 @@ test("M03 rejects changed memory and lesson content in viewer and owner archive 
       new RegExp(`${label} ${key === "memory" ? "memories" : "lessons"}: records changed`));
     assert.equal(fixture.templates.size, 0);
   }
+});
+
+test("M03 enforces archive allowlists and selected-trip metadata in viewer and owner snapshots", async () => {
+  for (const actor of ["viewer", "owner"]) {
+    const label = actor === "viewer" ? "Viewer reads archive" : "Owner exports selected archive";
+    for (const [fault, expected] of [
+      ["root-extra", /unexpected fields/], ["root-missing", /unexpected fields/], ["root-id", actor === "viewer" ? /unexpected identifier/ : /unexpected fields/],
+      ["metadata-slug", /slug changed/], ["metadata-title", /title changed/], ["metadata-start", /startDate changed/],
+      ["metadata-end", /endDate changed/], ["metadata-archived", /archivedAt changed/],
+      ["metadata-foreign", /inaccessible trip disclosed/],
+      ["nested-itinerary", /itinerary: unexpected fields/], ["nested-reservations", /reservations: unexpected fields/],
+      ["nested-sources", /sources: unexpected fields/],
+    ]) {
+      const fixture = mock(`archive-${actor}-${fault}`);
+      await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), error => {
+        assert.ok(error.message.startsWith(label), error.message);
+        assert.match(error.message, expected);
+        assert.doesNotMatch(error.message, new RegExp(`${tripA}|${tripB}|${privateValues.join("|")}`));
+        return true;
+      }, `${actor} ${fault}`);
+      assert.equal(fixture.templates.size, 0);
+    }
+  }
+});
+
+test("M03 verifies canonical sibling restore state and memory independently without affecting the first clone", async () => {
+  for (const [fault, label] of [
+    ["canonical-restore-state", /Canonical sibling restore: state, title or revision changed unexpectedly/],
+    ["canonical-restore-memory", /Canonical sibling restored memories: records changed/],
+  ]) {
+    const fixture = mock(fault);
+    await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: fixture.fetchImpl }), label);
+    assert.equal(fixture.templates.size, 0);
+    assert.equal([...fixture.trips.values()].filter(row => row.state === "archived").length, 2);
+  }
+  const revoked = mock("revoked-canonical");
+  await assert.rejects(verifyM03({ ...base, mutate: true, fetchImpl: revoked.fetchImpl }),
+    /B revoked from clone canonical restore: expected HTTP 404, got 200/);
+  assert.equal(revoked.templates.size, 0);
 });
 
 test("M03 verifies the revoked clone viewer loses populated trip, archive and settings access", async () => {

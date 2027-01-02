@@ -133,9 +133,14 @@ else
         status = result.Status;
         dashboard = result.Value;
         message = result.Error;
-        if (!result.IsSuccess) { selected = null; members = null; }
+        if (!result.IsSuccess) { ++selectionVersion; ClearSelection(); }
         loading = false;
         if (refreshSelection && generation == selectionVersion && selected is not null) await Select(selected.Id);
+    }
+
+    private void ClearSelection()
+    {
+        selected = null; members = null; memberInvite = null; memberId = null; preferenceError = null;
     }
 
     private RenderFragment Group(string name, ManagedTrip[] trips) => @<section class="trip-group">
@@ -158,7 +163,7 @@ else
     private async Task Select(string id)
     {
         var generation = ++selectionVersion;
-        if (selected?.Id != id) { selected = null; members = null; memberInvite = null; memberId = null; }
+        if (selected?.Id != id) ClearSelection();
         var trip = await Client.TripAsync(id);
         if (generation != selectionVersion) return;
         selected = trip.Value;
@@ -183,11 +188,13 @@ else
         if (generation != selectionVersion) return true;
         if (code == 401)
         {
-            status = 401; dashboard = null; selected = null; members = null; message = null;
+            ++selectionVersion;
+            status = 401; dashboard = null; message = null;
+            ClearSelection();
             return true;
         }
         if (code != 404) return false;
-        selected = null; members = null;
+        ClearSelection();
         await Load(false);
         if (generation == selectionVersion && status is >= 200 and <= 299) message = "This trip is unavailable or is no longer shared with you.";
         return true;
@@ -198,6 +205,7 @@ else
         busy = true;
         var result = await Client.CreateTripAsync(new { title, slug, startDate = start?.ToString("yyyy-MM-dd"), endDate = end?.ToString("yyyy-MM-dd") });
         message = result.Error;
+        if (result.Status == 401 && await ClearUnavailable(result.Status, selectionVersion)) { busy = false; return; }
         if (result.IsSuccess) { title = ""; slug = ""; start = null; end = null; await Load(); }
         busy = false;
     }

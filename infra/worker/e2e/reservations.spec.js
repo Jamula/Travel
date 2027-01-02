@@ -24,6 +24,7 @@ async function setup(page, role) {
     if (path === `/api/v1/trips/${id}/reservation-editor` && request.method() === "GET") {
       if (state.listStatus !== 200) return json({ error: { message: "Reservation access denied." } }, state.listStatus);
       if (state.unreadableList) return json({ reservations: [] });
+      if (state.malformedRow) return json({ reservations: [{ ...row, sourceReference: null }], conflicts: [] });
       return json({ reservations: [{ ...row, revision: state.revision }, imported, ...state.createdRows], conflicts: [] });
     }
     if (path === `/api/v1/trips/${id}/reservations` && request.method() === "POST") {
@@ -160,6 +161,12 @@ test("unreadable reservation data keeps the draft and displays an alert", async 
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Synthetic refresh draft");
   await expect(page.getByRole("button", { name: "Cancel edit" })).toBeVisible();
   state.unreadableList = false;
+  state.malformedRow = true;
+  await page.getByRole("button", { name: "Refresh reservations" }).click();
+  await expect(page.getByRole("region", { name: "Reservations" }).getByRole("alert")).toHaveText("The service returned an unreadable response.");
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Synthetic refresh draft");
+  await expect(page.getByRole("button", { name: "Cancel edit" })).toBeVisible();
+  state.malformedRow = false;
   await page.getByRole("button", { name: "Refresh reservations" }).click();
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("");
   await page.getByRole("button", { name: "Edit Synthetic hotel" }).click();

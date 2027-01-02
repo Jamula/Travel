@@ -103,6 +103,20 @@ See [Azure hosting](docs/azure-hosting.md) for what is buildable now and what mu
 
 Travel is standalone. It owns its application, trip data, access model, notifications, Azure resources and release workflows. No other Jamula project is required to deploy or operate it. External providers are optional adapters; they do not own Travel data or delivery policy.
 
+### Trip planning deferred from Andreja
+
+[Issue #2](https://github.com/Jamula/Travel/issues/2) is the open ownership tracker for trip planning deferred from Jamula/Andreja on 2026-12-21. Travel owns itineraries, reservations, travel documents, family-trip collaboration, loyalty/miles/points and itinerary rewards, and the first-trip migration. Andreja retains tasks and links only. This handoff does not amend Andreja's ratified plan, decide Andreja sharing or D1, or authorize copying Andreja content into Travel. The original [Andreja #335](https://github.com/Jamula/Andreja/issues/335) is closed there as not planned; it is not evidence that Travel's work is complete.
+
+| Travel tracker | Current GitHub state | Boundary |
+| --- | --- | --- |
+| [#12: Manual trip planning and travel readiness](https://github.com/Jamula/Travel/issues/12) | Open; M02 | Itinerary, reservations, documents, reminders and export/delete needs as applicable; distinguish confirmed bookings from suggestions. The [Andreja #346](https://github.com/Jamula/Andreja/issues/346) handoff is travel-only; non-travel work remains in Andreja. |
+| [#13: Group trips with consent and revocable access](https://github.com/Jamula/Travel/issues/13) | Open; M04 | Explicit consent, trip-scoped access, revocation, recovery, deletion/purge and isolation; validate with synthetic data before any separately authorized participant or live-data work. |
+| [#14: Travel loyalty, miles, points and provider access](https://github.com/Jamula/Travel/issues/14) | Closed; M06 manual-only | The owner explicitly accepted manual-only completion; [PR #31](https://github.com/Jamula/Travel/pull/31) is not live provider qualification. Live provider credentials/scopes, external revocation and spending remain outside that approval. The original [Andreja #362](https://github.com/Jamula/Andreja/issues/362) and [#363](https://github.com/Jamula/Andreja/issues/363) scopes exclude unrelated Andreja rewards/benefits. |
+
+The related [Singapore real-trip tracker #20](https://github.com/Jamula/Travel/issues/20) also points to #2. Its owner gates remain open: [#55](https://github.com/Jamula/Travel/issues/55) supplies and approves the protected source inventory; [#39](https://github.com/Jamula/Travel/issues/39) reconciles it and obtains approval for conflicts or exclusions; [#72](https://github.com/Jamula/Travel/issues/72) performs the separately authorized protected import and verifies repeatability and rollback. [#50](https://github.com/Jamula/Travel/issues/50) is a separate GitHub blocker for #72; release-account evidence is not authorization to import real data. See the [inventory and approval checklist](docs/m02-singapore-inventory.md) and [reconciliation and handoff procedure](docs/m02-singapore-reconciliation.md).
+
+Use synthetic fixtures until real data is separately authorized. No real sources, bookings, passenger information, documents or recovery material belong in Git, logs, PRs or chat; no bookings, payments, provider access or consequential actions are authorized by this tracker. The owner, `@cyrusjamula`, must provide/approve sources outside Git and separately authorize protected transfer/import and any live participant/provider work. An open tracker or a merged child PR does not establish owner approval, live verification or milestone completion.
+
 ## Privacy, security, and data ownership
 
 - Never store real trip records, booking references, passenger information, passport details, access tokens, or private trip messages in Git.
@@ -209,6 +223,7 @@ The [roadmap workflow](.github/workflows/roadmap.yml) refreshes this README and 
 - [Checkpoint skill](.github/skills/checkpoint/SKILL.md) for progress review, GitHub tracking, CI triage, and retrospectives.
 - [Impeccable design skill](.github/skills/impeccable/README.md) for UI refinement, accessibility, and responsive design.
 - [Traveler setup and trip guide](docs/traveler-setup.md) and [MCP connection guide](docs/mcp-setup.md).
+- [M02 manual planning and readiness](docs/traveler-setup.md#manual-trip-planning-and-readiness): itinerary, reservations, protected documents and dietary/transfer evidence.
 - [Azure hosting and release](docs/azure-hosting.md), [M01 global-owner verification before bootstrap](docs/m01-owner-bootstrap.md), and [legacy Cloudflare deployment](docs/deployment.md).
 - [Security triage and remaining release blockers](docs/security-triage.md).
 - [M06 integration boundaries](docs/m06-integrations.md), [M07 reliability and archive](docs/m07-reliability.md), and [M07 scheduling owner decision](docs/m07-scheduling.md).
