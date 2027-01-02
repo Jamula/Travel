@@ -4542,7 +4542,7 @@ public sealed class PdfImportTests
               ]}]}}
             """;
         var table = await ReadLayout(new FakeHandler { Layout = structured });
-        Assert.IsFalse(PdfCandidates.Extract(table).Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
+        Assert.AreEqual("XY123", PdfCandidates.Extract(table).Single().Fields.Single(field => field.Name == "flightNumber").Value);
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => Task.Run(() => PdfCandidates.Extract([new(1, ["Category: flight"])], canceled.Token)));
@@ -4758,6 +4758,38 @@ public sealed class PdfImportTests
         Assert.IsFalse(occurrence.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
         var prefix = PdfCandidates.Extract([new(1, ["Category: flight", "Booking reference: ABC123", "Origin: ABC"])]);
         Assert.IsFalse(prefix.Single().Fields.Any(field => field.Name == "origin" && field.Value is not null));
+    }
+
+    [TestMethod]
+    public async Task Raw_private_occurrences_fragments_and_positioned_fields_stay_distinct()
+    {
+        foreach (var label in new[] { "Passenger-1", "Guest-name-1", "Passenger - name 2" })
+        {
+            var value = PdfCandidates.Extract([new(1, ["Category: lodging", $"Property: {label} Alice Smith", "Property: Alice Smith"])]);
+            Assert.IsFalse(value.Single().Fields.Any(field => field.Name == "property" && field.Value is not null), label);
+        }
+        var separatorFree = PdfCandidates.Extract([new(1, ["Category: lodging", "Property:", "Hilton Passenger Alice Smith", "Property: Alice Smith"])]);
+        Assert.IsFalse(separatorFree.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var continuation = PdfCandidates.Extract([new(1, ["Category: lodging", "Property: Passenger", "Alice Smith", "Property: Alice Smith"])]);
+        Assert.IsFalse(continuation.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        var splitGuest = PdfCandidates.Extract([new(1, ["Category: lodging", "Property:", "Guest House Lisbon"])]);
+        Assert.AreEqual("Guest House Lisbon", splitGuest.Single().Fields.Single(field => field.Name == "property").Value);
+        var origin = PdfCandidates.Extract([new(1, ["Category: flight", "Passenger: SIN Smith", "Origin: SIN"])]);
+        Assert.IsFalse(origin.Single().Fields.Any(field => field.Name == "origin" && field.Value is not null));
+        var shortReference = PdfCandidates.Extract([new(1, ["Category: flight", "Booking reference: AB", "Flight number: AB1"])]);
+        Assert.IsFalse(shortReference.Single().Fields.Any(field => field.Name == "flightNumber" && field.Value is not null));
+        var shortFragment = PdfCandidates.Extract([new(1, ["Category: lodging", "PNR: AB1234", "Property: AB"])]);
+        Assert.IsFalse(shortFragment.Single().Fields.Any(field => field.Name == "property" && field.Value is not null));
+        const string positioned = """
+            {"status":"succeeded","analyzeResult":{"pages":[{"pageNumber":1,"lines":[
+              {"content":"Category: flight","spans":[{"offset":0,"length":16}]},
+              {"content":"Passenger: SIN","spans":[{"offset":20,"length":14}]},
+              {"content":"Origin: SIN","spans":[{"offset":80,"length":11}]}]}]}}
+            """;
+        var samePage = await ReadLayout(new FakeHandler { Layout = positioned });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(samePage).Single().Fields.Single(field => field.Name == "origin").Value);
+        var reference = await ReadLayout(new FakeHandler { Layout = positioned.Replace("Passenger: SIN", "Booking reference: SIN", StringComparison.Ordinal) });
+        Assert.AreEqual("SIN", PdfCandidates.Extract(reference).Single().Fields.Single(field => field.Name == "origin").Value);
     }
 
     [TestMethod]
