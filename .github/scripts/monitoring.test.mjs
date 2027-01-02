@@ -1015,6 +1015,8 @@ test("alert retries reuse the recorded primary and never reopen retired duplicat
     if (!init.method || init.method === "GET") {
       if (path.endsWith("/issues/223/comments")) return response(200, [{ user: bot, body: legacyClosure }]);
       if (path.endsWith("/issues/219/comments")) return response(200, [{ user: untrusted, body: legacyClosure }]);
+      const direct = issues.find(item => path.endsWith(`/issues/${item.number}`));
+      if (direct) return response(200, direct);
       return response(200, path.endsWith("/issues") ? issues.map(item => item.number === staleOpen ? { ...item, state: "open" } : item) : []);
     }
     const body = JSON.parse(init.body);
@@ -1062,6 +1064,35 @@ test("alert retries reuse the recorded primary and never reopen retired duplicat
   issues.unshift(legacy);
   assert.deepEqual(await notify(visible, evidence), { action: "reopened", number: 219 });
   assert.equal(legacy.state, "closed");
+});
+
+test("a stale issue list cannot replace the reopened primary or select a marked duplicate", async t => {
+  const marker = "<!-- travel-monitoring-alert:v1 -->";
+  const alert = (number, body = marker) => ({ number, title: "Travel operational monitoring alert", state: "open", body, user: bot });
+  const evidence = await collectEvidence({ ...options, syntheticFailure: true, fetchImpl: fixture().fetchImpl });
+  const checkPrimary = async (listed, knownNumber) => {
+    const primary = alert(219);
+    const github = githubMock(async (path, init) => {
+      if (init.method === "GET") {
+        if (path.endsWith("/issues")) return response(200, listed);
+        if (path.endsWith("/issues/219")) return response(200, primary);
+      }
+      if (init.method === "POST" && path.endsWith("/comments")) return response(201, {});
+      if (init.method === "PATCH") {
+        if (path.endsWith("/issues/219")) Object.assign(primary, JSON.parse(init.body));
+        return response(200, {});
+      }
+      throw new Error("Unexpected " + init.method + " " + path);
+    });
+    assert.deepEqual(await notify(github, structuredClone(evidence), { knownNumber }), { action: "updated", number: 219 });
+    assert.equal(primary.state, "open");
+  };
+  await t.test("refreshes a recorded primary listed as closed", async () => {
+    await checkPrimary([alert(220), { ...alert(219), state: "closed" }], 219);
+  });
+  await t.test("ignores a marked duplicate still listed as open", async () => {
+    await checkPrimary([alert(219), alert(218, `${marker}\n<!-- travel-monitoring-alert-retired:v1 -->`)], null);
+  });
 });
 
 test("duplicate alerts keep every requirement and synthetic run on the retained incident", async () => {
@@ -1165,7 +1196,16 @@ test("notification retry reuses the alert when the report is missing and the iss
   const reportPath = join(directory, "monitoring-report.json");
   const statePath = join(directory, "github-state.json");
   const preload = `
-    import { readFileSync, writeFileSync } from "node:fs";
+    import fs, { readFileSync, writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.promises.writeFile;
+    fs.promises.writeFile = async (path, ...args) => {
+      if (process.env.MOCK_REPORT_WRITE_FAILURE === "true" && path === process.env.REPORT_JSON)
+        throw Object.assign(new Error("fixture write failure"), { code: "ENOSPC" });
+      return write(path, ...args);
+    };
+    syncBuiltinESMExports();
+    let listed = false;
     globalThis.fetch = async (url, options = {}) => {
       const path = new URL(url).pathname, method = options.method ?? "GET";
       const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
@@ -1174,7 +1214,10 @@ test("notification retry reuses the alert when the report is missing and the iss
       if (path.endsWith("/issues/333") && method === "GET") return respond(state.issue);
       if (path.endsWith("/issues") && method === "GET") {
         if (process.env.MOCK_ALERT_LIST === "unavailable") return new Response("unavailable", { status: 503 });
-        return respond(process.env.MOCK_ALERT_LIST === "current" && state.issue ? [state.issue] : []);
+        const visible = process.env.MOCK_ALERT_LIST === "current" ||
+          (process.env.MOCK_ALERT_LIST === "once" && !listed);
+        listed = true;
+        return respond(visible && state.issue ? [state.issue] : []);
       }
       if (path.endsWith("/comments") && method === "GET") return respond([]);
       if (path.endsWith("/issues") && method === "POST") {
@@ -1184,6 +1227,7 @@ test("notification retry reuses the alert when the report is missing and the iss
         return respond(state.issue);
       }
       if (method === "PATCH" && process.env.MOCK_PATCH_FAILURE === "true") return new Response("unavailable", { status: 503 });
+      if (path.endsWith("/issues/333") && method === "PATCH") Object.assign(state.issue, JSON.parse(options.body));
       if (method === "PATCH" || method === "POST") { save(); return respond({}); }
       throw new Error("Unexpected " + method + " " + path);
     };
@@ -1216,5 +1260,31 @@ test("notification retry reuses the alert when the report is missing and the iss
     assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert.number, 333);
     assert.match(cli().stdout, /Monitoring owner alert: updated #333/);
     assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
+  });
+
+  await t.test("recovery retains a primary missing from the second listing", async () => {
+    await rm(reportPath);
+    const healthy = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+    healthy.checks.report = { status: "passed", reason: "report finalized" };
+    await writeFile(evidencePath, JSON.stringify({ ...healthy, finalized: true }));
+    const cliResult = cli({ MOCK_ALERT_LIST: "once" });
+    assert.equal(cliResult.status, 0, cliResult.stderr);
+    assert.match(cliResult.stdout, /Monitoring owner alert: closed #333/);
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).issue.state, "closed");
+    assert.deepEqual(JSON.parse(await readFile(reportPath, "utf8")).alert, { number: 333, state: "closed" });
+  });
+
+  await t.test("a report write failure still reopens the native owner alert", async () => {
+    await rm(reportPath);
+    const mismatch = await collectEvidence({ ...options, fetchImpl: fixture({ apiBuild: otherRevision }).fetchImpl });
+    await writeFile(evidencePath, JSON.stringify({ ...mismatch, finalized: true }));
+    const cliResult = cli({ ARTIFACT_OUTCOME: "success", MOCK_ALERT_LIST: "current", MOCK_REPORT_WRITE_FAILURE: "true" });
+    assert.equal(cliResult.status, 1, cliResult.stderr);
+    assert.match(cliResult.stdout, /Monitoring owner alert: reopened #333/);
+    assert.match(cliResult.stderr, /Monitoring report: could not persist sanitized report/);
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    assert.equal(state.issue.state, "open");
+    assert.equal(state.created, 1);
+    await assert.rejects(readFile(reportPath), { code: "ENOENT" });
   });
 });

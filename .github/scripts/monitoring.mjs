@@ -447,11 +447,17 @@ export function applyBaseline(evidence, baseline, rollout = false) {
 
 async function trustedAlerts(github, knownNumber = null) {
   const issues = await github.pages("/issues?state=all&sort=created&direction=desc&creator=github-actions%5Bbot%5D", "issues", Infinity);
-  const matching = issues.filter(issue => !issue.pull_request && [alertTitle, legacyAlertTitle].includes(issue.title) && marked(issue, alertMarker));
+  const eligible = issue => issue && !issue.pull_request && [alertTitle, legacyAlertTitle].includes(issue.title) &&
+    marked(issue, alertMarker) && !marked(issue, retiredAlertMarker);
+  const matching = issues.filter(eligible);
   const known = positive(knownNumber);
-  if (known && !matching.some(issue => issue.number === known)) {
+  const index = matching.findIndex(issue => issue.number === known);
+  if (known && matching[index]?.state !== "open") {
     const direct = await github.request(`/issues/${known}`, { allowNotFound: true });
-    if (direct && !direct.pull_request && [alertTitle, legacyAlertTitle].includes(direct.title) && marked(direct, alertMarker)) matching.push(direct);
+    if (index < 0) {
+      if (eligible(direct)) matching.push(direct);
+    } else if (eligible(direct)) matching[index] = direct;
+    else matching.splice(index, 1);
   }
   return matching;
 }
@@ -461,7 +467,7 @@ export async function openAlert(github, knownNumber = null) {
 }
 
 async function reusableAlert(github, alerts, knownNumber) {
-  const reusable = alerts.filter(issue => issue.state === "closed" && issue.state_reason !== "duplicate" && !marked(issue, retiredAlertMarker));
+  const reusable = alerts.filter(issue => issue.state === "closed" && issue.state_reason !== "duplicate");
   const known = reusable.findIndex(issue => issue.number === positive(knownNumber));
   if (known > 0) reusable.unshift(...reusable.splice(known, 1));
   for (const issue of reusable) {
@@ -479,7 +485,7 @@ async function retireDuplicates(github, primaryNumber, duplicates, cleared) {
     await github.request(`/issues/${extra.number}/comments`, { method: "POST", body: { body: cleared ?
       `Duplicate monitoring alert closed. Recovery is recorded on #${primaryNumber}. No credentials or trip data are included.` :
       `Duplicate monitoring alert closed. The owner-visible incident remains #${primaryNumber}. No credentials or trip data are included.` } });
-    const body = marked(extra, retiredAlertMarker) ? extra.body : `${extra.body}\n\n${retiredAlertMarker}`;
+    const body = `${extra.body}\n\n${retiredAlertMarker}`;
     await github.request(`/issues/${extra.number}`, { method: "PATCH", body: { title: alertTitle, body, state: "closed", state_reason: "completed" } });
   }
 }
@@ -821,8 +827,16 @@ async function main() {
     const owner = env.MONITORING_OWNER || defaultOwner;
     const recovery = evidence.status === "passed";
     const finalizeRecovery = env.FINALIZE_RECOVERY !== "false";
+    let reportWriteFailed = false;
     const saveReport = async () => {
-      if (paths.REPORT_JSON) await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+      if (!paths.REPORT_JSON) return;
+      const content = JSON.stringify(report, null, 2) + "\n";
+      try {
+        await writeFile(paths.REPORT_JSON, content, { mode: 0o600 });
+      } catch {
+        if (!reportWriteFailed) console.error("Monitoring report: could not persist sanitized report");
+        reportWriteFailed = true;
+      }
     };
     const recordAlert = async number => {
       if (report.alert?.number === number) return;
@@ -839,6 +853,10 @@ async function main() {
         [alertResult] = [{ status: "rejected", reason: lookup.reason }];
       } else {
       const incident = lookup.value;
+      if (incident) {
+        alertOptions.knownNumber = incident.number;
+        await recordAlert(incident.number);
+      }
       const remaining = outstanding(incident, evidence).filter(key => key !== "notification-tracking");
       const tracking = trackingRuns(incident);
       const candidates = [...new Set([...tracking, ...(evidence.syntheticFailureRequested && evidence.attempt > 1 ? [evidence.runId] : [])])];
@@ -880,15 +898,16 @@ async function main() {
     console.log(`Monitoring owner alert: ${change.action}${change.number ? ` #${change.number}` : ""}`);
     const tracking = trackingResult.status === "fulfilled" ? trackingResult.value : { action: "failed" };
     const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""} Notification: ${evidence.checks.notification.status}.\n`;
-    const content = dashboard(evidence, { repository: github.repository, baseline: report.baseline, lastSuccess: report.history?.lastSuccess,
-      failures: report.history?.failures, alert: alertAtCheck, warnings: report.warnings }) + line;
     if (change.number) report.alert = { number: change.number, state: change.action === "closed" ? "closed" : "open" };
     else if (change.action === "none") report.alert = null;
     report.evidence = evidence;
     await saveReport();
+    const content = dashboard(evidence, { repository: github.repository, baseline: report.baseline, lastSuccess: report.history?.lastSuccess,
+      failures: report.history?.failures, alert: alertAtCheck, warnings: report.warnings }) + line +
+      (reportWriteFailed ? "\nSanitized report persistence failed.\n" : "");
     if (paths.REPORT_FILE) await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     if (paths.GITHUB_STEP_SUMMARY) await writeFile(paths.GITHUB_STEP_SUMMARY, content);
-    if (incomplete || failed || evidence.checks.artifact?.status === "failed") process.exitCode = 1;
+    if (incomplete || failed || reportWriteFailed || evidence.checks.artifact?.status === "failed") process.exitCode = 1;
     return;
   }
   throw new Error("Monitoring mode must be check, report or notify");
