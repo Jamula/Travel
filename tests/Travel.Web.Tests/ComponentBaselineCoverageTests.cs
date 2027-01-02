@@ -442,8 +442,18 @@ public sealed class ComponentBaselineCoverageTests
         var component = owner.Context.Render<Help>();
         component.Find("form").Submit();
         Assert.AreEqual("synthetic-token", component.Find("#mcp-token").GetAttribute("value"));
+        Assert.AreEqual("Revoke this token", component.FindAll("button")[1].TextContent);
         component.FindAll("button")[1].Click();
         Assert.AreEqual(0, owner.Requests.Count(request => request.Method == HttpMethod.Delete));
+        Assert.AreEqual("synthetic-token", component.Find("#mcp-token").GetAttribute("value"));
+
+        owner.Grant = (200, """{"id":"grant","token":"synthetic-token"}""");
+        component.Find("form").Submit();
+        component.FindAll("button")[1].Click();
+        var revocation = owner.Requests.Single(request => request.Method == HttpMethod.Delete);
+        Assert.AreEqual("/api/v1/mcp/authorizations/grant", revocation.Path);
+        Assert.AreEqual(0, component.FindAll("#mcp-token").Count);
+        Assert.IsTrue(component.Markup.Contains("MCP token revoked."));
     }
 
     [TestMethod]
