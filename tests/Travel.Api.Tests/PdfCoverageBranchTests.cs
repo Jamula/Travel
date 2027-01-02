@@ -266,6 +266,142 @@ public sealed class PdfCoverageBranchTests
         Assert.AreEqual("2027-01-05", embedded[0].Fields.Single(field => field.Name == "checkInDate").Value);
     }
 
+    [TestMethod]
+    public void Columnar_followers_and_header_kinds_distinguish_repeated_and_foreign_rows()
+    {
+        var headers = Cells(Cell(1, 0, 0, "Origin"), Cell(1, 0, 1, "Destination"));
+        var headersDict = new Dictionary<int, string> { [0] = "Origin", [1] = "Destination" };
+        var kinds = Cells(Kind(1, 0, 0, "Origin", "columnHeader"), Kind(1, 0, 1, "Destination", null));
+        Assert.IsTrue(Call<bool>("IsHeader", kinds, Rows(kinds), 1, false, new Dictionary<int, string>()));
+        Assert.IsFalse(Call<bool>("IsHeader", headers, Rows(headers), 1, false, headersDict));
+        var repeated = Cells(Cell(1, 1, 0, "Origin"), Cell(1, 1, 1, "Destination"));
+        Assert.IsFalse(Call<bool>("IsHeader", headers, Rows(headers, repeated), 1, true, headersDict));
+        var foreign = Cells(Cell(1, 1, 0, "SIN"), Cell(1, 1, 2, "Other"));
+        Assert.IsTrue(Call<bool>("HasColumnarFollower", headers, Rows(headers, foreign), 1, 2));
+        var foreignRow = Cells(Cell(1, 1, 0, "SIN"), Cell(1, 1, 2, "Other"));
+        Assert.IsTrue(Call<bool>("IsHeader", headers, Rows(headers, foreignRow), 1, false, headersDict));
+        var unknown = Cells(Cell(1, 1, 2, "SIN"), Cell(1, 1, 3, "JFK"));
+        Assert.IsFalse(Call<bool>("HasColumnarFollower", headers, Rows(headers, unknown), 1, 2));
+        Assert.IsFalse(Call<bool>("IsHeader", headers, Rows(headers, unknown), 1, false, headersDict));
+        var knownColumn = Cells(Cell(1, 1, 0, "Origin"), Cell(1, 1, 2, "JFK"));
+        Assert.IsFalse(Call<bool>("HasColumnarFollower", headers, Rows(headers, knownColumn), 1, 2));
+        var form = Cells(Cell(1, 1, 0, "Seat"), Cell(1, 1, 1, "12A"));
+        Assert.IsTrue(Call<bool>("HasColumnarFollower", headers, Rows(headers, form), 1, 2));
+        var known = Cells(Cell(1, 1, 0, "Guest"), Cell(1, 1, 1, "Synthetic"));
+        Assert.IsFalse(Call<bool>("HasColumnarFollower", headers, Rows(headers, known), 1, 2));
+        Assert.IsFalse(Call<bool>("IsHeader", headers, Rows(headers, known), 1, false, headersDict));
+    }
+
+    [TestMethod]
+    public void Private_placements_reject_overlapping_and_unplaced_fields_without_masking_other_pages()
+    {
+        var exclusions = Activator.CreateInstance(ExclusionsType, new AzurePdfLayoutProvider.PdfLayoutWork(CancellationToken.None))!;
+        var add = ExclusionsType.GetMethod("Add")!;
+        var known = Cell(0, 0, 0, "Alice Smith", spans: [(0, 11)]);
+        add.Invoke(exclusions, [known, true]);
+        var overlaps = ExclusionsType.GetMethod("Overlaps")!;
+        var fragment = ExclusionsType.GetMethod("PrivateFragment")!;
+        Assert.IsTrue((bool)overlaps.Invoke(exclusions, [Cell(0, 1, 0, "Smith", spans: [(6, 11)])])!);
+        Assert.IsFalse((bool)overlaps.Invoke(exclusions, [Cell(1, 1, 0, "Smith", spans: [(6, 11)])])!);
+        Assert.IsTrue((bool)fragment.Invoke(exclusions, ["property", "Smith", Cell(0, 1, 0, "Smith", spans: [(6, 11)])])!);
+        Assert.IsFalse((bool)fragment.Invoke(exclusions, ["property", "   ", Cell(0, 1, 0, "")])!);
+        var matches = ExclusionsType.GetMethod("Matches")!;
+        Assert.IsTrue((bool)matches.Invoke(exclusions, ["Alice", Cell(0, 1, 0, "Alice", spans: [(0, 5)]), false])!);
+        Assert.IsTrue((bool)matches.Invoke(exclusions, ["Alice Smith House", Cell(0, 1, 0, "Alice Smith House", spans: [(6, 11)]), false])!);
+        Assert.IsFalse((bool)matches.Invoke(exclusions, ["", Cell(1, 1, 0, "", spans: [(6, 11)]), false])!);
+        var fieldType = typeof(ValueTuple<string, string, string, object>).Assembly.GetType("System.ValueTuple`4")!
+            .MakeGenericType(typeof(string), typeof(string), typeof(string), CellType);
+        object Field(string label, string value, object cell) => Activator.CreateInstance(fieldType, label, label, value, cell)!;
+        Assert.IsTrue(Call<bool>("ExcludedField", Field("property", "Guest", Cell(1, 1, 0, "Guest")), exclusions));
+        Assert.IsFalse(Call<bool>("ExcludedField", Field("property", "Guest", Cell(1, 1, 0, "Guest", spans: [(90, 94)])), exclusions));
+        Assert.IsTrue(Call<bool>("ExcludedField", Field("property", "Passport: Alice Smith", Cell(0, 1, 0, "Passport: Alice Smith", spans: [(0, 11)])), exclusions));
+        var box = (0d, 0d, 2d, 2d);
+        var boxes = new (double, double, double, double)[] { (2, 0, 3, 2), (-2, 0, 0, 2), (0, 2, 2, 3), (0, -2, 2, 0) };
+        foreach (var other in boxes)
+        {
+            Assert.IsTrue(Call<bool>("SeparatePlacements", new AzurePdfLayoutProvider.PdfPlacement(1, [], box), new AzurePdfLayoutProvider.PdfPlacement(1, [], other)));
+            Assert.IsFalse(Call<bool>("OverlapsCells", Cell(1, 0, 0, "left", box: box), Cell(1, 0, 1, "right", box: other)));
+        }
+        Assert.IsFalse(Call<bool>("PlacedBefore", Line("left", box: box), Cell(1, 0, 0, "right")));
+        Assert.IsFalse(Call<bool>("PlacedBefore", Line("left"), Cell(1, 0, 0, "right", box: box)));
+    }
+
+    [TestMethod]
+    public void Table_inputs_reject_invalid_regions_boxes_and_unrepresentable_boundaries()
+    {
+        Expect("ReadTables", "pdf_too_complex", JsonDocument.Parse("""{"tables":[""" + string.Join(",", Enumerable.Repeat("""{"cells":[]}""", 101)) + "]}").RootElement);
+        Expect("ReadTables", "pdf_provider_unavailable", JsonDocument.Parse("""{"tables":[{"boundingRegions":"bad","cells":[]}]}""").RootElement);
+        Expect("ReadTables", null, JsonDocument.Parse("""{"tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","polygon":[0,0,1]}]}]}""").RootElement);
+        Expect("ReadTables", "pdf_unsupported_layout", JsonDocument.Parse("""{"tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","boundingRegions":[{"pageNumber":1},{"pageNumber":2}]}]}]}""").RootElement);
+        Expect("ReadTables", null, JsonDocument.Parse("""{"tables":[{"boundingRegions":[{"pageNumber":1}],"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","columnSpan":2}]}]}""").RootElement);
+        Expect("ReadTables", null, JsonDocument.Parse("""{"tables":[{"boundingRegions":[{"pageNumber":1},{"pageNumber":2}],"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin"}]}]}""").RootElement);
+        Expect("ReadTables", null, JsonDocument.Parse("""{"tables":[{"cells":[{"rowIndex":0,"columnIndex":0,"content":"Origin","spans":[{"offset":0,"length":6}]}]}]}""").RootElement);
+        Expect("ReadTables", "pdf_too_complex", JsonDocument.Parse("""{"pages":[{"pageNumber":1}],"tables":[{"boundingRegions":[{"pageNumber":1}],"cells":[""" +
+            string.Join(",", Enumerable.Range(0, 401).Select(index => $$"""{"rowIndex":{{index}},"columnIndex":0,"content":"Origin"}""")) + "]}]}").RootElement);
+    }
+
+    [TestMethod]
+    public void Split_table_boundaries_reject_overlaps_and_positioned_predecessors()
+    {
+        var work = new AzurePdfLayoutProvider.PdfLayoutWork(CancellationToken.None);
+        var carried = Table(
+            Cell(1, 0, 0, "Origin", rowSpan: 2), Cell(1, 0, 1, "SIN"),
+            Cell(1, 3, 0, "Destination"), Cell(1, 3, 1, "JFK"));
+        Expect("ValidateSplitBookings", null, Tables(carried), Layouts(), work);
+        var overlap = Table(Cell(1, 0, 0, "Origin", spans: [(0, 6)]), Cell(1, 0, 1, "SIN", spans: [(0, 3)]));
+        var category = Table(Cell(1, 0, 0, "Category: flight", spans: [(0, 16)]));
+        Expect("ValidateSplitBookings", "pdf_unsupported_layout", Tables(overlap, category), Layouts(), work);
+        var split = Table(
+            Cell(1, 0, 0, "Category", spans: [(0, 8)]), Cell(1, 0, 1, "flight", spans: [(9, 15)]),
+            Cell(1, 0, 2, "Origin", spans: [(20, 26)]), Cell(2, 0, 3, "SIN", spans: [(120, 123)]));
+        var predecessor = Table(
+            Cell(2, 0, 0, "Category", spans: [(40, 48)]), Cell(2, 0, 1, "ground", spans: [(90, 96)]));
+        Expect("ValidateSplitBookings", "pdf_unsupported_layout", Tables(split, predecessor), Layouts(
+            (1, [Line("Category: flight", [(0, 16)]), Line("Origin", [(20, 26)])]),
+            (2, [Line("Label", [(40, 48)]), Line("SIN", [(120, 123)])])), work);
+        var positioned = Table(
+            Cell(2, 0, 0, "Category", spans: [(40, 48)]), Cell(2, 0, 1, "ground", spans: [(60, 66)]));
+        Expect("ValidateSplitBookings", "pdf_unsupported_layout", Tables(split, positioned), Layouts(
+            (1, [Line("Category: flight", [(0, 16)]), Line("Origin", [(20, 26)])]),
+            (2, [Line("Label", [(40, 48)]), Line("ground", [(60, 66)]), Line("SIN", [(120, 123)])])), work);
+        var unplaced = Table(Cell(2, 0, 0, "Category: ground"));
+        Expect("ValidateSplitBookings", "pdf_unsupported_layout", Tables(split, unplaced), Layouts(
+            (1, [Line("Category: flight", [(0, 16)]), Line("Origin", [(20, 26)])]),
+            (2, [Line("SIN", [(120, 123)])])), work);
+        var ambiguous = Table(
+            Cell(1, 0, 0, "Category"), Cell(1, 0, 1, "flight"),
+            Cell(1, 0, 2, "Origin"), Cell(2, 0, 3, "SIN"));
+        var after = Table(Cell(2, 0, 0, "Category: ground"));
+        Expect("ValidateSplitBookings", "pdf_unsupported_layout", Tables(ambiguous, after), Layouts(
+            (1, [Line("Category: flight"), Line("Origin")]), (2, [Line("SIN")])), work);
+    }
+
+    [TestMethod]
+    public void Embedded_private_references_compare_exact_substrings_tokens_and_separate_placements()
+    {
+        var type = typeof(PdfCandidates).GetNestedType("PrivateValues", BindingFlags.NonPublic)!;
+        var privateValues = Activator.CreateInstance(type, new AzurePdfLayoutProvider.PdfLayoutWork(CancellationToken.None))!;
+        var embedded = type.GetMethod("AddEmbedded")!;
+        var excludes = type.GetMethod("Excludes")!;
+        var placement = new AzurePdfLayoutProvider.PdfPlacement(1, [(0, 8)], null);
+        embedded.Invoke(privateValues, [new AzurePdfLayoutProvider.PdfPrivateValue("Booking reference", "AB-12345", placement)]);
+        bool Matches(string field, string value, int page = 1) => (bool)excludes.Invoke(privateValues,
+            [field, value, new PdfPage(page, []) { LinePlacements = [new(page, [(0, 8)], null)] }, 0])!;
+        Assert.IsTrue(Matches("flightNumber", "AB-12345"));
+        Assert.IsTrue(Matches("flightNumber", "AB12"));
+        Assert.IsTrue(Matches("flightNumber", "XYZAB12345"));
+        Assert.IsTrue(Matches("flightNumber", "ABC AB-12345"));
+        Assert.IsFalse(Matches("flightNumber", "12345", 2));
+        Assert.IsFalse(Matches("checkInDate", "2027-01-05"));
+        embedded.Invoke(privateValues, [new AzurePdfLayoutProvider.PdfPrivateValue("Guest", "Alice Smith", placement)]);
+        Assert.IsTrue(Matches("property", "Synthetic Smith Hotel"));
+        Assert.IsFalse(Matches("property", "Synthetic Alice Hotel"));
+        var evidence = typeof(PdfCandidates).GetMethod("Evidence", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var bounded = (PdfEvidence)evidence.Invoke(null, [1, "Property: " + new string('A', 200)])!;
+        Assert.AreEqual(1, bounded.Page);
+        Assert.IsTrue(bounded.Text.Length < 200);
+    }
+
     private static void Expect(string name, string? code, params object?[] args)
     {
         try
@@ -292,11 +428,11 @@ public sealed class PdfCoverageBranchTests
         catch (TargetInvocationException exception) when (exception.InnerException is not null) { throw exception.InnerException; }
     }
 
-    private static object Cell(int page, int row, int column, string text, (int Start, int End)[]? spans = null, (double Left, double Bottom, double Right, double Top)? box = null, int columnSpan = 1) =>
-        Kind(page, row, column, text, null, spans, box, columnSpan);
+    private static object Cell(int page, int row, int column, string text, (int Start, int End)[]? spans = null, (double Left, double Bottom, double Right, double Top)? box = null, int columnSpan = 1, int rowSpan = 1) =>
+        Kind(page, row, column, text, null, spans, box, columnSpan, rowSpan);
 
-    private static object Kind(int page, int row, int column, string text, string? kind, (int Start, int End)[]? spans = null, (double Left, double Bottom, double Right, double Top)? box = null, int columnSpan = 1) =>
-        Activator.CreateInstance(CellType, page, row, column, 1, text, spans ?? [], box, kind, columnSpan)!;
+    private static object Kind(int page, int row, int column, string text, string? kind, (int Start, int End)[]? spans = null, (double Left, double Bottom, double Right, double Top)? box = null, int columnSpan = 1, int rowSpan = 1) =>
+        Activator.CreateInstance(CellType, page, row, column, rowSpan, text, spans ?? [], box, kind, columnSpan)!;
 
     private static Array Cells(params object[] cells)
     {

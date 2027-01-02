@@ -2798,8 +2798,12 @@ public sealed class AzurePdfLayoutProvider(HttpClient client, IOptions<TravelOpt
     {
         var categories = fields.Where(field => field.Label == "category").ToArray();
         if (categories.Length != 1) return;
-        var categoryColumn = categories[0].Cell.Column;
+        var category = categories[0].Cell;
+        var categoryColumn = category.Column;
         if (!fields.Any(field => field.Label != "category" && field.Cell.Column < categoryColumn)) return;
+        if (rows[rowIndex].Any(cell => cell.Column < categoryColumn && cell.Column + cell.ColumnSpan == categoryColumn &&
+            PdfCandidates.TableLabel(cell.Text) == "category" && InlineCategory(cell) is null))
+            throw UnsupportedLayout();
         for (var index = 0; index < rowIndex; index++)
             if (rows[index].Any(cell => InlineCategory(cell) is not null || ClosingCategory(cell)))
                 throw UnsupportedLayout();
