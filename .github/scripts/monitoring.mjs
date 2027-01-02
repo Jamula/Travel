@@ -445,20 +445,26 @@ export function applyBaseline(evidence, baseline, rollout = false) {
   return evidence;
 }
 
-async function trustedAlerts(github, { knownNumber, candidateNumbers = new Set(), recordCandidates } = {}) {
+async function rememberAlertCandidates(issues, { knownNumber, candidateNumbers, recordCandidates }) {
+  if (!candidateNumbers) return;
+  const known = positive(knownNumber);
+  const count = candidateNumbers.size;
+  for (const issue of issues) {
+    const number = positive(issue.number);
+    if (number && number !== known) candidateNumbers.add(number);
+  }
+  if (candidateNumbers.size > count) await recordCandidates?.([...candidateNumbers]);
+}
+
+async function trustedAlerts(github, options = {}) {
   const issues = await github.pages("/issues?state=all&sort=created&direction=desc&creator=github-actions%5Bbot%5D", "issues", Infinity);
   const eligible = issue => issue && !issue.pull_request && [alertTitle, legacyAlertTitle].includes(issue.title) &&
     marked(issue, alertMarker) && !marked(issue, retiredAlertMarker);
   const matching = new Map(issues.filter(eligible).map(issue => [issue.number, issue]));
-  const known = positive(knownNumber);
-  const refresh = new Set(candidateNumbers);
+  const known = positive(options.knownNumber);
+  const refresh = new Set(options.candidateNumbers);
   if (known && matching.get(known)?.state !== "open") refresh.add(known);
-  const count = candidateNumbers.size;
-  for (const issue of matching.values()) {
-    const number = positive(issue.number);
-    if (issue.state === "open" && number && number !== known) candidateNumbers.add(number);
-  }
-  if (candidateNumbers.size > count) await recordCandidates?.([...candidateNumbers]);
+  await rememberAlertCandidates([...matching.values()].filter(issue => issue.state === "open"), options);
   for (const number of refresh) {
     const direct = await github.request(`/issues/${number}`, { allowNotFound: true });
     if (eligible(direct) && direct.number === number) matching.set(number, direct);
@@ -482,10 +488,11 @@ async function hasLegacyRetirement(github, issue) {
   return comments.some(comment => botAuthored(comment) && legacyRetirement.test(comment.body));
 }
 
-async function reusableAlert(github, alerts, knownNumber) {
+async function reusableAlert(github, alerts, options) {
   const reusable = alerts.filter(issue => issue.state === "closed" && issue.state_reason !== "duplicate");
-  const known = reusable.findIndex(issue => issue.number === positive(knownNumber));
+  const known = reusable.findIndex(issue => issue.number === positive(options.knownNumber));
   if (known > 0) reusable.unshift(...reusable.splice(known, 1));
+  await rememberAlertCandidates(reusable, options);
   for (const issue of reusable) {
     if (issue.state_reason === "completed" && await hasLegacyRetirement(github, issue)) continue;
     return issue;
@@ -641,7 +648,7 @@ export async function notify(github, evidence, options = {}) {
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
   const alerts = await trustedAlerts(github, options);
   const { issue: active, open, stored } = mergedIncident(alerts, knownNumber);
-  const issue = active ?? (evidence.status === "failed" ? await reusableAlert(github, alerts, knownNumber) : null);
+  const issue = active ?? (evidence.status === "failed" ? await reusableAlert(github, alerts, options) : null);
   if (issue) await recordAlert?.(issue.number);
   if (stored && issue?.state === "open" && issue.body !== stored.body)
     await github.request(`/issues/${issue.number}`, { method: "PATCH", body: { title: alertTitle, body: issue.body } });
@@ -812,8 +819,8 @@ async function main() {
     if (!paths.REPORT_FILE || !paths.REPORT_JSON) throw new Error("REPORT_FILE and REPORT_JSON are required");
     const report = { evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings };
     if (candidateNumbers.size) report.alertCandidates = [...candidateNumbers];
-    await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
     if (paths.GITHUB_STEP_SUMMARY && env.PUBLISH_REPORT_SUMMARY !== "false") await appendFile(paths.GITHUB_STEP_SUMMARY, content);
     if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence && paths.EVIDENCE_FILE) {

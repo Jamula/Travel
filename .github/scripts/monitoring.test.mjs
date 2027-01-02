@@ -1214,7 +1214,8 @@ test("notification retry reuses the alert when the report is missing and the iss
     import { syncBuiltinESMExports } from "node:module";
     const write = fs.promises.writeFile;
     fs.promises.writeFile = async (path, ...args) => {
-      if (process.env.MOCK_REPORT_WRITE_FAILURE === "true" && path === process.env.REPORT_JSON)
+      if ((process.env.MOCK_REPORT_WRITE_FAILURE === "true" && path === process.env.REPORT_JSON) ||
+          (process.env.MOCK_DASHBOARD_WRITE_FAILURE === "true" && path === process.env.REPORT_FILE))
         throw Object.assign(new Error("fixture write failure"), { code: "ENOSPC" });
       return write(path, ...args);
     };
@@ -1237,8 +1238,12 @@ test("notification retry reuses the alert when the report is missing and the iss
         return respond(visible ? alerts : []);
       }
       if (path.endsWith("/comments") && method === "GET") {
-        if (path.endsWith("/issues/333/comments") && process.env.MOCK_COMMENTS_FAILURE === "true")
+        if (path.endsWith("/issues/" + process.env.MOCK_COMMENTS_FAILURE + "/comments"))
           return new Response("unavailable", { status: 503 });
+        if (path.endsWith("/issues/" + state.legacyIssueNumber + "/comments")) return respond([{
+          user: { login: "github-actions[bot]", type: "Bot" },
+          body: "Duplicate monitoring alert closed. The owner-visible incident remains #333. No credentials or trip data are included.",
+        }]);
         return respond([]);
       }
       if (path.endsWith("/issues") && method === "POST") {
@@ -1260,6 +1265,12 @@ test("notification retry reuses the alert when the report is missing and the iss
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidencePath, REPORT_JSON: reportPath,
       REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath, ...extra }, encoding: "utf8",
   });
+  const alert = (number, state = "open") => ({
+    number, title: "Travel operational monitoring alert", state, user: bot,
+    body: "<!-- travel-monitoring-alert:v1 -->",
+    ...(state === "closed" ? { state_reason: "completed" } : {}),
+  });
+  const reportEnv = { REPORT_FILE: dashboardPath, CHECKS_OUTCOME: "success", TESTS_OUTCOME: "success" };
   const first = cli();
   assert.equal(first.status, 1, first.stderr);
   assert.match(first.stdout, /Monitoring owner alert: created #333/);
@@ -1319,14 +1330,10 @@ test("notification retry reuses the alert when the report is missing and the iss
       await rm(reportPath, { force: true });
       const evidence = await collectEvidence({ ...options, fetchImpl: fixture(recovery ? {} : { apiBuild: otherRevision }).fetchImpl });
       await writeFile(evidencePath, JSON.stringify({ ...evidence, finalized: true }));
-      const issue = {
-        number: 333, title: "Travel operational monitoring alert", state: "open", user: bot,
-        body: "<!-- travel-monitoring-alert:v1 -->",
-      };
-      const initial = { created: 2, issue, otherIssue: { ...issue, number: 334 } };
+      const initial = { created: 2, issue: alert(333), otherIssue: alert(334) };
       await writeFile(statePath, JSON.stringify(initial));
-      const reportEnv = stage === "report" ? { REPORT_FILE: dashboardPath, CHECKS_OUTCOME: "success", TESTS_OUTCOME: "success" } : {};
-      const failure = cli({ MOCK_ALERT_LIST: "current", MOCK_COMMENTS_FAILURE: "true", ...reportEnv }, stage === "report" ? "report" : "notify");
+      const failure = cli({ MOCK_ALERT_LIST: "current", MOCK_COMMENTS_FAILURE: "333", ...(stage === "report" ? reportEnv : {}) },
+        stage === "report" ? "report" : "notify");
       assert.equal(failure.status, 1);
       const failedReport = JSON.parse(await readFile(reportPath, "utf8"));
       assert.equal(failedReport.alert?.number, undefined);
@@ -1349,4 +1356,46 @@ test("notification retry reuses the alert when the report is missing and the iss
       if (recovery) assert.deepEqual(state.otherIssue, initial.otherIssue);
     });
   }
+
+  await t.test("notification reopens the reusable alert after a closed candidate comment lookup fails", async () => {
+    await rm(reportPath, { force: true });
+    const evidence = await collectEvidence({ ...options, fetchImpl: fixture({ apiBuild: otherRevision }).fetchImpl });
+    await writeFile(evidencePath, JSON.stringify({ ...evidence, finalized: true }));
+    const retired = alert(334, "closed");
+    await writeFile(statePath, JSON.stringify({ created: 2, issue: alert(333, "closed"), otherIssue: retired, legacyIssueNumber: 334 }));
+
+    const failure = cli({ MOCK_ALERT_LIST: "current", MOCK_COMMENTS_FAILURE: "334" });
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /Native alert: GitHub API HTTP 503/);
+    assert.equal(JSON.parse(await readFile(reportPath, "utf8")).alert?.number, undefined);
+
+    const retry = cli();
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.match(retry.stdout, /Monitoring owner alert: reopened #333/);
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    assert.equal(state.created, 2);
+    assert.equal(state.issue.state, "open");
+    assert.deepEqual(state.otherIssue, retired);
+  });
+
+  await t.test("notification retains the alert when only the Markdown report write fails", async () => {
+    await rm(reportPath, { force: true });
+    await rm(dashboardPath, { force: true });
+    const evidence = await collectEvidence({ ...options, fetchImpl: fixture().fetchImpl });
+    await writeFile(evidencePath, JSON.stringify(evidence));
+    await writeFile(statePath, JSON.stringify({ created: 1, issue: alert(333) }));
+
+    const failure = cli({ ...reportEnv, MOCK_ALERT_LIST: "current", MOCK_DASHBOARD_WRITE_FAILURE: "true" }, "report");
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /fixture write failure/);
+    await assert.rejects(readFile(dashboardPath), { code: "ENOENT" });
+
+    const retry = cli();
+    assert.equal(retry.status, 1, retry.stderr);
+    assert.match(retry.stdout, /Monitoring owner alert: updated #333/);
+    const report = JSON.parse(await readFile(reportPath, "utf8"));
+    assert.equal(report.evidence.checks.report.status, "failed");
+    assert.deepEqual(report.alert, { number: 333, state: "open" });
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).created, 1);
+  });
 });
