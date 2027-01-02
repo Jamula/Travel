@@ -1213,10 +1213,11 @@ public sealed class WebBehaviorTests
         host.SessionStatus = denied == 401 ? 401 : 200;
         var pending = host.Invoke<Trip>("ApplyImport", new ApiResult<ImportDraft>(200, new ImportDraft("draft", "trip", 1, "committed"), null), "trip", "synthetic-user", generation, false);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
         Assert.IsFalse(release.Task.IsCompleted);
         Assert.IsTrue(host.Runtime.Calls.Any(call => call.Identifier == (denied == 401 ? "Travel.clearPrivate" : "Travel.forgetTrip")));
         release.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [TestMethod]
