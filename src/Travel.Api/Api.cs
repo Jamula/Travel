@@ -289,6 +289,12 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
         if (trips.Length == 0) { drafts.CompleteLogout(scope, principal.UserId); Http.ClearCookies(context); return Http.Json(new { revoked = true }); }
         using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(token);
         cleanup.CancelAfter(TimeSpan.FromSeconds(2));
+        var resolved = new HashSet<string>(StringComparer.Ordinal);
+        void MarkUnread()
+        {
+            foreach (var pending in trips)
+                if (!resolved.Contains(pending)) drafts.NoteLogoutReadFailed(scope, pending);
+        }
         try
         {
             foreach (var tripId in trips)
@@ -297,11 +303,12 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                 {
                     var role = (await data.Query(Sql.PdfMember, [tripId, principal.UserId], cleanup.Token)).First?.Text("role");
                     drafts.SetLogoutOwnership(scope, tripId, role);
+                    resolved.Add(tripId);
                     if (role == "owner") drafts.PurgeLogout(tripId, scope.Cutoff);
                 }
                 catch (DataUnavailableException) when (token.IsCancellationRequested)
                 {
-                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    MarkUnread();
                     throw new OperationCanceledException(token);
                 }
                 catch (DataUnavailableException)
@@ -312,7 +319,7 @@ public sealed class AccessService(IWorkerGateway data, IOptions<TravelOptions> o
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
-                    drafts.NoteLogoutReadFailed(scope, tripId);
+                    MarkUnread();
                     throw;
                 }
                 catch (OperationCanceledException) when (cleanup.IsCancellationRequested && !token.IsCancellationRequested)

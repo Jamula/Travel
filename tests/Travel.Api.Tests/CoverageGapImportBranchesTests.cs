@@ -158,7 +158,7 @@ public sealed class CoverageGapImportBranchesTests
         var tooManyPages = await Assert.ThrowsExactlyAsync<PdfImportException>(async () => await Provider(static (request, _) => request.Method == HttpMethod.Post
             ? Accepted()
             : Ok(Succeeded("[" + string.Join(',', Enumerable.Range(1, 26).Select(number => Page(number, "Synthetic"))) + "]"))).Read(bytes, default));
-        Assert.AreEqual("pdf_too_many_pages", tooManyPages.Code);
+        Assert.AreEqual("pdf_provider_unavailable", tooManyPages.Code);
 
         var started = Provider(static (request, call) =>
         {

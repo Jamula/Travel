@@ -199,6 +199,37 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
+    public async Task Cancelled_logout_marks_unvisited_trips_unresolved()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["first:owner"] = "editor";
+        gateway.Roles["later:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var first = store.Create("first", [], [], clock.GetUtcNow())!;
+        var later = store.Create("later", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("first", "owner", "owner");
+        store.RecordAccess("later", "owner", "owner");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, release);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        using var cancellation = new CancellationTokenSource();
+        var logout = service.Logout(context, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        try { await logout; Assert.Fail(); }
+        catch (OperationCanceledException) { }
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("first", first.Id));
+        Assert.IsNotNull(store.Get("later", later.Id));
+        Assert.IsTrue(gateway.CallsFor("owner", "later") >= 1);
+    }
+
+    [TestMethod]
     public async Task Failed_cutoff_read_rechecks_current_role_instead_of_purging_cached_owner()
     {
         var samples = new List<string>();
