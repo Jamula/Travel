@@ -1206,6 +1206,7 @@ test("notification retry reuses the alert when the report is missing and the iss
   const directory = await mkdtemp(join(tmpdir(), "travel-monitoring-cli-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const evidencePath = join(directory, "monitoring-evidence.json");
+  const dashboardPath = join(directory, "monitoring-report.md");
   const reportPath = join(directory, "monitoring-report.json");
   const statePath = join(directory, "github-state.json");
   const preload = `
@@ -1224,15 +1225,22 @@ test("notification retry reuses the alert when the report is missing and the iss
       const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
       const save = () => writeFileSync(process.env.MOCK_STATE, JSON.stringify(state));
       const respond = value => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (path.endsWith("/issues/333") && method === "GET") return respond(state.issue);
+      const alerts = [state.otherIssue, state.issue].filter(Boolean);
+      const alert = alerts.find(issue => path.endsWith("/issues/" + issue.number));
+      if (alert && method === "GET") return respond(alert);
+      if (path.includes("/actions/workflows/") && path.endsWith("/runs") && method === "GET") return respond([]);
       if (path.endsWith("/issues") && method === "GET") {
         if (process.env.MOCK_ALERT_LIST === "unavailable") return new Response("unavailable", { status: 503 });
         const visible = process.env.MOCK_ALERT_LIST === "current" ||
           (process.env.MOCK_ALERT_LIST === "once" && !listed);
         listed = true;
-        return respond(visible && state.issue ? [state.issue] : []);
+        return respond(visible ? alerts : []);
       }
-      if (path.endsWith("/comments") && method === "GET") return respond([]);
+      if (path.endsWith("/comments") && method === "GET") {
+        if (path.endsWith("/issues/333/comments") && process.env.MOCK_COMMENTS_FAILURE === "true")
+          return new Response("unavailable", { status: 503 });
+        return respond([]);
+      }
       if (path.endsWith("/issues") && method === "POST") {
         state.created += 1;
         state.issue = { ...JSON.parse(options.body), number: 333, state: "open", user: { login: "github-actions[bot]", type: "Bot" } };
@@ -1240,14 +1248,14 @@ test("notification retry reuses the alert when the report is missing and the iss
         return respond(state.issue);
       }
       if (method === "PATCH" && process.env.MOCK_PATCH_FAILURE === "true") return new Response("unavailable", { status: 503 });
-      if (path.endsWith("/issues/333") && method === "PATCH") Object.assign(state.issue, JSON.parse(options.body));
+      if (alert && method === "PATCH") Object.assign(alert, JSON.parse(options.body));
       if (method === "PATCH" || method === "POST") { save(); return respond({}); }
       throw new Error("Unexpected " + method + " " + path);
     };
   `;
   const script = fileURLToPath(new URL("./monitoring.mjs", import.meta.url));
   await writeFile(statePath, JSON.stringify({ issue: null, created: 0 }));
-  const cli = (extra = {}) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, "notify"], {
+  const cli = (extra = {}, mode = "notify") => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, mode], {
     env: { ...process.env, GITHUB_REPOSITORY: repository, GH_TOKEN: "test-token", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
       GITHUB_SHA: revision, GITHUB_REF_NAME: "main", RUNNER_TEMP: directory, EVIDENCE_FILE: evidencePath, REPORT_JSON: reportPath,
       REPORT_FILE: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", MOCK_STATE: statePath, ...extra }, encoding: "utf8",
@@ -1300,4 +1308,45 @@ test("notification retry reuses the alert when the report is missing and the iss
     assert.equal(state.created, 1);
     await assert.rejects(readFile(reportPath), { code: "ENOENT" });
   });
+
+  for (const [name, stage] of [
+    ["failure notification retries unverified candidates after a comment lookup fails", "notify"],
+    ["recovery retries unverified candidates after a comment lookup fails", "recover"],
+    ["notification reuses candidates from a failed dashboard lookup", "report"],
+  ]) {
+    await t.test(name, async () => {
+      const recovery = stage === "recover";
+      await rm(reportPath, { force: true });
+      const evidence = await collectEvidence({ ...options, fetchImpl: fixture(recovery ? {} : { apiBuild: otherRevision }).fetchImpl });
+      await writeFile(evidencePath, JSON.stringify({ ...evidence, finalized: true }));
+      const issue = {
+        number: 333, title: "Travel operational monitoring alert", state: "open", user: bot,
+        body: "<!-- travel-monitoring-alert:v1 -->",
+      };
+      const initial = { created: 2, issue, otherIssue: { ...issue, number: 334 } };
+      await writeFile(statePath, JSON.stringify(initial));
+      const reportEnv = stage === "report" ? { REPORT_FILE: dashboardPath, CHECKS_OUTCOME: "success", TESTS_OUTCOME: "success" } : {};
+      const failure = cli({ MOCK_ALERT_LIST: "current", MOCK_COMMENTS_FAILURE: "true", ...reportEnv }, stage === "report" ? "report" : "notify");
+      assert.equal(failure.status, 1);
+      const failedReport = JSON.parse(await readFile(reportPath, "utf8"));
+      assert.equal(failedReport.alert?.number, undefined);
+      if (stage === "report") assert.deepEqual(failedReport.warnings, ["owner alert lookup unavailable"]);
+      else assert.match(failure.stderr, /Native alert: GitHub API HTTP 503/);
+
+      if (recovery) {
+        initial.otherIssue.state = "closed";
+        initial.otherIssue.body += "\n<!-- travel-monitoring-alert-retired:v1 -->";
+        await writeFile(statePath, JSON.stringify(initial));
+      }
+      const retry = cli();
+      assert.equal(retry.status, 0, retry.stderr);
+      assert.match(retry.stdout, recovery ? /Monitoring owner alert: closed #333/ : /Monitoring owner alert: updated #333/);
+      const state = JSON.parse(await readFile(statePath, "utf8"));
+      assert.equal(state.created, 2);
+      assert.equal(state.issue.state, recovery ? "closed" : "open");
+      assert.equal(state.otherIssue.state, "closed");
+      assert.match(state.otherIssue.body, /travel-monitoring-alert-retired:v1/);
+      if (recovery) assert.deepEqual(state.otherIssue, initial.otherIssue);
+    });
+  }
 });

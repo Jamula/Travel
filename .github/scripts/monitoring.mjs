@@ -445,21 +445,26 @@ export function applyBaseline(evidence, baseline, rollout = false) {
   return evidence;
 }
 
-async function trustedAlerts(github, knownNumber = null) {
+async function trustedAlerts(github, { knownNumber, candidateNumbers = new Set(), recordCandidates } = {}) {
   const issues = await github.pages("/issues?state=all&sort=created&direction=desc&creator=github-actions%5Bbot%5D", "issues", Infinity);
   const eligible = issue => issue && !issue.pull_request && [alertTitle, legacyAlertTitle].includes(issue.title) &&
     marked(issue, alertMarker) && !marked(issue, retiredAlertMarker);
-  const matching = issues.filter(eligible);
+  const matching = new Map(issues.filter(eligible).map(issue => [issue.number, issue]));
   const known = positive(knownNumber);
-  const index = matching.findIndex(issue => issue.number === known);
-  if (known && matching[index]?.state !== "open") {
-    const direct = await github.request(`/issues/${known}`, { allowNotFound: true });
-    if (index < 0) {
-      if (eligible(direct)) matching.push(direct);
-    } else if (eligible(direct)) matching[index] = direct;
-    else matching.splice(index, 1);
+  const refresh = new Set(candidateNumbers);
+  if (known && matching.get(known)?.state !== "open") refresh.add(known);
+  const count = candidateNumbers.size;
+  for (const issue of matching.values()) {
+    const number = positive(issue.number);
+    if (issue.state === "open" && number && number !== known) candidateNumbers.add(number);
   }
-  const confirmed = await Promise.all(matching.map(async issue => {
+  if (candidateNumbers.size > count) await recordCandidates?.([...candidateNumbers]);
+  for (const number of refresh) {
+    const direct = await github.request(`/issues/${number}`, { allowNotFound: true });
+    if (eligible(direct) && direct.number === number) matching.set(number, direct);
+    else matching.delete(number);
+  }
+  const confirmed = await Promise.all([...matching.values()].map(async issue => {
     if (issue.state !== "open" || !await hasLegacyRetirement(github, issue)) return issue;
     // Older workflows posted the comment before closing, so confirm the close succeeded.
     const direct = await github.request(`/issues/${issue.number}`, { allowNotFound: true });
@@ -468,8 +473,8 @@ async function trustedAlerts(github, knownNumber = null) {
   return confirmed.filter(Boolean);
 }
 
-export async function openAlert(github, knownNumber = null) {
-  return mergedIncident(await trustedAlerts(github, knownNumber), knownNumber).issue;
+export async function openAlert(github, options = {}) {
+  return mergedIncident(await trustedAlerts(github, options), options.knownNumber).issue;
 }
 
 async function hasLegacyRetirement(github, issue) {
@@ -630,10 +635,11 @@ function mergedIncident(alerts, knownNumber) {
   return { issue: { ...stored, body }, open, stored };
 }
 
-export async function notify(github, evidence, { owner = defaultOwner, knownNumber = null, finalizeRecovery = true, recordAlert } = {}) {
+export async function notify(github, evidence, options = {}) {
+  const { owner = defaultOwner, knownNumber, finalizeRecovery = true, recordAlert } = options;
   if (!ownerPattern.test(owner)) throw new Error("MONITORING_OWNER must be a GitHub username");
   if (!evidence?.runId || !evidence.observedAt) throw new Error("Monitoring run identity and evidence are required");
-  const alerts = await trustedAlerts(github, knownNumber);
+  const alerts = await trustedAlerts(github, options);
   const { issue: active, open, stored } = mergedIncident(alerts, knownNumber);
   const issue = active ?? (evidence.status === "failed" ? await reusableAlert(github, alerts, knownNumber) : null);
   if (issue) await recordAlert?.(issue.number);
@@ -775,10 +781,15 @@ async function main() {
     const lookup = async (name, fn) => {
       try { return await fn(); } catch { warnings.push(`${name} lookup unavailable`); return null; }
     };
+    const candidateNumbers = new Set();
     const [past, baseline, alert, rollout] = await Promise.all([
       lookup("workflow history", () => history(github, { branch: env.GITHUB_REF_NAME ?? "main", currentId: positive(env.GITHUB_RUN_ID), attempt: positive(env.GITHUB_RUN_ATTEMPT) ?? 1 })),
       lookup("release baseline", () => releaseBaseline(github)),
-      lookup("owner alert", () => openAlert(github)),
+      lookup("owner alert", async () => {
+        const incident = await openAlert(github, { candidateNumbers });
+        candidateNumbers.clear();
+        return incident;
+      }),
       lookup("release rollout", () => releaseRollout(github)),
     ]);
     applyBaseline(evidence, baseline, rollout === true);
@@ -799,13 +810,15 @@ async function main() {
     }
     const content = dashboard(evidence, { repository: github.repository, baseline, lastSuccess: past?.lastSuccess, failures: past?.failures, alert, warnings });
     if (!paths.REPORT_FILE || !paths.REPORT_JSON) throw new Error("REPORT_FILE and REPORT_JSON are required");
+    const report = { evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings };
+    if (candidateNumbers.size) report.alertCandidates = [...candidateNumbers];
     await writeFile(paths.REPORT_FILE, content, { mode: 0o600 });
-    await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
+    await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
     if (paths.GITHUB_STEP_SUMMARY && env.PUBLISH_REPORT_SUMMARY !== "false") await appendFile(paths.GITHUB_STEP_SUMMARY, content);
     if (paths.GITHUB_OUTPUT) await appendFile(paths.GITHUB_OUTPUT, "evidence_ready=true\n");
     if (evidence && paths.EVIDENCE_FILE) {
       evidence.finalized = true;
-      if (paths.REPORT_JSON) await writeFile(paths.REPORT_JSON, JSON.stringify({ evidence, baseline, history: past, alert: alert ? { number: alert.number } : null, warnings }, null, 2) + "\n", { mode: 0o600 });
+      await writeFile(paths.REPORT_JSON, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
       await writeFile(paths.EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
     }
     if (evidence.status !== "passed") process.exitCode = 1;
@@ -851,11 +864,18 @@ async function main() {
       report.alert = { number };
       await saveReport();
     };
-    const alertOptions = { owner, knownNumber, finalizeRecovery, recordAlert };
+    const candidateNumbers = new Set(Array.isArray(report.alertCandidates) ? report.alertCandidates.map(positive).filter(Boolean) : []);
+    const alertOptions = {
+      owner, knownNumber, finalizeRecovery, recordAlert, candidateNumbers,
+      recordCandidates: async numbers => {
+        report.alertCandidates = numbers;
+        await saveReport();
+      },
+    };
     let alertResult;
     let trackingResult;
     if (recovery) {
-      const [lookup] = await Promise.allSettled([openAlert(github, knownNumber)]);
+      const [lookup] = await Promise.allSettled([openAlert(github, alertOptions)]);
       if (lookup.status === "rejected") {
         [trackingResult] = [{ status: "rejected", reason: lookup.reason }];
         [alertResult] = [{ status: "rejected", reason: lookup.reason }];
@@ -908,6 +928,7 @@ async function main() {
     const line = `\nNative alert update: ${change.action}${change.number ? ` #${change.number}` : ""}.${tracking.number ? ` Tracking issue #${tracking.number}: ${tracking.action}.` : ""} Notification: ${evidence.checks.notification.status}.\n`;
     if (change.number) report.alert = { number: change.number, state: change.action === "closed" ? "closed" : "open" };
     else if (change.action === "none") report.alert = null;
+    if (alertResult.status === "fulfilled") delete report.alertCandidates;
     report.evidence = evidence;
     await saveReport();
     const content = dashboard(evidence, { repository: github.repository, baseline: report.baseline, lastSuccess: report.history?.lastSuccess,

@@ -44,6 +44,7 @@ Follow [Azure hosting](azure-hosting.md) for operator setup and inviting a separ
 4. Keep the failing and successful run links and owner confirmation as live acceptance evidence; local tests simulate GitHub API responses and do not prove native delivery. Confirm accessibility of the public workflow summary and the 14-day artifact link, then attach evidence to [#109](https://github.com/Jamula/Travel/issues/109) and [#110](https://github.com/Jamula/Travel/issues/110). No tracking issue or milestone is closed by this workflow.
 
 If the runner cannot save the sanitized report, the notification step still attempts the GitHub alert and reports the write failure separately.
+If alert validation fails after discovery, the sanitized report keeps candidate issue numbers separate from the confirmed alert. A later notification step in the same job rechecks those issues before updating an alert or creating a new one.
 
 No Azure monitoring resource, Log Analytics workspace, Application Insights resource, external collector, metered exporter or paid dashboard is provisioned or required. GitHub-hosted Actions usage is subject to GitHub's public-repository included usage; the workflow uses no paid Azure service. If GitHub changes repository Actions permissions or issue notification access, those are owner/external gates and must be surfaced explicitly.
 
