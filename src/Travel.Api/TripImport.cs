@@ -348,17 +348,23 @@ public static class TripImport
         var entryStatus = status == "confirmed" && source != "confirmed" ? "unverified" : status;
         var options = Field("suitable_options") is { } encoded ? (JsonSerializer.Deserialize<string[]>(encoded, JsonOptions) ?? [])
             .Where(option => !string.IsNullOrWhiteSpace(option)).ToArray() : [];
+        var dietarySourceId = Reference(dietary?.OptionalText("id"));
+        var dietaryReference = Reference(dietary?.OptionalText("reference"));
+        var dietaryCheckedAt = dietary?.OptionalText("checked_at");
+        var dietaryVerified = !string.IsNullOrWhiteSpace(dietaryCheckedAt) && Timestamp(dietaryCheckedAt) && ToUtc(dietaryCheckedAt) <= clock.GetUtcNow();
         var dietaryEvidence = Evidence(dietary, "status", "checked_at", "freshness_stale", "freshness_max_age_seconds", clock);
-        var dietaryStatus = dietaryEvidence.Status is "confirmed" or "suggested" && !string.IsNullOrWhiteSpace(Field("dietary_requirement")) &&
+        if (dietaryEvidence.Status == "suggested" && !dietaryVerified) dietaryEvidence.Status = "unverified";
+        var dietaryStatus = dietarySourceId is not null && dietaryReference is not null && dietaryVerified &&
+            dietaryEvidence.Status is "confirmed" or "suggested" && !string.IsNullOrWhiteSpace(Field("dietary_requirement")) &&
             options.Length > 0 ? dietaryEvidence.Status : "unverified";
         var transfers = legs.Select(leg => LegView(leg, clock)).ToArray();
         return new
         {
             tripId, displayTimeZone = Field("display_time_zone"), dietaryRequirement = Field("dietary_requirement"),
             suitableOptions = dietaryStatus == "unverified" ? [] : options, dietaryStatus, dietaryEvidenceStatus = dietaryEvidence.Status,
-            dietaryStale = dietaryEvidence.Stale, serverTime = UtcText(clock.GetUtcNow()),
-            dietaryEligibility = "unverified", dietarySourceId = dietary?.OptionalText("id"), dietarySourceReference = dietary?.OptionalText("reference"),
-            dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt = dietary?.OptionalText("checked_at"), dietaryExpiresAt = dietaryEvidence.ExpiresAt,
+            dietaryStale = dietaryEvidence.Stale, serverTime = ExpiryText(clock.GetUtcNow()),
+            dietaryEligibility = "unverified", dietarySourceId, dietarySourceReference = dietaryReference,
+            dietarySourceUrl = SafeUrl(dietary?.OptionalText("url")), dietaryCheckedAt, dietaryExpiresAt = dietaryEvidence.ExpiresAt,
             entryRequirement = Field("entry_requirement"), entryStatus,
             entryEligibility = entryStatus == "confirmed" && source == "confirmed" ? "confirmed" : "unverified",
             sourceId = Field("source_id"), sourceReference = Field("source_reference"),
@@ -385,8 +391,8 @@ public static class TripImport
         var unconfirmedReservation = linked is not null && row.OptionalText("reservation_status") != "confirmed";
         var evidence = conflict ? "conflicted" : source.Status;
         var status = row.OptionalText("status") ?? "unverified";
-        var reference = row.OptionalText("source_reference");
-        var sourced = reference is not null && reference == row.OptionalText("source_matched_reference");
+        var reference = Reference(row.OptionalText("source_reference"));
+        var sourced = reference is not null && reference == Reference(row.OptionalText("source_matched_reference"));
         var buffer = row.TryGetProperty("buffer_minutes", out var actual) && actual.ValueKind == JsonValueKind.Number ? actual.GetInt64() : (long?)null;
         var required = row.TryGetProperty("required_buffer_minutes", out var minimum) && minimum.ValueKind == JsonValueKind.Number ? minimum.GetInt64() : (long?)null;
         var timed = Timestamp(row.OptionalText("starts_at_utc") ?? "") && Timestamp(row.OptionalText("ends_at_utc") ?? "") &&
@@ -415,6 +421,8 @@ public static class TripImport
     }
 
     private static string? SafeUrl(string? value) => ReliabilityService.SafeUrl(value);
+
+    private static string? Reference(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
     private static bool Timestamp(string value)
     {

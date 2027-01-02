@@ -25,7 +25,18 @@ Travel is invite-based. Travelers do not need a ChatGPT account. The public addr
 4. Select **Create trip**; the dashboard lists upcoming, active, archived, unscheduled and past trips.
 5. Use **Manage** on the trip to edit its title, dates, budget, currency, IANA time zone (for example `Asia/Singapore`) and non-sensitive preferences. Enter no passport data, booking references, private documents or secrets in preference fields.
 6. To reuse a plan, open **Manage independent trip templates**. Templates copy only safe itinerary titles and day offsets; bookings, traveler PII and private documents are excluded.
-7. Open the trip to see its itinerary when data exists, send trip messages/suggestions, and inspect history/conflicts. The UI does not yet provide a general itinerary/reservation editor or real provider import. The `SG-TEST` synthetic fixture is for demonstration/testing only; it is not a real Singapore import.
+7. Open the trip to see its itinerary when data exists, send trip messages/suggestions, and inspect history/conflicts. The trip page also provides the manual planning and readiness workflows below. The `SG-TEST` synthetic fixture is for demonstration/testing only; it is not a real Singapore import.
+
+### Manual trip planning and readiness
+
+| Section on the trip page | What trip members can do |
+| --- | --- |
+| **Itinerary editor** | Owners and editors can add or edit itinerary entries; viewers can read them and their source status. Use safe titles and types, a date-only entry or a timed entry with an explicit offset and IANA time zone. Manual entries are unverified. A `409` conflict requires refreshing and explicitly retrying with the latest revision; edits are online only. See [manual itinerary editor](m02-itinerary-editor.md). |
+| **Reservations** | Owners and editors can add or edit safe reservation planning metadata; viewers can read it and its source evidence. The editor never books, cancels or confirms an external service. New manual entries are unverified or optional; do not enter booking references, confirmation codes, passport details or private documents. See [manual reservation editor](m02-reservation-editor.md). |
+| **Travel readiness checklist** | All trip members can review entry requirements and official source links when available, their freshness, and protected travel document metadata. Missing evidence remains unverified; a link alone does not establish entry eligibility. Document content is only linked when available and is not cached. See [readiness checklist](m02-readiness-checklist.md). |
+| **Dietary and transfer options** | All trip members can review dietary suggestions and transfer buffers, including source freshness and conflicts. A suggestion does not establish dietary eligibility or a transfer booking; missing evidence remains unverified. These options are read-only and unavailable offline. See [dietary and transfer readiness](m02-dietary-transfer.md). |
+
+The separately opted-in offline itinerary is not a cache for reservations, readiness or protected documents. The owner-only trip-data import is separate from these editors; preview and confirm before committing an import, and do not treat a synthetic fixture as real-trip approval. Reminders and archive/export/restore have [separate M07 boundaries](m07-reliability.md); they are not performed by these editors.
 
 ## 3. Invite travelers
 

@@ -10,20 +10,46 @@ namespace Travel.Web.Tests;
 [TestClass]
 public sealed class ManualReservationClientTests
 {
+    private const string Reservation = """{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","revision":2}""";
+    private const string Conflict = """{"id":"conflict","targetType":"reservation","targetId":"id","sourceId":"source","otherSourceId":"other","detail":"Synthetic conflict"}""";
+
     [TestMethod]
     public void Source_links_reject_credentials_queries_and_fragments()
     {
         Assert.AreEqual("https://example.test/source", ManualReservation.SafeSourceUrl("https://example.test/source"));
+        Assert.AreEqual("https://example.test/booking-details", ManualReservation.SafeSourceUrl("https://example.test/booking-details"));
         Assert.IsNull(ManualReservation.SafeSourceUrl("https://user:secret@example.test/source"));
         Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source?token=private"));
         Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/source#access_token=private"));
         Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/password=private"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/booking-reference/ABC123"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/booking_ref%3DABC123"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/booking-ABC123"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/passenger%20name/ABC123"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/synthetic@example.test"));
+    }
+
+    [TestMethod]
+    public void Source_link_rejects_private_identifiers_in_path_segments()
+    {
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/pnr/TEST12"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/booking_ref/TEST12"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/pnr/AB-12"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/passenger/name/Synthetic"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/private/document/abc"));
+        Assert.IsNull(ManualReservation.SafeSourceUrl("https://example.test/pnr%252FTEST12"));
+        Assert.AreEqual("https://example.test/booking/details", ManualReservation.SafeSourceUrl("https://example.test/booking/details"));
     }
 
     [TestMethod]
     public async Task Reservation_list_rejects_successful_but_incomplete_payloads()
     {
-        foreach (var body in new[] { "{}", """{"reservations":[]}""", """{"conflicts":[]}""" })
+        foreach (var body in new[] { "{}", """{"reservations":[]}""", """{"conflicts":[]}""",
+            """{"reservations":[null],"conflicts":[]}""", """{"reservations":[{}],"conflicts":[]}""",
+            """{"reservations":[{"id":"id","key":"key","title":"Synthetic","category":"hotel"}],"conflicts":[]}""",
+            """{"reservations":[],"conflicts":[null]}""", """{"reservations":[],"conflicts":[{}]}""",
+            """{"reservations":[],"conflicts":[{"id":"conflict","targetType":"reservation","targetId":"id","sourceId":"source","detail":"Synthetic"}]}""",
+            """{"reservations":[{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","revision":0}],"conflicts":[]}""" })
         {
             var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
@@ -36,9 +62,23 @@ public sealed class ManualReservationClientTests
     }
 
     [TestMethod]
+    public async Task Reservation_list_accepts_complete_rows_and_conflicts()
+    {
+        var body = """{"reservations":[""" + Reservation + """],"conflicts":[""" + Conflict + "]}";
+        var handler = new Handler((_, _) => Task.FromResult(JsonResponse(body)));
+        var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
+        var result = await api.ReservationsAsync("trip");
+        Assert.IsTrue(result.IsSuccess);
+        Assert.AreEqual("id", result.Value!.Reservations.Single().Id);
+        Assert.AreEqual("Synthetic conflict", result.Value.Conflicts.Single().Detail);
+    }
+
+    [TestMethod]
     public async Task Reservation_mutations_reject_successful_but_unreadable_payloads()
     {
-        foreach (var body in new[] { "null", "{}", """{"id":"id","key":"key","title":"Synthetic"}""", "invalid" })
+        foreach (var body in new[] { "null", "{}", """{"id":"id","key":"key","title":"Synthetic"}""", "invalid",
+            """{"id":"id","key":"key","title":"Synthetic","category":"hotel","revision":1}""",
+            """{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","revision":0}""" })
         {
             var handler = new Handler((request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
@@ -69,15 +109,15 @@ public sealed class ManualReservationClientTests
             requests.Add((path, request.Method.Method, body, csrf));
             var output = path == "/api/v1/auth/session" ? """{"userId":"synthetic","csrfToken":"synthetic-csrf"}""" :
                 request.Method == HttpMethod.Get ? """{"reservations":[{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","sourceId":"source","sourceReference":"manual:reservation","sourceStatus":"unverified","sourceCheckedAt":null,"sourceStale":false,"revision":2,"editableStatus":true,"confirmed":false}],"conflicts":[]}""" :
-                """{"id":"id","key":"key","title":"Synthetic","category":"hotel","status":"unverified","revision":2}""";
+                Reservation;
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(output, Encoding.UTF8, "application/json") };
         });
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
         var list = await api.ReservationsAsync("trip");
         Assert.AreEqual("unverified", list.Value!.Reservations[0].SourceStatus);
         Assert.IsFalse(list.Value.Reservations[0].Confirmed);
-        await api.AddReservationAsync("trip", new("Synthetic", "hotel"));
-        await api.EditReservationAsync("trip", "key", new("Synthetic edit", "hotel", Status: "optional", Revision: 2));
+        Assert.IsTrue((await api.AddReservationAsync("trip", new("Synthetic", "hotel"))).IsSuccess);
+        Assert.IsTrue((await api.EditReservationAsync("trip", "key", new("Synthetic edit", "hotel", Status: "optional", Revision: 2))).IsSuccess);
         CollectionAssert.AreEqual(new[] { "GET", "GET", "POST", "PATCH" }, requests.Select(request => request.Method).ToArray());
         CollectionAssert.AreEqual(new[] { "/api/v1/trips/trip/reservation-editor", "/api/v1/auth/session", "/api/v1/trips/trip/reservations",
             "/api/v1/trips/trip/reservations/key" }, requests.Select(request => request.Path).ToArray());
@@ -97,12 +137,12 @@ public sealed class ManualReservationClientTests
             if (request.RequestUri!.AbsolutePath == "/api/v1/auth/session")
                 return new(HttpStatusCode.OK) { Content = new StringContent("""{"userId":"synthetic","csrfToken":"synthetic-csrf"}""", Encoding.UTF8, "application/json") };
             payloads.Add(await request.Content!.ReadAsStringAsync());
-            return new(HttpStatusCode.OK) { Content = new StringContent("""{"id":"id","key":"manual-opaque","title":"Synthetic","category":"hotel","revision":1}""", Encoding.UTF8, "application/json") };
+            return new(HttpStatusCode.OK) { Content = new StringContent(Reservation, Encoding.UTF8, "application/json") };
         });
         var api = new TravelApi(new HttpClient(handler) { BaseAddress = new Uri("https://travel.test/") });
-        await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"));
-        await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"));
-        await api.EditReservationAsync("trip", "manual-opaque", new("Synthetic", "hotel", Revision: 1));
+        Assert.IsTrue((await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"))).IsSuccess);
+        Assert.IsTrue((await api.AddReservationAsync("trip", new("Synthetic", "hotel", IdempotencyKey: "retry-token"))).IsSuccess);
+        Assert.IsTrue((await api.EditReservationAsync("trip", "manual-opaque", new("Synthetic", "hotel", Revision: 1))).IsSuccess);
         using var first = JsonDocument.Parse(payloads[0]);
         using var second = JsonDocument.Parse(payloads[1]);
         using var edit = JsonDocument.Parse(payloads[2]);

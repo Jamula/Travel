@@ -37,6 +37,10 @@ async function fixture(page, context) {
       ? json({ id: tripId, title: "Synthetic readiness trip", revision: 1, role: state.role })
       : state.trip === 0 ? route.abort("internetdisconnected") : json({ error: { message: "Trip unavailable." } }, state.trip);
     if (path.endsWith("/itinerary")) return json({ itinerary: [] });
+    if (path.endsWith("/reservation-editor")) return json({ reservations: [], conflicts: [] });
+    if (path.endsWith("/imports/capability")) return json({ available: false });
+    if (path.endsWith("/memories")) return json({ memories: [] });
+    if (path.endsWith("/lessons")) return json({ lessons: [] });
     if (path.endsWith("/messages")) return json({ messages: [], suggestions: [] });
     if (path.endsWith("/history")) return json({ history: [] });
     if (path.endsWith("/conflicts")) return json({ conflicts: [] });
@@ -63,6 +67,7 @@ async function fixture(page, context) {
 async function open(page) {
   await page.goto(`/trips/${tripId}`, { waitUntil: "domcontentloaded" });
   await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole("region", { name: "Reservations" }).getByText("No reservations are recorded.", { exact: false })).toBeVisible();
 }
 
 for (const role of ["owner", "editor", "viewer"]) {
@@ -217,6 +222,54 @@ test("readiness retries failed evidence on reconnect without a page reload", asy
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
   expect(state.readinessReads).toBeGreaterThan(reads);
+});
+
+test("readiness retries failed evidence independently without hiding the other result", async ({ page, context }) => {
+  const state = await fixture(page, context);
+  state.readiness = 503;
+  await open(page);
+  const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
+  await expect(checklist.getByRole("button", { name: "Retry travel readiness" })).toBeVisible();
+  await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toBeVisible();
+  const documentReads = state.documentReads;
+  state.readiness = 200;
+  await checklist.getByRole("button", { name: "Retry travel readiness" }).click();
+  await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
+  await expect(checklist.getByRole("button", { name: "Retry travel readiness" })).toHaveCount(0);
+  expect(state.documentReads).toBe(documentReads);
+  state.documents = 503;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(checklist.getByRole("button", { name: "Retry travel documents" })).toBeVisible();
+  await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
+  const readinessReads = state.readinessReads;
+  state.documents = 200;
+  await checklist.getByRole("button", { name: "Retry travel documents" }).click();
+  await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toBeVisible();
+  expect(state.readinessReads).toBe(readinessReads);
+});
+
+test("documents endpoint 404 preserves verified trip access and retries without evicting cached itinerary", async ({ page, context }) => {
+  const state = await fixture(page, context);
+  await open(page);
+  const checklist = page.getByRole("region", { name: "Travel readiness checklist" });
+  await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toBeVisible();
+  await page.getByRole("button", { name: "Save approved itinerary for offline use" }).click();
+  await expect(page.getByText("Itinerary saved for offline use.")).toBeVisible();
+  state.documents = 404;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(checklist.getByRole("button", { name: "Retry travel documents" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Synthetic readiness trip" })).toBeVisible();
+  await expect(checklist.getByText("Synthetic entry requirement")).toBeVisible();
+  await expect.poll(() => page.evaluate(async trip => (await window.Travel.itinerary(trip)) !== null, tripId)).toBe(true);
+  state.documents = 200;
+  await checklist.getByRole("button", { name: "Retry travel documents" }).click();
+  await expect(checklist.getByRole("link", { name: "Synthetic travel document" })).toBeVisible();
+  state.documents = 404;
+  state.trip = 404;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(checklist).toHaveCount(0);
+  await expect(page.getByText("This trip is unavailable or could not be found.")).toBeVisible();
+  await expect.poll(() => page.evaluate(async trip => (await window.Travel.itinerary(trip)) ?? null, tripId)).toBeNull();
 });
 
 for (const status of [401, 403, 404]) {

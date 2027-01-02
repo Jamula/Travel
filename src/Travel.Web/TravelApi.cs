@@ -382,20 +382,24 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     {
         if (js is null || current?.Invoke() == false) return 0;
         var start = Stopwatch.GetTimestamp();
+        var authorization = AuthorizationGeneration;
         var queue = await PrivateAsync<QueuedMutation[]>("queue", user, trip) ?? [];
         var done = 0;
         foreach (var mutation in queue)
         {
             if (current?.Invoke() == false) return ReplayResult(0, start);
-            if (observedUser is null && !sessionDenied)
+            if (!Authorized(user, authorization)) return ReplayResult(401, start);
+            if (string.IsNullOrWhiteSpace(csrfToken))
             {
-                var session = await SessionAsync(false);
-                if (session.Status == 401) return ReplayResult(401, start);
-                if (session.Value?.UserId != user) return ReplayResult(401, start);
+                var refreshed = await SessionAsync(false);
+                if ((refreshed.Status == 401 && refreshed.Code != "stale") ||
+                    !Authorized(user, authorization)) return ReplayResult(401, start);
             }
-            var authorization = AuthorizationGeneration;
             if (current?.Invoke() == false) return ReplayResult(0, start);
+            // A request without a usable token would look like a permission denial and discard the queue.
+            if (string.IsNullOrWhiteSpace(csrfToken)) return ReplayResult(0, start);
             if (!await ReplayAuthorized(user, authorization)) return ReplayResult(401, start);
+            if (string.IsNullOrWhiteSpace(csrfToken)) return ReplayResult(0, start);
             if (current?.Invoke() == false) return ReplayResult(0, start);
             if (mutation.Conflict) return ReplayResult(409, start);
             var operation = mutation.Operation switch { "message" => "message", "trip.edit" => "trip.edit", "message.edit" => "message.edit", _ => null };
@@ -485,10 +489,7 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
     private async Task<ApiResult<T>> SendAsync<T>(HttpMethod method, string path, object? body = null, string? bootstrapSecret = null, CancellationToken token = default, long? sessionSequence = null)
     {
         if (method != HttpMethod.Get && csrfToken is null && path != "api/v1/auth/session")
-        {
-            var session = await SessionAsync(false);
-            if (session.Value?.CsrfToken is not null) csrfToken = session.Value.CsrfToken;
-        }
+            await SessionAsync(false);
         using var request = new HttpRequestMessage(method, path);
         if (OperatingSystem.IsBrowser()) request.SetBrowserRequestCredentials(BrowserRequestCredentials.Include);
         request.Headers.Add("traceparent", $"00-{Guid.NewGuid():N}-{Guid.NewGuid().ToString("N")[..16]}-01");
@@ -513,8 +514,9 @@ public sealed partial class TravelApi(HttpClient http, IJSRuntime? js = null)
                     if (value is SessionInfo session)
                     {
                         if (sessionSequence is not null && !CurrentSession(sessionSequence.Value)) return new(0, default, null);
-                        if (session.UserId is { } user && !await SetUser(user, session.CsrfToken, sessionSequence)) return new(0, default, null);
-                        else if (session.UserId is null) csrfToken = session.CsrfToken;
+                        if (string.IsNullOrWhiteSpace(session.UserId))
+                            return Complete<T>(path, 0, default, "The service returned an unreadable session response.", start);
+                        if (!await SetUser(session.UserId, session.CsrfToken, sessionSequence)) return new(0, default, null);
                     }
                     if (value is AccessResult access)
                     {

@@ -20,6 +20,18 @@ public sealed class ManualReservationPrivacyTests
     private const string Secret = "synthetic-reservation-privacy-test-only";
 
     [TestMethod]
+    public void Source_link_rejects_private_identifiers_in_path_segments()
+    {
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/pnr/TEST12"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/booking_ref/TEST12"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/pnr/AB-12"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/passenger/name/Synthetic"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/private/document/abc"));
+        Assert.IsNull(ManualReservations.SafeSourceUrl("https://example.test/pnr%252FTEST12"));
+        Assert.AreEqual("https://example.test/booking/details", ManualReservations.SafeSourceUrl("https://example.test/booking/details"));
+    }
+
+    [TestMethod]
     public async Task Reference_labels_are_rejected_in_titles_and_categories_on_create_and_edit()
     {
         await using var host = await Host.Start();

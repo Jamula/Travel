@@ -76,3 +76,25 @@ The public approval record may use this shape; all values must be non-identifyin
 | Transfer / recovery / handoff | Separate `pending` or `approved` decisions, with safe evidence links if available; `#50` and `#39` remain separately tracked |
 
 Related: [M02 design requirements](design.md#m02-first-trip-migration-and-reconciliation), [M02 test cases and manual gate](test-cases.md#m02-singapore-migration-and-reconciliation), [traveler access and protected documents](traveler-setup.md), [M01 Azure persistence and recovery boundaries](azure-persistence.md), and [M02 real-trip tracker #20](https://github.com/Jamula/Travel/issues/20).
+
+## 6. Completion evidence and owner handoff
+
+The [merged checklist PR #117](https://github.com/Jamula/Travel/pull/117) published this template; it did not establish real inventory, owner approval or protected recovery. The [reconciliation procedure PR #116](https://github.com/Jamula/Travel/pull/116) and [synthetic verification PR #120](https://github.com/Jamula/Travel/pull/120) are separate evidence, not substitutes for this gate. No real-source evidence was available in this worktree or in the GitHub issue/comments reviewed for this update.
+
+Use this sequence to close the remaining #55 gate without publishing private data:
+
+1. The owner provides the real source inventory in an owner-approved protected location outside Git. The owner or a designated operator may prepare it, but only the owner can approve it. If a source is missing, inaccessible or stale, record it as unresolved; an explicit owner exclusion is different from absence or zero.
+2. The owner approves the source set and exclusions, expected counts and counting rules, each document's inclusion/access/retention decision, and material conflict decisions or exclusions. The owner also approves the protected transfer and recovery procedure before transfer; identify the protected inventory version and owner approval reference outside Git. A generic policy is not approval of each material conflict.
+3. The owner supplies a separate, non-identifying public approval reference for #55, including which decisions are approved and which safe aggregates may be published. Keep the complete checklist, raw evidence, protected location and approval channel outside Git. `pending` is not approval, and `withheld` is not zero. Do not mark #55 satisfied on the strength of a merged documentation PR or synthetic result.
+4. After #55 approval, give #39 the protected inventory version and decision reference through an owner-approved channel. Do not transfer real data simply because the checklist is approved: transfer scope/channel and subsequent import authorization are separate owner decisions. #72 must independently obtain approval for protected execution and its own blocker evidence; #50 is not a #55 sign-off.
+
+Public status for this update (not an owner approval):
+
+| Evidence | Status |
+| --- | --- |
+| Public checklist and procedure | Published in #117; this document is a template, not the real inventory. |
+| Real sources, expected counts and document decisions | Not provided or verified here; use `withheld` for counts not approved for publication. |
+| Owner inventory/conflict approval and protected recovery approval | Pending; no owner approval evidence was provided or verified here. |
+| Transfer/import authorization and #39/#72 handoff | Not authorized here; #39 and #72 remain separate owner-gated work. |
+
+If the owner revises sources, scope, expected counts, document decisions or a material conflict after approval, record a new protected version and obtain renewed approval before handoff. Keep a safe reference to the prior public decision, not its private contents. If a recovery baseline cannot be demonstrated, leave protected transfer/import blocked and report only non-sensitive status.
