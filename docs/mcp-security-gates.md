@@ -23,6 +23,8 @@ The tests run in-process against the real API and MCP routing at `/api/mcp`, wit
 
 The HTTP status and JSON-RPC `error.code` above are the stable evidence fields. The API returns a fixed error message and no `result` for denials; use these codes, not raw request or response dumps. The tests also assert that denied requests do not mutate persisted state.
 
+On Cosmos, static bearer authentication reads the token index, grant, and session with Strong consistency. For legacy grants without a token index, the list only discovers a candidate; a Strong point read rechecks the grant before authorization.
+
 Local baseline verification on 2026-12-30 UTC: `main` and the starting working-tree revision were `a3452face7cef3c3d6eb8d251c1ee64d0ee4b8d5359f08e205b774111f3279c6`; the focused command above passed **5/5**, with zero failures or skips. This is a local checkout baseline plus uncommitted test/documentation changes, not a deployed revision or live evidence. The TRX reports the same five cases.
 
 ## Exact consequential approvals (#92)

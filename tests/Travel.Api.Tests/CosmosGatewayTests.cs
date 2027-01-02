@@ -1152,9 +1152,17 @@ public sealed class CosmosGatewayTests
         Assert.AreEqual(2, store.Snapshot().Count(item => item.Type == "grant"));
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Revoke"), [now, grant, TokenService.NewId()], default)).Rows.Count);
         Assert.IsNotNull(store.Snapshot().SingleOrDefault(item => item.Id == index.Id));
+        var activeGrant = store.Snapshot().Single(item => item.Type == "grant" && item.Data.Text("id") == grant);
+        var activeSession = store.Snapshot().Single(item => item.Type == "session");
         Assert.AreEqual(grant, (await gateway.Query(SqlText("McpSql", "Revoke"), [now, grant, owner], default)).First!.Value.Text("id"));
         Assert.IsNull(store.Snapshot().SingleOrDefault(item => item.Id == index.Id));
         Assert.IsNotNull(store.Snapshot().Single(item => item.Id == GrantIndexId(boundHash)));
+        store.StalePointReads = new Dictionary<string, CosmosItem>
+        {
+            [index.Id] = index,
+            [activeGrant.Id] = activeGrant,
+            [activeSession.Id] = activeSession
+        };
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Authenticate"), [hash, now, now], default)).Rows.Count);
         Assert.AreEqual(1, (await gateway.Query(SqlText("McpSql", "Authenticate"), [boundHash, now, now], default)).Rows.Count);
         store.HideGrantList = false;
@@ -1189,6 +1197,10 @@ public sealed class CosmosGatewayTests
         Assert.IsNotNull(store.Snapshot().SingleOrDefault(item => item.Id == GrantIndexId(indexedHash)));
         Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Authenticate"), [legacyHash, now, now], default)).Rows.Count);
         Assert.AreEqual(lists + 1, store.GrantListReads);
+        var legacyGrant = store.Snapshot().Single(item => item.Type == "grant" && item.Data.Text("id") == legacy);
+        Assert.AreEqual(legacy, (await gateway.Query(SqlText("McpSql", "Revoke"), [now, legacy, owner], default)).First!.Value.Text("id"));
+        store.StaleGrantList = [legacyGrant];
+        Assert.AreEqual(0, (await gateway.Query(SqlText("McpSql", "Authenticate"), [legacyHash, now, now], default)).Rows.Count);
     }
 
     [TestMethod]

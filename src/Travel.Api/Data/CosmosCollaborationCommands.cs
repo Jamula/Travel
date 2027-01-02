@@ -46,8 +46,9 @@ internal static class CosmosCollaborationCommands
             case "mcp-authenticate":
                 if (S(a[0]) is not { } hash) return [];
                 var tokenIndex = await c.Read("grant-token", hash);
-                var grant = tokenIndex is null ? (await c.List("grant")).FirstOrDefault(row => row.Text("token_hash") == hash) :
-                    tokenIndex.Text("grant_id") is { } grantId ? await c.Read("grant", grantId) : null;
+                var grant = tokenIndex is null
+                    ? await LegacyTokenGrant(c, hash)
+                    : tokenIndex.Text("grant_id") is { } grantId ? await c.Read("grant", grantId) : null;
                 if (grant is null || grant.Text("token_hash") != hash || grant.Text("revoked_at") is not null ||
                     !CosmosCommands.Active(grant.Text("expires_at"), S(a[1])) ||
                     await c.Session(grant.Text("session_id")) is not { } session || session.Text("user_id") != grant.Text("actor_id") ||
@@ -229,6 +230,12 @@ internal static class CosmosCollaborationCommands
 
     private static bool SubjectMatches(CosmosRow row, string? issuer, string? subject) =>
         issuer is not null && subject is not null && row.Text("external_issuer") == issuer && row.Text("external_subject_hash") == subject;
+
+    private static async Task<CosmosRow?> LegacyTokenGrant(CosmosContext c, string hash)
+    {
+        var candidate = (await c.List("grant")).FirstOrDefault(row => row.Text("token_hash") == hash);
+        return candidate?.Text("id") is { } id ? await c.Fresh("grant", id) : null;
+    }
 
     private static async Task<CosmosRow?> SubjectGrant(CosmosContext c, string? issuer, string? subject, string? grantNow, string? sessionNow,
         string? actor, bool membership)
