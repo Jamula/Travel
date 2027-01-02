@@ -98,10 +98,12 @@ after a successful provider response, that failure purges the drafts and is
 counted on the access counter as `pdf_import.access` / `failed` even if a
 later check would succeed. It is not added to the upload counter. Draft creation uses the generation
 observed before that check, so a concurrent purge cannot be followed by a new
-draft from the earlier check. That generation is released once the trip has
-no drafts and no in-flight admission. A failed ownership check before the
+draft from the earlier check. The upload is pinned before its initial access
+check or slot wait, without allocating a buffer; it is unpinned on every
+exit path. A superseded pin cannot purge newer work or transfer to Azure. That
+generation is released once the trip has no drafts and no in-flight admission. A failed ownership check before the
 provider call also purges and is counted. Each ownership check reads the caller's session and trip role in one query, so a revocation cannot authorize the upload between those facts. The Cosmos read uses the session id for two uncached strong point reads and fails closed if either fact changed or strong consistency is unavailable. A data-store failure, including the initial ownership query, is recorded as
-`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A successful role change, removal, owner demotion, targeted redemption, or trip-scoped session revocation on this instance purges that trip's drafts. Logout does not enumerate memberships. It point-reads ownership only for trips that have a draft on this instance, then revokes the session. If a point read fails, the session is still revoked and owner-only cleanup stays queued for the local sweeper, including while an upload is pinned, until the same point read succeeds. A form row with one category emits that category before its fields, so a value is not attached to the previous booking. An allowlisted mode is recorded before the initial ownership query. Drafts remain process-local, so another instance cannot return them. A cell
+`unavailable`, not `invalid`. A generation change after that check returns retryable `409` with outcome `superseded`, not an authorization denial. A successful role change, removal, owner demotion, targeted redemption, or trip-scoped session revocation on this instance purges that trip's drafts. Logout revokes the session before bounded point reads, without enumerating memberships. It checks only local trips with drafts or pins, at most eight in the foreground; an unresolved owner-only cleanup stays queued for the local sweeper until the same strong point read succeeds. A failed or timed-out foreground read is counted as `pdf_import.sweep` / `failed` or `timeout` and does not clear a cutoff owner snapshot. Ordinary trip authorization does not require that separate strong command. A co-owner's pre-logout pin keeps its ordering if it admits a draft before retry, and a targeted session revocation invalidates that session's pins across trips. A form row with one category emits that category before its fields, so a value is not attached to the previous booking. An allowlisted mode is recorded before the initial ownership query. Drafts remain process-local, so another instance cannot return them. A cell
 whose regions span more than one page is rejected as non-retryable
 `pdf_unsupported_layout` (422) rather than attributed to the first page. A
 page above 25, malformed provider JSON, and transport failures remain
@@ -109,7 +111,9 @@ page above 25, malformed provider JSON, and transport failures remain
 400-cell page budget. The Functions host starts and stops the draft sweeper. Cleanup
 failures are logged as `pdf_import.sweep` with a fixed outcome, and that
 operation remains after log redaction. They are retried without reviving
-expired drafts.
+expired drafts. Each retry batch is limited to eight point reads and two
+seconds; a timed-out user's next retry is backed off and other users can
+continue. Expiration sweeping continues independently while cleanup is running.
 Structured table cells keep their row, column, and page. Headers, including a
 column the field allowlist does not recognize, are distinguished from data by
 provider header metadata, the active columns, and a following data row. They
@@ -150,6 +154,23 @@ Wrapped fragments of an unsupported passenger value are suppressed together,
 and an unpositioned copy of a booking reference cannot become a flight number.
 The exclusion set includes full bounded cell values and confirmed unsupported
 headers; independently positioned supported fields on another page are
-preserved. Table boundaries are checked document-wide, and duplicate column
+preserved, including split label/value lines. Embedded booking references in
+property text are excluded; inline category cells and raw same-page boundaries
+are checked even when the source category has no raw anchor. Sparse rows
+cannot leak confirmed headers; unsupported pairs consume their own values,
+including across blank cells, without consuming a following private label.
+Merged unsupported headers also exclude cells without an exact column match.
+Category-free rows validate their entire reconstructed interval, and region
+placement remains available when raw lines have no spans. A table cell with
+spans but no page must overlap exactly one page's lines or be rejected. An
+ambiguous non-header row that could consume a private label is rejected;
+unsupported source labels suppress only their own page. Successful owner
+recovery invalidates that user's pending uploads across trips without deleting
+existing drafts. Logout cleanup emits only fixed failed/timeout outcomes and a
+coarse trip-count measurement; known owner activity is retained at the logout
+cutoff when later point reads disagree. Inline private labels and numeric
+passenger suffixes are excluded, and provider span/page disagreements are
+rejected before mapping.
+Duplicate column
 indexes fail as invalid provider data. Logout also invalidates pinned uploads
 when no draft has yet been inserted.

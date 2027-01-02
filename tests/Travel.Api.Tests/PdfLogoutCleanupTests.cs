@@ -67,6 +67,7 @@ public sealed class PdfLogoutCleanupTests
         store.RecordAccess("trip", "owner", "owner");
         var scope = store.BeginLogout("owner");
         store.QueueLogoutCleanup("owner", scope);
+        store.SetLogoutOwnership(scope, "trip", "owner");
         var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
         await store.RetryCleanup(default);
         Assert.IsNull(store.Get("trip", old.Id));
@@ -75,7 +76,103 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
-    public async Task Logout_captures_fallback_memberships_during_logout_without_deleting_unowned_trips()
+    public async Task Failed_foreground_read_marks_cached_role_unresolved_for_retry()
+    {
+        var gateway = new Gateway();
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "editor");
+        var scope = store.BeginLogout("owner");
+        store.SetLogoutOwnership(scope, "trip", "editor");
+        store.NoteLogoutReadFailed(scope, "trip");
+        store.QueueLogoutCleanup("owner", scope);
+        gateway.Roles["trip:owner"] = "owner";
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", draft.Id));
+        Assert.AreEqual(1, gateway.MemberCalls);
+    }
+
+    [TestMethod]
+    public async Task Failed_foreground_reads_do_not_apply_cached_owner_fallback()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var scope = store.StartLogout();
+        store.MarkLogout(scope, "owner");
+        store.ExtendLogout(scope, "owner");
+        store.NoteLogoutReadFailed(scope, "trip");
+        store.CompleteLogout(scope, "owner");
+        Assert.IsNull(scope.Trips["trip"]);
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+        Assert.AreEqual(1, gateway.MemberCalls);
+    }
+
+    [TestMethod]
+    public async Task Caller_cancellation_keeps_the_attempted_trip_unresolved_for_strong_retry()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        using var cancellation = new CancellationTokenSource();
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        var logout = service.Logout(context, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => logout);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("trip", draft.Id));
+        Assert.AreEqual(2, gateway.MemberCalls);
+    }
+
+    [TestMethod]
+    public void Cutoff_ownership_is_captured_at_mark_and_not_overwritten_by_extension()
+    {
+        var store = new PdfDraftStore(new TestClock());
+        store.RecordAccess("trip", "owner", "owner");
+        var scope = store.StartLogout();
+        store.MarkLogout(scope, "owner");
+        store.RecordAccess("trip", "owner", "editor");
+        store.Create("trip", [], [], TimeProvider.System.GetUtcNow());
+        store.ExtendLogout(scope, "owner");
+        store.CompleteLogout(scope, "owner");
+        Assert.IsTrue(scope.CutoffOwners["trip"]);
+        Assert.IsTrue(scope.Trips["trip"]);
+    }
+
+    [TestMethod]
+    public async Task Skipped_foreground_trips_use_cutoff_owner_fallback_without_overriding_strong_editor()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "editor";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var draft = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        var scope = store.StartLogout();
+        store.MarkLogout(scope, "owner");
+        store.ExtendLogout(scope, "owner");
+        store.CompleteLogout(scope, "owner");
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", draft.Id));
+    }
+
+    [TestMethod]
+    public async Task Logout_queues_failed_point_reads_without_deleting_unowned_trips()
     {
         var gateway = new Gateway();
         gateway.Roles["trip:owner"] = "owner";
@@ -93,12 +190,44 @@ public sealed class PdfLogoutCleanupTests
         Assert.IsTrue(gateway.Revoked);
         Assert.IsNotNull(store.Get("trip", owned.Id));
         gateway.FailMember = false;
-        gateway.Roles["trip:owner"] = "editor";
+        gateway.Roles["trip:owner"] = "owner";
         var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
         await store.RetryCleanup(default);
         Assert.IsNull(store.Get("trip", owned.Id));
         Assert.IsNotNull(store.Get("trip", newer.Id));
         Assert.IsNotNull(store.Get("other", unowned.Id));
+    }
+
+    [TestMethod]
+    public async Task Failed_cutoff_read_rechecks_current_role_instead_of_purging_cached_owner()
+    {
+        var samples = new List<string>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Name == "travel.pdf_import.access.count") meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) => samples.Add(string.Join(" ", tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}"))));
+        listener.Start();
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "owner";
+        gateway.FailMember = true;
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var owned = store.Create("trip", [], [], clock.GetUtcNow())!;
+        store.RecordAccess("trip", "owner", "owner");
+        using var services = new ServiceCollection().AddSingleton(store).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Items[typeof(Principal)] = new Principal("owner", "session", "", true);
+        var service = new AccessService(gateway, Options.Create(new TravelOptions()), clock);
+        Assert.AreEqual(200, ((IStatusCodeHttpResult)await service.Logout(context, default)).StatusCode);
+        Assert.IsTrue(samples.Any(sample => sample.Contains("operation=pdf_import.sweep", StringComparison.Ordinal) && sample.Contains("outcome=failed", StringComparison.Ordinal)));
+        Assert.IsNotNull(store.Get("trip", owned.Id));
+        gateway.FailMember = false;
+        gateway.Roles["trip:owner"] = "editor";
+        await store.RetryCleanup(default);
+        Assert.IsNotNull(store.Get("trip", owned.Id));
+        Assert.AreEqual(2, gateway.MemberCalls);
     }
 
     [TestMethod]
@@ -142,7 +271,7 @@ public sealed class PdfLogoutCleanupTests
     }
 
     [TestMethod]
-    public async Task Logout_invalidates_only_pins_at_or_before_the_cutoff_and_unpins_exact_tokens()
+    public void Logout_invalidates_only_pins_at_or_before_the_cutoff_and_unpins_exact_tokens()
     {
         var store = new PdfDraftStore(new TestClock());
         var old = store.Pin("trip", "owner");
@@ -214,6 +343,8 @@ public sealed class PdfLogoutCleanupTests
         Assert.IsTrue(gateway.MembersAfterRevocation);
         Assert.AreEqual(PdfDraftStore.LogoutCheckLimit, gateway.MemberCalls);
         await store.RetryCleanup(default);
+        Assert.AreEqual(PdfDraftStore.LogoutCheckLimit + PdfDraftStore.RetryCheckLimit, gateway.MemberCalls);
+        while (gateway.MemberCalls < PdfDraftStore.Capacity) await store.RetryCleanup(default);
         Assert.AreEqual(PdfDraftStore.Capacity, gateway.MemberCalls);
     }
 
@@ -222,17 +353,195 @@ public sealed class PdfLogoutCleanupTests
     {
         var strong = new StrongStore();
         var gateway = new CosmosGateway(strong);
-        var membership = await gateway.Query(Sql.Member, ["trip", "owner"], default);
+        var membership = await gateway.Query(Sql.PdfMember, ["trip", "owner"], default);
         Assert.AreEqual("owner", membership.First?.Text("role"));
         Assert.AreEqual(CosmosRow.Id("member", "trip", "owner"), strong.StrongId);
         Assert.AreEqual(0, strong.OrdinaryReads);
+        Assert.AreEqual("owner", (await gateway.Query(Sql.Member, ["trip", "owner"], default)).First?.Text("role"));
+        Assert.AreEqual(1, strong.OrdinaryReads);
+    }
+
+    [TestMethod]
+    public async Task A_coowner_pin_keeps_its_order_when_the_deferred_logout_retries()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["trip:owner"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var old = store.Create("trip", [], [], clock.GetUtcNow())!;
+        var pin = store.Pin("trip", "coowner", "coowner-session");
+        var scope = store.StartLogout();
+        store.MarkLogout(scope, "owner");
+        store.ExtendLogout(scope, "owner");
+        store.QueueLogoutCleanup("owner", scope);
+        var newer = store.Admit("trip", [], [], clock.GetUtcNow(), pin).Draft!;
+        store.Unpin("trip", "coowner", pin);
+        await store.RetryCleanup(default);
+        Assert.IsNull(store.Get("trip", old.Id));
+        Assert.IsNull(store.Get("trip", newer.Id));
+        var freshPin = store.Pin("trip", "coowner", "coowner-session");
+        var fresh = store.Admit("trip", [], [], clock.GetUtcNow(), freshPin).Draft!;
+        Assert.IsNotNull(store.Get("trip", fresh.Id));
+    }
+
+    [TestMethod]
+    public void A_targeted_session_revocation_invalidates_its_pins_across_trips()
+    {
+        var store = new PdfDraftStore(new TestClock());
+        var first = store.Pin("first", "owner", "session");
+        var second = store.Pin("second", "owner", "session");
+        var separate = store.Pin("second", "owner", "other-session");
+        store.InvalidateSession("session");
+        Assert.IsTrue(store.Admit("first", [], [], TimeProvider.System.GetUtcNow(), first).Superseded);
+        Assert.IsTrue(store.Admit("second", [], [], TimeProvider.System.GetUtcNow(), second).Superseded);
+        Assert.IsNotNull(store.Admit("second", [], [], TimeProvider.System.GetUtcNow(), separate).Draft);
+    }
+
+    [TestMethod]
+    public async Task Expiration_sweeps_continue_while_cleanup_io_is_blocked()
+    {
+        var sweep = new BlockingSweep();
+        var sweeper = new PdfDraftSweeper(sweep);
+        await sweeper.StartAsync(default);
+        try
+        {
+            await sweep.Retrying.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await sweep.SweptAgain.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(sweep.RetryTask.Task.IsCompleted);
+        }
+        finally { await sweeper.StopAsync(default); }
+    }
+
+    [TestMethod]
+    public async Task Timed_out_ownership_reads_back_off_and_rotate_to_the_next_user()
+    {
+        var samples = new List<string>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Name == "travel.pdf_import.access.count") meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) => samples.Add(string.Join(" ", tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}"))));
+        listener.Start();
+        var gateway = new Gateway();
+        gateway.Roles["healthy:healthy"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var slow = store.Create("slow", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("slow");
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("healthy");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (entered, release);
+        using var cancellation = new CancellationTokenSource();
+        var sweep = (IPdfDraftSweep)store;
+        var retry = sweep.RetryCleanup(cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => retry);
+        Assert.IsTrue(samples.Any(sample => sample.Contains("operation=pdf_import.sweep", StringComparison.Ordinal) && sample.Contains("outcome=cancelled", StringComparison.Ordinal)));
+        await sweep.RetryCleanup(default);
+        Assert.IsNull(store.Get("healthy", healthy.Id));
+        Assert.IsNotNull(store.Get("slow", slow.Id));
+        Assert.AreEqual(1, gateway.CallsFor("slow"));
+        Assert.IsTrue(gateway.CallsFor("healthy") >= 1);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        gateway.Roles["slow:slow"] = "owner";
+        await sweep.RetryCleanup(default);
+        Assert.IsNull(store.Get("slow", slow.Id));
+        Assert.AreEqual(2, gateway.CallsFor("slow"));
+    }
+
+    [TestMethod]
+    public async Task Internal_retry_deadline_backs_off_a_slow_user_and_leaves_other_users_queued()
+    {
+        var gateway = new Gateway();
+        gateway.Roles["healthy:healthy"] = "owner";
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        var slow = store.Create("slow", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("slow");
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        store.QueueLogoutCleanup("healthy");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Block = (new(TaskCreationOptions.RunContinuationsAsynchronously), release);
+        var sweep = (IPdfDraftSweep)store;
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => sweep.RetryCleanup(default));
+        Assert.IsNotNull(store.Get("slow", slow.Id));
+        Assert.IsNotNull(store.Get("healthy", healthy.Id));
+        Assert.AreEqual(0, gateway.CallsFor("healthy"));
+        await sweep.RetryCleanup(default);
+        Assert.IsNull(store.Get("healthy", healthy.Id));
+        Assert.AreEqual(1, gateway.CallsFor("slow"));
+        Assert.IsTrue(gateway.CallsFor("healthy") >= 1);
+    }
+
+    [TestMethod]
+    public void Conditional_purge_preserves_newer_drafts_and_pins()
+    {
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock);
+        var old = store.Pin("trip", "owner");
+        store.DeleteTrip("trip");
+        var newer = store.Create("trip", [], [], clock.GetUtcNow())!;
+        var newerPin = store.Pin("trip", "coowner");
+        store.PurgeIfCurrent("trip", "owner", old);
+        Assert.IsNotNull(store.Get("trip", newer.Id));
+        Assert.IsNotNull(store.Admit("trip", [], [], clock.GetUtcNow(), newerPin).Draft);
+        store.PurgeIfCurrent("trip", "coowner", newerPin);
+        Assert.AreEqual(0, store.Count);
+        Assert.IsTrue(store.Admit("trip", [], [], clock.GetUtcNow(), newerPin).Superseded);
+    }
+
+    [TestMethod]
+    public async Task Failed_trips_rotate_so_later_healthy_trips_are_checked()
+    {
+        var gateway = new Gateway();
+        var clock = new TestClock();
+        var store = new PdfDraftStore(clock, gateway);
+        for (var index = 0; index < PdfDraftStore.RetryCheckLimit; index++)
+        {
+            var trip = $"failure-{index}";
+            store.Create(trip, [], [], clock.GetUtcNow());
+            gateway.FailTrips.Add(trip);
+        }
+        var healthy = store.Create("healthy", [], [], clock.GetUtcNow())!;
+        gateway.Roles["healthy:owner"] = "owner";
+        store.QueueLogoutCleanup("owner");
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.RetryCleanup(default));
+        Assert.IsNotNull(store.Get("healthy", healthy.Id));
+        await Assert.ThrowsExactlyAsync<DataUnavailableException>(() => store.RetryCleanup(default));
+        Assert.IsNull(store.Get("healthy", healthy.Id));
+        Assert.AreEqual(1, gateway.CallsFor("owner", "healthy"));
+    }
+
+    private sealed class BlockingSweep : IPdfDraftSweep
+    {
+        private int sweeps;
+        public TaskCompletionSource Retrying { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SweptAgain { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource RetryTask { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Sweep()
+        {
+            if (Interlocked.Increment(ref sweeps) >= 2) SweptAgain.TrySetResult();
+            return 0;
+        }
+        public async Task RetryCleanup(CancellationToken token)
+        {
+            Retrying.TrySetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+            finally { RetryTask.TrySetResult(); }
+        }
     }
 
     private sealed class Gateway : IWorkerGateway
     {
         private readonly Dictionary<string, int> calls = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> tripCalls = new(StringComparer.Ordinal);
         public Dictionary<string, string> Roles { get; } = new(StringComparer.Ordinal);
         public HashSet<string> FailUsers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> FailTrips { get; } = new(StringComparer.Ordinal);
         public bool FailMember { get; set; }
         public bool Revoked { get; private set; }
         public int MemberCalls { get; private set; }
@@ -241,30 +550,31 @@ public sealed class PdfLogoutCleanupTests
         public (TaskCompletionSource Entered, TaskCompletionSource Release)? Block { get; set; }
 
         public int CallsFor(string user) => calls.GetValueOrDefault(user);
+        public int CallsFor(string user, string trip) => tripCalls.GetValueOrDefault($"{trip}:{user}");
 
         public async Task<QueryResult> Query(string sql, object?[] parameters, CancellationToken token)
         {
-            if (sql == Sql.Member)
+            if (sql == Sql.PdfMember)
             {
                 MemberCalls++;
                 MembersAfterRevocation &= Revoked;
                 var trip = (string)parameters[0]!;
                 var user = (string)parameters[1]!;
                 calls[user] = calls.GetValueOrDefault(user) + 1;
+                var key = $"{trip}:{user}";
+                tripCalls[key] = tripCalls.GetValueOrDefault(key) + 1;
                 if (Block is { } block)
                 {
                     Block = null;
                     block.Entered.SetResult();
                     await block.Release.Task.WaitAsync(token);
                 }
-                if (FailMember || FailUsers.Contains(user)) throw new DataUnavailableException();
+                if (FailMember || FailUsers.Contains(user) || FailTrips.Contains(trip)) throw new DataUnavailableException();
                 return Roles.TryGetValue($"{trip}:{user}", out var role) ? new([JsonSerializer.SerializeToElement(new { role })]) : new([]);
             }
             if (sql == Sql.Memberships)
             {
-                var user = (string)parameters[0]!;
-                return new(Roles.Where(item => item.Key.EndsWith(":" + user, StringComparison.Ordinal))
-                    .Select(item => JsonSerializer.SerializeToElement(new { id = item.Key[..item.Key.LastIndexOf(':')], role = item.Value })).ToArray());
+                throw new InvalidOperationException("Logout must never scan memberships.");
             }
             if (sql == Sql.RevokeSession)
             {
@@ -289,7 +599,7 @@ public sealed class PdfLogoutCleanupTests
         public Task<CosmosItem?> Get(string id, CancellationToken token)
         {
             OrdinaryReads++;
-            return Task.FromResult<CosmosItem?>(null);
+            return Task.FromResult<CosmosItem?>(new(id, "member", "trip", JsonSerializer.SerializeToElement(new { role = "owner" }), "synthetic-etag"));
         }
         public Task<CosmosItem?> GetStrong(string id, CancellationToken token)
         {

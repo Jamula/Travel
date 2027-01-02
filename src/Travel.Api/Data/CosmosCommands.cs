@@ -15,6 +15,7 @@ internal static class CosmosCommands
         (Sql.Recovery, new("recovery", false, 10)), (Sql.RotateRecovery, new("rotate", false, 6)),
         (Sql.RevokeSession, new("revoke-session", false, 4)), (Sql.RevokeMemberSession, new("revoke-member-session", false, 6)),
         (Sql.Trips, new("trips", true, 1)), (Sql.Trip, new("trip", true, 2)), (Sql.Member, new("member", true, 2)),
+        (Sql.PdfMember, new("pdf-member", true, 2)),
         (Sql.Memberships, new("memberships", true, 1)),
         (Sql.EditTrip, new("edit-trip", false, 7)), (Sql.Members, new("members", true, 1)),
         (Sql.ChangeMember, new("change-member", false, 14)), (Sql.RemoveMember, new("remove-member", false, 12)),
@@ -171,6 +172,9 @@ internal static class CosmosCommands
                 var membership = await c.Member(S(a[1]), S(a[0]));
                 return membership is not null && await c.Trip(S(a[1])) is { } current ? [Trip(current, membership, n == "m03-trip")] : [];
             case "member":
+                var ordinaryMember = await c.Member(S(a[0]), S(a[1]));
+                return ordinaryMember is null ? [] : [CosmosRow.Map(("role", ordinaryMember.Text("role")))];
+            case "pdf-member":
                 var strongRole = await c.FreshMember(S(a[0]), S(a[1]));
                 return strongRole is null ? [] : [CosmosRow.Map(("role", strongRole.Text("role")))];
             case "m07-access":

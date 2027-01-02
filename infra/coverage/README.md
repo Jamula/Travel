@@ -71,15 +71,13 @@ distinct from earlier attempts.
 Hosted receipts add the GitHub repository, run ID, attempt, workflow/job, event,
 and exact attempt URL; a local receipt does not claim a hosted run. The raw
 report is validated against its receipt hash and counts; a missing or stale
-artifact fails closed. The `coverage` job is a producer and a 95% gate, not
-evidence that it is protected. The active
+artifact fails closed. The `coverage` job is a producer and a 95% gate; it is
+also a required GitHub Actions check on `main` under the active
 [repository ruleset 30005293](https://github.com/Jamula/Travel/rules/30005293)
-separately specifies **98% minimum / zero drop** and does not contain a required
-coverage status check; the organization default branch ruleset also does not.
-The producer and hosted evidence must be independently verified, and an owner
-with settings authority must protect the exact `coverage` job if required. No
-ruleset or settings are changed by these scripts, and they do not authorize
-deployment or SoftwareFactory activation.
+which separately specifies **98% minimum / zero drop**. The repository rule
+also requires `checks` and `release-gates` and up-to-date PR branches. The
+producer and hosted evidence must still be independently verified; these scripts
+do not change rulesets or authorize deployment or SoftwareFactory activation.
 
 PR checkout reads `pull_request.head.sha` from the saved event payload and
 compares it to the current PR head returned by GitHub before fetching. If the

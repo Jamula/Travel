@@ -118,7 +118,7 @@ test("release gates carry exact event or overridden commit to callers and CI nev
   const ci = await workflow("ci");
   assert.match(gates, /value: \$\{\{ jobs\.release-gates\.outputs\.resolved_sha \}\}/);
   assert.match(gates, /resolved_sha: \$\{\{ steps\.checkout\.outputs\.resolved_sha \}\}/);
-  assert.match(gates, /EVENT_SHA: \$\{\{ github\.sha \}\}/);
+  assert.match(gates, /EVENT_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
   assert.match(gates, /REQUESTED_REF: \$\{\{ inputs\.ref \}\}/);
   assert.match(gates, /EVENT_NAME: \$\{\{ github\.event_name \}\}/);
   assert.match(gates, /if \[\[ "\$EVENT_NAME" == "pull_request" && -n "\$REQUESTED_REF" \]\]; then/);
@@ -126,7 +126,7 @@ test("release gates carry exact event or overridden commit to callers and CI nev
   assert.match(gates, /git ls-remote origin "\$ref" "\$ref\^\{\}"/);
   assert.match(gates, /git fetch --no-tags origin "\$resolved"\s+git checkout --detach "\$resolved"\s+test "\$\(git rev-parse HEAD\)" = "\$resolved"/);
   assert.match(gates, /printf 'resolved_sha=%s\\n' "\$resolved" >> "\$GITHUB_OUTPUT"/);
-  assert.match(ci, /EVENT_SHA: \$\{\{ github\.sha \}\}/);
+  assert.match(ci, /EVENT_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
   assert.match(ci, /git fetch --no-tags origin "\$EVENT_SHA"\s+git checkout --detach "\$EVENT_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$EVENT_SHA"/);
   for (const text of [gates, ci, await workflow("deploy")]) {
     assert.match(text, /git init --object-format=sha256/);
@@ -154,14 +154,18 @@ test("checkout rejects invalid event SHAs and pull requests cannot override them
   assert.match(override.stderr, /only accept the immutable event SHA/);
 });
 
-test("deploy waits for an explicit first-run browser gate before migrations", async () => {
+test("deploy waits for the complete browser gate, including first-run, before migrations", async () => {
   const deploy = await workflow("deploy");
   const gates = await workflow("release-gates");
   assert.match(deploy, /needs: release-gates\s+if: \$\{\{ needs\.release-gates\.result == 'success'/);
-  assert.match(gates, /name: First-run browser workflow\s+run: npm --prefix infra\/worker run test:e2e -- --grep "first owner can bootstrap"/);
   assert.match(gates, /name: Browser, MCP compatibility and performance gates\s+run: npm --prefix infra\/worker run test:release/);
+  assert.equal([...gates.matchAll(/npm --prefix infra\/worker run test:(?:e2e|release)/g)].length, 1);
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.scripts["test:release"], pkg.scripts["test:e2e"]);
+  const browser = await readFile(new URL("../e2e/first-run.spec.js", import.meta.url), "utf8");
+  assert.match(browser, /test\("first owner can bootstrap/);
   assert.match(gates, /name: Impeccable tooling tests\s+run: node --test \.github\/skills\/impeccable\/scripts\/lib\/\*\.test\.mjs/);
-  assert.ok(gates.indexOf("First-run browser workflow") < gates.indexOf("Browser, MCP compatibility and performance gates"));
+  assert.ok(gates.indexOf("Impeccable tooling tests") < gates.indexOf("Browser, MCP compatibility and performance gates"));
   assert.ok(deploy.indexOf("needs: release-gates") < deploy.indexOf("name: Apply D1 migrations"));
 });
 
