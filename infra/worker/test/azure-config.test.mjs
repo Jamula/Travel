@@ -334,6 +334,20 @@ test("Azure hosting documents operator-first bootstrap and a separate invited re
   assert.match(docs, /never use bootstrap to obtain a release session/);
 });
 
+test("M01 owner runbook keeps preview and production verification separate and bootstrap gated", async () => {
+  const docs = await readFile(new URL("../../../docs/m01-owner-bootstrap.md", import.meta.url), "utf8");
+  const hosting = await readFile(new URL("../../../docs/azure-hosting.md", import.meta.url), "utf8");
+  assert.match(hosting, /\[M01 global-owner verification runbook\]\(m01-owner-bootstrap\.md\)/);
+  assert.match(docs, /\[issue #49\]/);
+  assert.match(docs, /Preview \(`travel-web-preview`, `preview-data`\).*Unverified/);
+  assert.match(docs, /Production \(`travel-web`, `data`\).*Owner-reported setup only/);
+  assert.match(docs, /A missing, non-numeric or out-of-range\s+`is_owner` value is inconclusive/);
+  assert.match(docs, /reserved trip slug or another conflict can produce it/);
+  assert.match(docs, /do not resend bootstrap/i);
+  assert.match(docs, /save the one-time recovery token privately/i);
+  assert.doesNotMatch(docs, /recoveryToken["']?\s*:\s*["'][A-Za-z0-9_-]{43}["']/);
+});
+
 test("service principal accepts raw settings and never sends an existing credential on failure", () => {
   for (const options of [{ AZURE_CONFIG_TEST_HTTP_FAIL: "Post" }, { AZURE_CONFIG_TEST_MALFORMED: "travel-web" }]) {
     const { calls, http, settings, failure, secretInOutput } = run("configure-service-principal", {}, {

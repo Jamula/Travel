@@ -221,31 +221,34 @@ public static class Observability
     {
         "azure.request", "http.request", "query", "query_unsupported", "health", "document_get", "document_exists", "document_put", "unmatched",
         "archive.entry.create", "archive.export", "archive.lesson.create", "archive.lessons", "archive.memories", "archive.memory.create",
-        "archive.read", "archive.restore", "auth.bootstrap", "auth.invite", "auth.logout", "auth.recovery", "auth.recovery.rotate",
+        "archive.read", "archive.restore", "auth.bootstrap", "auth.invite", "auth.invite.cancel", "auth.logout", "auth.recovery", "auth.recovery.rotate",
         "auth.redeem", "auth.revoke", "auth.session", "auth.session.trips", "collaboration.conflicts", "collaboration.history", "collaboration.message.create",
-        "collaboration.message.edit", "collaboration.message.read", "collaboration.messages", "collaboration.suggestions", "collaboration.trip.edit",
+        "collaboration.message.edit", "collaboration.message.read", "collaboration.messages", "collaboration.purge", "collaboration.suggestions", "collaboration.trip.edit",
         "collaboration.backfill", "collaboration.backfill.item", "collaboration.scan",
-        "document", "document.read", "document.write", "edit", "feedback.availability", "feedback.submit", "freshness.list", "freshness.read",
+        "document", "document.read", "document.write", "edit", "enrichment", "feedback.availability", "feedback.submit", "freshness.list", "freshness.read",
         "freshness.update", "identity.link", "identity.list", "identity.oidc.availability", "identity.oidc.callback", "identity.oidc.complete", "identity.oidc.link",
         "identity.oidc.signin", "identity.unlink", "import", "integration.fallback", "integration.fetch", "integration.loyalty.plan",
-        "integration.revoke", "integration.state", "integration.suggest", "invite", "mcp.authorization", "mcp.authorization.binding",
+        "integration.revoke", "integration.state", "integration.suggest", "invite", "invite.cancel", "invite.redeem", "mcp.authorization", "mcp.authorization.binding",
         "mcp.authorization.revoke", "mcp.discovery", "mcp.protocol", "mcp.role", "mcp.scope", "mcp.transport", "mcp.unknown",
         "mcp.initialize", "mcp.ping", "mcp.tools.list", "mcp.tools.call", "mcp.initialized", "mcp.cancelled", "mcp.notification",
         "member.add", "member.change", "member.list", "member.remove", "membership", "recovery", "reminder.dispatch", "reminder.list",
         "reminder.read", "reminder.retry", "reminder.schedule", "revoke", "source", "template.clone", "template.create", "template.delete",
         "template.list", "template.read", "template.update", "trip.archive", "trip.create", "trip.dashboard", "trip.document.metadata",
-        "trip.documents", "trip.edit", "trip.import", "trip.import.capability", "trip.itinerary", "trip.itinerary.create", "trip.itinerary.read",
-        "trip.itinerary.edit", "trip.list", "trip.read", "trip.readiness", "trip.reservations",
-        "trip.reservation.editor", "trip.reservation.create", "trip.reservation.edit", "trip.reservation.read",
+        "trip.documents", "trip.edit", "trip.import", "trip.import.calendar.preview", "trip.import.capability", "trip.import.commit",
+        "trip.import.confirm", "trip.import.draft", "trip.import.preview", "trip.import.rollback", "trip.itinerary", "trip.itinerary.create",
+        "trip.itinerary.read", "trip.itinerary.edit", "trip.list", "trip.read", "trip.readiness", "trip.reservations",
+        "trip.reservation.editor", "trip.reservation.create", "trip.reservation.edit", "trip.reservation.read", "reservation",
         "trip.pdf_import", "trip.pdf_import.read", "trip.pdf_import.delete", "pdf_import",
         "trip.restore", "trip.settings", "trip.source.delete", "trip.source.read", "trip.source.update", "trip.sources", "trip.template_entries",
+        "tripit.authorize", "tripit.callback", "tripit.cleanup", "tripit.draft.delete", "tripit.draft.read", "tripit.draft.select",
+        "tripit.oauth", "tripit.object", "tripit.preview", "tripit.read", "tripit.revocation.retry", "tripit.revoke", "tripit.status", "tripit.trips",
         "origin", "session", "schedule", "retry", "read", "update", "entry.create", "memories", "lessons", "export", "restore", "message.create", "message.edit",
         "delivery", "failure", "unknown", "cosmos.operation"
     };
 
     private static readonly HashSet<string> Outcomes = new(StringComparer.Ordinal)
     {
-        "ok", "failure", "failed", "invalid", "unauthorized", "forbidden", "not_found", "conflict", "limited", "unavailable", "cancelled",
+        "ok", "failure", "failed", "invalid", "unauthorized", "forbidden", "not_found", "conflict", "limited", "unavailable", "cancelled", "denied", "throttled",
         "out_of_order", "duplicate", "imported", "explicit", "accepted", "attempted", "rejected", "interrupted", "provider_failure",
         "invalid_request", "invalid_signature", "revoked", "credential_unavailable", "provider_unavailable", "rate_limited", "timeout",
         "server_error", "invalid_response", "sourced", "unverified", "superseded", "pending", "repaired", "retry", "exhausted"
@@ -267,7 +270,7 @@ public sealed class SafeActivityProcessor : BaseProcessor<Activity>
     private static readonly HashSet<string> OwnNames = new(StringComparer.Ordinal)
     {
         "azure.request", "http.request", "data.gateway", "mcp.request", "reliability.operation", "import.reconcile",
-        "integration.ingest", "integration.fetch", "integration.revoke", "integration.fallback", "integration.suggest", "integration.plan"
+        "integration.ingest", "integration.fetch", "integration.revoke", "integration.fallback", "integration.suggest", "integration.plan", "tripit.request"
     };
 
     public override void OnStart(Activity activity) => activity.TraceStateString = null;
@@ -309,7 +312,7 @@ public sealed class SafeLogProcessor : BaseProcessor<OpenTelemetry.Logs.LogRecor
             return;
         }
         if (data.CategoryName is not ("Travel.Api" or "Travel.Api.Observability" or "Travel.Api.McpService" or
-            "Travel.Api.ReminderScheduler" or "Travel.Api.Integrations"))
+            "Travel.Api.ReminderScheduler" or "Travel.Api.Integrations" or "Travel.Api.TripItCleanupService"))
             data.CategoryName = "Travel.Api";
         data.Exception = null;
         if (data.Attributes is not null)

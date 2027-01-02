@@ -195,7 +195,8 @@ jobs:
             rm -rf artifacts/rollback
             if ! gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact}/zip" > artifacts/rollback.zip; then continue; fi
             if ! unzip -q -o artifacts/rollback.zip -d artifacts/rollback; then continue; fi
-            if [[ ! -f artifacts/rollback/web/wwwroot/index.html || ! -f artifacts/rollback/api/host.json ]]; then
+            if [[ ! -f artifacts/rollback/web/wwwroot/index.html || ! -f artifacts/rollback/api/host.json ||
+              ! -s artifacts/rollback/web/wwwroot/staticwebapp.config.json ]]; then
               echo "::warning::Ignoring incomplete Azure production artifact ${artifact}."
               continue
             fi

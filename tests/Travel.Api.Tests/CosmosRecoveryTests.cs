@@ -27,21 +27,26 @@ public sealed class CosmosRecoveryTests
         var source = new CosmosGatewayTests.FakeCosmosStore();
         await Seed(new CosmosGateway(source));
         var before = await Evidence(new CosmosGateway(source));
-        var artifact = Serialize(source.Snapshot());
+        var exported = source.Snapshot();
+        var artifact = Serialize(exported);
         Assert.AreEqual(before, await Evidence(new CosmosGateway(source)));
+        Assert.IsTrue(await source.Commit(exported.Select(item => new CosmosWrite(item, true)).ToArray(), default));
+        Assert.AreEqual(0, source.Snapshot().Length);
+        Assert.AreEqual(0, (await new CosmosGateway(source).Query(Sql.Memberships, [Owner], default)).Rows.Count);
 
         var target = new CosmosGatewayTests.FakeCosmosStore();
         var gateway = new CosmosGateway(target);
         Assert.IsTrue(await gateway.Health(default));
         Assert.AreEqual(0, (await gateway.Query(Sql.Trips, [Owner], default)).Rows.Count);
         var restored = Deserialize(artifact);
+        AssertSnapshot(restored);
         Assert.IsTrue(await target.Commit(restored.Select(item => new CosmosWrite(item)).ToArray(), default));
         Assert.AreEqual(before, await Evidence(gateway));
-        Assert.AreEqual(Canonical(source.Snapshot()), Canonical(target.Snapshot()));
+        Assert.AreEqual(Canonical(exported), Canonical(target.Snapshot()));
         AssertPrivateArtifact(artifact);
-        Assert.AreEqual(0, (await gateway.Query(Sql.Trip, [Id(99), Trip], default)).Rows.Count);
-        Assert.AreEqual(0, (await gateway.Query(Sql.Member, [Trip, Id(99)], default)).Rows.Count);
-        Assert.AreEqual(0, (await gateway.Query(Sql.Trip, [Viewer, Id(99)], default)).Rows.Count);
+        Assert.IsFalse(await target.Commit(restored.Select(item => new CosmosWrite(item)).ToArray(), default));
+        Assert.AreEqual(before, await Evidence(gateway));
+        Assert.AreEqual(Canonical(exported), Canonical(target.Snapshot()));
     }
 
     [TestMethod]
@@ -82,13 +87,14 @@ public sealed class CosmosRecoveryTests
             var targetGateway = new CosmosGateway(targetStore);
             Assert.AreEqual(0, (await targetGateway.Query(Sql.Trips, [Owner], timeout.Token)).Rows.Count);
             var restored = Deserialize(artifact);
+            AssertSnapshot(restored);
             Assert.IsTrue(await targetStore.Commit(restored.Select(item => new CosmosWrite(item)).ToArray(), timeout.Token));
             Assert.AreEqual(before, await Evidence(targetGateway, timeout.Token));
             Assert.AreEqual(Canonical(exported), Canonical(await Export(target, timeout.Token)));
             AssertPrivateArtifact(artifact);
-            Assert.AreEqual(0, (await targetGateway.Query(Sql.Trip, [Id(99), Trip], timeout.Token)).Rows.Count);
-            Assert.AreEqual(0, (await targetGateway.Query(Sql.Member, [Trip, Id(99)], timeout.Token)).Rows.Count);
-            Assert.AreEqual(0, (await targetGateway.Query(Sql.Trip, [Viewer, Id(99)], timeout.Token)).Rows.Count);
+            Assert.IsFalse(await targetStore.Commit(restored.Select(item => new CosmosWrite(item)).ToArray(), timeout.Token));
+            Assert.AreEqual(before, await Evidence(targetGateway, timeout.Token));
+            Assert.AreEqual(Canonical(exported), Canonical(await Export(target, timeout.Token)));
         }
         catch (Exception exception)
         {
@@ -190,18 +196,43 @@ public sealed class CosmosRecoveryTests
             var access = (await gateway.Query(Sql.Trips, [user], token)).Rows;
             Assert.AreEqual(1, access.Count);
             Assert.AreEqual(Trip, access[0].Text("id"));
+            var memberships = (await gateway.Query(Sql.Memberships, [user], token)).Rows;
+            Assert.AreEqual(1, memberships.Count);
+            Assert.AreEqual(Trip, memberships[0].Text("id"));
+            Assert.AreEqual(role, memberships[0].Text("role"));
             var session = (await gateway.Query(Sql.Session, [TokenService.Hash($"synthetic-{role}-session"), Now], token)).First!.Value;
             Assert.AreEqual(user, session.Text("user_id"));
             Assert.AreEqual(role == "owner", session.Boolean("is_owner"));
             Assert.AreEqual(TokenService.Hash($"synthetic-{role}-csrf"), session.Text("csrf_hash"));
+            if (role != "owner")
+                Assert.AreEqual(0, (await gateway.Query(Sql.InviteTarget, [TokenService.Hash($"synthetic-{role}-invite"), Now], token)).Rows.Count);
             evidence[role] = new { member = listed.Text("display_name"), trip = trip.Text("slug"), session = session.Text("id") };
         }
+        Assert.AreEqual(0, (await gateway.Query(Sql.Trip, [Id(99), Trip], token)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.Member, [Trip, Id(99)], token)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.Trip, [Viewer, Id(99)], token)).Rows.Count);
+        Assert.AreEqual(0, (await gateway.Query(Sql.Memberships, [Id(99)], token)).Rows.Count);
         var document = (await gateway.Query(Sql.Document, [Trip, DocumentKey], token)).First!.Value;
         Assert.AreEqual(ObjectKey, document.Text("object_key"));
+        Assert.IsTrue(await gateway.DocumentExists(ObjectKey, token));
+        Assert.IsFalse(await gateway.DocumentExists(Document, token));
         CollectionAssert.AreEqual(Payload, await gateway.GetDocument(ObjectKey, token));
         Assert.IsNull(await gateway.GetDocument(Document, token));
         evidence["document"] = document.Text("object_key");
         return JsonSerializer.Serialize(evidence);
+    }
+
+    private static void AssertSnapshot(CosmosItem[] items)
+    {
+        Assert.IsTrue(items.Length is > 0 and <= 100);
+        Assert.AreEqual(items.Length, items.Select(item => item.Id).Distinct(StringComparer.Ordinal).Count());
+        Assert.IsTrue(items.All(item => item.ETag is null));
+        CollectionAssert.AreEqual(new[] { "editor", "owner", "viewer" },
+            items.Where(item => item.Type == "member").Select(item => item.Data.Text("role")).Order(StringComparer.Ordinal).ToArray());
+        Assert.AreEqual(3, items.Count(item => item.Type == "session"));
+        Assert.IsTrue(items.Any(item => item.Type == "trip" && item.TripId == Trip));
+        Assert.IsTrue(items.Any(item => item.Type == "document" && item.TripId == Trip));
+        Assert.IsTrue(items.Any(item => item.Type == "blob" && item.Data.Text("content") == Convert.ToBase64String(Payload)));
     }
 
     private static async Task<CosmosItem[]> Export(Container container, CancellationToken token)

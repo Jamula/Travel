@@ -24,8 +24,10 @@ on preview and production; that is not an owner-state result either.
 `POST /api/v1/auth/bootstrap` is a mutation, not a probe. With a valid key and
 valid input it attempts to create the global owner, starter trip, session and
 one-time recovery token. `201` means it created them; `409` means it did not
-create them and is not an owner-specific diagnostic: the Cosmos adapter can
-also return no row for a reserved slug or another conflict. Do not send a valid
+create them and is not an owner-specific diagnostic: an existing global owner,
+a reserved trip slug or another conflict can produce it. The Cosmos adapter and
+the legacy SQLite/Worker gateway return `409` for a reserved slug without
+creating an owner or recovery token. Do not send a valid
 bootstrap request merely to discover the state; if absent, it will create it.
 Do not use `initial_bootstrap=true` as an owner-state check either: it is a
 release workflow option, not an owner lookup or a substitute for this gate.
@@ -50,7 +52,9 @@ release workflow option, not an owner lookup or a substitute for this gate.
    each `data` value as a JSON string; parse it locally and count records with
    numeric `is_owner == 1` across **all** continuation pages, not just the first
    page. Follow continuation tokens until exhausted, including empty pages that
-   still have a continuation token. `1` confirms a global owner; a zero count
+   still have a continuation token. A missing, non-numeric or out-of-range
+   `is_owner` value is inconclusive, not a non-owner; do not print the record.
+   `1` confirms a global owner; a zero count
    is not proof of absence under the deployed **Session** consistency level
    unless the read is known to include prior bootstrap writes. Verify that the
    account uses `Strong` consistency for the read, or use a proven Cosmos
@@ -110,3 +114,12 @@ recovery. A valid authenticated global-owner session is distinct from
 authenticated Cosmos readiness or a release-account gate. An owner-reported
 result is not an independently verified result unless that evidence is
 available; never copy recovery material to demonstrate it.
+
+| Environment | Current issue evidence | Operator gate |
+| --- | --- | --- |
+| Preview (`travel-web-preview`, `preview-data`) | Unverified; no independent owner-state evidence was provided in [issue #49](https://github.com/Jamula/Travel/issues/49). | Independently verify owner state; if absence is established and mutation is authorized, perform one bootstrap and retain recovery privately. |
+| Production (`travel-web`, `data`) | Owner-reported setup only; independent owner-state evidence was not provided in [issue #49](https://github.com/Jamula/Travel/issues/49). | Independently verify the existing owner without repeating bootstrap; investigate if verification is inconclusive. |
+
+The operator must record each result separately with sanitized evidence. No
+live owner state, bootstrap, recovery or Azure setting is verified by this
+runbook or by local synthetic tests.

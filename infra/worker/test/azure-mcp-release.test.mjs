@@ -657,7 +657,8 @@ globalThis.fetch = async (url, options = {}) => {
   }
   assert.equal(result.status, 0, result.stderr);
   assert.match(readFileSync(log, "utf8"), new RegExp(`/api/mcp Bearer ${mcpToken}`));
-  assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(mcpToken));
+  // The synthetic token is a substring of the revision in the evidence line, so remove the revision first.
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`.replaceAll(sha, ""), new RegExp(mcpToken));
 });
 
 test("Azure verifier requests only approved origins and writes a reconstructed private token", async t => {
@@ -689,6 +690,36 @@ test("Azure verifier requests only approved origins and writes a reconstructed p
   await assert.rejects(verify({ ...credentials, mcpToken: undefined, preflight: true, mintToken: true, tokenFile,
     fetchImpl: mock("malformed-grant-token", minted).fetchImpl, sleep: noDelay, log: quiet }), /Fresh release MCP token/);
   assert.throws(() => readFileSync(tokenFile), { code: "ENOENT" });
+});
+
+const releaseEvidence = async options => {
+  const logs = [];
+  await verify({ ...credentials, fetchImpl: mock().fetchImpl, ...options, sleep: noDelay,
+    log: { log: message => logs.push(message), error: message => logs.push(message) } });
+  // The synthetic token is a substring of the synthetic revision, so remove the revision first.
+  for (const privateValue of [credentials.session, credentials.csrf, mcpToken, tripId])
+    assert.ok(!logs.join("\n").replaceAll(sha, "").includes(privateValue), "Private fixture unexpectedly logged");
+  return logs.filter(message => message.startsWith("Azure release evidence: "));
+};
+
+test("Azure release evidence reports only the checks that ran, without private values", async () => {
+  assert.deepEqual(await releaseEvidence({ environment: "preview", buildId: sha.toUpperCase() }), [
+    `Azure release evidence: environment=preview phase=verification revision=${sha} attempt=1 ` +
+    "public_build=matched liveness=ok anonymous_auth=401 anonymous_mcp=401 bootstrap=not_run session=non_owner " +
+    "membership=sole_viewer persistence=ok mcp_binding=ok mcp_bearer_tools=ok mcp_trip_read=ok"]);
+  const [legacy] = await releaseEvidence({ environment: "production", previewOrigin: "https://preview.test", rollback: true,
+    fetchImpl: mock("membership-endpoint-missing").fetchImpl });
+  assert.match(legacy, /phase=rollback .*membership=legacy_404 .*mcp_trip_read=skipped_legacy_membership$/);
+  const [bootstrap] = await releaseEvidence({ environment: "preview", initialBootstrap: true, session: undefined,
+    csrf: undefined, tripId: undefined, mcpToken: undefined });
+  assert.match(bootstrap, /bootstrap=anonymous_403 session=not_run membership=not_run persistence=not_run .*mcp_trip_read=not_run$/);
+});
+
+test("Azure release evidence is not emitted for a failed verification", async () => {
+  const logs = [];
+  await assert.rejects(verify({ ...credentials, fetchImpl: mock("membership-endpoint-missing").fetchImpl, sleep: noDelay,
+    log: { log: message => logs.push(message), error() {} } }), /Release account trips: expected HTTP 200, got 404/);
+  assert.ok(!logs.some(message => message.startsWith("Azure release evidence: ")));
 });
 
 test("Azure SWA forwards the managed API without a navigation fallback", async () => {

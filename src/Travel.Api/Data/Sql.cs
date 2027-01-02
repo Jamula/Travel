@@ -11,9 +11,15 @@ public static class Sql
         WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>?
         """;
     public const string Bootstrap = """
+        WITH candidate AS (
+          SELECT ? AS id,? AS user_id,? AS trip_id,? AS token_hash,? AS session_hash,? AS session_id,? AS csrf_hash,
+            ? AS display_name,? AS expires_at,? AS session_expires_at,? AS trip_title,? AS trip_slug,? AS recovery_hash,? AS created_at
+        )
         INSERT INTO auth_commands(id,kind,user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,role,expires_at,session_expires_at,trip_title,trip_slug,recovery_hash,created_at)
-        SELECT ?, 'bootstrap', ?, ?, ?, ?, ?, ?, ?, 'owner', ?, ?, ?, ?, ?, ?
+        SELECT id,'bootstrap',user_id,trip_id,token_hash,session_hash,session_id,csrf_hash,display_name,'owner',
+          expires_at,session_expires_at,trip_title,trip_slug,recovery_hash,created_at FROM candidate
         WHERE NOT EXISTS (SELECT 1 FROM users WHERE is_owner=1)
+          AND NOT EXISTS (SELECT 1 FROM trips WHERE slug=candidate.trip_slug)
         RETURNING id, user_id, trip_id, session_id
         """;
     private const string InviteBody = """
